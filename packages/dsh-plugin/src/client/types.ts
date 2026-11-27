@@ -1,5 +1,7 @@
 import type {
   ApprovalInfo,
+  ApprovalStage,
+  ApprovalStageEntry,
   CandidateSummary,
   HumanDecision,
   IssueFindingView,
@@ -14,6 +16,8 @@ import type {
 
 export type {
   ApprovalInfo,
+  ApprovalStage,
+  ApprovalStageEntry,
   CandidateSummary,
   HumanDecision,
   IssueFindingView,
@@ -305,6 +309,8 @@ export interface Job {
   status: 'running' | 'succeeded' | 'failed';
   startedAt: string;
   finishedAt?: string;
+  stage?: ApprovalStage;
+  stages?: ApprovalStageEntry[];
   log: string[];
   result?: JobResultPayload;
   error?: string;

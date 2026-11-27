@@ -1,3 +1,8 @@
+import {
+  getFindingActionPermissions,
+  isFindingReasonRequired,
+  issueKindLabel,
+} from '@dsh-review/protocol';
 import { statusText } from './api.js';
 import type { RichTextComponent } from './rich-text.js';
 import type { IssueFindingView, ReactLike } from './types.js';
@@ -26,19 +31,15 @@ export function createFindingCard(React: ReactLike, RichText: RichTextComponent)
     const [reviewWhen, setReviewWhen] = useState('');
     const [copy, setCopy] = useState('');
 
-    const closed = finding.issueStatus === 'approved' || finding.issueStatus === 'resolved';
-    const canResumeFromRepairFailed = finding.options.some((option) => !option.banned);
-    const canAcceptAsIs = canAct && !closed && ['pending', 'changes_requested', 'repair_failed', 'human_takeover'].includes(finding.issueStatus);
-    const canDefer = canAct && !closed && ['pending', 'changes_requested', 'repair_failed'].includes(finding.issueStatus) && !finding.deferred;
-    const canHumanTakeover = canAct && !closed && ['pending', 'changes_requested', 'repair_failed', 'awaiting_verification'].includes(finding.issueStatus);
-    const canResumeReview = canAct && !closed && (
-      finding.deferred
-      || finding.issueStatus === 'rejected'
-      || finding.issueStatus === 'human_takeover'
-      || (finding.issueStatus === 'repair_failed' && canResumeFromRepairFailed)
-    );
-    const reasonRequired = ['accept_as_is', 'defer', 'resume_review', 'add_repair_hint', 'external_completed'].includes(form)
-      || (form === 'human_takeover' && finding.issueStatus === 'awaiting_verification');
+    const {
+      canAcceptAsIs,
+      canDefer,
+      canHumanTakeover,
+      canResumeReview,
+      canAddRepairHint,
+      canExternalCompleted,
+    } = getFindingActionPermissions(finding, canAct);
+    const reasonRequired = isFindingReasonRequired(form, finding.issueStatus);
 
     const submit = (action: string, fields: Record<string, unknown> = {}): void => {
       save({
@@ -58,7 +59,7 @@ export function createFindingCard(React: ReactLike, RichText: RichTextComponent)
         h('h2', { className: 'dcr-grow', style: { margin: 0, fontSize: 15 } }, `${finding.priority} · ${finding.title}`),
         h('span', { className: `dcr-chip ${finding.issueStatus}` }, statusText(finding.issueStatus)),
         finding.deferred ? h('span', { className: 'dcr-chip warn' }, '已延期') : null,
-        h('span', { className: 'dcr-chip' }, finding.issueKind === 'repair' ? '补丁修复' : finding.issueKind === 'confirm' ? '文字方案（无补丁）' : '前置依赖延期（无补丁）'),
+        h('span', { className: 'dcr-chip' }, finding.issueKind === 'repair' ? issueKindLabel(finding.issueKind) : `${issueKindLabel(finding.issueKind)}（无补丁）`),
       ),
       h('p', null, finding.summary),
       finding.dependsOn ? h('p', { className: 'dcr-small dcr-muted' }, `依赖前置问题：${finding.dependsOn}`) : null,
@@ -84,8 +85,8 @@ export function createFindingCard(React: ReactLike, RichText: RichTextComponent)
           onClick: () => (finding.issueStatus === 'awaiting_verification' ? setForm('human_takeover') : submit('human_takeover')),
         }, finding.issueStatus === 'awaiting_verification' ? '撤回至人工接手' : '人工接手') : null,
         canResumeReview ? h('button', { className: 'dcr-btn', disabled: busy, onClick: () => setForm('resume_review') }, finding.deferred ? '解除延期' : '恢复审核') : null,
-        canAct && finding.issueStatus === 'human_takeover' ? h('button', { className: 'dcr-btn', disabled: busy, onClick: () => setForm('add_repair_hint') }, '提交修复线索') : null,
-        canAct && finding.issueStatus === 'human_takeover' ? h('button', { className: 'dcr-btn', disabled: busy, onClick: () => setForm('external_completed') }, '反馈外部完成') : null,
+        canAddRepairHint ? h('button', { className: 'dcr-btn', disabled: busy, onClick: () => setForm('add_repair_hint') }, '提交修复线索') : null,
+        canExternalCompleted ? h('button', { className: 'dcr-btn', disabled: busy, onClick: () => setForm('external_completed') }, '反馈外部完成') : null,
         h('button', {
           className: 'dcr-btn',
           onClick: () => {

@@ -15,7 +15,20 @@ export interface User {
     reviewIdentity: string;
 }
 
-export type Row = Record<string, any>;
+export type Row = Record<string, unknown>;
+
+export function rowStr(row: Row, key: string): string {
+    return String(row[key] ?? '');
+}
+
+export function rowOptStr(row: Row, key: string): string | null {
+    const value = row[key];
+    return typeof value === 'string' ? value : null;
+}
+
+export function rowNum(row: Row, key: string): number {
+    return Number(row[key] ?? 0);
+}
 
 const withoutAcknowledgedAuditTimeout = `NOT EXISTS (
     SELECT 1 FROM events WHERE events.command_id=commands.command_id AND events.sequence<=commands.last_event
@@ -50,8 +63,7 @@ export class CentralDatabase {
                 envelope TEXT NOT NULL, state TEXT NOT NULL, cancel_requested INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, result TEXT,
                 last_event INTEGER NOT NULL DEFAULT 0, logs_total INTEGER NOT NULL DEFAULT 0,
-                recovery_requested INTEGER NOT NULL DEFAULT 0, UNIQUE(project_id,idempotency_key));
-            CREATE UNIQUE INDEX IF NOT EXISTS one_project_writer ON commands(project_id) WHERE state!='completed';
+                recovery_requested INTEGER NOT NULL DEFAULT 0, stage TEXT, stages TEXT, UNIQUE(project_id,idempotency_key));
             CREATE TABLE IF NOT EXISTS audit_plans (project_id TEXT NOT NULL REFERENCES projects, plan_id TEXT NOT NULL,
                 name TEXT NOT NULL, enabled INTEGER NOT NULL, start_time TEXT NOT NULL, time_zone TEXT NOT NULL,
                 recurrence TEXT NOT NULL, note TEXT NOT NULL, effective_at TEXT NOT NULL,
@@ -69,8 +81,42 @@ export class CentralDatabase {
                 cache_key TEXT NOT NULL UNIQUE, envelope TEXT NOT NULL, state TEXT NOT NULL, result TEXT);
             CREATE TABLE IF NOT EXISTS artifacts (hash TEXT PRIMARY KEY, size INTEGER NOT NULL);
         `);
+        this.migrateSchema();
         this.sql.prepare("INSERT OR IGNORE INTO metadata(key,value) VALUES ('central_id',?)").run(randomUUID());
-        this.centralId = (this.sql.prepare("SELECT value FROM metadata WHERE key='central_id'").get() as Row).value;
+        this.centralId = rowStr(this.sql.prepare("SELECT value FROM metadata WHERE key='central_id'").get() as Row, 'value');
+    }
+
+    /** 幂等升级既有 SQLite 库：补充阶段进度列并拆分常规写指令与 recovery-clear 的单项目唯一索引。 */
+    private migrateSchema(): void {
+        const columns = new Set(
+            (this.sql.prepare('PRAGMA table_info(commands)').all() as Row[]).map(col => rowStr(col, 'name')),
+        );
+        if (!columns.has('stage')) this.sql.exec('ALTER TABLE commands ADD COLUMN stage TEXT');
+        if (!columns.has('stages')) this.sql.exec('ALTER TABLE commands ADD COLUMN stages TEXT');
+        const nodeColumns = new Set(
+            (this.sql.prepare('PRAGMA table_info(nodes)').all() as Row[]).map(col => rowStr(col, 'name')),
+        );
+        if (!nodeColumns.has('supports_scheduled_audit_notes')) {
+            this.sql.exec('ALTER TABLE nodes ADD COLUMN supports_scheduled_audit_notes INTEGER');
+        }
+        const indexRow = this.sql.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='one_project_writer'").get() as Row | undefined;
+        const indexSql = indexRow ? rowStr(indexRow, 'sql') : '';
+        if (indexRow && !indexSql.includes('recovery-clear')) {
+            this.sql.exec('DROP INDEX IF EXISTS one_project_writer');
+        }
+        const clearIndexRow = this.sql.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='one_project_recovery_clear'").get() as Row | undefined;
+        const clearIndexSql = clearIndexRow ? rowStr(clearIndexRow, 'sql') : '';
+        if (clearIndexRow && !clearIndexSql.includes('recovery_required')) {
+            this.sql.exec('DROP INDEX IF EXISTS one_project_recovery_clear');
+        }
+        this.sql.exec(`
+            CREATE UNIQUE INDEX IF NOT EXISTS one_project_writer
+                ON commands(project_id)
+                WHERE state!='completed' AND json_extract(envelope,'$.operation')!='recovery-clear';
+            CREATE UNIQUE INDEX IF NOT EXISTS one_project_recovery_clear
+                ON commands(project_id)
+                WHERE state NOT IN ('completed','recovery_required') AND json_extract(envelope,'$.operation')='recovery-clear';
+        `);
     }
 
     now(): string { return this.clock().toISOString(); }
@@ -94,11 +140,11 @@ export class CentralDatabase {
     authenticateUser(username: string, password: string): User {
         if (typeof password !== 'string' || password.length > 256) throw new CentralError(401, 'unauthorized', '账号或密码错误');
         const row = this.sql.prepare('SELECT * FROM users WHERE username=?').get(username) as Row | undefined;
-        const salt = row?.salt ?? 'missing-user';
-        const hash = row?.password_hash ?? '00'.repeat(64);
+        const salt = row ? rowStr(row, 'salt') : 'missing-user';
+        const hash = row ? rowStr(row, 'password_hash') : '00'.repeat(64);
         const matches = passwordMatches(password, salt, hash);
         if (!row || !matches) throw new CentralError(401, 'unauthorized', '账号或密码错误');
-        return { userId: row.user_id, username: row.username, reviewIdentity: row.review_identity };
+        return { userId: rowStr(row, 'user_id'), username: rowStr(row, 'username'), reviewIdentity: rowStr(row, 'review_identity') };
     }
 
     login(username: string, password: string): { user: User; token: string; csrfToken: string } {
@@ -114,7 +160,7 @@ export class CentralDatabase {
         const row = this.sql.prepare(`SELECT users.*,sessions.csrf FROM sessions JOIN users USING(user_id)
             WHERE token_hash=? AND expires_at>?`).get(digest(token), this.now()) as Row | undefined;
         if (!row) throw new CentralError(401, 'unauthorized', '请先登录');
-        return { user: { userId: row.user_id, username: row.username, reviewIdentity: row.review_identity }, csrfToken: row.csrf };
+        return { user: { userId: rowStr(row, 'user_id'), username: rowStr(row, 'username'), reviewIdentity: rowStr(row, 'review_identity') }, csrfToken: rowStr(row, 'csrf') };
     }
 
     logout(token: string): void { this.sql.prepare('DELETE FROM sessions WHERE token_hash=?').run(digest(token)); }
@@ -131,10 +177,10 @@ export class CentralDatabase {
         textValue(input.password, 'password', 256);
         return this.transaction(() => {
             const existing = this.sql.prepare("SELECT * FROM users WHERE username='local'").get() as Row | undefined;
-            if (existing && (existing.review_identity !== input.reviewIdentity || !passwordMatches(input.password, existing.salt, existing.password_hash))) {
+            if (existing && (rowStr(existing, 'review_identity') !== input.reviewIdentity || !passwordMatches(input.password, rowStr(existing, 'salt'), rowStr(existing, 'password_hash')))) {
                 throw new CentralError(401, 'identity_mismatch', '本机账号凭据或审核身份不一致');
             }
-            const user = existing ? { userId: existing.user_id, username: existing.username, reviewIdentity: existing.review_identity }
+            const user = existing ? { userId: rowStr(existing, 'user_id'), username: rowStr(existing, 'username'), reviewIdentity: rowStr(existing, 'review_identity') }
                 : this.createUser({ username: 'local', password: input.password, reviewIdentity: input.reviewIdentity });
             if (input.node && this.nodeIdentity(input.node.token) !== input.node.nodeId) {
                 throw new CentralError(401, 'identity_mismatch', '本机节点身份不一致');
@@ -146,31 +192,43 @@ export class CentralDatabase {
     nodeIdentity(token: string): string {
         const row = this.sql.prepare('SELECT node_id FROM nodes WHERE token_hash=? AND enabled=1').get(digest(token)) as Row | undefined;
         if (!row) throw new CentralError(401, 'unauthorized', '节点凭据无效');
-        return row.node_id;
+        return rowStr(row, 'node_id');
     }
 
     getNode(nodeId: string): NodeRecord {
         const row = this.sql.prepare('SELECT * FROM nodes WHERE node_id=?').get(nodeId) as Row | undefined;
         if (!row) throw new CentralError(404, 'not_found', '节点不存在');
-        const registration: NodeRegistration = row.registration ? JSON.parse(row.registration) : {
+        const registrationRaw = rowOptStr(row, 'registration');
+        const registration: NodeRegistration = registrationRaw ? JSON.parse(registrationRaw) as NodeRegistration : {
             protocolVersion: 0, instanceId: '', pluginVersion: '', dshVersion: '', platform: '', workspaces: [],
         };
-        return { ...registration, nodeId, name: row.name, enabled: Boolean(row.enabled), lastSeenAt: row.last_seen_at,
+        const lastSeenAt = rowOptStr(row, 'last_seen_at');
+        return { ...registration, nodeId, name: rowStr(row, 'name'), enabled: Boolean(row.enabled), lastSeenAt,
             compatible: registration.protocolVersion === PROTOCOL_VERSION,
-            online: Boolean(row.enabled && !row.admission_paused && row.last_seen_at && this.clock().getTime() - Date.parse(row.last_seen_at) <= 30000) };
+            online: Boolean(row.enabled && !row.admission_paused && lastSeenAt && this.clock().getTime() - Date.parse(lastSeenAt) <= 30000) };
     }
 
     workspaceIssues(nodeId: string): Record<string, string> {
         const row = this.sql.prepare('SELECT workspace_issues FROM nodes WHERE node_id=?').get(nodeId) as Row | undefined;
-        return JSON.parse(row?.workspace_issues ?? '{}');
+        return JSON.parse(row ? rowStr(row, 'workspace_issues') || '{}' : '{}') as Record<string, string>;
     }
 
     setWorkspaceIssues(nodeId: string, issues: Record<string, string>): void {
         this.sql.prepare('UPDATE nodes SET workspace_issues=? WHERE node_id=?').run(JSON.stringify(issues), nodeId);
     }
 
+    setNodeScheduledAuditNotesSupport(nodeId: string, supported: boolean): void {
+        this.sql.prepare('UPDATE nodes SET supports_scheduled_audit_notes=? WHERE node_id=?').run(supported ? 1 : 0, nodeId);
+    }
+
+    nodeSupportsScheduledAuditNotes(nodeId: string): boolean | null {
+        const row = this.sql.prepare('SELECT supports_scheduled_audit_notes FROM nodes WHERE node_id=?').get(nodeId) as Row | undefined;
+        if (!row || row.supports_scheduled_audit_notes === null || row.supports_scheduled_audit_notes === undefined) return null;
+        return Boolean(row.supports_scheduled_audit_notes);
+    }
+
     listNodes(): NodeRecord[] {
-        return (this.sql.prepare('SELECT node_id FROM nodes ORDER BY name,node_id').all() as Row[]).map(row => this.getNode(row.node_id));
+        return (this.sql.prepare('SELECT node_id FROM nodes ORDER BY name,node_id').all() as Row[]).map(row => this.getNode(rowStr(row, 'node_id')));
     }
 
     hasActiveNodeInstance(nodeId: string): boolean {
@@ -203,7 +261,7 @@ export class CentralDatabase {
                 this.sql.prepare(`UPDATE commands SET state='recovery_required',updated_at=? WHERE node_id=? AND state IN ('accepted','executing') AND ${withoutAcknowledgedAuditTimeout}`).run(this.now(), nodeId);
             }
             const paused = node.instanceId === registration.instanceId
-                ? Number((this.sql.prepare('SELECT admission_paused FROM nodes WHERE node_id=?').get(nodeId) as Row).admission_paused)
+                ? rowNum(this.sql.prepare('SELECT admission_paused FROM nodes WHERE node_id=?').get(nodeId) as Row, 'admission_paused')
                 : admissionPaused ? 1 : 0;
             this.sql.prepare('UPDATE nodes SET registration=?,instance_id=?,last_seen_at=?,admission_paused=? WHERE node_id=?')
                 .run(JSON.stringify(registration), registration.instanceId, this.now(), paused, nodeId);
@@ -224,7 +282,7 @@ export class CentralDatabase {
     }
 
     pendingNodeCommands(nodeId: string): number {
-        return Number((this.sql.prepare("SELECT COUNT(*) AS count FROM commands WHERE node_id=? AND state!='completed'").get(nodeId) as Row).count);
+        return rowNum(this.sql.prepare("SELECT COUNT(*) AS count FROM commands WHERE node_id=? AND state!='completed'").get(nodeId) as Row, 'count');
     }
 
     pendingNodeCommandDetails(nodeId: string): PendingCommandSummary[] {
@@ -265,16 +323,17 @@ export class CentralDatabase {
         entityId(projectId, 'projectId');
         const row = this.sql.prepare('SELECT * FROM projects WHERE project_id=?').get(projectId) as Row | undefined;
         if (!row) throw new CentralError(404, 'not_found', '项目不存在');
-        return { projectId: row.project_id, name: row.name, nodeId: row.node_id, workspaceId: row.workspace_id,
-            bindingGeneration: row.binding_generation, projectConfigRevision: row.config_revision,
-            vcsType: row.vcs_type, target: row.target, enabled: Boolean(row.enabled),
-            ...(row.execution_config_hash ? { executionConfigHash: row.execution_config_hash } : {}) };
+        const execHash = rowOptStr(row, 'execution_config_hash');
+        return { projectId: rowStr(row, 'project_id'), name: rowStr(row, 'name'), nodeId: rowStr(row, 'node_id'), workspaceId: rowStr(row, 'workspace_id'),
+            bindingGeneration: rowNum(row, 'binding_generation'), projectConfigRevision: rowNum(row, 'config_revision'),
+            vcsType: rowStr(row, 'vcs_type') as ProjectRecord['vcsType'], target: rowStr(row, 'target'), enabled: Boolean(row.enabled),
+            ...(execHash ? { executionConfigHash: execHash } : {}) };
     }
 
     listProjects(nodeId?: string): ProjectRecord[] {
         const rows = nodeId ? this.sql.prepare('SELECT project_id FROM projects WHERE node_id=? ORDER BY name').all(nodeId)
             : this.sql.prepare('SELECT project_id FROM projects ORDER BY name').all();
-        return (rows as Row[]).map(row => this.getProject(row.project_id));
+        return (rows as Row[]).map(row => this.getProject(rowStr(row, 'project_id')));
     }
 
     bindProject(input: { name: string; nodeId: string; workspaceId: string }): ProjectRecord {
@@ -294,7 +353,7 @@ export class CentralDatabase {
         return this.transaction(() => {
             const node = this.touchNode(nodeId, input.instanceId);
             const existing = this.sql.prepare('SELECT project_id FROM projects WHERE node_id=? AND workspace_id=?').get(nodeId, input.workspaceId) as Row | undefined;
-            const project = existing ? this.getProject(existing.project_id) : undefined;
+            const project = existing ? this.getProject(rowStr(existing, 'project_id')) : undefined;
             if (!node.compatible || (!node.workspaces.some(workspace => workspace.workspaceId === input.workspaceId) && (!project || input.enabled))) {
                 throw new CentralError(409, 'workspace_unavailable', '节点没有可绑定的工作副本');
             }

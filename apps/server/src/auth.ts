@@ -18,6 +18,13 @@ export function passwordMatches(password: string, salt: string, hash: string): b
     return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
+export function tokenEquals(actual: unknown, expected: string): boolean {
+    if (typeof actual !== 'string') return false;
+    const left = Buffer.from(actual, 'utf8');
+    const right = Buffer.from(expected, 'utf8');
+    return left.length === right.length && timingSafeEqual(left, right);
+}
+
 export function stableJson(value: unknown): string {
     if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
     if (value !== null && typeof value === 'object') {

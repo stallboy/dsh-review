@@ -23,6 +23,7 @@ export interface QueueViewProps {
   defaultOwner: string;
   loading: boolean;
   busy: boolean;
+  leaseBusy: boolean;
   error: string;
   auditOpen: boolean;
   auditReady: boolean;
@@ -72,6 +73,7 @@ export function createQueueView(React: ReactLike, FindingCard: FindingCardCompon
       defaultOwner,
       loading,
       busy,
+      leaseBusy,
       error,
       auditOpen,
       auditReady,
@@ -238,7 +240,7 @@ export function createQueueView(React: ReactLike, FindingCard: FindingCardCompon
             h('button', { className: 'dcr-btn', disabled: auditPromptLoading || !auditReady, onClick: onExportAuditPrompt }, auditPromptLoading ? '生成中…' : '仅预览提示词'),
             h('button', { className: 'dcr-btn', disabled: auditLaunching || !auditReady, onClick: onStartManualAudit }, '创建外部执行租约'),
             auditLeaseId ? h('button', { className: 'dcr-btn', disabled: auditLaunching, onClick: () => onFinalizeAudit(auditLeaseId) }, '收尾并提交') : null,
-            auditLeaseId ? h('button', { className: 'dcr-btn g', disabled: busy, onClick: onReleaseAuditLease }, releaseArmed ? '再次点击确认释放' : '确认停止并释放') : null,
+            auditLeaseId ? h('button', { className: 'dcr-btn g', disabled: leaseBusy, onClick: onReleaseAuditLease }, releaseArmed ? '再次点击确认释放' : '确认停止并释放') : null,
             h('button', { className: 'dcr-btn g', onClick: onCloseAudit }, '取消'),
             h('span', { className: 'dcr-grow' }),
             h('span', { className: 'dcr-small dcr-muted' }, `基线 ${short(queue?.currentBase ?? health?.currentBase)} · 使用新建 DSH 会话`),

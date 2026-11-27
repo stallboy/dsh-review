@@ -1,7 +1,14 @@
 export * from './review.js';
 export * from './diff.js';
 export * from './filter.js';
-import { REVIEW_STATUSES, type CandidateSummary, type IssueFindingView } from './review.js';
+export * from './ui-logic.js';
+import {
+  REVIEW_STATUSES,
+  type ApprovalStage,
+  type ApprovalStageEntry,
+  type CandidateSummary,
+  type IssueFindingView,
+} from './review.js';
 
 export const PROTOCOL_VERSION = 1;
 export const SCHEDULED_AUDIT_WAIT_MS = 30 * 60_000;
@@ -23,11 +30,11 @@ export const OPERATIONS = [
   'audit-release',
   'candidate-finalize',
   'audit-self-test',
+  'recovery-clear',
   'sync',
 ] as const;
 
 export type Operation = (typeof OPERATIONS)[number];
-export type ManagedOperation = Operation;
 
 export const QUERY_KINDS = ['candidate', 'diff', 'patch', 'audit', 'reviewers', 'findings'] as const;
 export type QueryKind = (typeof QUERY_KINDS)[number];
@@ -194,6 +201,8 @@ export interface CommandRecord extends ManagedCommand {
   state: 'queued' | 'dispatched' | 'accepted' | 'executing' | 'completed' | 'recovery_required';
   cancelRequested: boolean;
   updatedAt: string;
+  stage?: ApprovalStage;
+  stages?: ApprovalStageEntry[];
   result?: ManagedResult;
 }
 
@@ -212,6 +221,8 @@ export interface NodeEvent {
   type: 'accepted' | 'progress' | 'result' | 'recovery_required';
   at?: string;
   logs?: string[];
+  stage?: ApprovalStage;
+  stages?: ApprovalStageEntry[];
   result?: ManagedResult;
   auditTimeoutStopping?: true;
   event?: JsonRecord;

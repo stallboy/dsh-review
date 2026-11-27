@@ -5,13 +5,23 @@ import vm from 'node:vm';
 import * as jsx from 'react/jsx-runtime';
 import Markdown from 'react-markdown';
 import ts from 'typescript';
+import * as protocol from '../packages/protocol/dist/index.js';
 import { parseDiff } from '../apps/web/src/diff-parser.ts';
 
 const javascript = ts.transpileModule(readFileSync(new URL('../apps/web/src/Diff.tsx', import.meta.url), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
 }).outputText;
 const module = { exports: {} };
-vm.runInNewContext(javascript, { exports: module.exports, require: name => name === 'react/jsx-runtime' ? jsx : name.endsWith('diff-parser.js') ? { parseDiff } : { default: {} } });
+vm.runInNewContext(javascript, {
+    exports: module.exports,
+    require: name => name === 'react/jsx-runtime'
+        ? jsx
+        : name === '@dsh-review/protocol'
+            ? protocol
+            : name.endsWith('diff-parser.js')
+                ? { parseDiff }
+                : { default: {} },
+});
 const { Diff } = module.exports;
 const patch = ['a.ts', 'b.ts'].map(name => `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-old\n+new\n`).join('');
 
@@ -138,6 +148,7 @@ function candidateFixture() {
             : options.queryKey[0] === 'candidate' ? { data: available ? value : undefined } : options.queryKey[0] === 'comparison' ? { data: { unifiedDiff: patch } } : {},
         sessionStorage: { getItem: () => null }, Diff, Markdown, Link: () => null, Heading: () => null, Panel: () => null,
         ErrorBox: () => null, Empty: () => null, Badge: () => null, FindingCard: () => null, label: item => item, time: item => item, s: {},
+        evaluateHumanDecisions: protocol.evaluateHumanDecisions,
     });
     vm.runInContext(script, context);
     const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node && typeof node === 'object' && node.props ? [node, ...nodes(node.props.children)] : [];

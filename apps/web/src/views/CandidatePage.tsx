@@ -2,12 +2,13 @@ import { useContext, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import Markdown from 'react-markdown';
-import type {
-  OptionPatchCheck,
-  PatchEntry,
-  RepairOption,
-  ReviewCandidate,
-  ReviewComment,
+import {
+  evaluateHumanDecisions,
+  type OptionPatchCheck,
+  type PatchEntry,
+  type RepairOption,
+  type ReviewCandidate,
+  type ReviewComment,
 } from '@dsh-review/protocol';
 import {
   command,
@@ -69,18 +70,18 @@ export function CandidatePage() {
   const [draftVersion, setDraftVersion] = useState('');
   const [decisionVersion, setDecisionVersion] = useState('');
   const [approvalVersion, setApprovalVersion] = useState('');
+  const [inspectedPatch, setInspectedPatch] = useState<{ id: number; name: string } | null>(null);
   const [submission, setSubmission] = useState<{ commandId: string; draftKey: string; text: string; anchor: Anchor | null; version: string } | null>(null);
-  const [gateConsent, setGateConsent] = useState(false);
-  const [gateVersion, setGateVersion] = useState('');
   const draftKey = `review-draft:${user.userId}:${projectId}:${id}`;
   const submitted = submission?.commandId ?? '';
   const [diffFolding, setDiffFolding] = useState<{ scope: string; revision?: number; files: string[] }>({ scope: '', files: [] });
   const activeView = useRef<string | null>(draftKey);
   useEffect(() => { activeView.current = draftKey; return () => { activeView.current = null; }; }, [draftKey]);
 
-  // 切换候选或方案时重置增量对比起点，避免沿用旧候选的 patchId。
+  // 切换候选或方案时重置增量对比起点与账本预览，避免沿用旧候选的 patchId。
   useEffect(() => {
     setDiffFrom('0');
+    setInspectedPatch(null);
   }, [id, optionId]);
 
   const value = candidate.data;
@@ -91,10 +92,11 @@ export function CandidatePage() {
   const selectedOption = value?.selectedOption ?? (value?.selection ? meta?.options.find((opt) => opt.id === value.selection?.optionId) : meta?.options[0]);
   const gateChecks = selectedOption?.gateChecks ?? [];
   const approvalTarget = JSON.stringify([id, version, value?.selection]);
-  const currentPatchId = value?.selection?.patchId ?? selectedOption?.currentPatch;
-  const previousPatches = meta?.patches.filter((patch) => patch.id !== currentPatchId && (!selectedOption || patch.optionId === selectedOption.id)) ?? [];
+  const currentPatchId = value?.selection?.patchId ?? selectedOption?.currentPatch ?? 0;
+  const previousPatches = meta?.patches.filter((patch) => patch.id < currentPatchId && (!selectedOption || patch.optionId === selectedOption.id)) ?? [];
   const diffScope = JSON.stringify([projectId, id, diffFrom, ...(value?.selection ? [value.selection.optionId, value.selection.patchId] : [])]);
 
+  // AC-CENTRAL-11：同范围同版本刷新（含短暂空响应）保留文件折叠态，切换范围、版本或候选后重置。
   useEffect(() => {
     if (!value) {
       const prefix = `${JSON.stringify([projectId, id]).slice(0, -1)},`;
@@ -152,24 +154,31 @@ export function CandidatePage() {
     },
   });
 
-  const writable = Boolean(project.data?.writable && owner && !value?.candidate.parseError && !run.isPending);
+  const draftStale = Boolean((comment || anchor) && draftVersion && version && draftVersion !== version);
+  const hasDraft = Boolean(comment || anchor);
+  const writable = Boolean(project.data?.writable && owner && !value?.candidate.parseError && !run.isPending && !draftStale);
   const commentable = Boolean(meta && ['pending', 'changes_requested', 'repair_failed'].includes(meta.status));
   const canApproveOption = Boolean(
     meta && meta.status === 'pending' && !finding?.deferred && selectedOption && value?.selection && !value.selectedPatchBanned && gateChecks.length > 0,
   );
   const decisions = meta?.humanDecisions ?? [];
-  const allDecisionsCovered = decisions.every((item) =>
-    decisionVersion === version && (confirmed.includes(item.id) || (waived[item.id] ?? '').trim().length > 0),
+  const decisionCoverage = evaluateHumanDecisions(
+    decisions,
+    decisionVersion === version ? confirmed : [],
+    decisionVersion === version ? waived : {},
   );
   const comparison = useQuery({
     queryKey: ['comparison', projectId, id, optionId, patchId, project.data?.vcsSnapshot, diffFrom],
     queryFn: ({ signal }) => detail<{ unifiedDiff: string; notes?: string[] }>(projectId, 'diff', { id, from: diffFrom, ...optionQuery }, signal),
     enabled: tab === 'diff' && diffFrom !== '0' && Boolean(value),
   });
-  const draftStale = Boolean(comment && draftVersion && version && draftVersion !== version);
-  const hasDraft = Boolean(comment || anchor);
-  const canApprove = gateConsent && gateVersion === version && approvalVersion === approvalTarget
-    && canApproveOption && writable && value?.candidate.humanJudgmentDeclared && !value.validation.length && allDecisionsCovered;
+  const patchLedgerQuery = useQuery({
+    queryKey: ['patch-ledger', projectId, id, inspectedPatch?.name, project.data?.vcsSnapshot],
+    queryFn: ({ signal }) => detail<{ name?: string; text?: string }>(projectId, 'patch', { id, name: inspectedPatch!.name }, signal),
+    enabled: tab === 'history' && inspectedPatch !== null && Boolean(project.data?.vcsSnapshot),
+  });
+  const canApprove = approvalVersion === approvalTarget
+    && canApproveOption && writable && value?.candidate.humanJudgmentDeclared && !value.validation.length && decisionCoverage.allCovered;
 
   const submitComment = (event: FormEvent) => {
     event.preventDefault();
@@ -214,11 +223,11 @@ export function CandidatePage() {
         <Empty>{project.data?.vcsSnapshot ? '正在向节点读取问题与补丁…' : '项目还没有可用快照。'}</Empty>
       ) : value && meta ? (
         <>
-          <div className={s.candidateHeader}>
+          <div className={`${s.candidateHeader} ${s.candidateHeaderSticky}`}>
             <div className={s.actions}>
               <Badge value={meta.status} />
               {finding?.deferred && <Badge value="deferred" />}
-              <Badge value={meta.issueKind} />
+              <Badge value={meta.issueKind} kind />
               <span>{meta.priority}</span>
               <span>负责人 {meta.owner}</span>
               <span>记录 {meta.recordRevision}</span>
@@ -240,20 +249,81 @@ export function CandidatePage() {
                   className={s.primary}
                   disabled={!writable}
                   onClick={() => {
-                    setApprovalVersion(approvalTarget); setGateConsent(false); setGateVersion(''); setApproveOpen(true);
+                    if (approveOpen) {
+                      setApproveOpen(false);
+                    } else {
+                      setApprovalVersion(approvalTarget);
+                      setApproveOpen(true);
+                    }
                   }}
                 >
-                  批准并应用 ({selectedOption?.id}) →
+                  {approveOpen ? '收起审批面板' : `批准并应用 (${selectedOption?.id}) →`}
                 </button>
               )}
             </div>
           </div>
+          {draftStale && (
+            <div className={s.error} role="alert">
+              <span>问题版本已更新，未提交草稿已保留且写操作已暂时锁定。请核对最新代码后再应用草稿。</span>
+              <div className={s.actions} style={{ marginTop: 8 }}>
+                <button type="button" onClick={() => saveDraft(comment, null, version)}>已核对，应用草稿到当前版本</button>
+                <button type="button" onClick={() => saveDraft('', null, '')}>丢弃旧草稿并解锁</button>
+              </div>
+            </div>
+          )}
+          {approveOpen && (
+            <section className={s.approveInlinePanel} aria-label="批准并交付代码">
+              <div className={s.actions} style={{ justifyContent: 'space-between' }}>
+                <h2>确认批准并交付代码（{value.selection?.optionId} / patch {value.selection?.patchId}）</h2>
+                <button type="button" onClick={() => setApproveOpen(false)}>收起</button>
+              </div>
+              <p>节点将重新校验记录 {meta.recordRevision}（{value.selection?.optionId} / patch {value.selection?.patchId}），依次执行以下明文门禁，全部通过后原子提交到 {project.data?.project.target} 并{project.data?.project.vcsType === 'git' ? '推送 Git 远端' : '提交 SVN 远端'}。</p>
+              <div>
+                <h3>将执行的完整门禁命令（明文展示，点击确认即代表核对并授权以节点当前用户权限执行）</h3>
+                <pre className={s.logs}>{gateChecks.join('\n') || '此方案未配置门禁。'}</pre>
+              </div>
+              <label>
+                提交信息详略
+                <select value={commitDetail} onChange={(event) => setCommitDetail(event.target.value as 'simple' | 'detailed')}>
+                  <option value="detailed">详细信息（含作者统计、改动摘要、修复方案与门禁）</option>
+                  <option value="simple">简略信息（仅首行 review 标题）</option>
+                </select>
+              </label>
+              <p>
+                {decisions.length
+                  ? `人工判断：${decisionCoverage.coveredCount}/${decisionCoverage.total} 项已覆盖（已确认 ${decisionCoverage.confirmedCount}，已填放弃理由 ${decisionCoverage.waivedCount}）。`
+                  : '无需额外人工判断。'}
+              </p>
+              {value.validation.map((error) => <ErrorBox key={error} error={error} />)}
+              {!canApprove && <small>请覆盖全部人工判断项并确保节点在线、无过期草稿与未决任务。</small>}
+              <div className={s.actions}>
+                <button
+                  type="button"
+                  className={s.primary}
+                  disabled={!canApprove}
+                  onClick={() => {
+                    run.mutate({
+                      operation: 'approve',
+                      payload: {
+                        confirmedDecisions: decisionCoverage.confirmedDecisions,
+                        waivedDecisions: decisionCoverage.waivedDecisions,
+                        commitDetail,
+                      },
+                    });
+                  }}
+                >
+                  确认批准并交付
+                </button>
+                <button type="button" onClick={() => setApproveOpen(false)}>返回检查</button>
+              </div>
+            </section>
+          )}
           {finding && (
             <FindingCard
               key={`${finding.id}/${finding.recordRevision}`}
               finding={finding}
               projectId={projectId}
-              writable={project.data?.writable && owner}
+              writable={project.data?.writable && owner && !draftStale}
               selected={id}
               selectedOption={value.selection?.optionId}
             />
@@ -261,6 +331,20 @@ export function CandidatePage() {
           {value.selectedPatchBanned && (
             <div className={s.error} role="alert">
               当前方案补丁（{value.selection?.optionId} / patch {value.selection?.patchId}）曾因门禁验证失败被永久封禁，禁止再次批准。请提交意见修订补丁、切换到另一未失败方案或转人工处理。
+            </div>
+          )}
+          {value.patchCheck && selectedOption && (
+            <div className={s.notice}>
+              <span>
+                {value.patchCheck.state === 'conflicted'
+                  ? `补丁预检：在基线 ${value.patchCheck.checkedBase.slice(0, 12)} 无法直接应用，批准时将尝试基于基准三方合并，也可先执行 Rebase。`
+                  : value.patchCheck.state === 'clean'
+                    ? `补丁预检：可应用到基线 ${value.patchCheck.checkedBase.slice(0, 12)}（仅诊断，不构成批准证据）。`
+                    : '补丁预检：状态未知（仅诊断）。'}
+              </span>
+              {value.patchCheck.state === 'conflicted' && commentable && (
+                <button type="button" disabled={!writable} onClick={() => run.mutate({ operation: 'rebase' })}>Rebase</button>
+              )}
             </div>
           )}
           {repairAttempts.length > 0 && (
@@ -373,12 +457,6 @@ export function CandidatePage() {
                         </div>
                       )}
                       <label>新增审核意见<textarea required value={comment} onChange={(event) => saveDraft(event.target.value, anchor, draftVersion || version)} placeholder="说明问题、期望行为与验证方式…" /></label>
-                      {draftStale && (
-                        <div className={s.notice}>
-                          版本已更新，草稿保留。请对照新代码检查意见与定位。
-                          <button type="button" onClick={() => saveDraft(comment, null, version)}>已核对，应用到当前版本</button>
-                        </div>
-                      )}
                       <small>意见基于当前记录 {meta.recordRevision}。版本冲突时草稿会保留。</small>
                       <button className={s.primary} disabled={!writable || !commentable || !comment.trim() || draftStale || Boolean(submitted && status.data?.command.state !== 'completed')}>提交意见</button>
                     </form>
@@ -389,12 +467,28 @@ export function CandidatePage() {
                 <Panel title="补丁账本、门禁与历史">
                   <div className={s.document}>
                     <h3>不可变补丁账本</h3>
-                    {meta.patches.length > 0 ? meta.patches.map((patch) => (
-                      <article key={patch.id}>
-                        <h4>patch #{patch.id}（{patch.optionId}）· {patch.author}</h4>
-                        <small>{patch.patch} · base {patch.baseRevision} · sha256 {patch.sha256.slice(0, 12)}</small>
-                      </article>
-                    )) : <p>无补丁文件。</p>}
+                    {meta.patches.length > 0 ? meta.patches.map((patch) => {
+                      const viewing = inspectedPatch?.id === patch.id;
+                      return (
+                        <article key={patch.id}>
+                          <div className={s.actions} style={{ justifyContent: 'space-between' }}>
+                            <h4>patch #{patch.id}（{patch.optionId}）· {patch.author}</h4>
+                            <button type="button" onClick={() => setInspectedPatch(viewing ? null : { id: patch.id, name: patch.patch })}>
+                              {viewing ? '收起原文' : '查看补丁原文'}
+                            </button>
+                          </div>
+                          <small>{patch.patch} · base {patch.baseRevision} · sha256 {patch.sha256.slice(0, 12)}</small>
+                          {viewing && (
+                            <div style={{ marginTop: 10 }}>
+                              <ErrorBox error={patchLedgerQuery.error} />
+                              {patchLedgerQuery.isFetching
+                                ? <small>正在读取不可变补丁文件…</small>
+                                : <pre className={s.logs}>{patchLedgerQuery.data?.text ?? '无内容'}</pre>}
+                            </div>
+                          )}
+                        </article>
+                      );
+                    }) : <p>无补丁文件。</p>}
                     <h3>当前方案门禁命令（明文）</h3>
                     <pre>{gateChecks.join('\n') || '未配置'}</pre>
                     {meta.approval && (
@@ -408,6 +502,12 @@ export function CandidatePage() {
                       <>
                         <h3>往期批准历史（{meta.approvalHistory.length}）</h3>
                         <pre>{JSON.stringify(meta.approvalHistory, null, 2)}</pre>
+                      </>
+                    )}
+                    {value.candidate.sections.history && (
+                      <>
+                        <h3>版本审核记录</h3>
+                        <div className={s.markdown}><Markdown skipHtml>{value.candidate.sections.history}</Markdown></div>
                       </>
                     )}
                   </div>
@@ -466,60 +566,6 @@ export function CandidatePage() {
               </Panel>
             </aside>
           </div>
-          {approveOpen && (
-            <div className={s.modalBackdrop}>
-              <section role="dialog" aria-modal="true" aria-labelledby="approve-title" className={s.modal}>
-                <h2 id="approve-title">批准并交付代码</h2>
-                <p>节点将重新校验记录 {meta.recordRevision}（{value.selection?.optionId} / patch {value.selection?.patchId}），执行以下门禁后提交到 {project.data?.project.target}，并{project.data?.project.vcsType === 'git' ? '推送 Git 远端' : '提交 SVN 远端'}。</p>
-                <div>
-                  <h3>将执行的完整门禁命令（明文展示）</h3>
-                  <pre className={s.logs}>{gateChecks.join('\n') || '此方案未配置门禁。'}</pre>
-                </div>
-                <label>
-                  提交信息详略
-                  <select value={commitDetail} onChange={(event) => setCommitDetail(event.target.value as 'simple' | 'detailed')}>
-                    <option value="detailed">详细信息（含作者统计、改动摘要、修复方案与门禁）</option>
-                    <option value="simple">简略信息（仅首行 review 标题）</option>
-                  </select>
-                </label>
-                <small>命令将在节点以 DSH 当前用户权限执行。</small>
-                <label className={s.check}>
-                  <input type="checkbox" checked={gateConsent && gateVersion === version} onChange={(event) => { setGateConsent(event.target.checked); setGateVersion(version); }} />
-                  我已核对并同意节点执行以上全部门禁命令
-                </label>
-                <p>{decisions.length ? `人工判断：${decisions.filter((d) => decisionVersion === version && (confirmed.includes(d.id) || (waived[d.id] ?? '').trim())).length}/${decisions.length} 项已覆盖。` : '无需额外人工判断。'}</p>
-                {value.validation.map((error) => <ErrorBox key={error} error={error} />)}
-                {!canApprove && <small>请确认或填写理由覆盖全部判断项、勾选门禁确认，并确保节点在线且无未决任务。</small>}
-                <div className={s.actions}>
-                  <button
-                    className={s.primary}
-                    disabled={!canApprove}
-                    onClick={() => {
-                      const activeConfirmed = decisionVersion === version
-                        ? decisions.filter((d) => confirmed.includes(d.id)).map((d) => d.id)
-                        : [];
-                      const activeWaived = decisionVersion === version
-                        ? decisions
-                            .filter((d) => !activeConfirmed.includes(d.id) && (waived[d.id] ?? '').trim().length > 0)
-                            .map((d) => ({ id: d.id, reason: (waived[d.id] ?? '').trim() }))
-                        : [];
-                      run.mutate({
-                        operation: 'approve',
-                        payload: {
-                          confirmedDecisions: activeConfirmed,
-                          waivedDecisions: activeWaived,
-                          commitDetail,
-                        },
-                      });
-                    }}
-                  >
-                    确认批准并交付
-                  </button>
-                  <button onClick={() => setApproveOpen(false)}>返回检查</button>
-                </div>
-              </section>
-            </div>
-          )}
         </>
       ) : null}
     </>

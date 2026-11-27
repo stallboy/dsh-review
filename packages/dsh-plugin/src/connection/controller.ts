@@ -456,9 +456,10 @@ export class ConnectionController {
 
     private localBlockers(centralId: string): ConnectionIssueError | undefined {
         const journalFile = path.join(this.options.directory, 'connections', centralId, 'journal.sqlite');
-        const journal = !this.node && existsSync(journalFile) ? new ManagedJournal(journalFile) : undefined;
+        const activeNode = this.node && this.config?.centralId === centralId ? this.node : undefined;
+        const journal = !activeNode && existsSync(journalFile) ? new ManagedJournal(journalFile) : undefined;
         try {
-            const unsettled = (this.node ?? journal)?.unsettled();
+            const unsettled = (activeNode ?? journal)?.unsettled();
             if (!unsettled) return;
             const blockers = new Map<string, ConnectionBlocker>();
             for (const command of unsettled.commands) blockers.set(command.commandId, command);
@@ -701,6 +702,10 @@ export class ConnectionController {
                 this.error = '';
                 this.issue = undefined;
                 this.generation++;
+            } else {
+                // 删除非当前已保存外部连接前仍须核验该连接的本地未决日志，防止误删仍有未确认回报的凭据。
+                const local = this.localBlockers(centralId);
+                if (local) throw local;
             }
 
             const next = structuredClone(config);
@@ -735,7 +740,11 @@ export class ConnectionController {
             if (!workspace && typeof input.candidateId === 'string') {
                 const candidate = (await this.options.candidates(sessionId)).find(value => value.id === input.candidateId);
                 if (!candidate || candidate.error || !candidate.vcsType || !candidate.target) throw new Error(candidate?.error ?? '项目候选已变化，请刷新后重新选择');
-                workspace = workspaces.find(value => value.root === candidate.root);
+                const normalizeRoot = (value: string): string => {
+                    const resolved = path.resolve(value);
+                    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+                };
+                workspace = workspaces.find(value => normalizeRoot(value.root) === normalizeRoot(candidate.root));
                 if (!workspace) {
                     workspace = { workspaceId: `ws-${candidate.id}`, root: candidate.root, label: candidate.label,
                         vcsType: candidate.vcsType, target: candidate.target, enabled: true };

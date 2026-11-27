@@ -19,6 +19,8 @@ export function ProjectPage() {
   });
   const [name, setName] = useState('');
   const [note, setNote] = useState('');
+  const [armedFinalize, setArmedFinalize] = useState(false);
+  const [armedRelease, setArmedRelease] = useState(false);
   const update = useMutation({
     mutationFn: (value: unknown) => request(`/projects/${projectId}`, 'PUT', value),
     onSuccess: () => {
@@ -27,16 +29,21 @@ export function ProjectPage() {
     },
   });
   const run = useMutation({
-    mutationFn: (operation: string) => (
+    mutationFn: ({ operation, payload }: { operation: string; payload?: Record<string, unknown> }) => (
       operation === 'audit-self-test'
         ? triggerSelfTest(projectId)
-        : command(projectId, operation, operation === 'audit' ? { targetPath: '.', note } : {})
+        : command(projectId, operation, payload ?? (operation === 'audit' ? { targetPath: '.', note } : {}))
     ),
-    onSuccess: () => navigate(`/tasks?projectId=${projectId}`),
+    onSuccess: () => {
+      setArmedFinalize(false);
+      setArmedRelease(false);
+      navigate(`/tasks?projectId=${projectId}`);
+    },
   });
 
   const view = project.data;
   const counts = view?.snapshot?.counts;
+  const auditLease = view?.snapshot?.auditLease;
   const items: QueueItem[] = (view?.snapshot?.queue ?? []).map((item) => ({
     ...item,
     projectId,
@@ -61,10 +68,65 @@ export function ProjectPage() {
             {!view.project.enabled && ' · 项目已停用'}
           </div>
           {view.workspaceIssue && <ErrorBox error={view.workspaceIssue} />}
+          {auditLease && (
+            <div className={s.notice} role="status">
+              <strong>
+                {auditLease.commitOutcomeUnknown
+                  ? '审查提交待核验'
+                  : auditLease.state === 'active'
+                    ? '审查执行中（共享写互斥）'
+                    : '审查租约待确认（共享写已阻塞）'}
+              </strong>
+              <span>
+                {auditLease.auditId} · 始于 {time(auditLease.createdAt)} · 基线 {auditLease.baseRevision.slice(0, 12)}
+                {auditLease.sessionId ? ` · 会话 ${auditLease.sessionId.slice(0, 12)}` : ''}
+              </span>
+              <div className={s.actions}>
+                {!auditLease.commitOutcomeUnknown && (
+                  <button
+                    type="button"
+                    className={s.primary}
+                    disabled={!view.online || !view.project.enabled || run.isPending}
+                    onClick={() => {
+                      if (auditLease.state === 'active' && !armedFinalize) {
+                        setArmedFinalize(true);
+                        return;
+                      }
+                      run.mutate({ operation: 'audit-finalize', payload: { auditId: auditLease.auditId } });
+                    }}
+                  >
+                    {auditLease.state === 'active' && armedFinalize ? '确认收尾（审查仍在执行）' : '收尾并提交候选'}
+                  </button>
+                )}
+                {!(auditLease.state === 'active' && !auditLease.commitOutcomeUnknown) && (
+                  <button
+                    type="button"
+                    disabled={!view.online || !view.project.enabled || run.isPending}
+                    onClick={() => {
+                      if (!armedRelease) {
+                        setArmedRelease(true);
+                        return;
+                      }
+                      run.mutate({
+                        operation: 'audit-release',
+                        payload: {
+                          auditId: auditLease.auditId,
+                          confirmStopped: true,
+                          ...(auditLease.commitOutcomeUnknown ? { confirmCommitChecked: true } : {}),
+                        },
+                      });
+                    }}
+                  >
+                    {armedRelease ? '再次确认释放租约' : '释放租约'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           {counts && (
             <div className={s.actions} style={{ marginBottom: 18 }}>
               {REVIEW_STATUSES.map((statusKey) => (
-                <span key={statusKey} className={s.badge}>{label(statusKey)} {counts[statusKey] ?? 0}</span>
+                <span key={statusKey} className={`${s.badge} ${s[statusKey] ?? ''}`}>{label(statusKey)} {counts[statusKey] ?? 0}</span>
               ))}
             </div>
           )}
@@ -73,10 +135,10 @@ export function ProjectPage() {
               <div className={s.form}>
                 <label>本次审查补充说明<textarea value={note} onChange={(event) => setNote(event.target.value)} placeholder="可选：需要重点关注的模块与约束" /></label>
                 <div className={s.actions}>
-                  <button className={s.primary} disabled={!view.writable || run.isPending} onClick={() => run.mutate('audit')}>开始全量审查</button>
-                  <button disabled={!view.online || !view.project.enabled || Boolean(view.workspaceIssue) || run.isPending} onClick={() => run.mutate('sync')}>同步仓库</button>
-                  <button disabled={!view.writable || run.isPending} onClick={() => run.mutate('reviewers-init')}>初始化 reviewers.yml</button>
-                  <button disabled={!view.writable || run.isPending} onClick={() => run.mutate('audit-self-test')}>审查流程自检</button>
+                  <button className={s.primary} disabled={!view.writable || run.isPending} onClick={() => run.mutate({ operation: 'audit' })}>开始全量审查</button>
+                  <button disabled={!view.online || !view.project.enabled || Boolean(view.workspaceIssue) || run.isPending} onClick={() => run.mutate({ operation: 'sync' })}>同步仓库</button>
+                  <button disabled={!view.writable || run.isPending} onClick={() => run.mutate({ operation: 'reviewers-init' })}>初始化 reviewers.yml</button>
+                  <button disabled={!view.writable || run.isPending} onClick={() => run.mutate({ operation: 'audit-self-test' })}>审查流程自检</button>
                 </div>
                 {!view.writable && <small>节点离线、快照过期或存在未决任务时，暂不能开始新审查。</small>}
               </div>

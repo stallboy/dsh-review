@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { SCHEDULED_AUDIT_WAIT_MS, entityId, positiveInteger, type AuditPlanSettings, type AuditRecurrence, type CommandRecord,
     type JsonRecord, type ProjectRecord, type ScheduledAudit } from '@dsh-review/protocol';
 import { digest, stableJson } from './auth.js';
-import { CentralDatabase, CentralError, type Row, type User } from './database.js';
+import { CentralDatabase, CentralError, rowNum, rowOptStr, rowStr, type Row, type User } from './database.js';
 
 const DAY_MS = 24 * 60 * 60_000;
 const MAX_INTERVAL_DAYS = 365;
@@ -129,9 +129,9 @@ function readRecurrence(value: unknown): AuditRecurrence {
 }
 
 function policyFrom(row: Row): SchedulePolicy {
-    return { planId: row.plan_id, version: row.version, name: row.name, enabled: Boolean(row.enabled), startTime: row.start_time,
-        timeZone: row.time_zone, recurrence: JSON.parse(row.recurrence), note: row.note, effectiveAt: row.effective_at,
-        reviewIdentity: row.review_identity, lastMissedAt: row.last_missed_at };
+    return { planId: rowStr(row, 'plan_id'), version: rowNum(row, 'version'), name: rowStr(row, 'name'), enabled: Boolean(row.enabled), startTime: rowStr(row, 'start_time'),
+        timeZone: rowStr(row, 'time_zone'), recurrence: JSON.parse(rowStr(row, 'recurrence')) as AuditRecurrence, note: rowStr(row, 'note'), effectiveAt: rowStr(row, 'effective_at'),
+        reviewIdentity: rowStr(row, 'review_identity'), lastMissedAt: rowOptStr(row, 'last_missed_at') };
 }
 
 export class AuditSchedules {
@@ -261,7 +261,11 @@ export class AuditSchedules {
         }
     }
 
-    blocksManual(projectId: string): boolean {
+    blocksManual(projectId: string, allowRecoveryRequired = false): boolean {
+        if (allowRecoveryRequired) {
+            return Boolean(this.database.sql.prepare(`SELECT 1 FROM commands WHERE project_id=? AND state NOT IN ('completed','recovery_required')
+                AND NOT (${UNACCEPTED_SCHEDULED})`).get(projectId));
+        }
         return Boolean(this.database.sql.prepare(`SELECT 1 FROM commands WHERE project_id=? AND state!='completed'
             AND NOT (${UNACCEPTED_SCHEDULED})`).get(projectId));
     }
@@ -283,8 +287,10 @@ export class AuditSchedules {
             : db.sql.prepare(`SELECT command_id,state,result,envelope FROM commands WHERE project_id=?
                 AND idempotency_key GLOB ? ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(projectId, keysFor(planId)) as Row | undefined;
         if (!row) return null;
-        return { commandId: row.command_id, state: row.state, ...JSON.parse(row.envelope).scheduledAudit,
-            ...(row.result ? { result: JSON.parse(row.result) } : {}) };
+        const resultRaw = rowOptStr(row, 'result');
+        const envelope = JSON.parse(rowStr(row, 'envelope')) as { scheduledAudit: ScheduledAudit };
+        return { commandId: rowStr(row, 'command_id'), state: rowStr(row, 'state') as CommandRecord['state'], ...envelope.scheduledAudit,
+            ...(resultRaw ? { result: JSON.parse(resultRaw) as CommandRecord['result'] } : {}) };
     }
 
     private runView(run: Run, now: string) {
@@ -323,10 +329,15 @@ export class AuditSchedules {
         const run = last ? this.run(project.projectId, planId, last) : null;
         const latestCommand = run ?? this.run(project.projectId, planId);
         const completedOrPending = latestCommand ? this.runView(latestCommand, now) : null;
+        const notesUnsupported = Boolean(note) && this.database.nodeSupportsScheduledAuditNotes(project.nodeId) === false;
         const currentWindow = last && !run ? {
             scheduledAt: last.scheduledAt,
             state: now < last.expiresAt ? 'waiting' as const : 'skipped' as const,
-            reason: now < last.expiresAt ? '等待执行节点空闲并领取任务' : EXPIRED_MESSAGE,
+            reason: notesUnsupported
+                ? (now < last.expiresAt
+                    ? `${NOTES_UNSUPPORTED}：执行节点不支持定时审查要求，升级节点后本轮将自动启动`
+                    : `${NOTES_UNSUPPORTED}：执行节点不支持定时审查要求，本轮未启动`)
+                : (now < last.expiresAt ? '等待执行节点空闲并领取任务' : EXPIRED_MESSAGE),
             commandId: null,
         } : null;
         const savedSkip = policy.lastMissedAt ? { scheduledAt: policy.lastMissedAt, state: 'skipped' as const, reason: EXPIRED_MESSAGE, commandId: null } : null;

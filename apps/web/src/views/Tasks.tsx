@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { request, type CommandRecord } from '../api.js';
+import { approvalStageLabel, approvalStageStatusLabel, canClearRecoveryResult } from '@dsh-review/protocol';
+import { command, request, type CommandRecord } from '../api.js';
 import s from '../App.module.css';
 import { Badge, Empty, ErrorBox, Heading, Panel, time } from '../components/Common.js';
 
@@ -79,7 +80,11 @@ export function Tasks() {
   }, [selectedCommandId, selectedState]);
 
   const control = useMutation({
-    mutationFn: (operation: string) => request(`/commands/${selected!.commandId}/${operation}`, 'POST', operation === 'recover' ? { confirmStopped } : {}),
+    mutationFn: (operation: string) => (
+      operation === 'recovery-clear'
+        ? command(selected!.projectId, 'recovery-clear', { confirmWorkspaceChecked: true })
+        : request(`/commands/${selected!.commandId}/${operation}`, 'POST', operation === 'recover' ? { confirmStopped } : {})
+    ),
     onSuccess: () => {
       setConfirmStopped(false);
       void client.invalidateQueries({ queryKey: ['tasks'] });
@@ -127,6 +132,60 @@ export function Tasks() {
                   </>
                 )}
               </div>
+              {selected.stages && selected.stages.length > 0 ? (() => {
+                // 中央模式含 deliver 阶段时与 commit 合并展示为第 6 步“原子提交与远端交付”，保持 6 步视图对齐 SPEC §5.7 / §6.5。
+                const deliverEntry = selected.stages.find((entry) => entry.stage === 'deliver');
+                const visibleStages = selected.stages.filter((entry) => entry.stage !== 'deliver').map((entry) => {
+                  if (entry.stage !== 'commit' || !deliverEntry) {
+                    return {
+                      key: entry.stage,
+                      title: approvalStageLabel(entry.stage),
+                      status: entry.status,
+                      detail: entry.detail,
+                    };
+                  }
+                  const combinedStatus = entry.status === 'failed' || deliverEntry.status === 'failed'
+                    ? 'failed'
+                    : entry.status === 'running' || deliverEntry.status === 'running'
+                      ? 'running'
+                      : deliverEntry.status === 'completed'
+                        ? 'completed'
+                        : entry.status;
+                  return {
+                    key: 'commit-deliver',
+                    title: '原子提交与远端交付',
+                    status: combinedStatus,
+                    detail: deliverEntry.detail ?? entry.detail,
+                  };
+                });
+                return (
+                  <div className={s.stageBar} aria-label="审批执行阶段进度">
+                    {visibleStages.map((entry, idx) => (
+                      <div
+                        key={entry.key}
+                        className={`${s.stageItem} ${
+                          entry.status === 'running'
+                            ? s.stageRunning
+                            : entry.status === 'completed'
+                              ? s.stageCompleted
+                              : entry.status === 'failed'
+                                ? s.stageFailed
+                                : entry.status === 'skipped'
+                                  ? s.stageSkipped
+                                  : ''
+                        }`}
+                      >
+                        <b>{idx + 1}. {entry.title}</b>
+                        <small>{approvalStageStatusLabel(entry.status)}{entry.detail ? ` · ${entry.detail}` : ''}</small>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })() : selected.stage ? (
+                <div className={s.actions}>
+                  <span className={`${s.badge} ${s.executing}`}>当前阶段：{approvalStageLabel(selected.stage)}</span>
+                </div>
+              ) : null}
               {selected.scheduledAudit && (
                 <p>定时触发 · 计划开始 {time(selected.scheduledAudit.scheduledAt)} · 最晚受理 {time(selected.scheduledAudit.expiresAt)}</p>
               )}
@@ -148,11 +207,18 @@ export function Tasks() {
                       ? '我已确认旧执行已停止，并核对过结果未知的外部操作'
                       : '我已确认旧执行已停止'}
                   </label>
-                  <button disabled={!confirmStopped || control.isPending} onClick={() => control.mutate('recover')}>
-                    {typeof selected.result?.outcome.sessionId === 'string'
-                      ? '核验原审查会话与工作副本'
-                      : '核验并重试原提交交付'}
-                  </button>
+                  <div className={s.actions}>
+                    <button disabled={!confirmStopped || control.isPending} onClick={() => control.mutate('recover')}>
+                      {typeof selected.result?.outcome.sessionId === 'string'
+                        ? '核验原审查会话与工作副本'
+                        : '核验并重试原提交交付'}
+                    </button>
+                    {canClearRecoveryResult(selected.result) && (
+                      <button disabled={!confirmStopped || control.isPending} onClick={() => control.mutate('recovery-clear')}>
+                        核验工作区并解除恢复阻塞
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
               <h3>执行日志（{logLines.length} 行）</h3>

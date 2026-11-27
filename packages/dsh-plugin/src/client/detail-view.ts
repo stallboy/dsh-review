@@ -1,4 +1,4 @@
-import type { UnifiedDiffFile } from '@dsh-review/protocol';
+import { evaluateHumanDecisions, type UnifiedDiffFile } from '@dsh-review/protocol';
 import { commentText, dateText, short, statsText, statusText } from './api.js';
 import type { DiffDraft, DiffViewComponent } from './diff-view.js';
 import type { FindingCardComponent } from './finding-card.js';
@@ -71,6 +71,7 @@ export interface DetailViewProps {
   onCopyFixPrompt(): Promise<void>;
   onOpenCandidate(id: string, selection?: { optionId: string; patchId: number }): void;
   onSaveFindingDecision(body: Record<string, unknown>): void;
+  onLoadPatchText?(id: string, patchName: string): Promise<string>;
 }
 
 export type DetailViewComponent = (props: DetailViewProps) => unknown;
@@ -82,6 +83,7 @@ export function createDetailView(
   DiffView: DiffViewComponent,
 ): DetailViewComponent {
   const h = React.createElement;
+  const { useState, useEffect } = React;
 
   return function DetailView(props: DetailViewProps) {
     const {
@@ -136,7 +138,25 @@ export function createDetailView(
       onCopyFixPrompt,
       onOpenCandidate,
       onSaveFindingDecision,
+      onLoadPatchText,
     } = props;
+
+    const [inspectedPatch, setInspectedPatch] = useState<{ patchId: number; text: string; loading: boolean; error: string } | null>(null);
+    useEffect(() => { setInspectedPatch(null); }, [detail?.candidate.id]);
+
+    const togglePatchLedger = (patchId: number, patchName: string): void => {
+      if (!detail || !onLoadPatchText) return;
+      if (inspectedPatch?.patchId === patchId) {
+        setInspectedPatch(null);
+        return;
+      }
+      setInspectedPatch({ patchId, text: '', loading: true, error: '' });
+      void onLoadPatchText(detail.candidate.id, patchName)
+        .then((text) => setInspectedPatch((cur) => (cur?.patchId === patchId ? { patchId, text, loading: false, error: '' } : cur)))
+        .catch((err) => setInspectedPatch((cur) => (
+          cur?.patchId === patchId ? { patchId, text: '', loading: false, error: err instanceof Error ? err.message : String(err) } : cur
+        )));
+    };
 
     if (!detail) {
       return h('div', { className: 'dcr-body' },
@@ -158,9 +178,14 @@ export function createDetailView(
       && gateChecks.length > 0,
     );
     const items = (candidate.meta.humanDecisions ?? []).map((decision) => ({ id: decision.id, label: decision.question }));
-    const ackCount = items.filter((item) => ack[item.id]).length;
-    const waivedCount = items.filter((item) => !ack[item.id] && (waiveReason[item.id] ?? '').trim().length > 0).length;
-    const allAck = items.length === 0 || ackCount + waivedCount === items.length;
+    const coverage = evaluateHumanDecisions(
+      candidate.meta.humanDecisions ?? [],
+      items.filter((item) => ack[item.id]).map((item) => item.id),
+      waiveReason,
+    );
+    const ackCount = coverage.confirmedCount;
+    const waivedCount = coverage.waivedCount;
+    const allAck = coverage.allCovered;
     const currentPatchId = detail.selection?.patchId ?? selectedOption?.currentPatch ?? 0;
     const currentPatch = detail.selectedPatch ?? candidate.meta.patches.find((patch) => patch.id === currentPatchId);
     const previousPatches = candidate.meta.patches.filter((patch) => patch.id < currentPatchId && (!selectedOption || patch.optionId === selectedOption.id));
@@ -296,7 +321,10 @@ export function createDetailView(
           `当前方案补丁（${detail.selection?.optionId ?? ''} / patch ${String(currentPatchId)}）曾因门禁验证失败被永久封禁，禁止再次批准。请提交意见修订补丁、切换到另一未失败方案或转人工处理。`,
         ) : null,
         detail.isBaseBehind && selectedOption
-          ? h('div', { className: 'dcr-banner warn' }, `仓库基线 ${short(detail.currentBase)} 已不同于补丁基线 ${short(baseRevision)}；批准时会先同步再严格应用补丁。`)
+          ? h('div', { className: 'dcr-banner warn dcr-row', style: { alignItems: 'center' } },
+              h('span', { className: 'dcr-grow' }, `仓库基线 ${short(detail.currentBase)} 已不同于补丁基线 ${short(baseRevision)}；批准时会先基于基准三方合并，也可先执行 Rebase。`),
+              canAct ? h('button', { className: 'dcr-btn', disabled: busy, onClick: () => { void onRebase(); } }, 'Rebase') : null,
+            )
           : null,
         detail.patchCheck && selectedOption ? h('div', { className: `dcr-banner ${detail.patchCheck.state === 'conflicted' ? 'warn' : 'info'}`, style: { marginTop: 6 } },
           h('span', { className: 'dcr-grow' },
@@ -308,17 +336,6 @@ export function createDetailView(
           detail.patchCheck.state === 'conflicted'
             ? h('button', { className: 'dcr-btn', disabled: busy || !canAct, onClick: () => { void onRebase(); } }, 'Rebase')
             : null,
-        ) : null,
-        repairAttempts.length > 0 ? h('div', { className: 'dcr-card' },
-          h('h3', null, `修复尝试记录（共 ${String(repairAttempts.length)} 次；门禁失败绝不自动重试）`),
-          ...repairAttempts.map((attempt) => h('div', { key: attempt.id, className: 'dcr-hist' },
-            h('div', { className: 'dcr-row' },
-              h('strong', null, `尝试 #${String(attempt.id)} · ${attempt.optionId} / patch ${String(attempt.patchId)}`),
-              h('span', { className: `dcr-chip ${attempt.result === 'applied' ? 'approved' : 'rejected'}` }, `${attempt.result} (${attempt.applyMode})`),
-              h('span', { className: 'dcr-small dcr-muted' }, attempt.restored ? '业务工作区已彻底还原' : attempt.result === 'applied' ? '已落地' : '还原异常，请核验现场'),
-            ),
-            h('div', { className: 'dcr-small', style: { marginTop: 4 } }, attempt.evidence),
-          )),
         ) : null,
         h('div', { className: 'dcr-card dcr-candidate-head' },
           h('div', { className: 'dcr-row', style: { alignItems: 'flex-start' } },
@@ -356,16 +373,6 @@ export function createDetailView(
               }, panel === 'approve' ? '收起审批' : `批准并应用 (${selectedOption?.id ?? ''})`) : null,
             ),
           ),
-          detail.finding ? h(FindingCard, {
-            key: `${detail.finding.id}/${String(detail.finding.recordRevision)}`,
-            finding: detail.finding,
-            currentId: candidate.id,
-            currentOption: detail.selection?.optionId,
-            canAct: detail.canAct && !stale,
-            busy,
-            choose: onOpenCandidate,
-            save: onSaveFindingDecision,
-          }) : null,
           h('div', { className: 'dcr-kpis' },
             h('div', { className: 'dcr-kpi' },
               h('div', { className: 'dcr-kpi-label' }, '基线'),
@@ -389,6 +396,20 @@ export function createDetailView(
           detail.validation.length > 0 ? h('div', { className: 'dcr-banner err', style: { marginTop: 10 } }, `评审数据不完整：${detail.validation.join('；')}`) : null,
         ),
         panel === 'approve' ? approvalPanel() : null,
+        // 严格按 SPEC §6.5 1→6 决策顺序排版：1.问题与方案 → 2.备选方案与处置 → 3.人工判断 → 4.门禁与证据 → 5.代码差异 → 6.意见与历史账本
+        h('div', { className: 'dcr-card' }, h('h3', null, '问题与影响'), h(RichText, { text: candidate.sections.problem })),
+        h('div', { className: 'dcr-card' }, h('h3', null, '根因'), h(RichText, { text: candidate.sections.rootCause })),
+        h('div', { className: 'dcr-card' }, h('h3', null, '当前修复方案'), h(RichText, { text: candidate.sections.solution })),
+        detail.finding ? h(FindingCard, {
+          key: `${detail.finding.id}/${String(detail.finding.recordRevision)}`,
+          finding: detail.finding,
+          currentId: candidate.id,
+          currentOption: detail.selection?.optionId,
+          canAct: detail.canAct && !stale,
+          busy,
+          choose: onOpenCandidate,
+          save: onSaveFindingDecision,
+        }) : null,
         items.length === 0
           ? (candidate.humanJudgmentDeclared
               ? null
@@ -398,7 +419,14 @@ export function createDetailView(
               ...items.map((item) => h('div', { key: item.id, className: 'dcr-judge-item' },
                 h('div', { className: 'dcr-grow' },
                   h('div', { className: 'dcr-judge-label' }, item.label),
-                  (waiveReason[item.id] ?? '').trim() ? h('div', { className: 'dcr-small' }, `放弃理由：${String(waiveReason[item.id])}`) : null,
+                  !ack[item.id] ? h('input', {
+                    className: 'dcr-input',
+                    style: { marginTop: 4, maxWidth: 320 },
+                    placeholder: '或填写放弃理由（选填）',
+                    disabled: !canAct,
+                    value: waiveReason[item.id] ?? '',
+                    onChange: (e: { target: { value: string } }) => setWaiveReason({ ...waiveReason, [item.id]: String(e.target.value) }),
+                  }) : null,
                 ),
                 h('label', { className: 'dcr-check' },
                   h('input', {
@@ -411,9 +439,6 @@ export function createDetailView(
                 ),
               )),
             ),
-        h('div', { className: 'dcr-card' }, h('h3', null, '问题与影响'), h(RichText, { text: candidate.sections.problem })),
-        h('div', { className: 'dcr-card' }, h('h3', null, '根因'), h(RichText, { text: candidate.sections.rootCause })),
-        h('div', { className: 'dcr-card' }, h('h3', null, '当前修复方案'), h(RichText, { text: candidate.sections.solution })),
         h('div', { className: 'dcr-card' },
           h('h3', null, '合并门禁与验证证据'),
           gateChecks.length === 0
@@ -427,6 +452,30 @@ export function createDetailView(
               )
             : null,
         ),
+        selectedOption
+          ? h(DiffView, {
+              detail,
+              selectedOption,
+              currentPatchId,
+              previousPatches,
+              diff,
+              diffFiles,
+              diffMode,
+              setDiffMode,
+              diffFrom,
+              setDiffFrom,
+              diffLayout,
+              setDiffLayout,
+              diffWidth,
+              diffLoading,
+              diffCardRef,
+              canAct,
+              draft,
+              setDraft,
+              onAddComment,
+              onSetCommentStatus,
+            })
+          : h('div', { className: 'dcr-card dcr-small dcr-muted' }, '当前为纯文字方案，无关联代码差异。'),
         h('div', { className: 'dcr-card' },
           h('h3', null, '总体意见'),
           h('div', { className: 'dcr-small dcr-muted', style: { marginBottom: 6 } },
@@ -535,30 +584,6 @@ export function createDetailView(
             h('textarea', { className: 'dcr-textarea', style: { minHeight: 220 }, readOnly: true, value: fixPrompt.text }),
           ) : null,
         ),
-        selectedOption
-          ? h(DiffView, {
-              detail,
-              selectedOption,
-              currentPatchId,
-              previousPatches,
-              diff,
-              diffFiles,
-              diffMode,
-              setDiffMode,
-              diffFrom,
-              setDiffFrom,
-              diffLayout,
-              setDiffLayout,
-              diffWidth,
-              diffLoading,
-              diffCardRef,
-              canAct,
-              draft,
-              setDraft,
-              onAddComment,
-              onSetCommentStatus,
-            })
-          : h('div', { className: 'dcr-card dcr-small dcr-muted' }, '当前为纯文字方案，无关联代码差异。'),
         h('div', { className: 'dcr-card' },
           h('h3', null, '评论、批准历史与补丁账本'),
           detail.comments.length === 0
@@ -593,6 +618,18 @@ export function createDetailView(
               ),
             )),
           ) : null,
+          repairAttempts.length > 0 ? h('div', null,
+            h('div', { className: 'dcr-sep' }),
+            h('h4', { style: { margin: '0 0 6px', fontSize: 13 } }, `修复尝试记录（共 ${String(repairAttempts.length)} 次；门禁失败绝不自动重试）`),
+            ...repairAttempts.map((attempt) => h('div', { key: attempt.id, className: 'dcr-hist' },
+              h('div', { className: 'dcr-row' },
+                h('strong', null, `尝试 #${String(attempt.id)} · ${attempt.optionId} / patch ${String(attempt.patchId)}`),
+                h('span', { className: `dcr-chip ${attempt.result === 'applied' ? 'approved' : 'rejected'}` }, `${attempt.result} (${attempt.applyMode})`),
+                h('span', { className: 'dcr-small dcr-muted' }, attempt.restored ? '业务工作区已彻底还原' : attempt.result === 'applied' ? '已落地' : '还原异常，请核验现场'),
+              ),
+              h('div', { className: 'dcr-small', style: { marginTop: 4 } }, attempt.evidence),
+            )),
+          ) : null,
           h('div', { className: 'dcr-sep' }),
           ...candidate.meta.patches.map((patch) => h('div', { key: patch.id, className: 'dcr-hist' },
             h('div', { className: 'dcr-row' },
@@ -600,10 +637,21 @@ export function createDetailView(
               h('span', { className: 'dcr-small dcr-muted' }, `base ${short(patch.baseRevision)}`),
               h('span', { className: 'dcr-small' }, statsText(detail.revisionStats[String(patch.id)]?.stats ?? EMPTY_STATS)),
               h('span', { className: 'dcr-grow' }),
+              onLoadPatchText
+                ? h('button', { className: 'dcr-btn g', onClick: () => togglePatchLedger(patch.id, patch.patch) },
+                    inspectedPatch?.patchId === patch.id ? '收起原文' : '查看原文')
+                : null,
               selectedOption && patch.optionId === selectedOption.id && patch.id < currentPatchId
                 ? h('button', { className: 'dcr-btn g', onClick: () => { setDiffMode('incremental'); setDiffFrom(patch.id); } }, '查看增量') : null,
             ),
             h('div', { className: 'dcr-small dcr-mono dcr-muted' }, `${patch.patch} · sha256 ${patch.sha256.slice(0, 12)}`),
+            inspectedPatch?.patchId === patch.id
+              ? (inspectedPatch.loading
+                  ? h('div', { className: 'dcr-small dcr-muted', style: { marginTop: 6 } }, '正在读取不可变补丁文件…')
+                  : inspectedPatch.error
+                    ? h('div', { className: 'dcr-banner err', style: { marginTop: 6 } }, inspectedPatch.error)
+                    : h('pre', { className: 'dcr-raw', style: { marginTop: 6 } }, inspectedPatch.text || '（空补丁）'))
+              : null,
           )),
           candidate.sections.history
             ? h('details', { className: 'dcr-details', style: { marginTop: 8 } },

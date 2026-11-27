@@ -80,8 +80,25 @@ export async function request<T>(path: string, method = 'GET', body?: unknown, s
         },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
-    const value = await response.json();
-    if (!response.ok) throw new ApiError(response.status, value.error?.code ?? 'http_error', value.error?.message ?? `请求失败（${response.status}）`);
+    let raw = '';
+    let value: (T & { error?: { code?: string; message?: string } }) | null = null;
+    if (typeof response.text === 'function') {
+        raw = await response.text();
+        if (raw) {
+            try { value = JSON.parse(raw) as T & { error?: { code?: string; message?: string } }; }
+            catch { value = null; }
+        }
+    } else {
+        try { value = await response.json() as T & { error?: { code?: string; message?: string } }; }
+        catch { value = null; }
+    }
+    if (!response.ok) {
+        const fallback = raw.trim().replace(/\s+/g, ' ').slice(0, 200) || `请求失败（${response.status}）`;
+        throw new ApiError(response.status, value?.error?.code ?? 'http_error', value?.error?.message ?? fallback);
+    }
+    if (value === null) {
+        throw new ApiError(response.status, 'invalid_json', '服务器返回了非 JSON 响应');
+    }
     return value;
 }
 
@@ -146,6 +163,15 @@ export async function command(projectId: string, operation: string, payload: unk
 }
 
 export async function triggerSelfTest(projectId: string) {
-    const idempotencyKey = crypto.randomUUID();
-    return request<{ command: CommandRecord }>('/test', 'POST', { projectId, idempotencyKey });
+    const intent = JSON.stringify(['audit-self-test', projectId]);
+    const idempotencyKey = intents.get(intent) ?? crypto.randomUUID();
+    intents.set(intent, idempotencyKey);
+    try {
+        const result = await request<{ command: CommandRecord }>('/test', 'POST', { projectId, idempotencyKey });
+        intents.delete(intent);
+        return result;
+    } catch (error) {
+        if (error instanceof ApiError && error.status < 500) intents.delete(intent);
+        throw error;
+    }
 }

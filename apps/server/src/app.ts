@@ -18,7 +18,7 @@ import { CentralDatabase, CentralError, type User } from './database.js';
 import { Commands } from './commands.js';
 import { Snapshots } from './snapshots.js';
 import { AuditSchedules } from './audit-schedule.js';
-import { secret } from './auth.js';
+import { secret, tokenEquals } from './auth.js';
 
 interface RequestContext extends FastifyRequest {
     actor: User | null;
@@ -86,7 +86,7 @@ async function buildCentralApp(options: CentralOptions, database: CentralDatabas
             const session = localSession ?? database.session(sessionToken(req));
             req.actor = session.user;
             req.csrfToken = session.csrfToken;
-            if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && req.headers['x-csrf-token'] !== session.csrfToken) {
+            if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !tokenEquals(req.headers['x-csrf-token'], session.csrfToken)) {
                 throw new CentralError(403, 'csrf_mismatch', '请求校验失败，请刷新登录状态');
             }
         }
@@ -102,7 +102,7 @@ async function buildCentralApp(options: CentralOptions, database: CentralDatabas
         return reply.status(500).send({ error: { code: 'internal', message: '中央服务内部错误' } });
     });
 
-    app.get('/health', async () => ({ status: 'ok', service: 'dsh-review-central', protocolVersion: 1 }));
+    app.get('/health', async () => ({ status: 'ok', service: 'dsh-review-central', protocolVersion: PROTOCOL_VERSION }));
     app.get('/api/v1/info', async () => ({ centralId: database.centralId, protocolVersion: PROTOCOL_VERSION,
         registrationCapabilities: { executionConfigHash: true, workspaceIssues: true, auditSelfTest: true } }));
     app.post('/api/v1/auth/login', async (req, reply) => {
@@ -123,7 +123,7 @@ async function buildCentralApp(options: CentralOptions, database: CentralDatabas
     });
     app.post('/api/v1/auth/logout', async (req, reply) => {
         database.logout(sessionToken(req));
-        reply.header('set-cookie', 'dsh_review_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
+        reply.header('set-cookie', `dsh_review_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${options.secureCookies ? '; Secure' : ''}`);
         return { ok: true };
     });
 
@@ -192,6 +192,7 @@ async function buildCentralApp(options: CentralOptions, database: CentralDatabas
             me,
             currentBase: snapshot?.currentBase ?? null,
             errors: snapshot?.errors ?? [],
+            ...(snapshot?.auditLease ? { auditLease: snapshot.auditLease } : {}),
         };
     });
     app.get('/api/v1/projects/:projectId/findings', async req => {
@@ -214,10 +215,25 @@ async function buildCentralApp(options: CentralOptions, database: CentralDatabas
     app.get('/api/v1/tasks', async req => ({ tasks: commands.list((req.query as Record<string, string>).projectId) }));
     app.get('/api/v1/commands/:commandId', async req => ({ command: commands.get(params(req).commandId!) }));
     app.get('/api/v1/tasks/:commandId/logs', async req => commands.logs(params(req).commandId!, Number((req.query as Record<string, string>).since ?? 0)));
-    app.post('/api/v1/projects/:projectId/commands', async (req, reply) => reply.status(202).send({ command: commands.create(params(req).projectId!, body(req), (req as RequestContext).actor!) }));
+    const mergeIdempotencyHeader = (req: FastifyRequest, input: JsonRecord): JsonRecord => {
+        const header = req.headers['idempotency-key'];
+        if (header === undefined) return input;
+        if (typeof header !== 'string' || !header.trim()) {
+            throw new CentralError(422, 'bad_request', '请求头 Idempotency-Key 无效');
+        }
+        const trimmed = header.trim();
+        if (input.idempotencyKey !== undefined && input.idempotencyKey !== trimmed) {
+            throw new CentralError(422, 'bad_request', '请求头 Idempotency-Key 与请求体 idempotencyKey 不一致');
+        }
+        return input.idempotencyKey === undefined ? { ...input, idempotencyKey: trimmed } : input;
+    };
+    app.post('/api/v1/projects/:projectId/commands', async (req, reply) => reply.status(202).send({
+        command: commands.create(params(req).projectId!, mergeIdempotencyHeader(req, body(req)), (req as RequestContext).actor!),
+    }));
     app.post('/api/v1/test', async (req, reply) => {
-        const input = body(req);
-        if (Object.keys(input).some(key => !['projectId', 'idempotencyKey'].includes(key))) throw new ProtocolError('test');
+        const raw = body(req);
+        if (Object.keys(raw).some(key => !['projectId', 'idempotencyKey'].includes(key))) throw new ProtocolError('test');
+        const input = mergeIdempotencyHeader(req, raw);
         const command = commands.create(textValue(input.projectId, 'projectId'), {
             operation: 'audit-self-test', idempotencyKey: input.idempotencyKey, payload: {},
         }, (req as RequestContext).actor!, true);

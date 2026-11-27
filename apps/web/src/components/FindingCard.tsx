@@ -2,6 +2,7 @@ import { useContext, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation } from '@tanstack/react-query';
 import Markdown from 'react-markdown';
+import { getFindingActionPermissions, isFindingReasonRequired } from '@dsh-review/protocol';
 import { command, type FindingView } from '../api.js';
 import s from '../App.module.css';
 import { Badge, candidateUrl, ErrorBox, Panel, UserContext } from './Common.js';
@@ -27,7 +28,6 @@ export function FindingCard({
   const [reviewWhen, setReviewWhen] = useState('');
   const [copied, setCopied] = useState('');
 
-  const closed = finding.issueStatus === 'approved' || finding.issueStatus === 'resolved';
   const isOwner = finding.owner === user.reviewIdentity;
   const canAct = Boolean(writable && isOwner);
   const guard = {
@@ -40,18 +40,15 @@ export function FindingCard({
     onSuccess: () => { setAction(''); setReason(''); navigate(`/tasks?projectId=${projectId}`); },
   });
   const disabled = !canAct || run.isPending;
-  const canResumeFromRepairFailed = finding.options.some((option) => !option.banned);
-  const canAcceptAsIs = canAct && !closed && ['pending', 'changes_requested', 'repair_failed', 'human_takeover'].includes(finding.issueStatus);
-  const canDefer = canAct && !closed && ['pending', 'changes_requested', 'repair_failed'].includes(finding.issueStatus) && !finding.deferred;
-  const canHumanTakeover = canAct && !closed && ['pending', 'changes_requested', 'repair_failed', 'awaiting_verification'].includes(finding.issueStatus);
-  const canResumeReview = canAct && !closed && (
-    finding.deferred
-    || finding.issueStatus === 'rejected'
-    || finding.issueStatus === 'human_takeover'
-    || (finding.issueStatus === 'repair_failed' && canResumeFromRepairFailed)
-  );
-  const reasonRequired = ['accept_as_is', 'defer', 'resume_review', 'add_repair_hint', 'external_completed'].includes(action)
-    || (action === 'human_takeover' && finding.issueStatus === 'awaiting_verification');
+  const {
+    canAcceptAsIs,
+    canDefer,
+    canHumanTakeover,
+    canResumeReview,
+    canAddRepairHint,
+    canExternalCompleted,
+  } = getFindingActionPermissions(finding, canAct);
+  const reasonRequired = isFindingReasonRequired(action, finding.issueStatus);
 
   return (
     <Panel
@@ -60,7 +57,7 @@ export function FindingCard({
         <div className={s.actions}>
           <Badge value={finding.issueStatus} />
           {finding.deferred && <Badge value="deferred" />}
-          <Badge value={finding.issueKind} />
+          <Badge value={finding.issueKind} kind />
           {finding.options.length === 0 && <span className={s.badge}>无补丁</span>}
         </div>
       )}
@@ -106,8 +103,8 @@ export function FindingCard({
             </button>
           )}
           {canResumeReview && <button disabled={disabled} onClick={() => setAction('resume_review')}>{finding.deferred ? '解除延期' : '恢复审核'}</button>}
-          {canAct && finding.issueStatus === 'human_takeover' && <button disabled={disabled} onClick={() => setAction('add_repair_hint')}>提交修复线索</button>}
-          {canAct && finding.issueStatus === 'human_takeover' && <button disabled={disabled} onClick={() => setAction('external_completed')}>反馈外部完成</button>}
+          {canAddRepairHint && <button disabled={disabled} onClick={() => setAction('add_repair_hint')}>提交修复线索</button>}
+          {canExternalCompleted && <button disabled={disabled} onClick={() => setAction('external_completed')}>反馈外部完成</button>}
           <button onClick={() => void navigator.clipboard.writeText([
             finding.title,
             finding.findingId,

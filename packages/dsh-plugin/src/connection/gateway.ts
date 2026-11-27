@@ -73,7 +73,7 @@ export class CentralGateway {
         }
         session.usedAt = now;
         const headers: Record<string, string> = {};
-        for (const name of ['content-type', 'x-csrf-token', 'accept', 'range']) {
+        for (const name of ['content-type', 'x-csrf-token', 'accept', 'range', 'idempotency-key']) {
             if (typeof req.headers[name] === 'string') headers[name] = req.headers[name];
         }
         if (session.cookie) headers.cookie = session.cookie;

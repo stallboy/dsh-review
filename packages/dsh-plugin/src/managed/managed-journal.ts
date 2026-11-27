@@ -1,7 +1,16 @@
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { validateCommand, type ManagedCommand, type ManagedResult, type NodeEvent, type PendingCommandSummary } from '@dsh-review/protocol';
+import {
+    canClearRecoveryResult,
+    validateCommand,
+    type ApprovalStage,
+    type ApprovalStageEntry,
+    type ManagedCommand,
+    type ManagedResult,
+    type NodeEvent,
+    type PendingCommandSummary,
+} from '@dsh-review/protocol';
 
 export interface JournalCommand {
     command: ManagedCommand;
@@ -82,12 +91,28 @@ export class ManagedJournal {
         return this.database.prepare("SELECT id FROM commands WHERE phase='executing'").all().map(row => this.get(String(row.id))!);
     }
 
-    emit(commandId: string, type: NodeEvent['type'], logs?: string[], result?: ManagedResult, auditTimeoutStopping?: true): NodeEvent {
+    emit(
+        commandId: string,
+        type: NodeEvent['type'],
+        logs?: string[],
+        result?: ManagedResult,
+        auditTimeoutStopping?: true,
+        stageMeta?: { stage?: ApprovalStage; stages?: ApprovalStageEntry[] },
+    ): NodeEvent {
         return this.transaction(() => {
             const row = this.database.prepare('SELECT sequence FROM commands WHERE id=?').get(commandId);
             if (!row) throw new Error('不能为未知指令写入事件');
             const sequence = Number(row.sequence) + 1;
-            const event: NodeEvent = { commandId, sequence, type, ...(logs?.length ? { logs: logs.map(line => line.slice(0, 4000)) } : {}), ...(auditTimeoutStopping ? { auditTimeoutStopping } : {}), ...(result ? { result } : {}) };
+            const event: NodeEvent = {
+                commandId,
+                sequence,
+                type,
+                ...(logs?.length ? { logs: logs.map(line => line.slice(0, 4000)) } : {}),
+                ...(stageMeta?.stage ? { stage: stageMeta.stage } : {}),
+                ...(stageMeta?.stages?.length ? { stages: stageMeta.stages } : {}),
+                ...(auditTimeoutStopping ? { auditTimeoutStopping } : {}),
+                ...(result ? { result } : {}),
+            };
             if (result) {
                 const pending = result.outcome.status === 'RECOVERY_REQUIRED' || ['pending', 'conflict', 'unknown'].includes(result.delivery.state);
                 this.database.prepare('UPDATE commands SET sequence=?,phase=?,result=? WHERE id=?').run(sequence, pending ? 'recovery_required' : 'completed', JSON.stringify(result), commandId);
@@ -136,6 +161,25 @@ export class ManagedJournal {
 
     close(): void {
         if (!this.closed) { this.database.close(); this.closed = true; }
+    }
+
+    /** recovery-clear 核验通过后同步收束节点日志中同项目可安全清除的 recovery_required 记录，避免残留永久 localBlockers。 */
+    settleProjectRecoveryCleared(projectId: string, exceptCommandId: string): number {
+        return this.transaction(() => {
+            const rows = this.database.prepare(
+                "SELECT id, result FROM commands WHERE phase='recovery_required' AND json_extract(envelope,'$.projectId')=? AND id!=?",
+            ).all(projectId, exceptCommandId);
+            let settled = 0;
+            for (const row of rows) {
+                const prevResult = typeof row.result === 'string' && row.result
+                    ? JSON.parse(row.result) as ManagedResult
+                    : undefined;
+                if (!canClearRecoveryResult(prevResult)) continue;
+                this.database.prepare("UPDATE commands SET phase='completed' WHERE id=?").run(String(row.id));
+                settled += 1;
+            }
+            return settled;
+        });
     }
 
     hasUnsettled(): boolean {

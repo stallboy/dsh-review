@@ -70,7 +70,7 @@ export async function startManagedNode(input: ManagedConfiguration, directory: s
             workspaceIssue: workspaceId => operations.workspaceIssue(workspaceId),
             completeConfiguration: () => node.completeConfiguration(), stop: async (disconnect = true) => {
                 await node.stop(disconnect);
-                if (disconnect) await fetch(new URL('node-api/v1/disconnect', input.centerUrl), { method: 'POST',
+                if (disconnect) await fetch(new URL('node-api/v1/disconnect', centerUrl), { method: 'POST',
                     headers: { authorization: `Bearer ${input.token}`, 'content-type': 'application/json' },
                     body: JSON.stringify({ instanceId: node.instanceId }), signal: AbortSignal.timeout(2000) }).catch(() => {});
                 await operations.stop();

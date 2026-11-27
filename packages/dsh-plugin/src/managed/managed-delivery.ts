@@ -46,8 +46,13 @@ export class ManagedDelivery {
         const valid = await this.run(['check-ref-format', ref]);
         const branch = await this.run(['branch', '--show-current']);
         if (valid.code !== 0 || branch.code !== 0 || branch.stdout.trim() !== target) return { state: 'conflict', commitRevision, reason: '工作副本目标分支不匹配' };
+        const configuredRemote = await this.run(['config', '--get', `branch.${target}.remote`]);
+        const candidateRemote = configuredRemote.code === 0 ? configuredRemote.stdout.trim() : '';
+        const remoteName = candidateRemote && /^[a-zA-Z0-9._/-]+$/.test(candidateRemote) && !candidateRemote.startsWith('-')
+            ? candidateRemote
+            : 'origin';
         const fetchRemote = async (): Promise<string | null> => {
-            const fetched = await this.run(['fetch', '--no-tags', 'origin', ref]);
+            const fetched = await this.run(['fetch', '--no-tags', remoteName, ref]);
             if (fetched.code !== 0) return null;
             const remote = await this.run(['rev-parse', 'FETCH_HEAD']);
             return remote.code === 0 ? remote.stdout.trim() : null;
@@ -57,7 +62,7 @@ export class ManagedDelivery {
         if (!before) return { state: 'pending', commitRevision, reason: '无法读取远端目标分支，原提交已保留' };
         if (await contains(commitRevision, before)) return { state: 'delivered', commitRevision };
         if (!await contains(before, commitRevision)) return { state: 'conflict', commitRevision, reason: '远端已分叉，需要人工处理' };
-        const pushed = await this.run(['push', 'origin', `${commitRevision}:${ref}`]);
+        const pushed = await this.run(['push', remoteName, `${commitRevision}:${ref}`]);
         const after = await fetchRemote();
         if (!after) return { state: 'unknown', commitRevision, reason: '推送后无法证明远端结果，请核验原提交' };
         if (await contains(commitRevision, after)) return { state: 'delivered', commitRevision };
