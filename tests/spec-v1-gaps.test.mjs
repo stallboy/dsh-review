@@ -601,7 +601,7 @@ test('对抗审查回归 Round2 P1-1：POST /fix-session 向 createFixSession �
   let createdRequestId = '';
   let idleRequestId = '';
   let triggerIdle;
-  let onTurnEndUnsubscribed = false;
+  let onTurnEndSubscribed = false;
   let idleAborted = false;
   const api = new ReviewApi({
     settings: { ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git', syncBeforeApprove: false },
@@ -612,7 +612,10 @@ test('对抗审查回归 Round2 P1-1：POST /fix-session 向 createFixSession �
       return { sessionId: 'fix-sess-idle-1' };
     },
     stopAuditSession: async () => true,
-    onAuditTurnEnd: () => () => { onTurnEndUnsubscribed = true; },
+    onAuditTurnEnd: () => {
+      onTurnEndSubscribed = true;
+      return () => undefined;
+    },
     withAuditSessionIdle: async (_sessionId, requestId, signal, finalize) => {
       idleRequestId = requestId;
       signal.addEventListener('abort', () => { idleAborted = true; });
@@ -631,11 +634,12 @@ test('对抗审查回归 Round2 P1-1：POST /fix-session 向 createFixSession �
   assert.equal(started.status, 202, JSON.stringify(started.body));
   assert.ok(createdRequestId.startsWith('fix-session-'), `unexpected createdRequestId: ${createdRequestId}`);
   assert.equal(idleRequestId, createdRequestId, 'withAuditSessionIdle 必须收到与 createFixSession 相同的 requestId');
+  assert.equal(onTurnEndSubscribed, false, '提供 withAuditSessionIdle 时不得挂接 onAuditTurnEnd 抢先取消活跃交互会话');
 
   const beforeQueue = await api.invoke({ method: 'GET', path: '/queue' });
   assert.equal(beforeQueue.body.fixSessionOccupancy?.sessionId, 'fix-sess-idle-1');
 
-  // 触发 withAuditSessionIdle 回调，应通过 releaseVerified 自动释放占用并清理两个监听器
+  // 触发 withAuditSessionIdle 回调，应通过 releaseVerified 自动释放占用并清理监听
   triggerIdle();
   for (let i = 0; i < 50; i += 1) {
     const queue = await api.invoke({ method: 'GET', path: '/queue' });
@@ -644,6 +648,5 @@ test('对抗审查回归 Round2 P1-1：POST /fix-session 向 createFixSession �
   }
   const afterQueue = await api.invoke({ method: 'GET', path: '/queue' });
   assert.equal(afterQueue.body.fixSessionOccupancy, undefined);
-  assert.equal(onTurnEndUnsubscribed, true);
   assert.equal(idleAborted, true);
 });

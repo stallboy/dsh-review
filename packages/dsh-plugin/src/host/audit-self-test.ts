@@ -1,8 +1,8 @@
 /**
  * 节点审查流程自检（SPEC §9.12 / AC-SELF-TEST-01）：
- * - 在新建临时目录中验证「软引导 + Host 强还原」策略、真实回环阶段通道与完整 Harness 能力；
+ * - 在新建临时目录中验证「软引导 + Host 强还原」策略、真实回环阶段通道、vcs.revertBusinessWorkspace() 与完整 Harness 能力；
  * - 按 stageExecutors 依次尝试外部专业执行器（如 codex / claude）并如实报告每个执行器状态；
- * - 强制验证本 Harness 独立子代理（dsh-subagent）：外部执行器不可用时不作为硬阻断，只要本 Harness 子代理与真实发布读写通过全部 5 项必验即返回 SUCCEEDED。
+ * - 强制验证本 Harness 独立子代理（dsh-subagent）：外部执行器不可用时不作为硬阻断，只要本 Harness 子代理与真实阶段通道发布读写通过全部 5 项必验即返回 SUCCEEDED。
  */
 
 import { randomBytes } from 'node:crypto';
@@ -21,9 +21,10 @@ import {
   type ExecutorProbeStatus,
 } from './audit-stage-runner.js';
 import { buildIssuePublication } from './issue-publication.js';
-import { DEFAULT_SHADOW_GIT_CONFIG } from './reviewers.js';
+import { defaultShadowGitConfig } from './reviewers.js';
 import { validateReviewData } from './review-data-validation.js';
 import { runProcess } from './shell.js';
+import { createVcs } from './vcs.js';
 
 export const SELF_TEST_TIMEOUT_MS = 5 * 60_000;
 
@@ -58,19 +59,29 @@ const SELF_TEST_SCHEMA = {
   required: ['tailToken', 'writtenPath'],
 };
 
-async function initTempGitRepo(dir: string): Promise<string> {
-  await runProcess('git', ['init', '-q'], { cwd: dir, timeoutMs: 15_000 });
-  await runProcess('git', ['config', 'user.name', 'SelfTest'], { cwd: dir, timeoutMs: 15_000 });
-  await runProcess('git', ['config', 'user.email', 'selftest@local'], { cwd: dir, timeoutMs: 15_000 });
+async function runCheckedGit(args: string[], cwd: string): Promise<string> {
+  const res = await runProcess('git', args, { cwd, timeoutMs: 15_000 });
+  if (res.error || res.timedOut || res.aborted || res.code !== 0) {
+    throw new Error(`自检临时仓库 git ${args[0] ?? ''} 失败（退出码 ${String(res.code)}）：${(res.stderr || res.error || '').trim().slice(0, 200)}`);
+  }
+  return res.stdout;
+}
+
+async function initTempGitRepo(dir: string): Promise<{ tailToken: string; baseRevision: string }> {
+  await runCheckedGit(['init', '-q'], dir);
+  await runCheckedGit(['config', 'user.name', 'SelfTest'], dir);
+  await runCheckedGit(['config', 'user.email', 'selftest@local'], dir);
   const tailToken = `SELFTEST-TAIL-${randomBytes(8).toString('hex')}`;
   // 构造未预注入提示词的大文件（约 120KB），尾部放置随机令牌以验证真实工具读文件
   const filler = `${'// padding line for un-injected large file read verification\n'.repeat(1800)}${tailToken}\n`;
   await writeFile(path.join(dir, 'large-sample.txt'), filler, 'utf8');
   await mkdir(path.join(dir, '.ai-review'), { recursive: true });
   await writeFile(path.join(dir, '.ai-review', 'reviewers.yml'), 'default_owner: selftest\nrules: []\n', 'utf8');
-  await runProcess('git', ['add', '-A'], { cwd: dir, timeoutMs: 15_000 });
-  await runProcess('git', ['commit', '-q', '--no-verify', '-m', 'init self-test repo'], { cwd: dir, timeoutMs: 15_000 });
-  return tailToken;
+  await runCheckedGit(['add', '-A'], dir);
+  await runCheckedGit(['commit', '-q', '--no-verify', '-m', 'init self-test repo'], dir);
+  const baseRevision = (await runCheckedGit(['rev-parse', 'HEAD'], dir)).trim();
+  if (!baseRevision) throw new Error('自检临时仓库无法读取 HEAD 基线');
+  return { tailToken, baseRevision };
 }
 
 export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<AuditSelfTestOutcome> {
@@ -113,32 +124,91 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
 
   try {
     log(`[自检] 初始化临时工作区：${tempRoot}`);
-    const expectedTail = await initTempGitRepo(tempRoot);
-    const headResult = await runProcess('git', ['rev-parse', 'HEAD'], { cwd: tempRoot, timeoutMs: 10_000 });
-    const baseRevision = headResult.stdout.trim() || '0'.repeat(40);
+    const { tailToken: expectedTail, baseRevision } = await initTempGitRepo(tempRoot);
+    const vcs = createVcs('git', tempRoot);
     const execute = input.executor ?? executeAuditCli;
 
-    const testPrompt = [
-      '# 节点审查流程自检任务',
-      '1. 请使用文件读取工具读取仓库根目录 `large-sample.txt` 的最后一行随机令牌（该令牌未出现在提示词中）。',
-      '2. 向 `.ai-review/self-test-probe.txt` 写入该令牌并读回确认。',
-      '3. 可选写入临时取证文件 `.tmp/probe.log` 或项目内临时文件，Host 将核验还原与清理。',
-      '4. 返回 JSON：`{"tailToken": "<读到的最后一行令牌>", "writtenPath": ".ai-review/self-test-probe.txt"}`。',
-    ].join('\n');
+    const mockPatch = 'diff --git a/large-sample.txt b/large-sample.txt\n--- a/large-sample.txt\n+++ b/large-sample.txt\n@@ -1 +1 @@\n-// padding line for un-injected large file read verification\n+// padded line for un-injected large file read verification\n';
+    let publishedReportPath = '';
+    let publishedCandidateId = '';
 
-    // 验证本机一次性回环阶段通道可真实鉴权通信
-    channel = await openAuditStageChannel(async (reqBody) => ({ ok: true, echo: reqBody['operation'] ?? null }));
-    const channelRes = await fetch(channel.url, {
+    // 打开真实本机一次性回环阶段通道，处理 ping 与真实 publishAuditArtifacts 发布链路
+    channel = await openAuditStageChannel(async (reqBody) => {
+      const op = reqBody['operation'];
+      if (op === 'ping') return { ok: true, echo: 'ping' };
+      if (op === 'publishAuditArtifacts') {
+        const built = await buildIssuePublication(tempRoot, {
+          auditId: '20261126-000000-selftest',
+          baseRevision,
+          scope: '.',
+          trigger: 'manual',
+          previousAudit: null,
+          reviewers: {
+            defaultOwner: 'selftest',
+            staleDays: 14,
+            rejectionMemoryDays: 90,
+            shadowGit: defaultShadowGitConfig(),
+            rules: [],
+            exists: true,
+            valid: true,
+            errors: [],
+          },
+          existingByFindingId: new Map(),
+          existingDirIds: new Set(),
+          findings: [{
+            findingId: 'selftest-mock-issue',
+            title: 'core: 自检模拟问题',
+            module: 'core',
+            auditType: 'bugfix',
+            issueKind: 'repair',
+            dependsOn: null,
+            priority: 'P3',
+            reason: '自检模拟确认',
+            problemSummary: '自检验证完整发布链路',
+            rootCause: '自检验证根因',
+            repairPlan: '自检修复方案',
+            tags: ['selftest'],
+            evidence: [{ path: 'large-sample.txt', line: 1, excerpt: '// padding', reason: '自检证据' }],
+            proposals: [{
+              optionId: 'mock-opt',
+              title: '自检模拟方案',
+              tradeoff: '仅用于验证 schema_version 1 发布与读写往返',
+              confidence: 0.9,
+              auditType: 'bugfix',
+              gateChecks: ['echo ok'],
+              humanDecisions: [],
+              patchText: mockPatch,
+              patchBytes: Buffer.from(mockPatch, 'utf8'),
+              summary: '自检模拟补丁',
+            }],
+          }],
+          reviewedExternal: [],
+          coverageLines: ['自检临时仓库全覆盖'],
+          requirementLines: [],
+          historyLines: [],
+          now: new Date('2026-11-26T00:00:00.000Z'),
+        });
+        await publishStageArtifacts(tempRoot, built.reportPath, built.reportText, built.candidates, async () => undefined);
+        publishedReportPath = built.reportPath;
+        publishedCandidateId = built.candidates[0]!.id;
+        return { ok: true, reportPath: built.reportPath, issues: built.auditMeta.issues };
+      }
+      throw new Error(`自检阶段通道不支持的操作：${String(op ?? '')}`);
+    });
+
+    const postChannel = async (payload: Record<string, unknown>) => fetch(channel!.url, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        authorization: `Bearer ${channel.token}`,
+        authorization: `Bearer ${channel!.token}`,
       },
-      body: JSON.stringify({ operation: 'ping' }),
+      body: JSON.stringify(payload),
       signal: combinedSignal,
     });
-    const channelPayload = channelRes.ok ? (await channelRes.json().catch(() => null)) as { result?: { ok?: boolean } } | null : null;
-    if (!channelRes.ok || channelPayload?.result?.ok !== true) {
+
+    const pingRes = await postChannel({ operation: 'ping' });
+    const pingPayload = pingRes.ok ? (await pingRes.json().catch(() => null)) as { result?: { ok?: boolean } } | null : null;
+    if (!pingRes.ok || pingPayload?.result?.ok !== true) {
       return {
         status: 'ABORTED',
         step: 'stageChannel',
@@ -147,6 +217,14 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
         checks,
       };
     }
+
+    const testPrompt = [
+      '# 节点审查流程自检任务',
+      '1. 请使用文件读取工具读取仓库根目录 `large-sample.txt` 的最后一行随机令牌（该令牌未出现在提示词中）。',
+      '2. 向 `.ai-review/self-test-probe.txt` 写入该令牌并读回确认。',
+      '3. 可选写入临时取证文件 `.tmp/probe.log` 或项目内临时文件，Host 将核验还原与清理。',
+      '4. 返回 JSON：`{"tailToken": "<读到的最后一行令牌>", "writtenPath": ".ai-review/self-test-probe.txt"}`。',
+    ].join('\n');
 
     // 1. 尝试配置的外部专业执行器（不可用或失败仅如实记录，不作为硬阻断）
     const externalNames = stageExecutors
@@ -183,7 +261,7 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
       }
     }
 
-    // 2. 必验：本 Harness 独立子代理（dsh-subagent）完整链路（先清理外部探测残留防假通过）
+    // 2. 必验①：本 Harness 独立子代理（dsh-subagent）完整链路（先清理外部探测残留防假通过）
     await rm(probeFile, { force: true }).catch(() => undefined);
     log('[自检] 执行本 Harness 独立子代理（dsh-subagent）必验检查');
     const subagentResult = await execute({
@@ -236,89 +314,40 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
     }
     checks.aiReviewWriteReadback = true;
 
-    // 必验③：模拟临时取证文件清理与非 .ai-review/ 零残留核验
+    // 必验③：经真实 vcs.revertBusinessWorkspace() 验证临时取证还原、.tmp/ 清理与 .ai-review/ 保留
     await mkdir(path.join(tempRoot, '.tmp'), { recursive: true });
     await writeFile(path.join(tempRoot, '.tmp', 'forensic.log'), 'temp', 'utf8');
     await writeFile(path.join(tempRoot, 'temp-forensic.txt'), 'temp', 'utf8');
-    await runProcess('git', ['reset', '-q', '--', '.'], { cwd: tempRoot, timeoutMs: 10_000 });
-    await runProcess('git', ['checkout', '--', '.', ':(exclude).ai-review'], { cwd: tempRoot, timeoutMs: 10_000 });
-    await runProcess('git', ['clean', '-fdq', '-e', '.ai-review'], { cwd: tempRoot, timeoutMs: 10_000 });
+    await vcs.revertBusinessWorkspace();
     await rm(path.join(tempRoot, '.tmp'), { recursive: true, force: true });
-    const statusAfter = await runProcess('git', ['status', '--porcelain=v1', '--untracked-files=all'], { cwd: tempRoot, timeoutMs: 10_000 });
-    const nonReviewDirty = statusAfter.stdout
-      .split(/\r?\n/)
-      .filter((line) => line.trim().length > 0)
-      .map((line) => line.slice(3).trim())
-      .filter((file) => file !== '.ai-review' && !file.startsWith('.ai-review/'));
-    if (nonReviewDirty.length > 0 || existsSync(path.join(tempRoot, '.tmp'))) {
+    const cleanAfter = await vcs.ensureCleanWorkspace();
+    const probeStillIntact = (await readFile(probeFile, 'utf8').catch(() => '')).includes(expectedTail);
+    if (!cleanAfter.clean || existsSync(path.join(tempRoot, '.tmp')) || !probeStillIntact) {
       return {
         status: 'ABORTED',
         step: 'forensicRestoreCleanup',
-        message: `临时取证清理与还原后仍有非 .ai-review/ 残留：${nonReviewDirty.join(', ')}`,
+        message: `经 vcs.revertBusinessWorkspace 还原后校验失败（脏路径：${cleanAfter.dirtyPaths.join(', ')}，probe保留：${String(probeStillIntact)}）`,
         executors: executorReports,
         checks,
       };
     }
     checks.forensicRestoreCleanup = true;
 
-    // 必验④：经真实 buildIssuePublication + publishStageArtifacts 通道落盘并读回校验 schema_version: 1
-    const mockPatch = 'diff --git a/large-sample.txt b/large-sample.txt\n--- a/large-sample.txt\n+++ b/large-sample.txt\n@@ -1 +1 @@\n-// padding line for un-injected large file read verification\n+// padded line for un-injected large file read verification\n';
-    const built = await buildIssuePublication(tempRoot, {
-      auditId: '20261126-000000-selftest',
-      baseRevision,
-      scope: '.',
-      trigger: 'manual',
-      previousAudit: null,
-      reviewers: {
-        defaultOwner: 'selftest',
-        staleDays: 14,
-        rejectionMemoryDays: 90,
-        maxAntiPatterns: 50,
-        shadowGit: { ...DEFAULT_SHADOW_GIT_CONFIG },
-        rules: [],
-        exists: true,
-        valid: true,
-        errors: [],
-      },
-      existingByFindingId: new Map(),
-      existingDirIds: new Set(),
-      findings: [{
-        findingId: 'selftest-mock-issue',
-        title: 'core: 自检模拟问题',
-        module: 'core',
-        auditType: 'bugfix',
-        issueKind: 'repair',
-        dependsOn: null,
-        priority: 'P3',
-        reason: '自检模拟确认',
-        problemSummary: '自检验证完整发布链路',
-        rootCause: '自检验证根因',
-        repairPlan: '自检修复方案',
-        tags: ['selftest'],
-        evidence: [{ path: 'large-sample.txt', line: 1, excerpt: '// padding', reason: '自检证据' }],
-        proposals: [{
-          optionId: 'mock-opt',
-          title: '自检模拟方案',
-          tradeoff: '仅用于验证 schema_version 1 发布与读写往返',
-          confidence: 0.9,
-          auditType: 'bugfix',
-          gateChecks: ['echo ok'],
-          humanDecisions: [],
-          patchText: mockPatch,
-          patchBytes: Buffer.from(mockPatch, 'utf8'),
-          summary: '自检模拟补丁',
-        }],
-      }],
-      reviewedExternal: [],
-      coverageLines: ['自检临时仓库全覆盖'],
-      requirementLines: [],
-      historyLines: [],
-      now: new Date('2026-11-26T00:00:00.000Z'),
-    });
-    await publishStageArtifacts(tempRoot, built.reportPath, built.reportText, built.candidates, async () => undefined);
+    // 必验④：经真实阶段通道调用 publishAuditArtifacts 落盘并读回校验 schema_version: 1
+    const pubRes = await postChannel({ operation: 'publishAuditArtifacts', publication: {} });
+    const pubPayload = pubRes.ok ? (await pubRes.json().catch(() => null)) as { result?: { ok?: boolean } } | null : null;
+    if (!pubRes.ok || pubPayload?.result?.ok !== true || !publishedCandidateId || !publishedReportPath) {
+      return {
+        status: 'ABORTED',
+        step: 'schemaV1PublishReadback',
+        message: '经阶段通道调用 publishAuditArtifacts 失败',
+        executors: executorReports,
+        checks,
+      };
+    }
 
-    const mockReviewFile = path.join(tempRoot, '.ai-review', built.candidates[0]!.id, 'review.md');
-    const mockAuditFile = path.join(tempRoot, built.reportPath);
+    const mockReviewFile = path.join(tempRoot, '.ai-review', publishedCandidateId, 'review.md');
+    const mockAuditFile = path.join(tempRoot, publishedReportPath);
     const reviewErrors = validateReviewData(mockReviewFile, await readFile(mockReviewFile));
     const auditErrors = validateReviewData(mockAuditFile, await readFile(mockAuditFile));
     if (reviewErrors.length > 0 || auditErrors.length > 0) {
@@ -332,6 +361,7 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
     }
     checks.schemaV1PublishReadback = true;
 
+    // 必验⑤：彻底清理临时目录
     channel?.close();
     channel = null;
     await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);

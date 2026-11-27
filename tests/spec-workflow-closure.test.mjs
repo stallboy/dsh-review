@@ -692,8 +692,10 @@ test('§7.6：租约持久化失败必须回滚内存迁移并继续阻塞', asy
     save: async () => { throw new Error('disk full'); },
   });
   await lifecycle.load();
+  // SPEC §5.6：重启加载将原 active 降级为 releasable，随后 transition('released') 落盘失败必须回滚回 releasable 并继续阻塞。
+  assert.equal(lifecycle.find(lease.auditId)?.state, 'releasable');
   await assert.rejects(() => lifecycle.transition(lease.auditId, 'released'), /disk full/);
-  assert.equal(lifecycle.find(lease.auditId)?.state, 'active');
+  assert.equal(lifecycle.find(lease.auditId)?.state, 'releasable');
   assert.ok(lifecycle.blockingLeaseFor('/repo'));
 });
 

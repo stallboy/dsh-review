@@ -68,8 +68,9 @@ test('外部通道随 Host 关闭撤销，重启后的未封存租约仍可核�
     await assert.rejects(fetch(address, { method: 'POST' }));
     const restarted = new ReviewApi(deps);
     await restarted.init();
-    assert.equal((await request(restarted, '/audit/release', { auditId, confirmStopped: true })).status, 409);
-    await restarted.leaseTransition(auditId, 'releasable');
+    // SPEC §5.6 / AC-SCHEDULE-01：重启后原 active 租约自动降级为 releasable（仍阻塞新写，并直接开放 confirmStopped=true 核验释放）。
+    assert.equal((await request(restarted, '/audit/manual', { targetPath: 'src' })).status, 409);
+    assert.equal((await request(restarted, '/audit/release', { auditId })).status, 422);
     assert.equal((await request(restarted, '/audit/release', { auditId, confirmStopped: true })).status, 200);
     const next = await request(restarted, '/audit/manual', { targetPath: 'src' });
     assert.equal(next.status, 202);

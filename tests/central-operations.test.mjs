@@ -217,6 +217,12 @@ test('中央桌面节点使用绑定会话访问共享阶段工具', async t => 
     const scan = { stage: 'scan', runner: 'codex', task: JSON.stringify({ taskScope: ['src'], scenarios: [], questions: [], constraints: [] }) };
     await assert.rejects(invoke('runAuditStage', scan, 'other-session'), /租约/);
     await invoke('runAuditStage', scan);
+    // SPEC §5.6 硬门禁 1：存在历史记录时须先调用 queryAuditHistory 查阅历史决策后再发布
+    await assert.rejects(
+        invoke('publishAuditArtifacts', { publication: JSON.stringify({ findings: [], coverage: ['确认走共享阶段'], requirements: [], history: [] }) }),
+        /queryAuditHistory/,
+    );
+    await invoke('queryAuditHistory', {});
     await invoke('publishAuditArtifacts', { publication: JSON.stringify({ findings: [], coverage: ['确认走共享阶段'], requirements: [], history: [] }) });
     completed.resolve();
     const result = await running;

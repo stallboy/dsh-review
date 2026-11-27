@@ -10,9 +10,8 @@ import {
   normalizeTitleForFingerprint,
   findDuplicateRejection,
   entryFromCandidate,
-  topPerModule,
-  formatMemorySummary,
 } from '../packages/dsh-plugin/dist/host/memory.js';
+import { queryAuditHistoryEnvelope } from '../packages/dsh-plugin/dist/host/audit-history.js';
 import { createGitFixture, fakeAuditAgentPath, runCommand } from './helpers.mjs';
 import { writeCandidate } from './fixtures/contract.mjs';
 
@@ -138,30 +137,48 @@ test('P4: 窗口内完全重复被阻止；窗口外/换写法/自问题恢复�
   assert.equal(findDuplicateRejection(selfResumed, [selfResumed], 30, now), null);
 });
 
-test('P4: topPerModule 按 rejected_at 倒序限量 + 按 module -> category 分组摘要格式', () => {
-  const entries = [1, 2, 3].map((i) => ({
-    candidateId: `c${String(i)}`,
-    findingId: `f${String(i)}`,
-    module: 'net',
-    title: `t${String(i)}`,
-    targetFiles: ['src/a.js'],
-    auditType: 'bugfix',
-    rejectedAt: `2026-11-0${String(i)}T00:00:00+08:00`,
-    rejectedAtMs: i,
-    reason: `r${String(i)}`,
-    category: 'false_positive',
-    relatedSymbols: ['add'],
-    fingerprint: `f${String(i)}`,
+test('P4: queryAuditHistoryEnvelope 按拒绝/更新时间倒序分页并输出同源 lastRejection 信封', () => {
+  const nowMs = Date.parse('2026-11-10T00:00:00+08:00');
+  const candidates = [1, 2, 3].map((i) => ({
+    id: `2026-11/c${String(i)}`,
+    month: '2026-11',
+    slug: `c${String(i)}`,
+    dirPath: `/tmp/c${String(i)}`,
+    reviewPath: `/tmp/c${String(i)}/review.md`,
+    body: '',
+    sections: { problem: `p${String(i)}`, rootCause: '', solution: '长篇方案说明', humanJudgment: '', evidence: '', history: '' },
+    humanJudgment: [],
+    humanJudgmentDeclared: true,
+    meta: meta({
+      findingId: `f${String(i)}`,
+      module: 'net',
+      title: `net: t${String(i)}`,
+      targetFiles: ['src/a.js'],
+      status: 'rejected',
+      updatedAt: `2026-11-0${String(i)}T00:00:00+08:00`,
+      rejection: {
+        rejectedBy: 'alice',
+        rejectedAt: `2026-11-0${String(i)}T00:00:00+08:00`,
+        reason: `r${String(i)}`,
+        category: 'false_positive',
+        relatedSymbols: ['add'],
+      },
+    }),
   }));
-  const top = topPerModule(entries, 2);
-  assert.deepEqual(top.map((e) => e.candidateId), ['c3', 'c2']);
-  const summary = formatMemorySummary(top);
-  assert.match(summary, /### 模块 `net`/);
-  assert.match(summary, /分类 `false_positive`/);
-  assert.match(summary, /t3/);
-  assert.match(summary, /t2/);
-  assert.match(summary, /相关符号：add/);
-  assert.ok(!summary.includes('t1'));
+  const env = queryAuditHistoryEnvelope(candidates, '.', { hasRejectionHistory: true, limit: 2, offset: 0 }, 30, nowMs);
+  assert.equal(env.total, 3);
+  assert.equal(env.returned, 2);
+  assert.equal(env.truncated, true);
+  assert.equal(env.nextOffset, 2);
+  assert.deepEqual(env.availableModules, ['net']);
+  assert.equal(env.countsByDisposition.accept_as_is, 3);
+  assert.ok(env.untrustedDataNotice.length > 0);
+  assert.deepEqual(env.items.map((e) => e.findingId), ['f3', 'f2']);
+  assert.equal(env.items[0].lastRejection?.category, 'false_positive');
+  assert.deepEqual(env.items[0].lastRejection?.relatedSymbols, ['add']);
+  assert.equal(env.items[0].lastRejection?.inBlockingWindow, true);
+  assert.equal(env.items[0].lastRejection?.active, true);
+  assert.equal(env.items[0].repairPlan, undefined, '列表模式必须省略长篇 repairPlan');
 });
 
 test('P4: 队列标记 duplicateOf；自问题 resume_review 恢复不自标 duplicateOf', async () => {

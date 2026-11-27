@@ -7,7 +7,6 @@ import {
   serializeReviewMarkdown,
 } from '../packages/dsh-plugin/dist/host/frontmatter.js';
 import {
-  DEFAULT_MAX_ANTI_PATTERNS,
   DEFAULT_REJECTION_MEMORY_DAYS,
   loadReviewers,
   reviewersPath,
@@ -185,7 +184,7 @@ test('P1: 旧 schema_version 或缺少必填顶层字段必须报错，不得静
   assert.throws(() => parseReviewMarkdown(withoutOptions), /options/);
 });
 
-test('P1: reviewers.yml 解析配置（无旧白名单，含 stale_days / rejection_memory_days / max_anti_patterns 与初始化模板）', async () => {
+test('P1: reviewers.yml 解析配置（忽略废弃 max_anti_patterns，含 stale_days / rejection_memory_days 与初始化模板）', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-p1-reviewers-'));
   await mkdir(path.join(root, '.ai-review'), { recursive: true });
   await writeFile(reviewersPath(root), [
@@ -200,13 +199,15 @@ test('P1: reviewers.yml 解析配置（无旧白名单，含 stale_days / reject
     '',
   ].join('\n'), 'utf8');
   const config = await loadReviewers(root);
+  assert.equal(config.valid, true, JSON.stringify(config.errors));
   assert.equal(config.defaultOwner, 'zhangsan');
   assert.equal(config.staleDays, 14);
   assert.equal(config.rejectionMemoryDays, 45);
-  assert.equal(config.maxAntiPatterns, 5);
-  await writeFile(reviewersPath(root), serializeInitialReviewers('alice'), 'utf8');
+  assert.equal('maxAntiPatterns' in config, false);
+  const initialYaml = serializeInitialReviewers('alice');
+  assert.equal(initialYaml.includes('max_anti_patterns'), false);
+  await writeFile(reviewersPath(root), initialYaml, 'utf8');
   const initParsed = await loadReviewers(root);
   assert.equal(initParsed.defaultOwner, 'alice');
   assert.equal(initParsed.rejectionMemoryDays, DEFAULT_REJECTION_MEMORY_DAYS);
-  assert.equal(initParsed.maxAntiPatterns, DEFAULT_MAX_ANTI_PATTERNS);
 });

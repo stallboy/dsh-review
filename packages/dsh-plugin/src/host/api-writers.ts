@@ -653,34 +653,47 @@ export async function handleApprove(host: ApiHost, req: ApiRequest, res: ApiResp
 
   const isManaged = Boolean(currentTrustedActor()?.commandId);
   const job = host.jobManager.start('approve', async (ctx) => {
-    return host.withWriteLock(runtime.root, () => runApprovalTransaction(
-      {
-        store: runtime.store,
-        vcs: runtime.vcs,
-        settings: host.currentSettings(),
-        jobId: ctx.id,
-        log: ctx.log,
-        onStage: ctx.setStage,
-        sharedSource: () => sharedSourceFor(runtime),
-        signal: ctx.signal,
-        ...(host.deps.resolveCredential ? { resolveCredential: host.deps.resolveCredential } : {}),
-        ...(host.deps.auditStageGates ? { runGates: host.deps.auditStageGates } : {}),
-        ...(host.deps.runModeC ? { runModeC: host.deps.runModeC } : {}),
-        isManaged,
-        recoveryStore: host.recoveryStore,
-      },
-      {
-        id,
-        guard,
-        optionId: option.id,
-        patchId: patch.id,
-        confirmedDecisions,
-        waivedDecisions,
-        ...(commitMessage !== undefined ? { commitMessage } : {}),
-        ...(commitDetail ? { commitDetail } : {}),
-        actor,
-      },
-    ));
+    return host.withWriteLock(runtime.root, async () => {
+      try {
+        host.recoveryStore.assertNotBlocked(runtime.root);
+        host.ensureNoAuditRunning(runtime.root);
+      } catch (error) {
+        return {
+          jobId: ctx.id,
+          status: 'ABORTED' as const,
+          reason: 'STATE_CONFLICT' as const,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+      return runApprovalTransaction(
+        {
+          store: runtime.store,
+          vcs: runtime.vcs,
+          settings: host.currentSettings(),
+          jobId: ctx.id,
+          log: ctx.log,
+          onStage: ctx.setStage,
+          sharedSource: () => sharedSourceFor(runtime),
+          signal: ctx.signal,
+          ...(host.deps.resolveCredential ? { resolveCredential: host.deps.resolveCredential } : {}),
+          ...(host.deps.auditStageGates ? { runGates: host.deps.auditStageGates } : {}),
+          ...(host.deps.runModeC ? { runModeC: host.deps.runModeC } : {}),
+          isManaged,
+          recoveryStore: host.recoveryStore,
+        },
+        {
+          id,
+          guard,
+          optionId: option.id,
+          patchId: patch.id,
+          confirmedDecisions,
+          waivedDecisions,
+          ...(commitMessage !== undefined ? { commitMessage } : {}),
+          ...(commitDetail ? { commitDetail } : {}),
+          actor,
+        },
+      );
+    });
   });
 
   sendJson(res, 202, { jobId: job.id, job });
@@ -907,6 +920,12 @@ export async function runModeBJob(params: {
   const { host, runtime, id, guard, selection, intent, actor } = params;
   return host.jobManager.start('ai_fix', async (ctx): Promise<AiFixOutcome> => {
     return host.withWriteLock(runtime.root, async (): Promise<AiFixOutcome> => {
+      try {
+        host.recoveryStore.assertNotBlocked(runtime.root);
+        host.ensureNoAuditRunning(runtime.root);
+      } catch (error) {
+        return { status: 'ABORTED', reason: 'STATE_CONFLICT', message: error instanceof Error ? error.message : String(error) };
+      }
       const settings = host.currentSettings();
       const source = await sharedSourceFor(runtime);
       const currentBase = await runtime.vcs.getCurrentBase();
@@ -919,6 +938,9 @@ export async function runModeBJob(params: {
         detail = await runtime.store.get(id, currentBase, source, undefined, selection);
       } catch (error) {
         return { status: 'ABORTED', reason: 'STATE_CONFLICT', message: error instanceof Error ? error.message : String(error) };
+      }
+      if (detail.local) {
+        return { status: 'ABORTED', reason: 'STATE_CONFLICT', message: '问题存在未提交的本地改动（local），请先清理或提交后再发起 Mode B 修订' };
       }
       const candidate = detail.candidate;
       if (candidate.parseError) {
@@ -1000,6 +1022,16 @@ export async function runModeBJob(params: {
         ...(host.deps.resolveCredential ? { resolveCredential: host.deps.resolveCredential } : {}),
       });
 
+      if (runResult.processTreeStopped === false) {
+        const detail = 'Mode B 执行器退出后未能确认后代进程树已完全停止，已保留现场待人工核验';
+        await host.recoveryStore.markRecoveryRequired(runtime.root, {
+          kind: 'commit',
+          reason: 'RESTORE_INCOMPLETE',
+          detail,
+          candidateId: id,
+        }).catch(() => undefined);
+        return { status: 'RECOVERY_REQUIRED', reason: 'RESTORE_INCOMPLETE', detail, message: detail };
+      }
       if (ctx.signal.aborted || runResult.aborted) {
         await runtime.vcs.revertBusinessWorkspace().catch(() => undefined);
         return { status: 'ABORTED', reason: 'CANCELLED', message: '任务已取消并已尝试还原业务工作区' };
@@ -1041,6 +1073,7 @@ export async function handleAiFix(host: ApiHost, req: ApiRequest, res: ApiRespon
   const actor = await host.ownerFor(runtime.root);
   const source = await sharedSourceFor(runtime);
   const detail = await runtime.store.get(id, null, source, undefined, selection);
+  if (detail.local) throw new ApiError(409, 'conflict', '问题存在未提交的本地改动（local），请先清理或提交后再发起提案修订');
   if (detail.candidate.parseError) throw new ApiError(409, 'conflict', `问题记录损坏：${detail.candidate.parseError}`);
   runtime.store.checkGuard(detail.candidate.meta, guard);
   assertOwner(detail.candidate.meta.owner, actor, '启动提案修订');
@@ -1067,6 +1100,7 @@ export async function handleRebase(host: ApiHost, req: ApiRequest, res: ApiRespo
   const actor = await host.ownerFor(runtime.root);
   const source = await sharedSourceFor(runtime);
   const detail = await runtime.store.get(id, null, source, undefined, selection);
+  if (detail.local) throw new ApiError(409, 'conflict', '问题存在未提交的本地改动（local），请先清理或提交后再发起 Rebase');
   if (detail.candidate.parseError) throw new ApiError(409, 'conflict', `问题记录损坏：${detail.candidate.parseError}`);
   runtime.store.checkGuard(detail.candidate.meta, guard);
   assertOwner(detail.candidate.meta.owner, actor, '启动 Rebase');
@@ -1114,6 +1148,15 @@ export async function handleCandidateFinalize(host: ApiHost, req: ApiRequest, re
 
   const job = host.jobManager.start('ai_fix', async (ctx): Promise<AiFixOutcome> => {
     return host.withWriteLock(runtime.root, async (): Promise<AiFixOutcome> => {
+      try {
+        host.recoveryStore.assertNotBlocked(runtime.root);
+      } catch (error) {
+        return { status: 'ABORTED', reason: 'STATE_CONFLICT', message: error instanceof Error ? error.message : String(error) };
+      }
+      const blockingAuditNow = host.auditLifecycle.blockingLeaseFor(runtime.root);
+      if (blockingAuditNow) {
+        return { status: 'ABORTED', reason: 'STATE_CONFLICT', message: `仓库审查进行中（${blockingAuditNow.auditId}），禁止并发执行提案收尾` };
+      }
       const currentFix = host.fixSessionGuard.activeFor(runtime.root);
       if (currentFix && currentFix.candidateId !== id) {
         return {

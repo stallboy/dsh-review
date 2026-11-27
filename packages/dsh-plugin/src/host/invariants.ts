@@ -361,10 +361,29 @@ export function quickReviewInvariants(input: QuickInvariantInput): string[] {
     }
   });
 
-  // I5: observations[] & evidence coverage（SPEC §3.3 / I5：status == rejected 冻结期间追加的观察豁免 target_files 覆盖校验）
-  const rejectedAtMs = meta.status === 'rejected' && meta.rejection !== null
-    ? Date.parse(meta.rejection.rejectedAt)
-    : Number.NaN;
+  // I5: observations[] & evidence coverage（SPEC §3.3 / §4.1 / I5：处于 rejected 冻结区间内追加的观察，即使后续人工 resume_review 恢复审核，仍持续豁免 target_files 覆盖校验）
+  const frozenIntervals: Array<{ startMs: number; endMs: number }> = [];
+  let activeFreezeStart: number | null = null;
+  for (const decision of meta.decisions) {
+    const decisionMs = Date.parse(decision.at);
+    if (!Number.isFinite(decisionMs)) continue;
+    if (decision.action === 'accept_as_is') {
+      if (activeFreezeStart === null) activeFreezeStart = decisionMs;
+    } else if (decision.action === 'resume_review' && activeFreezeStart !== null) {
+      frozenIntervals.push({ startMs: activeFreezeStart, endMs: decisionMs });
+      activeFreezeStart = null;
+    }
+  }
+  if (activeFreezeStart !== null) {
+    frozenIntervals.push({ startMs: activeFreezeStart, endMs: Number.POSITIVE_INFINITY });
+  }
+  // 兼容仅填写顶层 rejection 而无 decisions[] 历史记录的夹具或历史数据
+  if (meta.status === 'rejected' && meta.rejection !== null) {
+    const rejMs = Date.parse(meta.rejection.rejectedAt);
+    if (Number.isFinite(rejMs) && !frozenIntervals.some((iv) => rejMs >= iv.startMs && rejMs < iv.endMs)) {
+      frozenIntervals.push({ startMs: rejMs, endMs: Number.POSITIVE_INFINITY });
+    }
+  }
   meta.observations.forEach((obs, idx) => {
     if (!obs.auditId.trim()) errors.push(`observations[${String(idx)}].audit_id 不能为空`);
     if (!obs.baseRevision.trim()) errors.push(`observations[${String(idx)}].base_revision 不能为空`);
@@ -373,7 +392,8 @@ export function quickReviewInvariants(input: QuickInvariantInput): string[] {
     if ((obs.verdict === 'confirmed' || obs.verdict === 'resolved') && obs.evidence.length === 0) {
       errors.push(`observations[${String(idx)}] 结论为 ${obs.verdict} 时必须包含至少一条代码证据`);
     }
-    const exemptFrozenTargetFiles = Number.isFinite(rejectedAtMs) && obsMs !== null && obsMs >= rejectedAtMs;
+    const exemptFrozenTargetFiles = obsMs !== null
+      && frozenIntervals.some((iv) => obsMs >= iv.startMs && obsMs < iv.endMs);
     obs.evidence.forEach((ev, evIdx) => {
       const ok = validateSafeBusinessPath(ev.path, `observations[${String(idx)}].evidence[${String(evIdx)}].path`, errors);
       if (ok && !exemptFrozenTargetFiles && !targetFileSet.has(ev.path)) {

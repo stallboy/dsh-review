@@ -1,4 +1,5 @@
 import type { ReviewApi } from './api.js';
+import { parseAuditHistoryQueryParams } from './audit-history.js';
 import { AUDIT_TIMEOUT_MS } from './audit-lifecycle.js';
 import type { AuditStage } from './audit-prompts.js';
 import type { AuditExecutor } from './audit-stage-runner.js';
@@ -88,7 +89,7 @@ export function registerAuditStageTools(
     }));
     unregister.push(registry.register({
       name: 'queryAuditHistory',
-      description: '只读查询本轮审查范围内的历史问题及其人工处置（不主动列举已程序修复关闭的 approved 问题）。',
+      description: '只读分页查询本轮审查范围内的历史问题、人工处置与历史拒绝记忆（返回结构化信封；单查 findingId 返回全文）。',
       parameters: {
         type: 'object',
         properties: {
@@ -96,6 +97,12 @@ export function registerAuditStageTools(
             type: 'string',
             enum: ['undecided', 'accept_as_is', 'defer', 'human_takeover', 'awaiting_verification', 'applied', 'resolved'],
           },
+          hasRejectionHistory: { type: 'boolean' },
+          module: { type: 'string' },
+          pathPrefix: { type: 'string' },
+          findingId: { type: 'string' },
+          limit: { type: 'integer', minimum: 1, maximum: 100 },
+          offset: { type: 'integer', minimum: 0 },
         },
         additionalProperties: false,
       },
@@ -104,10 +111,8 @@ export function registerAuditStageTools(
       async execute(args, context) {
         context.signal.throwIfAborted();
         const { runtime, sessionId } = owner(context);
-        const result = await runtime.queryAuditHistory(
-          sessionId,
-          typeof args['disposition'] === 'string' ? args['disposition'] : undefined,
-        );
+        const query = parseAuditHistoryQueryParams(args);
+        const result = await runtime.queryAuditHistory(sessionId, query);
         return { json: JSON.stringify(result) };
       },
     }));

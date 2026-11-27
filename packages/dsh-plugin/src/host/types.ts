@@ -211,6 +211,7 @@ export type AuditOutcomeStatus =
 export type AuditRecoveryReason =
   | 'COMMIT_OUTCOME_UNKNOWN'
   | 'SYNC_STATE_UNKNOWN'
+  | 'RESTORE_INCOMPLETE'
   | 'SCHEDULE_RECHECK_DIRTY'
   | 'SCHEDULE_SCAN_DIRTY';
 

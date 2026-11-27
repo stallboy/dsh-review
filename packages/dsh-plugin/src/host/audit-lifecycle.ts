@@ -46,25 +46,24 @@ export class AuditLifecycle {
 
   async load(): Promise<void> {
     this.leases = await this.store.load();
-    // 重启后原宿主的子阶段进程必然已终止，清理残留 stageProcessActive，并对超 3 小时上限的活动租约自动迁为 releasable。
+    // SPEC §5.6 / AC-SCHEDULE-01：Host 重启加载磁盘持久化租约时，原内存执行态已中断，
+    // 清理残留 stageProcessActive 并将 active 租约自动降级为 releasable（保持互斥写阻塞，同时开放 /audit/finalize 与 /audit/release）。
     let changed = false;
     for (const lease of this.leases) {
       if (lease.stageProcessActive) {
         delete lease.stageProcessActive;
         changed = true;
       }
+      if (lease.state === 'active') {
+        lease.state = 'releasable';
+        changed = true;
+      }
     }
-    let expired = false;
-    try {
-      expired = await this.expireOverdue();
-    } catch {
-      // 磁盘写失败时保留原活动租约继续阻塞写入（fail-closed），避免启动崩溃。
-    }
-    if (changed && !expired) {
+    if (changed) {
       try {
         await this.store.save(this.leases);
       } catch {
-        // 同上：持久化失败不解除内存阻塞状态。
+        // 磁盘写失败时保留内存 releasable 状态继续阻塞写入（fail-closed），避免启动崩溃。
       }
     }
   }

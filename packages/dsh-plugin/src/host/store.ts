@@ -1079,10 +1079,9 @@ export class ReviewStore {
     source?: CandidateSource,
     reviewersSource?: { readReviewersText(): Promise<string | null> },
     nowMs: number = Date.now(),
-  ): Promise<{ entries: NegativeMemoryEntry[]; windowDays: number; maxAntiPatterns: number }> {
+  ): Promise<{ entries: NegativeMemoryEntry[]; windowDays: number }> {
     const reviewers = await loadReviewers(this.repoRoot, reviewersSource).catch(() => null);
     const windowDays = reviewers?.rejectionMemoryDays ?? 30;
-    const maxAntiPatterns = reviewers?.maxAntiPatterns ?? 20;
     const { candidates } = await this.listSharedCandidates(source);
     const entries: NegativeMemoryEntry[] = [];
     for (const candidate of candidates) {
@@ -1092,7 +1091,7 @@ export class ReviewStore {
         entries.push(entry);
       }
     }
-    return { entries, windowDays, maxAntiPatterns };
+    return { entries, windowDays };
   }
 
   /** 为新补丁分配递增编号与文件名。 */

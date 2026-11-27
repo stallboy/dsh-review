@@ -216,7 +216,7 @@ test('Batch 3: verify 阶段强白名单阻断初审推理与修复建议透传'
   }
 });
 
-test('Batch 3: AuditLifecycle 重启清理残留 stageProcessActive 且超 3h 活动租约自动迁为 releasable', async () => {
+test('Batch 3: AuditLifecycle 重启清理残留 stageProcessActive 并将原 active 活动租约降级为 releasable（保持写阻塞）', async () => {
   let persisted = [
     {
       auditId: '20261126-000000-fresh',
@@ -249,10 +249,12 @@ test('Batch 3: AuditLifecycle 重启清理残留 stageProcessActive 且超 3h �
   const lifecycle = new AuditLifecycle(store);
   await lifecycle.load();
   const fresh = lifecycle.find('20261126-000000-fresh');
-  assert.equal(fresh?.state, 'active');
+  assert.equal(fresh?.state, 'releasable');
   assert.equal(fresh?.stageProcessActive, undefined);
+  assert.equal(lifecycle.blockingLeaseFor('/tmp/repo1')?.auditId, '20261126-000000-fresh');
   const overdue = lifecycle.find('20261126-000000-overdue');
   assert.equal(overdue?.state, 'releasable');
+  assert.equal(lifecycle.blockingLeaseFor('/tmp/repo2')?.auditId, '20261126-000000-overdue');
 });
 
 test('Batch 3: GET /findings 支持 awaiting_verification，全部初审失败返回 RECOVERY_REQUIRED 且不写空报告，/candidate/finalize 拦截跨问题占用', async () => {

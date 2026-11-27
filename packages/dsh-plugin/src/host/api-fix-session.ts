@@ -102,13 +102,14 @@ export class FixSessionRegistry {
   }
 
   /**
-   * 仅当根会话已确认停止（若宿主提供 stopAuditSession）且业务工作区经还原后确认干净时，才释放持久化占用。
-   * 无法核验时保留占用，绝不盲目清除！
+   * 仅当根会话已确认停止（宿主提供 stopSession 并返回 true，或由宿主维护窗口 withAuditSessionIdle 确认空闲）
+   * 且业务工作区经还原后确认干净时，才释放持久化占用。缺失停止核验能力时 fail-closed 保留占用。
    */
   async releaseVerified(
     root: string,
     runtime: Runtime,
     stopSession?: (sessionId: string, signal: AbortSignal, processStopped: Promise<boolean>) => Promise<boolean>,
+    options?: { sessionIdleConfirmed?: boolean },
   ): Promise<boolean> {
     await this.load();
     const entry = this.entries.get(root);
@@ -116,7 +117,8 @@ export class FixSessionRegistry {
     entry.state = 'verifying';
     await this.persist().catch(() => undefined);
 
-    if (entry.sessionId && stopSession) {
+    if (entry.sessionId && !options?.sessionIdleConfirmed) {
+      if (!stopSession) return false;
       const stopped = await stopSession(entry.sessionId, AbortSignal.timeout(15_000), Promise.resolve(true)).catch(() => false);
       if (!stopped) return false;
     }
@@ -149,7 +151,7 @@ export async function handleCreateFixSession(
   registry: FixSessionRegistry,
 ): Promise<void> {
   if (!host.deps.createFixSession) {
-    throw new ApiError(501 as unknown as number, 'internal', '当前宿主环境未提供交互式 DSH 会话能力（createFixSession）');
+    throw new ApiError(412, 'not_configured', '当前宿主环境未提供交互式 DSH 会话能力（createFixSession）');
   }
   const body = await readJson(req);
   const id = stringField(body, 'id');
@@ -168,6 +170,9 @@ export async function handleCreateFixSession(
     const base = await runtime.vcs.getCurrentBase();
     if (!base) throw new ApiError(412, 'not_configured', '当前仓库没有可用的基线提交');
     const detail = await runtime.store.get(id, base, source, undefined, requestedSelection);
+    if (detail.local) {
+      throw new ApiError(409, 'conflict', '问题存在未提交的本地改动（local），请先清理或提交后再发起交互式提案修订');
+    }
     const candidate = detail.candidate;
     if (candidate.parseError) throw new ApiError(409, 'conflict', `问题记录损坏：${candidate.parseError}`);
     const meta = candidate.meta;
@@ -245,25 +250,21 @@ export async function handleCreateFixSession(
     throw error;
   }
 
-  // 同时挂接 onAuditTurnEnd 与 withAuditSessionIdle（对齐同一 requestId），任一通道捕获空闲即核验停止与工作区干净后释放占用。
+  // 宿主提供 withAuditSessionIdle 时仅以其维护窗口作为自动释放信号，避免 onAuditTurnEnd 抢先终止多轮活跃交互会话；
+  // 无 withAuditSessionIdle 时才退回 onAuditTurnEnd，且仍须经 stopAuditSession 核验停止。
   const cleanups: Array<() => void> = [];
   let releasing = false;
-  const triggerRelease = async (): Promise<void> => {
+  const triggerRelease = async (sessionIdleConfirmed: boolean): Promise<void> => {
     if (releasing || !registry.activeFor(runtime.root)) return;
     releasing = true;
     try {
       await host.withWriteLock(runtime.root, async () => {
-        await registry.releaseVerified(runtime.root, runtime, host.deps.stopAuditSession);
+        await registry.releaseVerified(runtime.root, runtime, host.deps.stopAuditSession, { sessionIdleConfirmed });
       });
     } finally {
       releasing = false;
     }
   };
-  if (host.deps.onAuditTurnEnd) {
-    cleanups.push(host.deps.onAuditTurnEnd(sessionId, () => {
-      void triggerRelease().catch(() => undefined);
-    }));
-  }
   if (host.deps.withAuditSessionIdle) {
     const idleController = new AbortController();
     cleanups.push(() => idleController.abort());
@@ -272,9 +273,13 @@ export async function handleCreateFixSession(
       requestId,
       idleController.signal,
       async () => {
-        await triggerRelease();
+        await triggerRelease(true);
       },
     ).catch(() => undefined);
+  } else if (host.deps.onAuditTurnEnd) {
+    cleanups.push(host.deps.onAuditTurnEnd(sessionId, () => {
+      void triggerRelease(false).catch(() => undefined);
+    }));
   }
   if (cleanups.length > 0) {
     registry.attachTurnListener(runtime.root, () => {
