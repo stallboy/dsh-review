@@ -1,17 +1,23 @@
 /**
  * 批准编排（SPEC §5.5 11 步原子事务）：
- * 协调前置校验、程序优先应用（严格应用 → 确定性三方合并）、Mode C 辅助与拓扑硬护栏、
- * 实际门禁复算、门禁后防篡改核验、三分支落地提交与持久化恢复守卫。
+ * 协调前置校验、程序优先应用（严格应用 → 基于 Base 临时索引原生三方合并）、收窄 Mode C 工作区冲突解决、
+ * 实际门禁复算、门禁后防篡改核验、单次线性原子落地提交与持久化恢复守卫。
  */
 
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { mergeApprovedText, supportedApprovalMergePatch } from './approval-merge.js';
+import {
+  gitMergePatchFromBase,
+  mergeApprovedText,
+  supportedApprovalMergePatch,
+} from './approval-merge.js';
 import {
   readApprovalMergeSnapshots,
   replaceApprovalMergeFile,
   svnApprovalBinding,
 } from './approval-merge-snapshots.js';
-import { landApprovalCommit, landMetaClosingCommitForPushed, landRepairFailureCommit } from './approval-landing.js';
+import { landApprovalCommit, landRepairFailureCommit } from './approval-landing.js';
 import { runModeCAssist } from './approval-mode-c.js';
 import {
   digestAiReviewDir,
@@ -20,15 +26,12 @@ import {
   validateHumanDecisionsCoverage,
   type ApprovalDeps,
   type ApproveInput,
-  type LocalModeCState,
-  type PushedCarryOver,
-  type PushedModeCState,
 } from './approval-preconditions.js';
 import { isRepoRelativePath } from './invariants.js';
 import { isAiReviewPath } from './patch.js';
 import { runGateChecks } from './validator.js';
 import { collectCommitEntries } from './vcs.js';
-import type { ApprovalOutcome, RepairApplyMode } from './types.js';
+import type { ApprovalOutcome, ApprovalStage, ApprovalStageEntry, RepairApplyMode } from './types.js';
 
 export const MAX_COMMIT_RETRIES = 2;
 
@@ -37,6 +40,9 @@ export { validateHumanDecisionsCoverage, type ApprovalDeps, type ApproveInput };
 export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveInput): Promise<ApprovalOutcome> {
   const { vcs, settings, jobId, log, recoveryStore } = deps;
   const runGatesFn = deps.runGates ?? runGateChecks;
+  const emitStage = (stage: ApprovalStage, status: ApprovalStageEntry['status'], detail?: string): void => {
+    deps.onStage?.(stage, status, detail);
+  };
 
   const abort = (reason: Extract<ApprovalOutcome, { status: 'ABORTED' }>['reason'], message: string, detail?: string): ApprovalOutcome => ({
     status: 'ABORTED',
@@ -46,26 +52,17 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
     message,
   });
 
-  const recover = async (
+  const recoverOutcome = (
     reason: Extract<ApprovalOutcome, { status: 'RECOVERY_REQUIRED' }>['reason'],
     detail: string,
     message?: string,
-  ): Promise<ApprovalOutcome> => {
-    await recoveryStore?.markRecoveryRequired(vcs.root, {
-      kind: 'approve',
-      reason,
-      detail,
-      jobId,
-      candidateId: input.id,
-    });
-    return {
-      status: 'RECOVERY_REQUIRED',
-      jobId,
-      reason,
-      detail,
-      message: message ?? `批准进入恢复态：${detail}`,
-    };
-  };
+  ): ApprovalOutcome => ({
+    status: 'RECOVERY_REQUIRED',
+    jobId,
+    reason,
+    detail,
+    message: message ?? `批准进入恢复态：${detail}`,
+  });
 
   // 若仓库当前存在未解除的持久化恢复阻塞，直接拒绝进入事务
   const existingBlocker = recoveryStore?.blockerFor(vcs.root);
@@ -79,18 +76,21 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
     };
   }
 
-  let pushedCommitCarriedOver: PushedCarryOver | null = null;
   let writeWindowOpened = false;
 
   const finalizeOutcome = async (outcome: ApprovalOutcome): Promise<ApprovalOutcome> => {
     if (outcome.status === 'RECOVERY_REQUIRED') {
-      await recoveryStore?.markRecoveryRequired(vcs.root, {
-        kind: 'approve',
-        reason: outcome.reason,
-        detail: outcome.detail,
-        jobId,
-        candidateId: input.id,
-      });
+      // 避免与 commitWithThreeBranchRecovery 重复写入相同的 recovery 记录。
+      const currentBlocker = recoveryStore?.blockerFor(vcs.root);
+      if (!currentBlocker || currentBlocker.jobId !== jobId || currentBlocker.reason !== outcome.reason) {
+        await recoveryStore?.markRecoveryRequired(vcs.root, {
+          kind: 'approve',
+          reason: outcome.reason,
+          detail: outcome.detail,
+          jobId,
+          candidateId: input.id,
+        });
+      }
     } else if (writeWindowOpened) {
       await recoveryStore?.finishWriteWindow(vcs.root);
     }
@@ -103,67 +103,72 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
         return finalizeOutcome(abort('RUNNER_FAILED', '批准任务已取消'));
       }
 
-      // 若上轮在情况 B-已推送中仅 C_meta 提交撞车，绝不回滚至 preHead，直接在 P 上重试 C_meta
-      if (pushedCommitCarriedOver) {
-        const { commit: pushedHash, snapshot, gateResults, applyMode, base, summary } = pushedCommitCarriedOver;
-        log(`情况 B-已推送：在业务提交 ${pushedHash.slice(0, 12)} 上重试元数据关闭提交 C_meta（第 ${String(attemptNumber + 1)} 次）`);
-        const landed = await landMetaClosingCommitForPushed({
-          deps,
-          input,
-          snapshot,
-          pushedHash,
-          gateResults,
-          applyMode,
-          base,
-          summary,
-          canRetry: attemptNumber < MAX_COMMIT_RETRIES,
-        });
-        if (landed.retry) continue;
-        return finalizeOutcome(landed.outcome);
-      }
-
+      emitStage('workspace_check', 'running');
       log(`步骤 1–4：校验并发守卫、方案选择、人工判断与完整性（尝试 ${String(attemptNumber + 1)}/${String(MAX_COMMIT_RETRIES + 1)}）`);
       const initial = await validateApprovalPreconditions(deps, input);
-      if ('status' in initial) return finalizeOutcome(initial);
+      if ('status' in initial) {
+        emitStage('workspace_check', 'failed', initial.message);
+        return finalizeOutcome(initial);
+      }
 
-      // Step 5: 检查工作区干净 & 无未完成 Git 操作
+      // Step 5: 检查工作区干净、无未完成 Git 操作且非 detached HEAD
       log('步骤 5：检查业务工作区干净状态');
       const clean = await vcs.ensureCleanWorkspace();
       if (!clean.clean) {
+        emitStage('workspace_check', 'failed', clean.message);
         return finalizeOutcome(abort('DIRTY_WORKSPACE', `批准要求业务工作区干净：${clean.message}`));
       }
-      if (vcs.type === 'git' && (await vcs.hasActiveGitOperation?.())) {
-        return finalizeOutcome(abort('SYNC_FAILED', 'Git 仓库正处于 merge/rebase/cherry-pick/revert 进行态，已中止批准并保留现场'));
+      if (vcs.type === 'git') {
+        if (await vcs.hasActiveGitOperation?.()) {
+          emitStage('workspace_check', 'failed', '存在未完成的 Git 合并或变基操作');
+          return finalizeOutcome(abort('SYNC_FAILED', 'Git 仓库正处于 merge/rebase/cherry-pick/revert 进行态，已中止批准并保留现场'));
+        }
+        if (!(await vcs.getCurrentBranch?.())) {
+          emitStage('workspace_check', 'failed', 'Git 处于 detached HEAD');
+          return finalizeOutcome(abort('SYNC_FAILED', 'Git 仓库处于 detached HEAD 状态，请先切换到目标分支后再批准'));
+        }
       }
+      emitStage('workspace_check', 'completed');
 
       // Step 6: 按配置同步并重绑共享快照
       let snapshot = initial;
       if (settings.syncBeforeApprove) {
+        emitStage('sync', 'running');
         log('步骤 6：同步远端基线并重绑共享快照');
         const sync = await vcs.syncAndGetLatestBase();
         if (sync.uncertain) {
-          return finalizeOutcome(await recover('SYNC_STATE_UNKNOWN', sync.message));
+          emitStage('sync', 'failed', sync.message);
+          return finalizeOutcome(recoverOutcome('SYNC_STATE_UNKNOWN', sync.message));
         }
         if (sync.failed) {
+          emitStage('sync', 'failed', sync.message);
           return finalizeOutcome(abort('SYNC_FAILED', sync.message));
         }
         const rechecked = await validateApprovalPreconditions(deps, input);
-        if ('status' in rechecked) return finalizeOutcome(rechecked);
+        if ('status' in rechecked) {
+          emitStage('sync', 'failed', rechecked.message);
+          return finalizeOutcome(rechecked);
+        }
         snapshot = rechecked;
+        emitStage('sync', 'completed', sync.message);
+      } else {
+        emitStage('sync', 'skipped', '配置未开启批准前同步');
       }
 
       const currentBase = await vcs.getCurrentBase();
       if (!currentBase) {
-        return finalizeOutcome(await recover('SYNC_STATE_UNKNOWN', '无法读取当前 VCS 基线版本'));
+        return finalizeOutcome(recoverOutcome('SYNC_STATE_UNKNOWN', '无法读取当前 VCS 基线版本'));
       }
 
-      const { candidate, option, patchEntry, patchText, approvedPatchPaths } = snapshot;
-      const patchFileOnDisk = path.join(candidate.dirPath, patchEntry.patch);
+      const { candidate, option, patchEntry, rawBytes, patchText, approvedPatchPaths } = snapshot;
       const preHead = currentBase;
       const preBranch = vcs.type === 'git' ? (await vcs.getCurrentBranch?.()) ?? null : null;
-      const preRemoteTip = vcs.type === 'git' && vcs.getRemoteTip ? await vcs.getRemoteTip(preBranch ?? undefined) : null;
-      const preAllRefTips = vcs.type === 'git' ? (await vcs.listAllRefTips?.()) ?? new Map<string, string>() : new Map<string, string>();
-      const preRemoteRefTips = vcs.type === 'git' && vcs.listRemoteRefTips ? await vcs.listRemoteRefTips() : null;
+      if (vcs.type === 'git' && !preBranch) {
+        return finalizeOutcome(abort('SYNC_FAILED', 'Git 仓库处于 detached HEAD 状态，已中止批准'));
+      }
+      const preSvnUrl = vcs.type === 'svn' ? (await vcs.getSvnUrl?.()) ?? null : null;
+      const preSvnRemoteProbe = vcs.type === 'svn' ? (await vcs.getRemoteCommitProbe?.('.').catch(() => null)) ?? null : null;
+      const preSvnMaxWcRev = vcs.type === 'svn' ? (await vcs.getSvnMaxWorkingRevision?.().catch(() => null)) ?? null : null;
       const preAiReviewDigest = await digestAiReviewDir(vcs.root);
 
       // 进入业务写入窗口前持久化登记，确保进程异常退出重启后自动转入 RECOVERY_REQUIRED
@@ -176,19 +181,29 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
       });
       writeWindowOpened = true;
 
-      // Step 7: 程序优先应用（严格应用 → 确定性三方合并）→ 受阻则 Mode C
+      // Step 7: 程序优先应用（严格应用 → 基于 Base 临时索引原生三方合并）→ 真实冲突才唤起收窄 Mode C
+      emitStage('apply', 'running');
       log(`步骤 7：程序性应用方案 ${option.id} 补丁 ${patchEntry.patch}`);
       let applyMode: RepairApplyMode = 'program_strict';
       let applySummary = '程序严格应用成功';
       let appliedOk = false;
       let conflictMessage = '';
-      let localModeC: LocalModeCState | null = null;
-      let pushedModeC: PushedModeCState | null = null;
-
-      const strict = vcs.applyPatchForApproval
-        ? await vcs.applyPatchForApproval(patchFileOnDisk, deps.signal)
-        : { ...(await vcs.applyPatch(patchFileOnDisk, false)), workspace: 'unknown' as const, canMerge: true };
+      let conflictPaths: string[] = [];
+      let hasRealConflict = false;
       let patchRestore: (() => Promise<void>) | undefined;
+
+      // 从已校验共享快照 rawBytes 物化临时补丁文件执行严格应用，不直接依赖磁盘补丁路径。
+      const tempPatchDir = await mkdtemp(path.join(tmpdir(), 'dcr-approve-patch-'));
+      let strict;
+      try {
+        const tempPatchFile = path.join(tempPatchDir, patchEntry.patch);
+        await writeFile(tempPatchFile, rawBytes);
+        strict = vcs.applyPatchForApproval
+          ? await vcs.applyPatchForApproval(tempPatchFile, deps.signal)
+          : { ...(await vcs.applyPatch(tempPatchFile, false)), workspace: 'unknown' as const, canMerge: true };
+      } finally {
+        await rm(tempPatchDir, { recursive: true, force: true }).catch(() => undefined);
+      }
 
       if (strict.ok) {
         appliedOk = true;
@@ -196,69 +211,179 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
       } else {
         conflictMessage = strict.message;
         if (strict.workspace === 'unknown') {
-          return finalizeOutcome(await recover('SYNC_STATE_UNKNOWN', `程序性应用结果不明，已保留现场：${strict.message}`));
+          emitStage('apply', 'failed', strict.message);
+          return finalizeOutcome(recoverOutcome('SYNC_STATE_UNKNOWN', `程序性应用结果不明，已保留现场：${strict.message}`));
         }
         if (strict.workspace !== 'untouched') {
-          const rev = await revertAndVerifyClean({ vcs, preHead, preBranch, preAiReviewDigest });
-          if (!rev.ok) return finalizeOutcome(await recover('RESTORE_INCOMPLETE', rev.detail));
+          const rev = await revertAndVerifyClean({ vcs, preHead, preBranch, preSvnUrl, preAiReviewDigest });
+          if (!rev.ok) {
+            emitStage('apply', 'failed', rev.detail);
+            return finalizeOutcome(recoverOutcome('RESTORE_INCOMPLETE', rev.detail));
+          }
         }
-        // 仅在严格应用确认可三方合并（strict.canMerge !== false）时尝试隔离环境确定性三方合并
-        if (strict.conflict && strict.canMerge !== false && supportedApprovalMergePatch(patchText)) {
-          log('严格应用遇到上下文冲突，尝试隔离环境确定性三方合并');
-          const mergeSnapshots = await readApprovalMergeSnapshots(vcs, {
-            sourceRevision: patchEntry.baseRevision,
-            targetRevision: currentBase,
-            files: approvedPatchPaths,
-            svnBinding: vcs.type === 'svn' ? svnApprovalBinding(patchEntry.svnApprovalSource) : null,
-            signal: deps.signal,
+        if (deps.signal?.aborted) {
+          emitStage('apply', 'failed', '批准任务已取消');
+          return finalizeOutcome(abort('RUNNER_FAILED', '批准任务已取消'));
+        }
+
+        if (vcs.type === 'git') {
+          log('严格应用遇到上下文冲突，尝试基于 Base 构造临时补丁提交并执行原生三方合并');
+          const gitMerged = await gitMergePatchFromBase({
+            root: vcs.root,
+            baseRevision: patchEntry.baseRevision,
+            preHead,
+            patchBytes: rawBytes,
+            patchText,
+            approvedPatchPaths,
+            ...(deps.signal ? { signal: deps.signal } : {}),
           });
-          if (mergeSnapshots.status === 'ready') {
-            const merged = await mergeApprovedText(patchText, mergeSnapshots.files, deps.signal);
-            if (merged.status === 'merged') {
-              try {
-                for (const file of mergeSnapshots.files) {
-                  const nextContent = merged.files.get(file.path);
-                  if (!nextContent) throw new Error(`三方合并缺少文件结果：${file.path}`);
-                  await replaceApprovalMergeFile(vcs.root, file.path, file.target, nextContent);
+          if (gitMerged.status === 'merged') {
+            appliedOk = true;
+            applyMode = 'program_3way';
+            applySummary = '基于 Base 构造临时补丁提交并完成原生 Git 三方合并';
+          } else if (gitMerged.status === 'non_ancestor') {
+            emitStage('apply', 'failed', gitMerged.detail);
+            emitStage('agent_assist', 'skipped');
+            return finalizeOutcome({
+              status: 'FALLBACK_TO_PENDING',
+              jobId,
+              reason: 'PATCH_CONFLICT',
+              message: `补丁基准不是当前基线祖先，无法三方合并（${gitMerged.detail}），已退回待审核`,
+            });
+          } else if (gitMerged.status === 'invalid_base_patch') {
+            emitStage('apply', 'failed', gitMerged.detail);
+            emitStage('agent_assist', 'skipped');
+            return finalizeOutcome(abort('INVALID_CANDIDATE', gitMerged.detail));
+          } else if (gitMerged.status === 'conflict') {
+            conflictMessage = gitMerged.detail;
+            conflictPaths = gitMerged.conflictPaths;
+            if (conflictPaths.length > 0) {
+              hasRealConflict = true;
+            } else {
+              // 合并结果为空（已生效等无冲突标记情况），中止合并并退回 PATCH_CONFLICT，不唤起 Mode C
+              const rev = await revertAndVerifyClean({ vcs, preHead, preBranch, preSvnUrl, preAiReviewDigest });
+              if (!rev.ok) {
+                emitStage('apply', 'failed', rev.detail);
+                return finalizeOutcome(recoverOutcome('RESTORE_INCOMPLETE', rev.detail));
+              }
+              emitStage('apply', 'failed', gitMerged.detail);
+              emitStage('agent_assist', 'skipped');
+              return finalizeOutcome({
+                status: 'FALLBACK_TO_PENDING',
+                jobId,
+                reason: 'PATCH_CONFLICT',
+                message: `补丁三方合并未产生有效业务变更（${gitMerged.detail}），已退回待审核`,
+              });
+            }
+          } else if (gitMerged.status === 'process_tree_not_stopped') {
+            emitStage('apply', 'failed', gitMerged.detail);
+            emitStage('agent_assist', 'skipped');
+            return finalizeOutcome(recoverOutcome('RESTORE_INCOMPLETE', gitMerged.detail));
+          } else {
+            const rev = await revertAndVerifyClean({ vcs, preHead, preBranch, preSvnUrl, preAiReviewDigest });
+            if (!rev.ok) {
+              emitStage('apply', 'failed', rev.detail);
+              return finalizeOutcome(recoverOutcome('RESTORE_INCOMPLETE', rev.detail));
+            }
+            emitStage('apply', 'failed', gitMerged.detail);
+            emitStage('agent_assist', 'skipped');
+            if (deps.signal?.aborted) {
+              return finalizeOutcome(abort('RUNNER_FAILED', '批准任务已取消'));
+            }
+            return finalizeOutcome({
+              status: 'FALLBACK_TO_PENDING',
+              jobId,
+              reason: 'PATCH_CONFLICT',
+              message: `Git 三方合并不可用（${gitMerged.detail}），已退回待审核`,
+            });
+          }
+        } else {
+          // SVN（阶段 2B 升级为外部影子 Git 前保留文本三方合并回退）
+          if (strict.conflict && strict.canMerge !== false && supportedApprovalMergePatch(patchText)) {
+            log('严格应用遇到上下文冲突，尝试隔离环境确定性三方合并');
+            const mergeSnapshots = await readApprovalMergeSnapshots(vcs, {
+              sourceRevision: patchEntry.baseRevision,
+              targetRevision: currentBase,
+              files: approvedPatchPaths,
+              svnBinding: svnApprovalBinding(patchEntry.svnApprovalSource),
+              signal: deps.signal,
+            });
+            if (mergeSnapshots.status === 'ready') {
+              const merged = await mergeApprovedText(patchText, mergeSnapshots.files, deps.signal);
+              if (merged.status === 'merged') {
+                try {
+                  for (const file of mergeSnapshots.files) {
+                    const nextContent = merged.files.get(file.path);
+                    if (!nextContent) throw new Error(`三方合并缺少文件结果：${file.path}`);
+                    await replaceApprovalMergeFile(vcs.root, file.path, file.target, nextContent);
+                  }
+                  appliedOk = true;
+                  applyMode = 'program_3way';
+                  applySummary = '程序确定性三方合并应用成功（逐 hunk 核验一致）';
+                } catch (error) {
+                  conflictMessage = error instanceof Error ? error.message : String(error);
+                  const rev = await revertAndVerifyClean({ vcs, preHead, preBranch, preSvnUrl, preAiReviewDigest });
+                  if (!rev.ok) {
+                    emitStage('apply', 'failed', rev.detail);
+                    return finalizeOutcome(recoverOutcome('RESTORE_INCOMPLETE', rev.detail));
+                  }
                 }
-                appliedOk = true;
-                applyMode = 'program_3way';
-                applySummary = '程序确定性三方合并应用成功（逐 hunk 核验一致）';
-              } catch (error) {
-                conflictMessage = error instanceof Error ? error.message : String(error);
-                const rev = await revertAndVerifyClean({ vcs, preHead, preBranch, preAiReviewDigest });
-                if (!rev.ok) return finalizeOutcome(await recover('RESTORE_INCOMPLETE', rev.detail));
+              } else {
+                conflictMessage = merged.detail;
+                hasRealConflict = merged.status === 'conflict';
               }
             } else {
-              conflictMessage = merged.detail;
+              conflictMessage = `${strict.message}\n三方合并不可用：${mergeSnapshots.detail}`;
+              hasRealConflict = strict.conflict;
             }
           } else {
-            conflictMessage = `${strict.message}\n三方合并不可用：${mergeSnapshots.detail}`;
+            hasRealConflict = strict.conflict;
           }
         }
       }
 
-      if (!appliedOk) {
+      if (appliedOk) {
+        emitStage('apply', 'completed', applySummary);
+        emitStage('agent_assist', 'skipped', '程序性应用已成功');
+      } else {
+        if (!hasRealConflict) {
+          const rev = await revertAndVerifyClean({ vcs, preHead, preBranch, preSvnUrl, preAiReviewDigest });
+          if (!rev.ok) {
+            emitStage('apply', 'failed', rev.detail);
+            return finalizeOutcome(recoverOutcome('RESTORE_INCOMPLETE', rev.detail));
+          }
+          emitStage('apply', 'failed', conflictMessage);
+          emitStage('agent_assist', 'skipped');
+          return finalizeOutcome({
+            status: 'FALLBACK_TO_PENDING',
+            jobId,
+            reason: 'PATCH_CONFLICT',
+            message: `补丁程序性应用受阻（${conflictMessage.slice(0, 300)}），已退回待审核`,
+          });
+        }
+        emitStage('apply', 'completed', '合并产生冲突，转入冲突解决');
+        emitStage('agent_assist', 'running');
         applyMode = 'agent_assisted';
         const assist = await runModeCAssist({
           deps,
           snapshot,
           currentBase,
           conflictMessage,
+          conflictPaths,
           preHead,
           preBranch,
-          preRemoteTip,
-          preAllRefTips,
-          preRemoteRefTips,
+          preSvnUrl,
+          preSvnRemoteProbe,
+          preSvnMaxWcRev,
           preAiReviewDigest,
         });
         if (assist.kind === 'terminal') {
+          emitStage('agent_assist', assist.outcome.status === 'FALLBACK_TO_PENDING' && !settings.autoFixOnFailure ? 'skipped' : 'failed', assist.outcome.message);
           return finalizeOutcome(assist.outcome);
         }
         applySummary = assist.applySummary;
-        localModeC = assist.localModeC;
-        pushedModeC = assist.pushedModeC;
         appliedOk = true;
+        emitStage('agent_assist', 'completed', applySummary);
       }
 
       // 记录步骤 7 业务快照（用于步骤 9 门禁后防篡改核验）
@@ -268,6 +393,7 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
       const preGateMissingSet = new Set(preGateBusiness.missing);
 
       // Step 8: 顺序执行所选方案的全部 gate_checks
+      emitStage('gate_checks', 'running');
       log(`步骤 8：在仓库根目录执行 ${String(option.gateChecks.length)} 条实际门禁`);
       const gateResults = await runGatesFn(option.gateChecks, {
         cwd: vcs.root,
@@ -278,51 +404,40 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
 
       const treeNotStopped = gateResults.find((r) => r.processTreeStopped === false);
       if (treeNotStopped) {
-        return finalizeOutcome(await recover(
+        emitStage('gate_checks', 'failed', '门禁子进程树未确认停止');
+        return finalizeOutcome(recoverOutcome(
           'RESTORE_INCOMPLETE',
           `门禁命令 "${treeNotStopped.command}" 的子进程树未能确认停止，严禁还原或继续提交，已保留现场`,
         ));
       }
 
       if (deps.signal?.aborted) {
-        if (pushedModeC) {
-          return finalizeOutcome(await recover(
-            'REMOTE_PUSH_UNREVERTIBLE',
-            `门禁执行期间任务被取消，但 Mode C 已推送业务提交 ${pushedModeC.commit} 至 ${pushedModeC.remoteRef}`,
-            '门禁已取消但远端已有推送提交，已保留现场',
-          ));
-        }
+        emitStage('gate_checks', 'failed', '门禁期间任务已取消');
         const rev = await revertAndVerifyClean({
           vcs,
           preHead,
           preBranch,
+          preSvnUrl,
           preAiReviewDigest,
           ...(patchRestore ? { patchRestore } : {}),
-          useResetHard: Boolean(localModeC),
         });
-        if (!rev.ok) return finalizeOutcome(await recover('RESTORE_INCOMPLETE', rev.detail));
+        if (!rev.ok) return finalizeOutcome(recoverOutcome('RESTORE_INCOMPLETE', rev.detail));
         return finalizeOutcome(abort('RUNNER_FAILED', '门禁执行期间任务已取消，已终止门禁并还原工作区'));
       }
 
       const allGatesPassed = gateResults.length === option.gateChecks.length && gateResults.every((r) => r.passed && r.exitCode === 0);
       if (!allGatesPassed) {
+        emitStage('gate_checks', 'failed', '门禁验证未通过');
         log('门禁验证失败：绝不自动调用 Agent，开始还原业务并记录 repair_failed');
-        if (pushedModeC) {
-          return finalizeOutcome(await recover(
-            'REMOTE_PUSH_UNREVERTIBLE',
-            `Mode C 已推送业务提交 ${pushedModeC.commit} 至 ${pushedModeC.remoteRef}，随后门禁失败且无法本地撤销，请人工处理远端分支`,
-            '门禁失败但远端已被 Mode C 推送，严禁强推，已保留现场',
-          ));
-        }
         const rev = await revertAndVerifyClean({
           vcs,
           preHead,
           preBranch,
+          preSvnUrl,
           preAiReviewDigest,
           ...(patchRestore ? { patchRestore } : {}),
-          useResetHard: Boolean(localModeC),
         });
-        if (!rev.ok) return finalizeOutcome(await recover('RESTORE_INCOMPLETE', rev.detail));
+        if (!rev.ok) return finalizeOutcome(recoverOutcome('RESTORE_INCOMPLETE', rev.detail));
 
         return finalizeOutcome(await landRepairFailureCommit({
           deps,
@@ -335,56 +450,62 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
           gateResults,
         }));
       }
+      emitStage('gate_checks', 'completed', `全部 ${String(gateResults.length)} 项门禁通过`);
 
-      // Step 9: 门禁后二次防篡改核验（含分支、共享守卫、.ai-review 防篡改、工作区残留与业务内容快照）
-      log('步骤 9：门禁后二次核验共享守卫、.ai-review 完整性与业务内容快照');
+      // Step 9: 门禁后二次防篡改核验（VCS 状态、分支/URL、共享守卫、.ai-review 防篡改、工作区残留与业务内容快照）
+      log('步骤 9：门禁后二次核验 VCS 状态、共享守卫、.ai-review 完整性与业务内容快照');
+      const postGateHead = await vcs.getCurrentBase().catch(() => null);
+      if (postGateHead !== preHead) {
+        return finalizeOutcome(recoverOutcome(
+          'SYNC_STATE_UNKNOWN',
+          `门禁期间 VCS 基线发生变化（${preHead} -> ${postGateHead ?? 'null'}），已保留现场并停止提交`,
+        ));
+      }
       if (vcs.type === 'git' && preBranch !== null) {
         const branchAfterGate = (await vcs.getCurrentBranch?.()) ?? null;
         if (branchAfterGate !== preBranch) {
-          return finalizeOutcome(await recover(
+          return finalizeOutcome(recoverOutcome(
             'SYNC_STATE_UNKNOWN',
             `门禁期间当前分支发生切换（${preBranch} -> ${branchAfterGate ?? 'detached'}），已保留现场并停止提交`,
+          ));
+        }
+      }
+      if (vcs.type === 'svn' && preSvnUrl !== null) {
+        const urlAfterGate = (await vcs.getSvnUrl?.().catch(() => null)) ?? null;
+        if (urlAfterGate !== preSvnUrl) {
+          return finalizeOutcome(recoverOutcome(
+            'SYNC_STATE_UNKNOWN',
+            `门禁期间 SVN URL 发生变化（${preSvnUrl} -> ${urlAfterGate ?? 'null'}），已保留现场并停止提交`,
           ));
         }
       }
 
       const postGateAiDigest = await digestAiReviewDir(vcs.root).catch(() => null);
       if (postGateAiDigest === null || postGateAiDigest !== preAiReviewDigest) {
-        if (pushedModeC) {
-          return finalizeOutcome(await recover(
-            'REMOTE_PUSH_UNREVERTIBLE',
-            `门禁期间 .ai-review/ 遭到本地篡改，且业务提交 ${pushedModeC.commit} 已推送远端`,
-          ));
-        }
         const rev = await revertAndVerifyClean({
           vcs,
           preHead,
           preBranch,
+          preSvnUrl,
           preAiReviewDigest,
           includeAiReview: true,
           useResetHard: vcs.type === 'git',
         });
-        if (!rev.ok) return finalizeOutcome(await recover('RESTORE_INCOMPLETE', rev.detail));
+        if (!rev.ok) return finalizeOutcome(recoverOutcome('RESTORE_INCOMPLETE', rev.detail));
         return finalizeOutcome(abort('BUSINESS_CONTENT_CHANGED', '门禁执行期间 .ai-review/ 文件发生变化，已拒绝提交并还原工作区'));
       }
 
       const postGateRecheck = await validateApprovalPreconditions(deps, input);
       if ('status' in postGateRecheck) {
-        if (pushedModeC) {
-          return finalizeOutcome(await recover(
-            'REMOTE_PUSH_UNREVERTIBLE',
-            `门禁通过但共享状态已变化（${postGateRecheck.message}），且业务提交 ${pushedModeC.commit} 已推送`,
-          ));
-        }
         const rev = await revertAndVerifyClean({
           vcs,
           preHead,
           preBranch,
+          preSvnUrl,
           preAiReviewDigest,
           ...(patchRestore ? { patchRestore } : {}),
-          useResetHard: Boolean(localModeC),
         });
-        if (!rev.ok) return finalizeOutcome(await recover('RESTORE_INCOMPLETE', rev.detail));
+        if (!rev.ok) return finalizeOutcome(recoverOutcome('RESTORE_INCOMPLETE', rev.detail));
         return finalizeOutcome(postGateRecheck);
       }
 
@@ -397,77 +518,33 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
           if (postGateMap.get(p) !== sig) { contentChanged = true; break; }
         }
       }
-      if (!contentChanged && localModeC && (await vcs.getTreeHash?.('HEAD')) !== localModeC.expectedTreeHash) {
-        contentChanged = true;
-      }
-      if (!contentChanged && pushedModeC && (await vcs.getTreeHash?.('HEAD')) !== pushedModeC.expectedTreeHash) {
-        contentChanged = true;
-      }
       if (!contentChanged) {
         const statusNow = await vcs.ensureCleanWorkspace();
-        if (localModeC || pushedModeC) {
-          // Case B 下，门禁不得在已提交树之上留下任何未提交工作区改动或 .tmp 产物
-          if (!statusNow.clean) contentChanged = true;
+        // status 命令失败或输出超限截断时返回 clean=false 且 dirtyPaths=[]，必须 fail-closed 拦截。
+        if (!statusNow.clean && statusNow.dirtyPaths.length === 0) {
+          contentChanged = true;
         } else {
-          // status 命令失败或输出超限截断时返回 clean=false 且 dirtyPaths=[]，必须 fail-closed 拦截。
-          if (!statusNow.clean && statusNow.dirtyPaths.length === 0) {
-            contentChanged = true;
-          } else {
-            const extraDirty = statusNow.dirtyPaths.filter((p) => !businessPathsToVerify.includes(p));
-            if (extraDirty.length > 0) contentChanged = true;
-          }
+          const extraDirty = statusNow.dirtyPaths.filter((p) => !businessPathsToVerify.includes(p));
+          if (extraDirty.length > 0) contentChanged = true;
         }
       }
 
       if (contentChanged) {
-        if (pushedModeC) {
-          return finalizeOutcome(await recover(
-            'REMOTE_PUSH_UNREVERTIBLE',
-            `门禁后业务内容快照或工作区发生变化，且提交 ${pushedModeC.commit} 已推送远端`,
-          ));
-        }
         const rev = await revertAndVerifyClean({
           vcs,
           preHead,
           preBranch,
+          preSvnUrl,
           preAiReviewDigest,
           ...(patchRestore ? { patchRestore } : {}),
-          useResetHard: Boolean(localModeC),
         });
-        if (!rev.ok) return finalizeOutcome(await recover('RESTORE_INCOMPLETE', rev.detail));
+        if (!rev.ok) return finalizeOutcome(recoverOutcome('RESTORE_INCOMPLETE', rev.detail));
         return finalizeOutcome(abort('BUSINESS_CONTENT_CHANGED', '门禁执行期间业务文件内容发生变化，已拒绝提交并还原工作区'));
       }
 
-      // Step 10: 落地提交
+      // Step 10: 单次线性原子落地提交
+      emitStage('commit', 'running');
       log('步骤 10：写入批准记录并执行原子落地提交');
-      if (pushedModeC) {
-        const landed = await landMetaClosingCommitForPushed({
-          deps,
-          input,
-          snapshot,
-          pushedHash: pushedModeC.commit,
-          gateResults,
-          applyMode,
-          base: currentBase,
-          summary: applySummary,
-          canRetry: attemptNumber < MAX_COMMIT_RETRIES,
-        });
-        if (landed.retry) {
-          pushedCommitCarriedOver = {
-            commit: pushedModeC.commit,
-            remoteRef: pushedModeC.remoteRef,
-            treeHash: pushedModeC.expectedTreeHash,
-            summary: applySummary,
-            gateResults,
-            snapshot,
-            applyMode,
-            base: currentBase,
-          };
-          continue;
-        }
-        return finalizeOutcome(landed.outcome);
-      }
-
       const landed = await landApprovalCommit({
         deps,
         input,
@@ -475,33 +552,30 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
         currentBase,
         preHead,
         preBranch,
+        preSvnUrl,
         preAiReviewDigest,
         applyMode,
         applySummary,
         gateResults,
         businessPathsToVerify,
         preGateBusiness,
-        localModeC,
         attemptNumber,
         maxRetries: MAX_COMMIT_RETRIES,
       });
-      if (landed.retry) continue;
+      if (landed.retry) {
+        emitStage('commit', 'running', '提交撞车，准备重试');
+        continue;
+      }
+      emitStage('commit', landed.outcome.status === 'COMMITTED' ? 'completed' : 'failed', landed.outcome.message);
       return finalizeOutcome(landed.outcome);
     }
 
-    // 若携带了已推送的业务提交且重试耗尽，严禁返回 ABORTED（必须进 RECOVERY_REQUIRED）
-    if (pushedCommitCarriedOver) {
-      return finalizeOutcome(await recover(
-        'COMMIT_OUTCOME_UNKNOWN',
-        `业务提交 ${pushedCommitCarriedOver.commit} 已推送，但元数据关闭提交 C_meta 连续撞车耗尽重试次数`,
-        '已推送业务提交但元数据关闭提交重试耗尽，请人工确认',
-      ));
-    }
+    emitStage('commit', 'failed', '批准重试次数耗尽');
     return finalizeOutcome(abort('MAX_RETRIES_EXCEEDED', '批准重试次数耗尽'));
   } catch (error) {
     if (writeWindowOpened) {
       const detail = error instanceof Error ? error.message : String(error);
-      return finalizeOutcome(await recover('COMMIT_OUTCOME_UNKNOWN', `批准写入窗口内发生未预期异常：${detail}`));
+      return finalizeOutcome(recoverOutcome('COMMIT_OUTCOME_UNKNOWN', `批准写入窗口内发生未预期异常：${detail}`));
     }
     throw error;
   }

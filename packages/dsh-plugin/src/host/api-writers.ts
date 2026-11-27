@@ -23,6 +23,7 @@ import {
   type Runtime,
 } from './api-context.js';
 import { runApprovalTransaction, validateHumanDecisionsCoverage } from './approval.js';
+import { stampSvnApprovalSource } from './approval-merge-snapshots.js';
 import { auditFiles } from './audit-files.js';
 import { normalizeCommitDetail } from './commit-message.js';
 import { commitWithThreeBranchRecovery } from './commit-recovery.js';
@@ -659,6 +660,7 @@ export async function handleApprove(host: ApiHost, req: ApiRequest, res: ApiResp
         settings: host.currentSettings(),
         jobId: ctx.id,
         log: ctx.log,
+        onStage: ctx.setStage,
         sharedSource: () => sharedSourceFor(runtime),
         signal: ctx.signal,
         ...(host.deps.resolveCredential ? { resolveCredential: host.deps.resolveCredential } : {}),
@@ -789,6 +791,7 @@ async function verifyAndCommitModeBProposal(params: {
 
   let newPatchAbs = '';
   let newPatchRel = '';
+  let newPatchPaths: string[] = [];
   if (newPatch) {
     newPatchAbs = path.join(localCandidate.dirPath, newPatch.patch);
     newPatchRel = `.ai-review/${id}/${newPatch.patch}`;
@@ -802,6 +805,7 @@ async function verifyAndCommitModeBProposal(params: {
       errors.push(`新补丁 ${newPatch.patch} SHA-256 校验不匹配`);
     } else {
       const parsedNewPatch = parsePatch(patchBytes.toString('utf8'));
+      newPatchPaths = parsedNewPatch.paths;
       if (parsedNewPatch.paths.some(isAiReviewPath)) {
         errors.push('新补丁包含禁止路径或 .ai-review/');
       }
@@ -813,6 +817,14 @@ async function verifyAndCommitModeBProposal(params: {
 
   if (errors.length > 0) {
     return { status: 'VALIDATION_FAILED', errors, message: `提案修订产物校验未通过（${String(errors.length)} 项问题）` };
+  }
+
+  // SVN Mode B 补齐 patches[].svn_approval_source，确保后续基于 Base 合并与跨机重建可校验来源。
+  if (runtime.vcs.type === 'svn' && newPatch && newPatchPaths.length > 0) {
+    const stamped = await stampSvnApprovalSource(runtime.vcs, newPatch, newPatchPaths).catch(() => false);
+    if (stamped) {
+      await runtime.store.write(localCandidate, { touchUpdatedAt: false });
+    }
   }
 
   const relReview = `.ai-review/${id}/review.md`;

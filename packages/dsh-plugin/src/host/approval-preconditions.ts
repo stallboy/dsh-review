@@ -23,14 +23,13 @@ import type { runGateChecks } from './validator.js';
 import { collectCommitEntries, type VcsAdapter } from './vcs.js';
 import type {
   ApprovalOutcome,
+  ApprovalStage,
+  ApprovalStageEntry,
   AppSettings,
   ConcurrencyGuard,
-  GateCheckResult,
   PatchEntry,
-  RepairApplyMode,
   RepairOption,
   ReviewCandidate,
-  ReviewFrontmatter,
   WaivedDecision,
 } from './types.js';
 
@@ -52,11 +51,12 @@ export interface ApprovalDeps {
   settings: AppSettings;
   jobId: string;
   log: (line: string) => void;
+  onStage?: (stage: ApprovalStage, status: ApprovalStageEntry['status'], detail?: string) => void;
   sharedSource: () => Promise<SharedCandidateSource | undefined>;
   signal?: AbortSignal;
   resolveCredential?: (reference: string) => Promise<string | undefined>;
   runGates?: typeof runGateChecks;
-  /** 测试可注入受控 Mode C 执行器，验证全部物理拓扑分支。 */
+  /** 测试可注入受控 Mode C 执行器，验证冲突解决与硬护栏分支。 */
   runModeC?: (input: { prompt: string; cwd: string; signal?: AbortSignal }) => Promise<RunAgentResult>;
   isManaged?: boolean;
   recoveryStore?: RepoRecoveryStore;
@@ -67,34 +67,10 @@ export interface ValidatedSnapshot {
   candidate: ReviewCandidate;
   option: RepairOption;
   patchEntry: PatchEntry;
+  rawBytes: Buffer;
   patchText: string;
   approvedPatchPaths: string[];
   commitMessage: string;
-}
-
-export interface LocalModeCState {
-  preHead: string;
-  postHead: string;
-  mergedParents: string[];
-  commitCount: number;
-  expectedTreeHash: string | null;
-}
-
-export interface PushedModeCState {
-  commit: string;
-  remoteRef: string;
-  expectedTreeHash: string | null;
-}
-
-export interface PushedCarryOver {
-  commit: string;
-  remoteRef: string;
-  treeHash: string | null;
-  summary: string;
-  gateResults: GateCheckResult[];
-  snapshot: ValidatedSnapshot;
-  applyMode: RepairApplyMode;
-  base: string;
 }
 
 export async function digestAiReviewDir(root: string): Promise<string> {
@@ -131,25 +107,79 @@ export async function hasSymlinkEscape(root: string, relPaths: readonly string[]
   return false;
 }
 
+/** 纯只读核验还原后置条件（业务工作区干净、基线与分支/URL 回到快照、无残留合并态、.ai-review 摘要一致），不执行第二次还原。 */
+export async function verifyWorkspaceCleanState(params: {
+  vcs: VcsAdapter;
+  preHead: string;
+  preBranch: string | null;
+  preSvnUrl?: string | null;
+  preAiReviewDigest: string;
+}): Promise<{ ok: true } | { ok: false; detail: string }> {
+  const { vcs, preHead, preBranch, preSvnUrl = null, preAiReviewDigest } = params;
+  const clean = await vcs.ensureCleanWorkspace().catch(() => null);
+  if (!clean?.clean) {
+    return { ok: false, detail: `还原后业务工作区仍不干净：${clean?.dirtyPaths.join(', ') || clean?.message || '状态不可读'}` };
+  }
+  if (vcs.type === 'git') {
+    if (await vcs.hasActiveGitOperation?.().catch(() => true)) {
+      return { ok: false, detail: '还原后 Git 仓库仍残留未完成合并/变基状态' };
+    }
+    if (preBranch !== null) {
+      const currentBranch = (await vcs.getCurrentBranch?.().catch(() => null)) ?? null;
+      if (currentBranch !== preBranch) {
+        return { ok: false, detail: `还原后当前分支未回到 ${preBranch}（当前 ${currentBranch ?? 'detached'}）` };
+      }
+    }
+  }
+  const currentBase = await vcs.getCurrentBase().catch(() => null);
+  if (currentBase !== preHead) {
+    return { ok: false, detail: `还原后基线未回到 ${preHead}（当前 ${currentBase ?? 'null'}）` };
+  }
+  if (vcs.type === 'svn' && preSvnUrl !== null) {
+    const currentUrl = (await vcs.getSvnUrl?.().catch(() => null)) ?? null;
+    if (currentUrl !== preSvnUrl) {
+      return { ok: false, detail: `还原后 SVN URL 不一致（期望 ${preSvnUrl}，实际 ${currentUrl ?? 'null'}）` };
+    }
+  }
+  const digestNow = await digestAiReviewDir(vcs.root).catch(() => null);
+  if (digestNow !== preAiReviewDigest) {
+    return { ok: false, detail: '还原后 .ai-review/ 内容与批准前快照不一致' };
+  }
+  return { ok: true };
+}
+
 /**
- * 还原工作区并强制核验三项后置条件（业务工作区干净、基线回到 preHead、.ai-review 摘要一致）。
+ * 中止合并（若有）、还原工作区并强制核验全部后置条件。
  * 任一步骤失败或核验不通过，调用方必须转入 RECOVERY_REQUIRED / RESTORE_INCOMPLETE。
  */
 export async function revertAndVerifyClean(params: {
   vcs: VcsAdapter;
   preHead: string;
   preBranch: string | null;
+  preSvnUrl?: string | null;
   preAiReviewDigest: string;
   includeAiReview?: boolean;
   patchRestore?: () => Promise<void>;
   useResetHard?: boolean;
 }): Promise<{ ok: true } | { ok: false; detail: string }> {
-  const { vcs, preHead, preBranch, preAiReviewDigest, includeAiReview = false, patchRestore, useResetHard = false } = params;
+  const {
+    vcs,
+    preHead,
+    preBranch,
+    preSvnUrl = null,
+    preAiReviewDigest,
+    includeAiReview = false,
+    patchRestore,
+    useResetHard = false,
+  } = params;
   try {
-    if (vcs.type === 'git' && preBranch) {
-      const currentBranch = (await vcs.getCurrentBranch?.()) ?? null;
-      if (currentBranch !== preBranch) {
-        await vcs.checkoutBranch?.(preBranch);
+    if (vcs.type === 'git') {
+      await vcs.abortMerge?.();
+      if (preBranch) {
+        const currentBranch = (await vcs.getCurrentBranch?.()) ?? null;
+        if (currentBranch !== preBranch) {
+          await vcs.checkoutBranch?.(preBranch);
+        }
       }
     }
     if (includeAiReview && vcs.revertAllToPreHead) {
@@ -167,19 +197,7 @@ export async function revertAndVerifyClean(params: {
     return { ok: false, detail: `还原工作区异常：${error instanceof Error ? error.message : String(error)}` };
   }
 
-  const clean = await vcs.ensureCleanWorkspace().catch(() => null);
-  if (!clean?.clean) {
-    return { ok: false, detail: `还原后业务工作区仍不干净：${clean?.dirtyPaths.join(', ') ?? '状态不可读'}` };
-  }
-  const currentBase = await vcs.getCurrentBase().catch(() => null);
-  if (currentBase !== preHead) {
-    return { ok: false, detail: `还原后基线未回到 ${preHead}（当前 ${currentBase ?? 'null'}）` };
-  }
-  const digestNow = await digestAiReviewDir(vcs.root).catch(() => null);
-  if (digestNow !== preAiReviewDigest) {
-    return { ok: false, detail: '还原后 .ai-review/ 内容与批准前快照不一致' };
-  }
-  return { ok: true };
+  return verifyWorkspaceCleanState({ vcs, preHead, preBranch, preSvnUrl, preAiReviewDigest });
 }
 
 export async function validateApprovalPreconditions(
@@ -295,7 +313,7 @@ export async function validateApprovalPreconditions(
     return abort('INVALID_CANDIDATE', `问题记录校验失败：${validation.join('；')}`);
   }
 
-  return { source, candidate, option, patchEntry, patchText, approvedPatchPaths, commitMessage };
+  return { source, candidate, option, patchEntry, rawBytes, patchText, approvedPatchPaths, commitMessage };
 }
 
 export async function assembleFinalCommitMessage(params: {

@@ -61,11 +61,17 @@ export function classifySvnApprovalPatch(
   return result.code === 0 && result.stdout.trim() && !result.stderr.trim() ? 'complete' : 'unknown';
 }
 
-function parseSvnStatusEntries(output: string): { state: string; path: string }[] {
+function svnPeg(target: string): string {
+  return target.includes('@') ? `${target}@` : target;
+}
+
+const SVN_STATUS_LINE = /^[ ACDIMRX?!~][ CM][ L][ +][ S][ KOTB][ C] /;
+
+export function parseSvnStatusEntries(output: string): { state: string; path: string }[] {
   return output
     .replace(/\r\n/g, '\n')
     .split('\n')
-    .filter((line) => line.trim().length > 0 && line.length > 8)
+    .filter((line) => line.length > 8 && SVN_STATUS_LINE.test(line))
     .map((line) => ({ state: line.slice(0, 1), path: toRepoRelative(line.slice(8).trim()) }))
     .filter((entry) => entry.path.length > 0);
 }
@@ -136,7 +142,7 @@ async function svnApprovalSnapshot(root: string, paths: string[]) {
   }));
   const versioned = files.filter((file) => file.entry && !['unversioned', 'ignored', 'external'].includes(file.entry['item'] ?? ''));
   if (versioned.length === 0) return { files, diff: '' };
-  const diff = await svn(root, ['diff', '--git', '--depth', 'empty', '--', ...versioned.map((file) => file.file)]);
+  const diff = await svn(root, ['diff', '--git', '--depth', 'empty', '--', ...versioned.map((file) => svnPeg(file.file))]);
   if (diff.code !== 0 || Buffer.byteLength(diff.stdout) >= SVN_APPROVAL_PATCH_LIMIT) {
     throw new Error(`无法核对 SVN 补丁内容与属性：${describeProcess(diff)}`);
   }
@@ -190,6 +196,50 @@ export class SvnAdapter implements VcsAdapter {
     return value.length > 0 ? value : null;
   }
 
+  async getSvnUrl(): Promise<string | null> {
+    const result = await svn(this.root, ['info', '--show-item', 'url', '--', '.']);
+    if (result.code !== 0) return null;
+    const value = result.stdout.trim();
+    return value.length > 0 ? value : null;
+  }
+
+  async getSvnMaxWorkingRevision(): Promise<number | null> {
+    const result = await svn(this.root, ['status', '--xml', '--verbose', '--ignore-externals', '--', '.']);
+    if (result.code !== 0 || result.truncated || !/<\/status>\s*$/.test(result.stdout)) return null;
+    let maxRev = 0;
+    for (const match of result.stdout.matchAll(/<wc-status\b[^>]*\brevision="(\d+)"/g)) {
+      const rev = Number(match[1]);
+      if (Number.isSafeInteger(rev) && rev > maxRev) maxRev = rev;
+    }
+    return maxRev;
+  }
+
+  async listSvnRemoteChangesBetween(
+    fromRevision: string,
+    toRevision: string,
+  ): Promise<Array<{ action: string; path: string }> | null> {
+    const from = fromRevision.trim();
+    const to = toRevision.trim();
+    if (!/^\d+$/.test(from) || !/^\d+$/.test(to)) return null;
+    const fromNum = Number(from);
+    const toNum = Number(to);
+    if (!Number.isSafeInteger(fromNum) || !Number.isSafeInteger(toNum) || toNum < fromNum) return null;
+    if (fromNum === toNum) return [];
+    const result = await svn(this.root, ['log', '-v', '--xml', '-r', `${String(fromNum + 1)}:${String(toNum)}`]);
+    if (result.code !== 0 || result.truncated) return null;
+    const prefix = await svn(this.root, ['info', '--show-item', 'relative-url', '--', '.']);
+    if (prefix.code !== 0) return null;
+    const items: Array<{ action: string; path: string }> = [];
+    for (const match of result.stdout.matchAll(/<path\b[^>]*\baction="([^"]+)"[^>]*>([^<]+)<\/path>/g)) {
+      const action = (match[1] ?? '').toUpperCase();
+      const repoPath = svnXmlText((match[2] ?? '').trim());
+      const relative = svnRepoPathToRelative(prefix.stdout, repoPath);
+      if (relative === null || relative === '.') continue;
+      items.push({ action, path: relative });
+    }
+    return items;
+  }
+
   /** SVN 工作副本根 revision 不随子路径提交前进。未进入版本管理的路径用最近已版本化祖先定位。 */
   async getCommitProbe(paths: string[]): Promise<string | null> {
     let best = 0;
@@ -228,6 +278,31 @@ export class SvnAdapter implements VcsAdapter {
     return remote.code === 0 ? remote.stdout : null;
   }
 
+  async getBlobHashAt(revision: string, relPath: string): Promise<string | null> {
+    const rev = revision.trim();
+    if (!/^\d+$/.test(rev)) return null;
+    const target = toRepoRelative(relPath);
+    if (target.length === 0) return null;
+    const local = await runProcessBuffer(
+      'svn',
+      ['--non-interactive', 'cat', '--ignore-keywords', '-r', rev, '--', `${target}@${rev}`],
+      { cwd: this.root, timeoutMs: VCS_TIMEOUT_MS, maxBytes: SVN_APPROVAL_PATCH_LIMIT },
+    );
+    if (local.code === 0 && !local.overflowed && !local.timedOut && !local.aborted) {
+      return gitBlobHash(local.stdout);
+    }
+    const info = await svn(this.root, ['info', '--show-item', 'url', '--', '.']);
+    if (info.code !== 0 || !info.stdout.trim()) return null;
+    const url = `${info.stdout.trim().replace(/\/$/, '')}/${target.split('/').map(encodeURIComponent).join('/')}`;
+    const remote = await runProcessBuffer(
+      'svn',
+      ['--non-interactive', 'cat', '--ignore-keywords', '-r', rev, '--', `${url}@${rev}`],
+      { cwd: this.root, timeoutMs: VCS_TIMEOUT_MS, maxBytes: SVN_APPROVAL_PATCH_LIMIT },
+    );
+    if (remote.code !== 0 || remote.overflowed || remote.timedOut || remote.aborted) return null;
+    return gitBlobHash(remote.stdout);
+  }
+
   async getRemoteCommitProbe(file: string): Promise<string | null> {
     const info = await svn(this.root, ['info', '--show-item', 'url', '--', '.']);
     if (info.code !== 0 || !info.stdout.trim()) return null;
@@ -246,15 +321,15 @@ export class SvnAdapter implements VcsAdapter {
     const statusResult = await svn(this.root, ['status']);
     const pendingFiles = statusResult.code === 0 ? parseSvnStatus(statusResult.stdout).filter(acceptedDirtyPath).length : 0;
     const args = ['log', '--xml', '-l', String(Math.max(1, Math.trunc(limit)))];
-    const usable = scoped.filter((item) => !item.startsWith('-'));
-    if (usable.length > 0) args.push(...usable);
+    const usable = scoped.filter((item) => !item.startsWith('-')).map(svnPeg);
+    if (usable.length > 0) args.push('--', ...usable);
     const logResult = await svn(this.root, args);
     if (logResult.code !== 0) {
       return { buckets: [], historyCommits: 0, pendingFiles, diagnostic: describeProcess(logResult).slice(0, 200), scope };
     }
     const counts = new Map<string, number>();
     for (const match of logResult.stdout.matchAll(/<logentry\b[\s\S]*?<\/logentry>/g)) {
-      const author = /<author>([\s\S]*?)<\/author>/.exec(match[0])?.[1]?.trim() ?? '';
+      const author = svnXmlText(/<author>([\s\S]*?)<\/author>/.exec(match[0])?.[1] ?? '').trim();
       const key = author || '(未署名)';
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
@@ -286,7 +361,7 @@ export class SvnAdapter implements VcsAdapter {
     const changes = new Set<string>();
     for (const match of result.stdout.matchAll(/<path\b[^>]*\baction="([^"]+)"[^>]*>([^<]+)<\/path>/g)) {
       const action = (match[1] ?? '').toUpperCase();
-      const repoPath = (match[2] ?? '').trim();
+      const repoPath = svnXmlText((match[2] ?? '').trim());
       if (action === 'M' && repoPath.startsWith('svn:')) continue;
       const relative = svnRepoPathToRelative(prefix.stdout, repoPath);
       if (relative === null || relative === '.') continue;
@@ -296,7 +371,7 @@ export class SvnAdapter implements VcsAdapter {
   }
 
   private async lastChangedRevision(target: string): Promise<number | null> {
-    const result = await svn(this.root, ['info', '--show-item', 'last-changed-revision', '--', target]);
+    const result = await svn(this.root, ['info', '--show-item', 'last-changed-revision', '--', svnPeg(target)]);
     if (result.code !== 0) return null;
     const value = result.stdout.trim();
     if (!/^\d+$/.test(value)) return null;
@@ -311,6 +386,9 @@ export class SvnAdapter implements VcsAdapter {
   async syncAndGetLatestBase(): Promise<SyncResult> {
     const before = await this.getCurrentBase();
     const update = await svn(this.root, ['update']);
+    if (update.timedOut || update.aborted) {
+      return { base: null, synced: false, uncertain: true, message: `svn update 超时或中断，基线状态不明：${describeProcess(update)}` };
+    }
     if (update.code !== 0) {
       return { base: before, synced: false, failed: true, message: `同步失败：svn update 失败：${describeProcess(update)}` };
     }
@@ -411,9 +489,35 @@ export class SvnAdapter implements VcsAdapter {
   async exportWorkingTreeDiff(_base: string, paths: string[]): Promise<string> {
     const rel = [...new Set(paths.map((item) => normalizeCommitPath(this.root, item)).filter((item) => item.length > 0))];
     if (rel.length === 0) return '';
-    const diff = await svn(this.root, ['diff', '--', ...rel]);
-    if (diff.code !== 0) throw new Error(`导出工作区 diff 失败：${describeProcess(diff)}`);
-    return diff.stdout;
+    // 记录调用前已调度的 added 路径，临时 `svn add --parents` 未追踪新文件（含新建子目录）导出完整 diff 后精确还原全部新增调度。
+    const beforeXml = await svn(this.root, ['status', '--xml', '--ignore-externals', '--', '.']);
+    const beforeAdded = new Set(
+      beforeXml.code === 0
+        ? [...svnCommitStates(this.root, beforeXml.stdout)]
+          .filter(([, entry]) => entry.state === 'added')
+          .map(([target]) => target)
+        : [],
+    );
+    const existingTargets = rel.filter((item) => existsSync(path.join(this.root, item)));
+    try {
+      for (const target of existingTargets) {
+        await svn(this.root, ['add', '--force', '--parents', '--', svnPeg(target)]).catch(() => undefined);
+      }
+      const diff = await svn(this.root, ['diff', '--', ...rel.map(svnPeg)]);
+      if (diff.code !== 0) throw new Error(`导出工作区 diff 失败：${describeProcess(diff)}`);
+      return diff.stdout;
+    } finally {
+      const afterXml = await svn(this.root, ['status', '--xml', '--ignore-externals', '--', '.']).catch(() => null);
+      if (afterXml && afterXml.code === 0) {
+        const newlyAdded = [...svnCommitStates(this.root, afterXml.stdout)]
+          .filter(([target, entry]) => entry.state === 'added' && !beforeAdded.has(target))
+          .map(([target]) => target)
+          .sort((a, b) => b.split('/').length - a.split('/').length);
+        for (const target of newlyAdded) {
+          await svn(this.root, ['revert', '--depth', 'empty', '--', svnPeg(target)]).catch(() => undefined);
+        }
+      }
+    }
   }
 
   private async revertEntries(includeAiReview: boolean): Promise<void> {
@@ -427,7 +531,7 @@ export class SvnAdapter implements VcsAdapter {
       if (entry.state === '?') {
         await rm(absolute, { force: true, recursive: true });
       } else {
-        const reverted = await svn(this.root, ['revert', '-R', '--', entry.path]);
+        const reverted = await svn(this.root, ['revert', '-R', '--', svnPeg(entry.path)]);
         if (reverted.code !== 0) {
           throw new Error(`svn revert ${entry.path} 失败：${describeProcess(reverted)}`);
         }
@@ -475,7 +579,7 @@ export class SvnAdapter implements VcsAdapter {
 
     const restorePreparation = async (errorOutput: string): Promise<string> => {
       if (preparing && beforeStates) {
-        const current = await svn(this.root, ['status', '--xml', '--verbose', '--ignore-externals', '--', ...preparationScopes]);
+        const current = await svn(this.root, ['status', '--xml', '--verbose', '--ignore-externals', '--', ...preparationScopes.map(svnPeg)]);
         if (current.code !== 0 || !/<status>[\s\S]*<\/status>\s*$/.test(current.stdout)) {
           errorOutput += `\n无法核对本次 SVN 调度以执行恢复：${describeProcess(current)}`;
         } else {
@@ -491,7 +595,7 @@ export class SvnAdapter implements VcsAdapter {
             .sort((left, right) => left.split('/').length - right.split('/').length);
           const missing: string[] = [];
           for (const target of [...removals, ...additions]) {
-            const reverted = await svn(this.root, ['revert', '--depth', 'empty', '--', target]);
+            const reverted = await svn(this.root, ['revert', '--depth', 'empty', '--', svnPeg(target)]);
             if (reverted.code !== 0) {
               errorOutput += `\n无法撤销本次 SVN 调度 ${target}：${describeProcess(reverted)}`;
             } else if (beforeStates.get(target)?.state === 'missing') {
@@ -512,7 +616,7 @@ export class SvnAdapter implements VcsAdapter {
     if (paths.length === 0) return failure('没有指定要提交的路径');
     if (allowed.some((item) => !item || item === '..' || item.startsWith('../'))) return failure('提交路径必须位于工作副本内');
     preparationScopes = [...new Set(allowed.map((item) => item.split('/')[0] ?? item))];
-    const before = await svn(this.root, ['status', '--xml', '--verbose', '--no-ignore', '--ignore-externals', '--', ...preparationScopes]);
+    const before = await svn(this.root, ['status', '--xml', '--verbose', '--no-ignore', '--ignore-externals', '--', ...preparationScopes.map(svnPeg)]);
     if (before.code !== 0 || !/<status>[\s\S]*<\/status>\s*$/.test(before.stdout)) {
       return failure(`无法保存完整提交前 SVN 调度：${describeProcess(before)}`);
     }
@@ -526,9 +630,9 @@ export class SvnAdapter implements VcsAdapter {
     preparing = true;
     for (const deletion of deletions) {
       if (beforeStates.get(deletion)?.state === 'deleted') continue;
-      const result = await svn(this.root, ['delete', '--force', '--', deletion]);
+      const result = await svn(this.root, ['delete', '--force', '--', svnPeg(deletion)]);
       if (result.code !== 0) {
-        const status = await svn(this.root, ['status', '--xml', '--depth', 'empty', '--', deletion]);
+        const status = await svn(this.root, ['status', '--xml', '--depth', 'empty', '--', svnPeg(deletion)]);
         if (status.code !== 0 || !/item="deleted"/.test(status.stdout)) {
           return failure(`无法安排删除 ${deletion}：${describeProcess(result)}`);
         }
@@ -536,10 +640,10 @@ export class SvnAdapter implements VcsAdapter {
     }
     for (const target of paths) {
       if (!existsSync(path.join(this.root, target))) continue;
-      const added = await svn(this.root, ['add', '--force', '--parents', '--', target]);
+      const added = await svn(this.root, ['add', '--force', '--parents', '--', svnPeg(target)]);
       if (added.code !== 0) return failure(`无法准备提交路径 ${target}：${describeProcess(added)}`);
     }
-    const status = await svn(this.root, ['status', '--xml', '--verbose', '--ignore-externals', '--', ...allowed]);
+    const status = await svn(this.root, ['status', '--xml', '--verbose', '--ignore-externals', '--', ...allowed.map(svnPeg)]);
     if (status.code !== 0 || !/<status>[\s\S]*<\/status>\s*$/.test(status.stdout)) {
       return failure(`无法核对完整提交集合：${describeProcess(status)}`);
     }
@@ -580,7 +684,7 @@ export class SvnAdapter implements VcsAdapter {
         problems.push(`提交条目未列入核对集合：${target}`);
       }
       if (!changed && !verified.has(target)) continue;
-      const props = await svn(this.root, ['proplist', '--xml', '--verbose', '--depth', 'empty', '--', target]);
+      const props = await svn(this.root, ['proplist', '--xml', '--verbose', '--depth', 'empty', '--', svnPeg(target)]);
       if (props.code !== 0) {
         problems.push(`无法读取提交属性：${target}`);
         continue;
@@ -589,7 +693,7 @@ export class SvnAdapter implements VcsAdapter {
       propertiesBefore.set(target, currentProperties);
       const baseProperties = entry.state === 'added'
         ? null
-        : await svn(this.root, ['proplist', '--xml', '--verbose', '-r', 'BASE', '--depth', 'empty', '--', target]);
+        : await svn(this.root, ['proplist', '--xml', '--verbose', '-r', 'BASE', '--depth', 'empty', '--', svnPeg(target)]);
       if (baseProperties && baseProperties.code !== 0) problems.push(`无法读取基线属性：${target}`);
       const originalProperties = baseProperties ? svnProperties(baseProperties.stdout) : new Map<string, string>();
       for (const name of new Set([...currentProperties.keys(), ...originalProperties.keys()])) {
@@ -623,10 +727,10 @@ export class SvnAdapter implements VcsAdapter {
     for (const target of [...commitPaths]) {
       let ancestor = path.posix.dirname(target);
       while (ancestor !== '.') {
-        const state = await svn(this.root, ['status', '--xml', '--depth', 'empty', '--', ancestor]);
+        const state = await svn(this.root, ['status', '--xml', '--depth', 'empty', '--', svnPeg(ancestor)]);
         if (state.code !== 0) return failure(`无法核对提交祖先：${ancestor}`);
         if (!/item="added"/.test(state.stdout)) break;
-        const props = await svn(this.root, ['proplist', '--xml', '--verbose', '--depth', 'empty', '--', ancestor]);
+        const props = await svn(this.root, ['proplist', '--xml', '--verbose', '--depth', 'empty', '--', svnPeg(ancestor)]);
         if (props.code !== 0 || svnProperties(props.stdout).size > 0 || /copied="true"/.test(state.stdout)) {
           return failure(`无法核对新增祖先目录：${ancestor}`);
         }
@@ -639,7 +743,7 @@ export class SvnAdapter implements VcsAdapter {
     const prefix = await svn(this.root, ['info', '--show-item', 'relative-url', '--', '.']);
     if (rootUrl.code !== 0 || prefix.code !== 0) return failure('无法证明 SVN 提交仓库范围');
     commitStarted = true;
-    const commit = await svn(this.root, ['commit', '--depth', 'empty', '-m', input.message, '--', ...commitPaths]);
+    const commit = await svn(this.root, ['commit', '--depth', 'empty', '-m', input.message, '--', ...[...commitPaths].map(svnPeg)]);
     if (commit.code !== 0) {
       const output = describeProcess(commit);
       const outOfDate = /out of date|E160028|E155011|remains in conflict/i.test(output);

@@ -156,7 +156,6 @@ export class ReadModelCaches {
       String(approval.repairAttemptId),
       approval.baseRevision,
       approval.approvedAt,
-      approval.businessCommit ?? '',
     ].join('\0');
     const cached = this.approvalCommits.get(cacheKey);
     if (cached) return cached;

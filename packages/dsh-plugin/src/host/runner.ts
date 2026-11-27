@@ -1,6 +1,6 @@
 /**
  * Agent 执行通道与三模式提示词构建器（SPEC §5.4 / §7.3）：
- * 严格隔离 Mode A/B（提案修订，软引导 + Host 强还原）与 Mode C（人审后获批辅助应用，完整权限但禁改 .ai-review）。
+ * 严格隔离 Mode A/B（提案修订，软引导 + Host 强还原）与 Mode C（人审后工作区冲突解决，禁改 .ai-review 且禁 VCS 历史/分支操作）。
  */
 
 import { readFile } from 'node:fs/promises';
@@ -37,10 +37,7 @@ export interface RunAgentResult {
 export interface ModeCVerdict {
   verdict: 'equivalent' | 'material_change';
   summary: string;
-  gitActions?: Array<'working_tree' | 'commit' | 'merge' | 'push'>;
 }
-
-const VALID_GIT_ACTIONS = new Set(['working_tree', 'commit', 'merge', 'push']);
 
 function packageRoot(): string {
   return path.resolve(import.meta.dirname, '../..');
@@ -73,9 +70,9 @@ export async function loadProposalSystemPrompt(): Promise<string> {
 
 export async function loadModeCSystemPrompt(): Promise<string> {
   const fallback = [
-    '你是人审后获批辅助应用与分支合并 Agent（Mode C）。',
-    '你拥有完整 Harness 业务权限（可编辑业务源码、分支合并及必要 push），但严禁修改 .ai-review/ 下任何文件，严禁改写历史或强推。',
-    '完成后保留已适配业务改动，并输出结构化 JSON：{ "verdict": "equivalent" | "material_change", "summary": "...", "gitActions": [...] }。',
+    '你是人审后获批冲突解决 Agent（Mode C）。',
+    '你仅在 Host 基于 Base 合并产生真实冲突时被唤醒；可在项目工作目录中编辑业务文件解决冲突标记，严禁修改 .ai-review/ 下任何文件，严禁自行执行任何 VCS commit / merge / push / 切分支 / rebase / reset / svn update / svn switch 操作。',
+    '完成后保留已解决的业务改动，并输出结构化 JSON：{ "verdict": "equivalent" | "material_change", "summary": "..." }。',
   ].join('\n');
   try {
     return (await readFile(path.join(packageRoot(), 'assets', 'ai-mode-c-system.md'), 'utf8')).trim();
@@ -168,9 +165,9 @@ export interface BuildModeCPromptInput {
 export function buildModeCPrompt(input: BuildModeCPromptInput): string {
   const { candidate, option, patchEntry, patchText, approvedPatchPaths, targetBase, conflictMessage, vcsType, repoRoot } = input;
   return [
-    '# 任务模式：Mode C（人审后获批辅助应用与分支合并）',
+    '# 任务模式：Mode C（人审后获批冲突解决）',
     '',
-    '人类已正式批准下列问题与方案，但程序自动应用补丁遇到冲突。请你在当前仓库工作目录中完成冲突适配。',
+    '人类已正式批准下列问题与方案，Host 基于 Base 执行三方合并后工作区产生了真实合并冲突（保留标准冲突标记）。请你在当前仓库工作目录中直接解决冲突。',
     '',
     '## 已批准上下文',
     `- 仓库根目录：\`${repoRoot}\`（VCS：\`${vcsType}\`）`,
@@ -181,7 +178,7 @@ export function buildModeCPrompt(input: BuildModeCPromptInput): string {
     `- 获批源补丁允许触及的业务文件集合：${approvedPatchPaths.map((p) => `\`${p}\``).join('、')}`,
     `- 稍后由 Host 执行的门禁命令：${option.gateChecks.map((c) => `\`${c}\``).join('；')}`,
     '',
-    '## 程序应用冲突诊断',
+    '## 程序合并冲突诊断',
     '```text',
     conflictMessage.slice(0, 8000),
     '```',
@@ -193,9 +190,10 @@ export function buildModeCPrompt(input: BuildModeCPromptInput): string {
     '',
     '## 要求与输出格式',
     '1. 严禁修改 `.ai-review/` 目录下的任何文件。',
-    '2. 若仅解决上下文/冲突或分支合并适配、且未改变获批语义与范围，保留业务改动并输出 `verdict: "equivalent"`。',
-    '3. 若发现必须改变业务逻辑、影响范围或验收条件，输出 `verdict: "material_change"`（保持当前适配后的业务改动以便 Host 导出新补丁并还原）。',
-    '4. 最终回复末尾必须输出且仅输出一个合法 JSON 对象：`{"verdict": "equivalent" | "material_change", "summary": "...", "gitActions": ["working_tree" | "commit" | "merge" | "push"]}`。',
+    '2. 严禁自行执行任何 VCS 历史或分支操作（禁止 `git commit / merge / push / checkout / switch / rebase / reset` 及 `svn commit / update / switch`）。所有提交均由 Host 在门禁通过后原子执行。',
+    '3. 请清除全部合并冲突标记（`<<<<<<<` / `=======` / `>>>>>>>`）；若仅解决合并冲突且未改变获批语义与文件范围，保留工作区业务改动并输出 `verdict: "equivalent"`。',
+    '4. 若发现必须改变业务逻辑、扩大修改范围或改变验收条件，输出 `verdict: "material_change"`（保持当前适配后的工作区业务改动以便 Host 导出新补丁并还原）。',
+    '5. 最终回复末尾必须输出且仅输出一个合法 JSON 对象：`{"verdict": "equivalent" | "material_change", "summary": "..."}`。',
   ].join('\n');
 }
 
@@ -208,16 +206,9 @@ export function parseModeCOutput(text: string): ModeCVerdict | null {
       const obj = parsed as Record<string, unknown>;
       if (obj['verdict'] !== 'equivalent' && obj['verdict'] !== 'material_change') return null;
       if (typeof obj['summary'] !== 'string' || !obj['summary'].trim()) return null;
-      let gitActions: ModeCVerdict['gitActions'];
-      if (obj['gitActions'] !== undefined) {
-        if (!Array.isArray(obj['gitActions'])) return null;
-        if (obj['gitActions'].some((a) => typeof a !== 'string' || !VALID_GIT_ACTIONS.has(a))) return null;
-        gitActions = [...new Set(obj['gitActions'] as Array<'working_tree' | 'commit' | 'merge' | 'push'>)];
-      }
       return {
         verdict: obj['verdict'],
         summary: obj['summary'].trim(),
-        ...(gitActions ? { gitActions } : {}),
       };
     } catch {
       return null;

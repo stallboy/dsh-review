@@ -200,8 +200,6 @@ test('Batch 1: invariants 校验 I8 rejected↔decisions 同步、退役 option_
       waivedDecisions: [],
       gateChecks: ['node --version'],
       gateResults: [{ command: 'node --version', exitCode: 0, durationMs: 10 }],
-      commitMessage: 'net: sample',
-      businessCommit: 'bbb2222',
     }],
   });
   assert.equal(

@@ -1,7 +1,7 @@
 /**
  * 批准提交派生（AC-APPROVE-01 / SPEC §4.4）：
- * 按具体批准快照身份精确派生业务提交，核验 business_commit 的历史真实性与祖先关系，
- * 优先按所选方案补丁的业务路径核验，并以目标提交 C 当时的 review.md 补丁账本检查补丁留存。
+ * 按具体批准快照身份精确派生单次原子业务提交，优先按所选方案补丁的业务路径核验，
+ * 并以目标提交 C 当时的 review.md 补丁账本检查补丁留存。
  */
 
 import { parseReviewMarkdown } from './frontmatter.js';
@@ -17,7 +17,6 @@ import {
   type ApprovalDeriveInput,
   type VcsAdapter,
 } from './vcs-types.js';
-import { isGitAncestor } from './vcs-mode-c.js';
 import type { ApprovalCommitLookup } from './types.js';
 
 function reviewDirPrefix(reviewPath: string): string {
@@ -37,6 +36,13 @@ function patchPathsFromReviewText(reviewPath: string, reviewText: string | null,
   }
 }
 
+function decodeXmlEntities(value: string): string {
+  return value.replace(
+    /&(amp|lt|gt|quot|apos);/g,
+    (_, name: string) => ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[name] ?? '',
+  );
+}
+
 export async function deriveGitApprovalCommit(
   vcs: VcsAdapter,
   input: ApprovalDeriveInput,
@@ -54,31 +60,9 @@ export async function deriveGitApprovalCommit(
     return { revision: null, lookup: 'unknown', diagnostic: '无法读取已批准快照，无法派生业务提交' };
   }
 
-  // 特殊路径：Mode C 提前推送分支写入了 business_commit，核验存在、位于当前历史祖先链且触及交付路径
-  if (targetApproval.businessCommit) {
-    const bizCommit = targetApproval.businessCommit.trim();
-    const verified = await git(vcs.root, ['rev-parse', '--verify', `${bizCommit}^{commit}`]);
-    if (verified.code !== 0) {
-      return { revision: null, lookup: 'unknown', diagnostic: `business_commit ${bizCommit} 不存在于当前 Git 历史` };
-    }
-    const resolvedCommit = verified.stdout.trim();
-    const headRef = reviewProbe ?? 'HEAD';
-    if (!(await isGitAncestor(vcs.root, resolvedCommit, headRef))) {
-      return {
-        revision: null,
-        lookup: 'unknown',
-        diagnostic: `business_commit ${resolvedCommit} 不在当前共享历史（${headRef.slice(0, 12)}）的祖先链中`,
-      };
-    }
-    const paths = await vcs.listCommitPaths?.(resolvedCommit);
-    if (!paths || !deliveryPaths.some((file) => paths.includes(file))) {
-      return { revision: null, lookup: 'unknown', diagnostic: `business_commit ${resolvedCommit} 未触及已批准业务路径` };
-    }
-    return { revision: resolvedCommit, lookup: 'found' };
-  }
-
   const expectedKey = approvalIdentityKey(targetApproval);
-  const history = await git(vcs.root, ['log', '-m', '--format=%H', '--', input.reviewPath]);
+  // --full-history 防止合并简化跳过侧分支上曾写入审批快照的提交。
+  const history = await git(vcs.root, ['log', '-m', '--full-history', '--format=%H', '--', input.reviewPath]);
   if (history.code !== 0) {
     return { revision: null, lookup: 'unknown', diagnostic: `历史不可读：${describeProcess(history)}` };
   }
@@ -169,27 +153,12 @@ export async function deriveSvnApprovalCommit(
     return { revision: null, lookup: 'unknown', diagnostic: '无法读取已批准快照，无法派生业务提交' };
   }
 
-  if (targetApproval.businessCommit) {
-    const rev = targetApproval.businessCommit.trim();
-    if (!/^\d+$/.test(rev)) {
-      return { revision: null, lookup: 'unknown', diagnostic: `business_commit 格式无效：${rev}` };
-    }
-    const revLog = await svn(vcs.root, ['log', '-v', '--xml', '-r', rev]);
-    if (revLog.code !== 0 || !revLog.stdout.includes(`revision="${rev}"`)) {
-      return { revision: null, lookup: 'unknown', diagnostic: `SVN 历史中不存在版本 r${rev}` };
-    }
-    const touchedPaths = [...revLog.stdout.matchAll(/<path\b[^>]*\baction="([AMDR])"[^>]*>([^<]+)<\/path>/g)]
-      .map((match) => decodeSvnPath((match[2] ?? '').trim()));
-    if (!targetRepoPaths.some((target) => touchedPaths.includes(target))) {
-      return { revision: null, lookup: 'unknown', diagnostic: `SVN r${rev} 未触及已批准业务路径` };
-    }
-    return { revision: rev, lookup: 'found' };
-  }
-
   const expectedKey = approvalIdentityKey(targetApproval);
   const normalizedReview = toRepoRelative(input.reviewPath);
   const dir = normalizedReview.includes('/') ? normalizedReview.slice(0, normalizedReview.lastIndexOf('/')) : normalizedReview;
-  const log = await svn(vcs.root, ['log', '-v', '--xml', '-r', 'HEAD:1', '--', dir]);
+  const upperRev = probe ?? (await vcs.getCurrentBase()) ?? 'HEAD';
+  const dirTarget = dir.includes('@') ? `${dir}@` : dir;
+  const log = await svn(vcs.root, ['log', '-v', '--xml', '-r', `${upperRev}:1`, '--', dirTarget]);
   if (log.code !== 0) return { revision: null, lookup: 'unknown', diagnostic: `svn log 不可读：${describeProcess(log)}` };
 
   const entries = [...log.stdout.matchAll(/<logentry\s+revision="(\d+)"[\s\S]*?<\/logentry>/g)];
@@ -198,29 +167,55 @@ export async function deriveSvnApprovalCommit(
     const revision = entry[1] ?? '';
     const body = entry[0] ?? '';
     const paths = [...body.matchAll(/<path\b[^>]*\baction="([AMDR])"[^>]*>([^<]+)<\/path>/g)]
-      .map((match) => ({ action: match[1] ?? '', path: decodeSvnPath((match[2] ?? '').trim()) }));
-    const reviewModified = paths.some((item) => item.action === 'M' && item.path === reviewRepoPath);
+      .map((match) => ({ action: match[1] ?? '', path: decodeSvnPath(decodeXmlEntities((match[2] ?? '').trim())) }));
+    const reviewModified = paths.some((item) => (item.action === 'M' || item.action === 'R') && item.path === reviewRepoPath);
     const touchesTarget = targetRepoPaths.some((target) => paths.some((item) => item.path === target));
     if (reviewModified && touchesTarget) matches.push(revision);
   }
 
   const verified: string[] = [];
+  let transientReadFailure: string | null = null;
   for (const revision of matches) {
     const reviewTextAtCommit = await vcs.readFileAt(revision, input.reviewPath);
+    if (reviewTextAtCommit === null) {
+      // 该版本在 svn log 中已确认修改/替换了 review.md，读取失败多为瞬时错误，保守返回 unknown。
+      transientReadFailure = `无法读取 SVN r${revision} 的 ${input.reviewPath}`;
+      continue;
+    }
     const currentApproval = extractReviewApproval(reviewTextAtCommit);
     if (!currentApproval || approvalIdentityKey(currentApproval) !== expectedKey) continue;
     const prevRev = Number(revision) - 1;
     if (prevRev >= 1) {
-      const parentApproval = extractReviewApproval(await vcs.readFileAt(String(prevRev), input.reviewPath));
+      const parentText = await vcs.readFileAt(String(prevRev), input.reviewPath);
+      const parentApproval = extractReviewApproval(parentText);
       if (parentApproval && approvalIdentityKey(parentApproval) === expectedKey) continue;
     }
     const expectedPatchesAtCommit = patchPathsFromReviewText(input.reviewPath, reviewTextAtCommit, input.patchPaths);
-    if ((await Promise.all(expectedPatchesAtCommit.map((file) => vcs.readFileAt(revision, file)))).some((text) => text === null)) {
-      continue;
+    let allPatchesPresent = true;
+    for (const patchFile of expectedPatchesAtCommit) {
+      const patchText = await vcs.readFileAt(revision, patchFile);
+      if (patchText === null) {
+        // 区分路径确实不存在与瞬时读取异常：优先按远端 URL@rev 探测（与 readFileAt 一致）
+        const target = toRepoRelative(patchFile);
+        const rootUrlRes = await svn(vcs.root, ['info', '--show-item', 'url', '--', '.']);
+        const probeTarget = rootUrlRes.code === 0 && rootUrlRes.stdout.trim()
+          ? `${rootUrlRes.stdout.trim().replace(/\/$/, '')}/${target.split('/').map(encodeURIComponent).join('/')}@${revision}`
+          : `${target}@${revision}`;
+        const probeExist = await svn(vcs.root, ['info', '-r', revision, '--', probeTarget]);
+        if (probeExist.code !== 0 && !/W155010|E155010|E160013|E170000|E200009|was not found|does not exist/i.test(probeExist.stderr)) {
+          transientReadFailure = `无法核验 SVN r${revision} 的补丁 ${patchFile}：${describeProcess(probeExist)}`;
+        }
+        allPatchesPresent = false;
+        break;
+      }
     }
+    if (!allPatchesPresent) continue;
     verified.push(revision);
   }
 
+  if (transientReadFailure) {
+    return { revision: null, lookup: 'unknown', diagnostic: transientReadFailure };
+  }
   if (verified.length === 1) return { revision: verified[0] ?? null, lookup: 'found' };
   if (verified.length > 1) return { revision: null, lookup: 'ambiguous', diagnostic: `${String(verified.length)} 个提交同时满足派生条件，需人工确认` };
   return { revision: null, lookup: 'unknown', diagnostic: '路径历史中未找到满足条件的批准提交' };
