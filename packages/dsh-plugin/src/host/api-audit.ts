@@ -21,13 +21,14 @@ import {
   type Runtime,
 } from './api-context.js';
 import { AuditArchive } from './audit-archive.js';
+import { parseAuditHistoryQueryParams, type AuditHistoryQueryParams } from './audit-history.js';
 import { AUDIT_TIMEOUT_MS, type AuditLeaseRecord } from './audit-lifecycle.js';
 import type { AuditStage } from './audit-prompts.js';
 import { readSvnAuditUrl } from './audit-stage-artifacts.js';
 import { openAuditStageChannel } from './audit-stage-channel.js';
 import type { AuditExecutor } from './audit-stage-runner.js';
 import { AuditStageSession } from './audit-stages.js';
-import { negativeMemoryLines, previewAuditPrompt, resolveAuditTarget, runHeadlessPhasedAudit } from './auditor.js';
+import { previewAuditPrompt, resolveAuditTarget, runHeadlessPhasedAudit } from './auditor.js';
 import { finalizeIssueAudit } from './issue-finalize.js';
 import { requireValidReviewers } from './reviewers.js';
 import {
@@ -75,7 +76,7 @@ export function publishAuditStagesForSession(
 export function queryAuditHistoryForSession(
   host: ApiHost,
   sessionId: string,
-  disposition?: string,
+  query?: AuditHistoryQueryParams | string,
 ): Promise<unknown> {
   const bound = host.auditCoordinator.getStageSession(sessionId);
   if (!bound) throw new Error('审查会话未绑定活跃阶段租约');
@@ -83,7 +84,7 @@ export function queryAuditHistoryForSession(
   if (!lease || lease.state === 'released' || lease.sessionId !== sessionId) {
     throw new Error('审查租约已释放，无法查询历史');
   }
-  return bound.session.queryHistory(disposition);
+  return bound.session.queryHistory(query);
 }
 
 /** 统一根据收尾结果迁移审查租约并清理通道：仅成功落盘共享提交才释放租约，0 合法问题或恢复态保留 releasable。 */
@@ -174,7 +175,6 @@ async function openManualStageChannel(params: {
       },
     });
     const orchestratorPrompt = await stageSession.buildOrchestratorPrompt('manual');
-    const memorySummary = await negativeMemoryLines(runtime.store, source);
     const channel = await openAuditStageChannel(async (input, reqSignal) => {
       const current = host.leaseLookup(auditId);
       if (!current || current.state !== 'active') throw new Error('审查租约已失效，阶段入口已关闭');
@@ -191,7 +191,8 @@ async function openManualStageChannel(params: {
         return stageSession.publish(input['publication'], reqSignal);
       }
       if (op === 'queryAuditHistory') {
-        return stageSession.queryHistory(typeof input['disposition'] === 'string' ? input['disposition'] : undefined);
+        const { operation: _op, ...queryFields } = input;
+        return stageSession.queryHistory(parseAuditHistoryQueryParams(queryFields));
       }
       throw new Error(`未知阶段操作：${String(op ?? '')}`);
     });
@@ -206,9 +207,6 @@ async function openManualStageChannel(params: {
 
     return [
       orchestratorPrompt,
-      '',
-      '## 近期负向记忆（供去重参考）',
-      memorySummary,
       '',
       channel.instructions,
     ].join('\n');
@@ -463,6 +461,8 @@ export async function handleAuditStart(host: ApiHost, req: ApiRequest, res: ApiR
         ...(host.deps.auditStageExecutor ? { stageExecutor: host.deps.auditStageExecutor } : {}),
         ...(scheduled ? { scheduledBaseMatches: () => matchesAuditTarget(runtime, scheduled.target) } : {}),
         recoveryStore: host.recoveryStore,
+        finalizeWithLock: (fn) => host.withWriteLock(runtime.root, fn),
+        refreshCandidateSource: () => sharedSourceFor(runtime),
         onSeal: async (manifest, issueIds) => {
           setup.lease.stageSeal = manifest;
           setup.lease.publishedIssueIds = issueIds;
@@ -492,7 +492,10 @@ export async function handleAuditStart(host: ApiHost, req: ApiRequest, res: ApiR
 /** POST /audit/session — 创建可见 DSH 审查会话并绑定阶段工具与持久租约（SPEC §5.6）。 */
 export async function handleAuditSession(host: ApiHost, req: ApiRequest, res: ApiResponse, url: URL): Promise<void> {
   if (!host.deps.createAuditSession) {
-    throw new ApiError(501 as unknown as number, 'internal', '当前宿主未提供 DSH 审查会话能力（createAuditSession）');
+    throw new ApiError(412, 'not_configured', '当前宿主未提供 DSH 审查会话能力（createAuditSession）');
+  }
+  if (host.deps.auditSessionTools === false) {
+    throw new ApiError(412, 'not_configured', '当前宿主未注册审查阶段工具能力（auditSessionTools），无法启动可见审查会话');
   }
   const body = await readJson(req);
   const rawTarget = stringField(body, 'targetPath') || '.';
@@ -570,9 +573,7 @@ export async function handleAuditSession(host: ApiHost, req: ApiRequest, res: Ap
       },
     });
 
-    const orchestratorPrompt = await stageSession.buildOrchestratorPrompt('session');
-    const memorySummary = await negativeMemoryLines(runtime.store, source);
-    const prompt = `${orchestratorPrompt}\n\n## 近期负向记忆（供去重参考）\n${memorySummary}\n`;
+    const prompt = await stageSession.buildOrchestratorPrompt('session');
 
     return { lease, target, owner, source, stageSession, prompt };
   });
@@ -717,6 +718,36 @@ export async function handleAuditSession(host: ApiHost, req: ApiRequest, res: Ap
         const currentLease = host.leaseLookup(auditId);
         if (!currentLease || currentLease.state === 'released' || stopTriggered) return false;
 
+        // SPEC §5.3 / I18：若子阶段进程树未确认停止（AuditStopUnknown / stageProcessActive），严禁还原或收尾提交。
+        const stopUnknownReason = prepared.stageSession.getStopUnknownReason()
+          ?? (currentLease.stageProcessActive ? '子阶段进程树未能确认完全停止，已保留现场待人工核验' : null);
+        if (stopUnknownReason) {
+          await host.recoveryStore.markRecoveryRequired(runtime.root, {
+            kind: 'audit',
+            reason: 'RESTORE_INCOMPLETE',
+            detail: stopUnknownReason,
+          }).catch(() => undefined);
+          await host.auditLifecycle.markReleasable(currentLease.auditId);
+          host.auditCoordinator.unbindStageSession(sessionId);
+          finishJob({
+            manual: false,
+            status: 'RECOVERY_REQUIRED',
+            reason: 'RESTORE_INCOMPLETE',
+            detail: stopUnknownReason,
+            auditId: currentLease.auditId,
+            sessionId,
+            created: [],
+            issues: [],
+            report: null,
+            commitRevision: null,
+            baseRevision: currentLease.baseRevision,
+            targetPath: currentLease.targetPath,
+            warnings: [stopUnknownReason],
+            message: stopUnknownReason,
+          });
+          return false;
+        }
+
         // 若阶段执行器均失败（0 次成功初审且未发布任何审查报告），绝不炮制空报告关闭租约
         const reportDiskPath = path.join(runtime.root, '.ai-review', 'audits', currentLease.auditId, 'audit.md');
         if (!prepared.stageSession.isPublished && prepared.stageSession.getScanCount() === 0 && prepared.stageSession.hasStageFailure() && !existsSync(reportDiskPath)) {
@@ -742,27 +773,30 @@ export async function handleAuditSession(host: ApiHost, req: ApiRequest, res: Ap
           return false;
         }
 
-        const result = await host.withWriteLock(runtime.root, () => finalizeIssueAudit(
-          {
-            store: runtime.store,
-            vcs: runtime.vcs,
-            log: ctx.log,
-            ...(prepared.source ? { candidateSource: prepared.source } : {}),
-            signal: finalizeSignal,
-            recoveryStore: host.recoveryStore,
-          },
-          {
-            auditId: currentLease.auditId,
-            baseRevision: currentLease.baseRevision,
-            targetPath: currentLease.targetPath,
-            trigger: currentLease.trigger,
-            ...(currentLease.svnUrl ? { svnUrl: currentLease.svnUrl } : {}),
-            beforeIds: new Set(currentLease.candidateIdsBefore),
-            ...(currentLease.publishedIssueIds ? { publishedIssueIds: currentLease.publishedIssueIds } : {}),
-            ...(currentLease.stageSeal ? { stageSeal: currentLease.stageSeal } : {}),
-            runError: null,
-          },
-        ));
+        const result = await host.withWriteLock(runtime.root, async () => {
+          const freshSource = await sharedSourceFor(runtime);
+          return finalizeIssueAudit(
+            {
+              store: runtime.store,
+              vcs: runtime.vcs,
+              log: ctx.log,
+              ...(freshSource ? { candidateSource: freshSource } : {}),
+              signal: finalizeSignal,
+              recoveryStore: host.recoveryStore,
+            },
+            {
+              auditId: currentLease.auditId,
+              baseRevision: currentLease.baseRevision,
+              targetPath: currentLease.targetPath,
+              trigger: currentLease.trigger,
+              ...(currentLease.svnUrl ? { svnUrl: currentLease.svnUrl } : {}),
+              beforeIds: new Set(currentLease.candidateIdsBefore),
+              ...(currentLease.publishedIssueIds ? { publishedIssueIds: currentLease.publishedIssueIds } : {}),
+              ...(currentLease.stageSeal ? { stageSeal: currentLease.stageSeal } : {}),
+              runError: null,
+            },
+          );
+        });
         await applyAuditLeaseOutcome(host, runtime, currentLease, result);
         finishJob({
           manual: false,
@@ -829,7 +863,6 @@ export async function handleAuditFinalize(host: ApiHost, req: ApiRequest, res: A
     throw new ApiError(409, 'conflict', '审查子阶段进程仍在运行，请等待或取消后再收尾');
   }
 
-  const source = await sharedSourceFor(runtime);
   const job = host.jobManager.start('audit', async (ctx) => {
     return host.withWriteLock(runtime.root, async () => {
       if (lease.sessionId && host.deps.stopAuditSession) {
@@ -854,12 +887,14 @@ export async function handleAuditFinalize(host: ApiHost, req: ApiRequest, res: A
         }
       }
 
+      // 在写锁内刷新共享快照，确保 CAS 基准反映收尾时刻的最新共享事实。
+      const freshSource = await sharedSourceFor(runtime);
       const result = await finalizeIssueAudit(
         {
           store: runtime.store,
           vcs: runtime.vcs,
           log: ctx.log,
-          ...(source ? { candidateSource: source } : {}),
+          ...(freshSource ? { candidateSource: freshSource } : {}),
           signal: ctx.signal,
           recoveryStore: host.recoveryStore,
         },

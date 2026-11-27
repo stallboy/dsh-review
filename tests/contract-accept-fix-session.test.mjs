@@ -143,12 +143,12 @@ test('§5.4：/fix-session 拒绝已归档候选、无未解决评论、缺 guar
   assert.match((await dirty.json()).error.message, /干净/);
 });
 
-test('§5.4：Host 未挂载 sessionController 时 /fix-session 返回 501', async () => {
+test('§5.4：Host 未挂载 sessionController 时 /fix-session 返回 412 not_configured', async () => {
   const root = await createGitFixture();
   const candidate = await candidateFixture(root, '20261112-fix-nosession', { comments: [{ id: 'c1' }] });
   const { base } = await startApi(root);
   const response = await post(base, '/fix-session', fixReq(candidate.id));
-  assert.equal(response.status, 501);
+  assert.equal(response.status, 412);
 });
 
 test('§5.4：/fix-prompt?mode=session 与 /fix-session 投递同一份提示词；缺省为 headless 口径', async () => {
@@ -475,6 +475,7 @@ test('§5.4（回归）：同一仓库并发 /fix-session 只允许一个修复�
       await new Promise((resolve) => setTimeout(resolve, 150));
       return { sessionId: `sess-${String(created)}` };
     },
+    stopAuditSession: async () => true,
     onAuditTurnEnd: (_sessionId, callback) => { turnEnded = callback; return () => undefined; },
   });
   const [first, second] = await Promise.all([

@@ -137,6 +137,8 @@ test('§4.6：负向记忆摘要注入只读共享快照（本地 rejected 草�
     source,
   });
 
-  assert.match(preview.prompt, /共享被拒方案/, '共享 rejected 必须注入负向记忆');
-  assert.doesNotMatch(preview.prompt, /本地被拒方案/, '本地 rejected 草稿不得注入负向记忆');
+  assert.doesNotMatch(preview.prompt, /共享被拒方案/, 'SPEC §4.6 禁止向提示词预注入共享拒绝列表');
+  assert.doesNotMatch(preview.prompt, /本地被拒方案/, '本地 rejected 草稿不得进入任何提示词统计');
+  assert.match(preview.prompt, /"acceptedAsIs": 1/, '仅共享 rejected 计入极简元数据 counts');
+  assert.match(preview.prompt, /"blockingRejections": 1/, '仅共享窗口内拒绝计入 blockingRejections');
 });

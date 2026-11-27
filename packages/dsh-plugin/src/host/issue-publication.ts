@@ -278,27 +278,32 @@ export async function buildIssuePublication(
     if (finding.evidence.length === 0) {
       throw new Error(`正式问题 ${finding.findingId} 缺少已核验代码证据`);
     }
-    if (finding.issueKind === 'repair' && (finding.proposals.length < 1 || finding.proposals.length > 2)) {
-      throw new Error(`repair 问题 ${finding.findingId} 必须提供 1–2 个有效方案`);
-    }
-    if (finding.issueKind !== 'repair' && finding.proposals.length > 0) {
-      throw new Error(`${finding.issueKind} 问题 ${finding.findingId} 不得附带补丁方案`);
-    }
-    if (finding.issueKind === 'deferred' && (!finding.dependsOn || finding.dependsOn === finding.findingId)) {
-      throw new Error(`deferred 问题 ${finding.findingId} 必须提供合法非自身前置 depends_on`);
-    }
 
     const existing = input.existingByFindingId.get(finding.findingId);
+    const isFrozenRejected = existing?.meta.status === 'rejected';
+    if (!isFrozenRejected) {
+      if (finding.issueKind === 'repair' && (finding.proposals.length < 1 || finding.proposals.length > 2)) {
+        throw new Error(`repair 问题 ${finding.findingId} 必须提供 1–2 个有效方案`);
+      }
+      if (finding.issueKind !== 'repair' && finding.proposals.length > 0) {
+        throw new Error(`${finding.issueKind} 问题 ${finding.findingId} 不得附带补丁方案`);
+      }
+      if (finding.issueKind === 'deferred' && (!finding.dependsOn || finding.dependsOn === finding.findingId)) {
+        throw new Error(`deferred 问题 ${finding.findingId} 必须提供合法非自身前置 depends_on`);
+      }
+    }
     const dirId = existing ? existing.id : allocateIssueDirId(finding.findingId, month, usedDirIds);
     const [dirMonth, dirSlug] = dirId.split('/') as [string, string];
 
     const evidencePaths = finding.evidence.map((e) => e.path);
-    const proposalPaths = finding.proposals.flatMap((p) => parsePatch(p.patchText).paths);
-    const mergedTargets = [...new Set([
-      ...(existing ? existing.meta.targetFiles : []),
-      ...evidencePaths,
-      ...proposalPaths,
-    ])];
+    const proposalPaths = isFrozenRejected ? [] : finding.proposals.flatMap((p) => parsePatch(p.patchText).paths);
+    const mergedTargets = isFrozenRejected
+      ? [...existing!.meta.targetFiles]
+      : [...new Set([
+        ...(existing ? existing.meta.targetFiles : []),
+        ...evidencePaths,
+        ...proposalPaths,
+      ])];
     if (mergedTargets.length === 0) {
       throw new Error(`问题 ${finding.findingId} 的 target_files 不能为空`);
     }
@@ -308,7 +313,9 @@ export async function buildIssuePublication(
       title: finding.title,
       targetFiles: mergedTargets,
     });
-    const fullTitle = ensureModuleTitlePrefix(moduleName, finding.title);
+    const fullTitle = isFrozenRejected
+      ? existing!.meta.title
+      : ensureModuleTitlePrefix(moduleName, finding.title);
     const normalizedTags = [...new Set([
       ...(existing ? existing.meta.tags : []),
       ...finding.tags.map((t) => t.trim().toLowerCase()).filter(Boolean),
@@ -327,6 +334,7 @@ export async function buildIssuePublication(
     const newPatches: Record<string, string> = {};
     let meta: ReviewFrontmatter;
     let expectedReview: string | undefined;
+    let bodyOverride: string | undefined;
 
     if (!existing) {
       const routing = resolveOwner(input.reviewers, { paths: mergedTargets, tags: normalizedTags });
@@ -399,6 +407,28 @@ export async function buildIssuePublication(
         rejection: null,
         commitMessage: buildCommitMessage(fullTitle, finding.reason, finding.issueKind),
       };
+    } else if (isFrozenRejected) {
+      // SPEC §4.1：既有 rejected 问题重遇实质新代码证据时，保持 status=rejected、原 rejection，
+      // 冻结负向记忆指纹字段（module / target_files / audit_type / title）及既有 options / patches，仅追加观察与审核记录。
+      expectedReview = await readExpectedReviewText(repoRoot, existing, input.source);
+      const prev = existing.meta;
+      meta = {
+        ...prev,
+        updatedAt: obsAt,
+        recordRevision: prev.recordRevision + 1,
+        observations: [...prev.observations, observation],
+      };
+      const priorRej = prev.rejection
+        ? `既往拒绝理由（${prev.rejection.rejectedAt}，${prev.rejection.category ?? 'unspecified'}）：${prev.rejection.reason}`
+        : '既往已标记 accept_as_is';
+      const evLines = finding.evidence.map((ev) => `  - \`${ev.path}:${String(ev.line)}\` — \`${ev.excerpt}\`（${ev.reason}）`);
+      const appendedBlock = [
+        `## 记录版本 ${String(meta.recordRevision)}`,
+        `- 审查 \`${input.auditId}\`（基线 \`${input.baseRevision}\`）发现新代码证据（保持 \`rejected\` 冻结态，交人工决定是否执行 \`resume_review\`）：${finding.reason}`,
+        `- 对照${priorRej}`,
+        ...evLines,
+      ].join('\n');
+      bodyOverride = `${existing.body.trimEnd()}\n\n${appendedBlock}`;
     } else {
       expectedReview = await readExpectedReviewText(repoRoot, existing, input.source);
       const prev = existing.meta;
@@ -406,11 +436,12 @@ export async function buildIssuePublication(
       const nextApprovalHistory = isReopeningClosed && prev.approval
         ? [...prev.approvalHistory, prev.approval]
         : [...prev.approvalHistory];
-      // SPEC §4.1：重开 approved/resolved 时清空原 options[]，原 option_id 退役不得复用！
+      // SPEC §4.1 / I6：重开 approved/resolved 时清空原 options[]，全部往期 option_id（含未获批备选与历史 patches[]）均退役不得复用。
       const baseOptions: RepairOption[] = isReopeningClosed ? [] : prev.options.map((o) => ({ ...o, gateChecks: [...o.gateChecks] }));
       const retired = new Set<string>([
         ...retiredOptionIds(prev),
         ...(isReopeningClosed ? prev.options.map((o) => o.id) : []),
+        ...(isReopeningClosed ? prev.patches.map((p) => p.optionId) : []),
         ...nextApprovalHistory.map((h) => h.optionId),
       ]);
 
@@ -450,7 +481,11 @@ export async function buildIssuePublication(
         };
         if (existingOptIndex >= 0) options[existingOptIndex] = nextOpt;
         else options.push(nextOpt);
-        for (const d of proposal.humanDecisions) decisionMap.set(d.id, d);
+        // I14：合并 human_decisions 时保留既有同 id 条目的未知嵌套扩展键 extra。
+        for (const d of proposal.humanDecisions) {
+          const prevDecision = decisionMap.get(d.id);
+          decisionMap.set(d.id, prevDecision?.extra ? { ...d, extra: prevDecision.extra } : d);
+        }
       }
 
       // 保持人工处置状态不被常规观察静默覆盖（仅已关闭重开或 awaiting_verification 回到 human_takeover）。
@@ -497,7 +532,7 @@ export async function buildIssuePublication(
       };
     }
 
-    const body = renderIssueBody({
+    const body = bodyOverride ?? renderIssueBody({
       finding,
       options: meta.options,
       patches: meta.patches,
@@ -593,7 +628,11 @@ export async function buildIssuePublication(
     });
   }
 
-  overview.sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] || a.findingId.localeCompare(b.findingId));
+  overview.sort((a, b) => (
+    PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]
+    || (a.findingId < b.findingId ? -1 : a.findingId > b.findingId ? 1 : 0)
+    || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  ));
 
   const auditMeta: AuditFrontmatter = {
     schemaVersion: 1,

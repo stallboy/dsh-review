@@ -10,7 +10,13 @@ import { realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { auditFiles } from './audit-files.js';
 import { AuditArchive, scopeCovers, type AuditTrigger } from './audit-archive.js';
-import { loadAuditHistory, queryAuditHistoryItems, type AuditHistorySnapshot } from './audit-history.js';
+import {
+  loadAuditHistory,
+  parseAuditHistoryQueryParams,
+  queryAuditHistoryEnvelope,
+  type AuditHistoryQueryParams,
+  type AuditHistorySnapshot,
+} from './audit-history.js';
 import { renderAuditTemplate, type AuditStage } from './audit-prompts.js';
 import {
   compatibleAuditBase,
@@ -22,6 +28,7 @@ import {
   type StageSeal,
 } from './audit-stage-artifacts.js';
 import {
+  AuditStopUnknown,
   executeAuditCli,
   normalizeExecutorName,
   probeStageExecutors,
@@ -31,7 +38,15 @@ import {
 import { AUDIT_TYPES, ISSUE_KINDS, REVIEW_PRIORITIES } from './frontmatter.js';
 import { FINDING_ID_PATTERN, OPTION_ID_PATTERN } from './invariants.js';
 import { retiredOptionIds } from './issue-review.js';
-import { buildIssuePublication, type PublishedFindingInput, type PublishedPatchProposal, type ReviewedExternalFindingInput } from './issue-publication.js';
+import {
+  buildIssuePublication,
+  ensureModuleTitlePrefix,
+  resolveIssueModule,
+  type PublishedFindingInput,
+  type PublishedPatchProposal,
+  type ReviewedExternalFindingInput,
+} from './issue-publication.js';
+import { findDuplicateRejection } from './memory.js';
 import { isAiReviewPath, parsePatch } from './patch.js';
 import { loadReviewers, type ReviewersConfig } from './reviewers.js';
 import type { SharedCandidateSource } from './shared-facts.js';
@@ -52,6 +67,14 @@ interface LeadRecord {
 interface VerifiedLead {
   subjectId: string;
   verdict: 'confirmed' | 'refuted' | 'insufficient_evidence';
+  reason: string;
+  evidence: IssueEvidence[];
+  executor: AuditExecutor;
+}
+
+interface VerifiedExternalReview {
+  findingId: string;
+  verdict: 'confirmed' | 'resolved' | 'unverified';
   reason: string;
   evidence: IssueEvidence[];
   executor: AuditExecutor;
@@ -113,6 +136,28 @@ const VERIFY_SCHEMA = {
   type: 'object',
   properties: {
     verdict: { type: 'string', enum: ['confirmed', 'refuted', 'insufficient_evidence'] },
+    reason: { type: 'string' },
+    evidence: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          line: { type: 'integer' },
+          excerpt: { type: 'string' },
+          reason: { type: 'string' },
+        },
+        required: ['path', 'line', 'excerpt', 'reason'],
+      },
+    },
+  },
+  required: ['verdict', 'reason', 'evidence'],
+};
+
+const VERIFY_EXTERNAL_SCHEMA = {
+  type: 'object',
+  properties: {
+    verdict: { type: 'string', enum: ['confirmed', 'resolved', 'refuted', 'insufficient_evidence'] },
     reason: { type: 'string' },
     evidence: {
       type: 'array',
@@ -210,11 +255,14 @@ function validateVerifyNavigation(raw: unknown, fallback: { path: string; line: 
 export class AuditStageSession {
   private readonly leads = new Map<string, LeadRecord>();
   private readonly verified = new Map<string, VerifiedLead>();
+  private readonly verifiedExternal = new Map<string, VerifiedExternalReview>();
   private readonly proposalsBySubject = new Map<string, RegisteredProposal[]>();
   private scanCount = 0;
+  private historyQueryCount = 0;
   private stageFailures = 0;
   private taskSeq = 0;
   private published = false;
+  private stopUnknownReason: string | null = null;
   private historyCache: AuditHistorySnapshot | undefined;
   private reviewersCache: ReviewersConfig | undefined;
 
@@ -232,9 +280,20 @@ export class AuditStageSession {
     return this.stageFailures > 0;
   }
 
+  getStopUnknownReason(): string | null {
+    return this.stopUnknownReason;
+  }
+
   private async getHistory(): Promise<AuditHistorySnapshot> {
     if (!this.historyCache) {
-      this.historyCache = await loadAuditHistory(this.options.store, this.options.source, this.options.scope);
+      const reviewers = await this.getReviewers().catch(() => null);
+      this.historyCache = await loadAuditHistory(
+        this.options.store,
+        this.options.source,
+        this.options.scope,
+        new Date(),
+        reviewers?.rejectionMemoryDays,
+      );
     }
     return this.historyCache;
   }
@@ -268,19 +327,23 @@ export class AuditStageSession {
         ruleCount: reviewers.rules.length,
         automaticCandidates: true,
       },
-      history: {
-        openCount: history.activeForOrchestrator.length,
-        awaitingVerification: history.awaitingVerification.map((i) => ({ id: i.id, findingId: i.findingId, title: i.title })),
-        dueDeferred: history.dueDeferred.map((i) => ({ id: i.id, findingId: i.findingId, title: i.title })),
-        acceptedAsIs: history.acceptedAsIs.map((i) => ({ id: i.id, findingId: i.findingId, title: i.title, reason: i.decision?.reason ?? '' })),
-      },
+      // AC-MEMORY-01 / SPEC §4.6：严禁向提示词预注入历史数组，仅提供计数、已知模块与窗口天数，由总调度经 queryAuditHistory 按需查阅。
+      history: history.summary,
       focus: this.options.note.trim() ? [this.options.note.trim()] : ['正确性', '安全性', '稳定性', '可测试性', '性能', '精简'],
       extraRequirements,
     });
   }
 
-  async queryHistory(disposition?: string): Promise<unknown> {
-    return queryAuditHistoryItems(this.options.store, this.options.source, this.options.scope, disposition);
+  async queryHistory(rawQuery?: AuditHistoryQueryParams | string): Promise<unknown> {
+    const params = parseAuditHistoryQueryParams(rawQuery);
+    const history = await this.getHistory();
+    this.historyQueryCount += 1;
+    return queryAuditHistoryEnvelope(
+      history.allCandidates,
+      this.options.scope,
+      params,
+      history.windowDays,
+    );
   }
 
   /** 在当前基线上独立核验代码证据（路径、行号与精确原文子串）。 */
@@ -342,13 +405,29 @@ export class AuditStageSession {
     rawTask: unknown,
     signal: AbortSignal,
   ): Promise<unknown> {
+    if (this.stopUnknownReason) {
+      throw new AuditStopUnknown(this.stopUnknownReason);
+    }
     if (this.published) throw new Error('本轮审查已发布，不能继续派发阶段任务');
     if (!(await compatibleAuditBase(this.options.vcs, this.options.baseRevision, this.options.svnUrl))) {
       throw new Error('审查基线已漂移，拒绝继续执行阶段任务');
     }
 
     const task = asObj(rawTask, 'task');
-    const runner = normalizeExecutorName(requestedRunner);
+    const requestedNormalized = normalizeExecutorName(requestedRunner);
+    // AC-RUNNER-01：强制执行 stageExecutors 白名单；配置为 [] 时严禁唤起外部 CLI，直接改用 dsh-subagent。
+    const allowedExternal = new Set(
+      this.options.stageExecutors
+        .map(normalizeExecutorName)
+        .filter((name) => name !== 'dsh-subagent'),
+    );
+    let runner: AuditExecutor = requestedNormalized;
+    let whitelistDegradedFrom: AuditExecutor | undefined;
+    if (runner !== 'dsh-subagent' && !allowedExternal.has(runner)) {
+      whitelistDegradedFrom = runner;
+      runner = 'dsh-subagent';
+      this.options.onLog?.(`[降级] 请求的外部执行器 ${whitelistDegradedFrom} 未在 stageExecutors 白名单中，自动改用本 Harness 独立子代理 dsh-subagent`);
+    }
     const taskId = `${stage}-${String(++this.taskSeq)}`;
     const remainingMs = Math.max(10_000, Date.parse(this.options.deadlineAt) - Date.now());
     const execute = this.options.executor ?? executeAuditCli;
@@ -358,9 +437,10 @@ export class AuditStageSession {
       schema: Record<string, unknown>,
       artifactDir?: string,
     ) => {
+      let stopUnknown = false;
       await this.options.onStageStateChange?.(true);
       try {
-        return await execute({
+        const outcome = await execute({
           stage,
           runner,
           cwd: this.options.root,
@@ -372,9 +452,24 @@ export class AuditStageSession {
           ...(this.options.dshCommand ? { dshCommand: this.options.dshCommand } : {}),
           ...(this.options.onLog ? { onLog: this.options.onLog } : {}),
         });
-      } finally {
         await this.cleanupAfterSubStage();
-        await this.options.onStageStateChange?.(false);
+        if (whitelistDegradedFrom && !outcome.degradedFrom) {
+          return { ...outcome, degradedFrom: whitelistDegradedFrom };
+        }
+        return outcome;
+      } catch (error) {
+        if (error instanceof AuditStopUnknown) {
+          // 进程树未确认停止时置会话级粘滞态：严禁还原业务工作区，阻断后续阶段与发布，并保持 stageProcessActive。
+          stopUnknown = true;
+          this.stopUnknownReason = error.message;
+          throw error;
+        }
+        await this.cleanupAfterSubStage().catch(() => undefined);
+        throw error;
+      } finally {
+        if (!stopUnknown && !this.stopUnknownReason) {
+          await this.options.onStageStateChange?.(false).catch(() => undefined);
+        }
       }
     };
 
@@ -446,23 +541,43 @@ export class AuditStageSession {
       }
       const subjectId = typeof task['subjectId'] === 'string' ? task['subjectId'].trim() : '';
       const lead = this.leads.get(subjectId);
-      if (!lead) throw new Error(`verify.subjectId 未在初审阶段登记：${subjectId}`);
+      const history = lead ? null : await this.getHistory();
+      const awaitingCandidate = !lead && history
+        ? (history.byFindingId.get(subjectId) ?? history.byDirId.get(subjectId))
+        : undefined;
+      const isAwaitingExternal = Boolean(awaitingCandidate && awaitingCandidate.meta.status === 'awaiting_verification');
+      if (!lead && !isAwaitingExternal) {
+        throw new Error(`verify.subjectId 未在初审阶段登记且非待核验（awaiting_verification）历史问题：${subjectId}`);
+      }
+
+      const fallbackNav = lead
+        ? { path: lead.path, line: lead.line }
+        : {
+          path: awaitingCandidate!.meta.observations.at(-1)?.evidence[0]?.path
+            ?? awaitingCandidate!.meta.targetFiles[0]!,
+          line: awaitingCandidate!.meta.observations.at(-1)?.evidence[0]?.line ?? 1,
+        };
 
       const scenario = typeof task['scenario'] === 'string' ? task['scenario'].trim() : 'reachable_behavior';
       if (!scenario || scenario.length > 120 || /\r|\n/.test(scenario)) {
         throw new Error('verify.scenario 必须是简短单行中性场景标识（不超过 120 字符）');
       }
-      const navigation = validateVerifyNavigation(task['navigation'], { path: lead.path, line: lead.line });
+      const navigation = validateVerifyNavigation(task['navigation'], fallbackNav);
       const extraReqs = this.options.note.trim()
         ? this.options.note.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
         : [];
       const indexes = Array.isArray(task['expectationIndexes'])
         ? (task['expectationIndexes'] as unknown[]).filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < extraReqs.length)
         : [];
-      const expectedBehavior = [
-        `请针对场景 ${scenario} 独立核查：在 ${lead.path}:${String(lead.line)} 附近是否存在可触发的缺陷或冗余行为。`,
-        ...indexes.map((i) => `额外业务约束：${extraReqs[i]!}`),
-      ];
+      const expectedBehavior = isAwaitingExternal
+        ? [
+          `请针对场景 ${scenario} 独立核查：在 ${fallbackNav.path}:${String(fallbackNav.line)} 附近，原待核验问题是否已由当前基线代码真正修复（resolved）或仍然成立（confirmed），并给出可回读代码证据。`,
+          ...indexes.map((i) => `额外业务约束：${extraReqs[i]!}`),
+        ]
+        : [
+          `请针对场景 ${scenario} 独立核查：在 ${fallbackNav.path}:${String(fallbackNav.line)} 附近是否存在可触发的缺陷或冗余行为。`,
+          ...indexes.map((i) => `额外业务约束：${extraReqs[i]!}`),
+        ];
 
       const prompt = await renderAuditTemplate('verify', {
         auditId: this.options.auditId,
@@ -471,12 +586,14 @@ export class AuditStageSession {
         vcsType: this.options.vcs.type,
         taskId,
         subjectId,
-        question: `核查 ${lead.path}:${String(lead.line)}（场景：${scenario}）是否成立，以及实际触发前提与后果。`,
+        question: isAwaitingExternal
+          ? `独立核验 ${fallbackNav.path}:${String(fallbackNav.line)}（场景：${scenario}）在当前基线上是否已解决或仍然存在，并附真实代码证据。`
+          : `核查 ${fallbackNav.path}:${String(fallbackNav.line)}（场景：${scenario}）是否成立，以及实际触发前提与后果。`,
         navigation,
         expectedBehavior,
       });
 
-      const outcome = await runWithHandoffCleanup(prompt, VERIFY_SCHEMA);
+      const outcome = await runWithHandoffCleanup(prompt, isAwaitingExternal ? VERIFY_EXTERNAL_SCHEMA : VERIFY_SCHEMA);
       if (!outcome.ok) {
         this.stageFailures += 1;
         return { ok: false, stage, taskId, reason: outcome.reason, diagnostic: outcome.diagnostic };
@@ -484,11 +601,54 @@ export class AuditStageSession {
 
       const data = asObj(outcome.output, 'verify.output');
       const rawVerdict = data['verdict'];
+      const reason = oneLine(String(data['reason'] ?? ''));
+      const checked = await this.verifyEvidenceList(data['evidence']);
+
+      if (isAwaitingExternal) {
+        if (rawVerdict !== 'confirmed' && rawVerdict !== 'resolved' && rawVerdict !== 'refuted' && rawVerdict !== 'insufficient_evidence') {
+          return { ok: false, stage, taskId, reason: 'invalid_output', diagnostic: 'verify verdict 非法' };
+        }
+        const evidenceInScope = checked.valid.length > 0 && scopeCovers(this.options.scope, checked.valid.map((e) => e.path));
+        const mappedVerdict: VerifiedExternalReview['verdict'] = (rawVerdict === 'resolved' || rawVerdict === 'refuted')
+          ? (evidenceInScope ? 'resolved' : 'unverified')
+          : rawVerdict === 'confirmed'
+            ? (evidenceInScope ? 'confirmed' : 'unverified')
+            : 'unverified';
+        const extRecord: VerifiedExternalReview = {
+          findingId: awaitingCandidate!.meta.findingId,
+          verdict: mappedVerdict,
+          reason: checked.errors.length > 0 ? `${reason}（证据校验提示：${checked.errors.join('；')}）` : reason,
+          evidence: checked.valid,
+          executor: outcome.executorUsed ?? runner,
+        };
+        this.verifiedExternal.set(extRecord.findingId, extRecord);
+        if (mappedVerdict === 'confirmed') {
+          this.verified.set(subjectId, {
+            subjectId,
+            verdict: 'confirmed',
+            reason: extRecord.reason,
+            evidence: extRecord.evidence,
+            executor: extRecord.executor,
+          });
+        }
+        return {
+          ok: true,
+          stage,
+          taskId,
+          subjectId,
+          findingId: extRecord.findingId,
+          verdict: extRecord.verdict,
+          reason: extRecord.reason,
+          evidence: extRecord.evidence,
+          evidenceErrors: checked.errors,
+          executorUsed: outcome.executorUsed ?? runner,
+          ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
+        };
+      }
+
       if (rawVerdict !== 'confirmed' && rawVerdict !== 'refuted' && rawVerdict !== 'insufficient_evidence') {
         return { ok: false, stage, taskId, reason: 'invalid_output', diagnostic: 'verify verdict 非法' };
       }
-      const reason = oneLine(String(data['reason'] ?? ''));
-      const checked = await this.verifyEvidenceList(data['evidence']);
 
       // 证据门控：confirmed 必须具备经 Host 在固定基线核验通过的真实证据且落在 scope 内
       let finalVerdict: VerifiedLead['verdict'] = rawVerdict;
@@ -784,8 +944,13 @@ export class AuditStageSession {
   }
 
   async publish(rawPublication: unknown, _signal: AbortSignal): Promise<unknown> {
+    if (this.stopUnknownReason) {
+      throw new AuditStopUnknown(this.stopUnknownReason);
+    }
     if (this.published) throw new Error('本轮审查已发布，不能重复发布');
-    if (this.scanCount === 0) throw new Error('发布前至少需要完成一次初审（scan）');
+    if (this.scanCount === 0 && this.verifiedExternal.size === 0) {
+      throw new Error('发布前至少需要完成一次初审（scan）');
+    }
 
     const pub = asObj(rawPublication, 'publication');
     const rawFindings = Array.isArray(pub['findings']) ? pub['findings'] : [];
@@ -794,6 +959,14 @@ export class AuditStageSession {
     const historyLines = asStrArray(pub['history'] ?? [], 'history');
 
     const [history, reviewers] = await Promise.all([this.getHistory(), this.getReviewers()]);
+
+    // SPEC §5.6 硬门禁 1：scope 内存在历史记录却从未调用 queryAuditHistory 时拒绝发布（可重试错误）。
+    if (history.historyCount > 0 && this.historyQueryCount === 0) {
+      throw new Error(
+        `本轮审查范围存在 ${String(history.historyCount)} 条历史记录（含开放/待核验/拒绝记忆），发布前必须先调用 queryAuditHistory 查阅历史决策后再重新提交发布`,
+      );
+    }
+
     const existingDirIds = new Set(await this.options.store.listCandidateIds(this.options.source));
     const findings: PublishedFindingInput[] = [];
 
@@ -823,6 +996,7 @@ export class AuditStageSession {
         throw new Error(`findingId 格式非法：${rawFindingId}`);
       }
 
+      const existingIssue = history.byFindingId.get(rawFindingId);
       const registeredProposals = (this.proposalsBySubject.get(subjectId) ?? []).map((r) => r.proposal);
       const effectiveKind: IssueKind = issueKind === 'repair' && registeredProposals.length === 0 ? 'confirm' : issueKind;
       const dependsOnRaw = typeof item['dependsOn'] === 'string' && item['dependsOn'].trim() ? item['dependsOn'].trim() : null;
@@ -834,15 +1008,54 @@ export class AuditStageSession {
         finalKind = 'deferred';
         finalProposals = [];
       }
+      // SPEC §4.1：既有 rejected 问题追加新证据观察时冻结既有方案/补丁，不附加新补丁
+      if (existingIssue?.meta.status === 'rejected') {
+        finalProposals = [];
+      }
 
       const auditType = (typeof item['auditType'] === 'string' && AUDIT_TYPES.includes(item['auditType'].trim() as AuditType)
         ? item['auditType'].trim()
         : finalProposals[0]?.auditType ?? 'bugfix') as AuditType;
+      const rawTitle = oneLine(String(item['title'] ?? rawFindingId));
+      const explicitModule = typeof item['module'] === 'string' && item['module'].trim() ? item['module'].trim() : undefined;
+
+      // SPEC §4.6 / AC-MEMORY-01 硬门禁 2：对全部新发现前置执行负向记忆同指纹查重，阻断窗口内重复提报（含 confirm/deferred）。
+      if (!existingIssue) {
+        const candidateTargets = [...new Set([
+          ...verified.evidence.map((e) => e.path),
+          ...finalProposals.flatMap((p) => parsePatch(p.patchText).paths),
+        ])];
+        const resolvedMod = resolveIssueModule({
+          ...(explicitModule ? { module: explicitModule } : {}),
+          title: rawTitle,
+          targetFiles: candidateTargets,
+        });
+        const fullTitle = ensureModuleTitlePrefix(resolvedMod, rawTitle);
+        const dup = findDuplicateRejection(
+          {
+            id: '',
+            meta: {
+              findingId: rawFindingId,
+              module: resolvedMod,
+              targetFiles: candidateTargets,
+              auditType,
+              title: fullTitle,
+            },
+          },
+          history.allCandidates,
+          reviewers.rejectionMemoryDays,
+        );
+        if (dup) {
+          throw new Error(
+            `新发现 ${rawFindingId} 命中负向记忆窗口内同指纹拒绝记录，拒绝重复发布：原记录 ${dup.candidateId}（findingId=${dup.findingId}，rejectedAt=${dup.rejectedAt}，category=${dup.category}，reason=${dup.reason}）`,
+          );
+        }
+      }
 
       findings.push({
         findingId: rawFindingId,
-        title: oneLine(String(item['title'] ?? rawFindingId)),
-        ...(typeof item['module'] === 'string' && item['module'].trim() ? { module: item['module'].trim() } : {}),
+        title: rawTitle,
+        ...(explicitModule ? { module: explicitModule } : {}),
         auditType,
         issueKind: finalKind,
         dependsOn: finalKind === 'deferred' ? dependsOnRaw : null,
@@ -857,7 +1070,7 @@ export class AuditStageSession {
       });
     }
 
-    // 校验外部人工完成项复核结论（reviewedFindings）：支持按 findingId 或目录 ID 查找，且证据必须落在本轮 scope 内
+    // 校验外部人工完成项复核结论（reviewedFindings）：I20 要求 resolved / confirmed 必须经独立 verify 阶段核验通过。
     const reviewedExternal: ReviewedExternalFindingInput[] = [];
     if (Array.isArray(pub['reviewedFindings'])) {
       for (const rawRev of pub['reviewedFindings']) {
@@ -870,21 +1083,44 @@ export class AuditStageSession {
         const matchedExisting = history.byFindingId.get(rawRef) ?? history.byDirId.get(rawRef);
         const findingId = matchedExisting?.meta.findingId ?? rawRef;
         const status = rev['status'];
-        const verdict: ReviewedExternalFindingInput['verdict'] = status === 'resolved'
+        const requestedVerdict: ReviewedExternalFindingInput['verdict'] = status === 'resolved'
           ? 'resolved'
           : status === 'pending' || status === 'confirmed'
             ? 'confirmed'
             : 'unverified';
+        const verifiedExt = this.verifiedExternal.get(findingId);
+        const verifiedLead = this.verified.get(findingId) ?? (matchedExisting ? this.verified.get(matchedExisting.id) : undefined);
+
+        if (requestedVerdict === 'resolved' || requestedVerdict === 'confirmed') {
+          if (verifiedExt && verifiedExt.verdict === requestedVerdict) {
+            reviewedExternal.push({
+              findingId,
+              verdict: verifiedExt.verdict,
+              reason: oneLine(String(rev['reason'] ?? verifiedExt.reason)),
+              evidence: verifiedExt.evidence,
+            });
+            continue;
+          }
+          if (requestedVerdict === 'confirmed' && verifiedLead && verifiedLead.verdict === 'confirmed') {
+            reviewedExternal.push({
+              findingId,
+              verdict: 'confirmed',
+              reason: oneLine(String(rev['reason'] ?? verifiedLead.reason)),
+              evidence: verifiedLead.evidence,
+            });
+            continue;
+          }
+          throw new Error(
+            `外部完成项 ${findingId} 声明结论 ${requestedVerdict} 但尚未通过独立 verify 阶段核验，请先调用 runAuditStage(stage="verify", subjectId="${findingId}") 独立核验`,
+          );
+        }
+
         const rawEv = rev['evidence'] ? (Array.isArray(rev['evidence']) ? rev['evidence'] : [rev['evidence']]) : [];
         const checked = await this.verifyEvidenceList(rawEv);
-        const evidenceInScope = checked.valid.length > 0 && scopeCovers(this.options.scope, checked.valid.map((e) => e.path));
-        const finalVerdict = (verdict === 'resolved' || verdict === 'confirmed') && !evidenceInScope
-          ? 'unverified'
-          : verdict;
         reviewedExternal.push({
           findingId,
-          verdict: finalVerdict,
-          reason: oneLine(String(rev['reason'] ?? (finalVerdict === 'resolved' ? '独立复核确认问题已修复' : '外部完成项复核'))),
+          verdict: 'unverified',
+          reason: oneLine(String(rev['reason'] ?? '外部完成项暂未完成独立核验')),
           evidence: checked.valid,
         });
       }

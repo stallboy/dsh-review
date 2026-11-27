@@ -56,13 +56,24 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Date);
 }
 
-/** 判定审查 scope 是否覆盖给定业务路径集合（scope="." 表示全仓）。 */
+/** 判定审查 scope 是否覆盖给定业务路径集合（every；用于写侧 audit.md.issues 归属校验，scope="." 表示全仓）。 */
 export function scopeCovers(scope: string, files: readonly string[]): boolean {
-  const normalizedScope = scope.trim().replaceAll('\\', '/').replace(/\/+$/, '');
+  const normalizedScope = scope.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
   if (normalizedScope === '.' || normalizedScope === '') return true;
   if (files.length === 0) return false;
   return files.every((raw) => {
-    const file = raw.replaceAll('\\', '/').replace(/^\.\//, '');
+    const file = raw.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '');
+    return file === normalizedScope || file.startsWith(`${normalizedScope}/`);
+  });
+}
+
+/** 判定审查 scope 与给定业务路径集合是否存在交集（some；用于只读查询与 queryAuditHistory 避免跨目录遗漏）。 */
+export function scopeOverlaps(scope: string, files: readonly string[]): boolean {
+  const normalizedScope = scope.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+  if (normalizedScope === '.' || normalizedScope === '') return true;
+  if (files.length === 0) return false;
+  return files.some((raw) => {
+    const file = raw.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '');
     return file === normalizedScope || file.startsWith(`${normalizedScope}/`);
   });
 }

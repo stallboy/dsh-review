@@ -4,6 +4,7 @@
  * 历史补丁账本、失败修复尝试（防绕过永久封禁）、人类评论原文、人工决定、历史批准与未知扩展键。
  */
 
+import { retiredOptionIds } from './issue-review.js';
 import type { ReviewFrontmatter } from './types.js';
 
 function stableSerialize(value: unknown): string {
@@ -177,6 +178,38 @@ export function assertAppendOnlyHistory(
       const addedPatch = newMeta.patches[newMeta.patches.length - 1]!;
       if (addedPatch.baseRevision !== options.targetBase) {
         errors.push(`新补丁 ${addedPatch.patch} 的 base_revision（${addedPatch.baseRevision}）必须等于目标基线 ${options.targetBase}`);
+      }
+    }
+  }
+
+  if (options.mode === 'audit') {
+    // I6：写入/重开/发布时对照历史 patches[] 与 approval_history[] 拦截退役 option_id 复用。
+    const isReopeningClosed = oldMeta.status === 'approved' || oldMeta.status === 'resolved';
+    const retired = new Set<string>([
+      ...retiredOptionIds(oldMeta),
+      ...(isReopeningClosed ? oldMeta.options.map((o) => o.id) : []),
+      ...(isReopeningClosed ? oldMeta.patches.map((p) => p.optionId) : []),
+    ]);
+    for (const opt of newMeta.options) {
+      if (retired.has(opt.id)) {
+        errors.push(`方案 option_id（${opt.id}）已在历史周期退役，不得复用`);
+      }
+    }
+    // SPEC §4.1：既有 rejected 问题追加新证据观察时，必须保持 status=rejected、原 rejection 与负向记忆指纹字段及既有方案/补丁冻结。
+    if (oldMeta.status === 'rejected') {
+      if (newMeta.status !== 'rejected' || !sameValue(newMeta.rejection, oldMeta.rejection)) {
+        errors.push('既有 rejected 问题审查更新不得改写 status 或 rejection，请交人工显式 resume_review');
+      }
+      if (
+        newMeta.module !== oldMeta.module
+        || newMeta.auditType !== oldMeta.auditType
+        || newMeta.title !== oldMeta.title
+        || !sameValue(newMeta.targetFiles, oldMeta.targetFiles)
+      ) {
+        errors.push('既有 rejected 问题审查更新不得改写负向记忆指纹字段（module / target_files / audit_type / title）');
+      }
+      if (!sameValue(newMeta.options, oldMeta.options) || !sameValue(newMeta.patches, oldMeta.patches)) {
+        errors.push('既有 rejected 问题审查更新必须冻结既有 options 与 patches，仅可追加观察记录');
       }
     }
   }

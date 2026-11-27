@@ -6,6 +6,7 @@
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { AuditArchive, type AuditTrigger } from './audit-archive.js';
+import { parseAuditHistoryQueryParams } from './audit-history.js';
 import { AUDIT_TIMEOUT_MS, type AuditLeaseRecord } from './audit-lifecycle.js';
 import { openAuditStageChannel } from './audit-stage-channel.js';
 import { AuditStageSession } from './audit-stages.js';
@@ -13,7 +14,6 @@ import type { AuditStage } from './audit-prompts.js';
 import type { AuditExecutor, ExecuteAuditStage } from './audit-stage-runner.js';
 import type { StageSeal } from './audit-stage-artifacts.js';
 import { finalizeIssueAudit } from './issue-finalize.js';
-import { formatMemorySummary, topPerModule } from './memory.js';
 import type { RepoRecoveryStore } from './recovery-store.js';
 import { requireValidReviewers } from './reviewers.js';
 import { runAgent } from './runner.js';
@@ -59,18 +59,6 @@ export async function resolveAuditTarget(
   return target;
 }
 
-export async function negativeMemoryLines(
-  store: ReviewStore,
-  source?: SharedCandidateSource,
-): Promise<string> {
-  try {
-    const { entries, maxAntiPatterns } = await store.negativeMemoryEntries(source, source);
-    return formatMemorySummary(topPerModule(entries, maxAntiPatterns));
-  } catch {
-    return '- （无法读取负向记忆；请自行检查 .ai-review/。）';
-  }
-}
-
 export interface HeadlessAuditDeps {
   store: ReviewStore;
   vcs: VcsAdapter;
@@ -89,6 +77,8 @@ export interface HeadlessAuditDeps {
   onSeal?: (manifest: StageSeal, issueIds: string[]) => Promise<void>;
   onStageStateChange?: (active: boolean) => Promise<void>;
   recoveryStore?: RepoRecoveryStore;
+  finalizeWithLock?: <T>(fn: () => Promise<T>) => Promise<T>;
+  refreshCandidateSource?: () => Promise<SharedCandidateSource | undefined>;
 }
 
 export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<AuditOutcome> {
@@ -130,15 +120,13 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
   });
 
   const orchestratorPrompt = await session.buildOrchestratorPrompt(settings.runner === 'manual' ? 'manual' : 'headless');
-  const memorySummary = await negativeMemoryLines(store, deps.candidateSource);
 
   if (settings.runner === 'manual') {
-    const prompt = `${orchestratorPrompt}\n\n## 近期负向记忆（供去重参考）\n${memorySummary}\n`;
     return {
       manual: true,
       status: 'MANUAL_REQUIRED',
       auditId: lease.auditId,
-      prompt,
+      prompt: orchestratorPrompt,
       created: [],
       issues: [],
       report: null,
@@ -165,16 +153,14 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
       return session.publish(input['publication'], reqSignal);
     }
     if (op === 'queryAuditHistory') {
-      return session.queryHistory(typeof input['disposition'] === 'string' ? input['disposition'] : undefined);
+      const { operation: _op, ...queryFields } = input;
+      return session.queryHistory(parseAuditHistoryQueryParams(queryFields));
     }
     throw new Error(`未知阶段操作：${String(op ?? '')}`);
   });
 
   const fullPrompt = [
     orchestratorPrompt,
-    '',
-    '## 近期负向记忆（供去重参考）',
-    memorySummary,
     '',
     channel.instructions,
   ].join('\n');
@@ -196,6 +182,34 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
     channel.close();
   }
 
+  // SPEC §5.3 / I18：总调度或任一子阶段无法确认后代进程树已停止时，严禁还原或收尾提交，立即保留现场进 RECOVERY_REQUIRED。
+  const stageStopUnknown = session.getStopUnknownReason()
+    ?? (lease.stageProcessActive ? '子阶段执行器退出后未能确认后代进程树已完全停止，已保留现场待人工核验' : null);
+  if (runResult.processTreeStopped === false || stageStopUnknown) {
+    const detail = stageStopUnknown ?? '总调度执行器退出后未能确认后代进程树已完全停止，已保留现场待人工核验';
+    await deps.recoveryStore?.markRecoveryRequired(root, {
+      kind: 'audit',
+      reason: 'RESTORE_INCOMPLETE',
+      detail,
+    }).catch(() => undefined);
+    return {
+      manual: false,
+      status: 'RECOVERY_REQUIRED',
+      reason: 'RESTORE_INCOMPLETE',
+      detail,
+      auditId: lease.auditId,
+      created: [],
+      issues: [],
+      report: null,
+      commitRevision: null,
+      baseRevision: base,
+      targetPath: target.targetPath,
+      warnings: [detail],
+      message: detail,
+      ...(runResult.outputTail ? { outputTail: channel.redact(runResult.outputTail) } : {}),
+    };
+  }
+
   if (deps.signal?.aborted || runResult.aborted) {
     await vcs.revertBusinessWorkspace().catch(() => undefined);
     return {
@@ -214,28 +228,36 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
   }
 
   const runError = runResult.ok ? null : (runResult.errorMessage ?? '总调度执行器异常结束');
-  const finalized = await finalizeIssueAudit(
-    {
-      store,
-      vcs,
-      log,
-      ...(deps.candidateSource ? { candidateSource: deps.candidateSource } : {}),
-      ...(deps.signal ? { signal: deps.signal } : {}),
-      ...(deps.scheduledBaseMatches ? { scheduledBaseMatches: deps.scheduledBaseMatches } : {}),
-      ...(deps.recoveryStore ? { recoveryStore: deps.recoveryStore } : {}),
-    },
-    {
-      auditId: lease.auditId,
-      baseRevision: base,
-      targetPath: target.targetPath,
-      trigger: deps.trigger,
-      ...(lease.svnUrl ? { svnUrl: lease.svnUrl } : {}),
-      beforeIds: new Set(lease.candidateIdsBefore),
-      ...(publishedIssueIds ? { publishedIssueIds } : {}),
-      ...(stageSeal ? { stageSeal } : {}),
-      runError,
-    },
-  );
+  const runFinalize = async () => {
+    const freshSource = deps.refreshCandidateSource
+      ? await deps.refreshCandidateSource()
+      : deps.candidateSource;
+    return finalizeIssueAudit(
+      {
+        store,
+        vcs,
+        log,
+        ...(freshSource ? { candidateSource: freshSource } : {}),
+        ...(deps.signal ? { signal: deps.signal } : {}),
+        ...(deps.scheduledBaseMatches ? { scheduledBaseMatches: deps.scheduledBaseMatches } : {}),
+        ...(deps.recoveryStore ? { recoveryStore: deps.recoveryStore } : {}),
+      },
+      {
+        auditId: lease.auditId,
+        baseRevision: base,
+        targetPath: target.targetPath,
+        trigger: deps.trigger,
+        ...(lease.svnUrl ? { svnUrl: lease.svnUrl } : {}),
+        beforeIds: new Set(lease.candidateIdsBefore),
+        ...(publishedIssueIds ? { publishedIssueIds } : {}),
+        ...(stageSeal ? { stageSeal } : {}),
+        runError,
+      },
+    );
+  };
+  const finalized = deps.finalizeWithLock
+    ? await deps.finalizeWithLock(runFinalize)
+    : await runFinalize();
 
   return {
     manual: false,
@@ -287,11 +309,10 @@ export async function previewAuditPrompt(input: {
     ...(input.settings.dshCommand ? { dshCommand: input.settings.dshCommand } : {}),
   });
   const orchestratorPrompt = await session.buildOrchestratorPrompt(input.mode);
-  const memorySummary = await negativeMemoryLines(input.store, input.source);
   return {
     auditId,
     reportPath: `.ai-review/audits/${auditId}/audit.md`,
     baseRevision: base,
-    prompt: `${orchestratorPrompt}\n\n## 近期负向记忆（供去重参考）\n${memorySummary}\n`,
+    prompt: `${orchestratorPrompt}\n\n## 历史决策查阅说明（纯预览模式）\n当前为无在线工具通道的纯预览模式，请自行只读检查 \`.ai-review/\` 或调用只读 \`GET /findings\` 核对历史问题与既往拒绝理由。\n`,
   };
 }

@@ -118,14 +118,13 @@ for (const leaseState of ['active', 'releasable']) {
         const response = await request();
         assert.equal(response.status, 409, await response.text());
         assert.equal((await (await fetch(`${base}/connection`)).json()).configured, false);
-        assert.equal(JSON.parse(await readFile(stateFile, 'utf8')).leases[0].state, leaseState);
-        if (leaseState === 'releasable') {
-            const release = await fetch(`${base}/api/audit/release`, { method: 'POST', headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ auditId: lease.auditId, confirmStopped: true }) });
-            assert.equal(release.status, 200, await release.text());
-            const enabled = await request();
-            assert.equal(enabled.status, 200, await enabled.text());
-        }
+        // SPEC §5.6 / AC-SCHEDULE-01：重启加载后原 active 租约自动降级为 releasable（保持阻塞且允许核验释放）。
+        assert.equal(JSON.parse(await readFile(stateFile, 'utf8')).leases[0].state, 'releasable');
+        const release = await fetch(`${base}/api/audit/release`, { method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ auditId: lease.auditId, confirmStopped: true }) });
+        assert.equal(release.status, 200, await release.text());
+        const enabled = await request();
+        assert.equal(enabled.status, 200, await enabled.text());
     });
 }
 

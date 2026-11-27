@@ -18,6 +18,9 @@ export async function runAuditChannel(prompt, { empty = false } = {}) {
     }
     const stage = (stage, task) => invoke({ operation: 'runAuditStage', stage, runner: 'codex', task });
     assert.equal((await send({ operation: 'queryAuditHistory' }, false)).status, 404);
+    const historyResp = await invoke({ operation: 'queryAuditHistory' });
+    assert.equal(typeof historyResp.result.total, 'number');
+    assert.ok(Array.isArray(historyResp.result.items));
     const scan = await stage('scan', { taskScope: ['src'], scenarios: [], questions: [], constraints: [] });
     if (empty) {
         const { result } = await invoke({ operation: 'publishAuditArtifacts', publication: {

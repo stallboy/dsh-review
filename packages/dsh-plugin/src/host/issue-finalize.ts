@@ -325,11 +325,36 @@ export async function finalizeIssueAudit(
           batchFindingToId.set(meta.findingId, id);
         }
 
-        if (!scopeCovers(scope, meta.observations.flatMap((o) => o.evidence.map((e) => e.path)))) {
-          result.errors.push(`问题 ${id} 的观察证据路径超出本轮审查范围 ${scope}`);
+        const priorAny = input.beforeIds.has(id) ? allSharedById.get(id) : undefined;
+        // SPEC §3.5 / I15：audit.md.issues 范围校验仅核验本轮观察的证据路径落在 scope 内（避免跨目录既有问题被历史观察误拦）。
+        const roundObservations = meta.observations.filter((o) => o.auditId === input.auditId);
+        const observationsForRound = roundObservations.length > 0
+          ? roundObservations
+          : priorAny && !priorAny.parseError
+            ? meta.observations.slice(priorAny.meta.observations.length)
+            : meta.observations;
+        const roundEvidencePaths = observationsForRound.flatMap((o) => o.evidence.map((e) => e.path));
+        if (roundEvidencePaths.length > 0 && !scopeCovers(scope, roundEvidencePaths)) {
+          result.errors.push(`问题 ${id} 本轮观察证据路径超出审查范围 ${scope}`);
+        }
+        // 无 stageSeal 的手动收尾路径，在固定基线上补齐本轮观察证据行号与原文核验。
+        if (!input.stageSeal) {
+          for (const obs of observationsForRound) {
+            for (const ev of obs.evidence) {
+              const content = await vcs.readFileAt(input.baseRevision, ev.path).catch(() => null);
+              if (content === null) {
+                result.errors.push(`证据文件在起始基线 ${input.baseRevision} 下不存在：${ev.path}`);
+                continue;
+              }
+              const lines = content.replace(/\r\n/g, '\n').split('\n');
+              const actualLine = lines[ev.line - 1];
+              if (actualLine === undefined || !actualLine.includes(ev.excerpt.trim())) {
+                result.errors.push(`证据 ${ev.path}:${String(ev.line)} 在起始基线未包含声明原文`);
+              }
+            }
+          }
         }
         if (input.beforeIds.has(id)) {
-          const priorAny = allSharedById.get(id);
           if (priorAny?.parseError) {
             // SPEC §5.1：broken 问题仅允许 Owner 人工修复，禁止 AI 审查自动覆写
             result.errors.push(`问题 ${id} 在共享快照中处于 broken 状态，禁止 AI 审查自动覆写`);
@@ -344,8 +369,9 @@ export async function finalizeIssueAudit(
         }
         result.errors.push(...(await store.validateFullCandidate(detail.candidate)));
 
-        // 对所有当前有效方案的最新补丁做只读应用预检（绝不应用待审补丁、绝不跑修复门禁；已解决/已批准问题不重检历史补丁）
+        // I4：新待审/本轮变更补丁必须通过只读预检，未变更的历史补丁仅验完整性与 sha256，不强求当前基线可应用。
         if (meta.status !== 'resolved' && meta.status !== 'approved') {
+          const priorMeta = priorAny && !priorAny.parseError ? priorAny.meta : null;
           for (const option of meta.options) {
             const patchEntry = meta.patches.find((p) => p.id === option.currentPatch);
             if (!patchEntry) continue;
@@ -365,13 +391,19 @@ export async function finalizeIssueAudit(
             if (parsed.unsafeModes.length > 0) {
               result.errors.push(`补丁 ${patchEntry.patch} 包含禁止的文件模式（${parsed.unsafeModes.join(', ')}）`);
             }
-            const check = await vcs.checkPatch(patchAbs);
-            if (!check.ok) {
-              result.errors.push(`补丁 ${patchEntry.patch} 只读应用预检失败：${check.message}`);
-            }
-            if (vcs.type === 'svn' && result.errors.length === 0) {
-              const stamped = await stampSvnApprovalSource(vcs, patchEntry, parsed.paths);
-              if (stamped) await store.write(detail.candidate, { touchUpdatedAt: false });
+            const priorOpt = priorMeta?.options.find((o) => o.id === option.id);
+            const isNewOrChangedPatch = !priorMeta
+              || patchEntry.id > priorMeta.patches.length
+              || priorOpt?.currentPatch !== option.currentPatch;
+            if (isNewOrChangedPatch) {
+              const check = await vcs.checkPatch(patchAbs);
+              if (!check.ok) {
+                result.errors.push(`补丁 ${patchEntry.patch} 只读应用预检失败：${check.message}`);
+              }
+              if (vcs.type === 'svn' && result.errors.length === 0) {
+                const stamped = await stampSvnApprovalSource(vcs, patchEntry, parsed.paths);
+                if (stamped) await store.write(detail.candidate, { touchUpdatedAt: false });
+              }
             }
           }
         }

@@ -66,6 +66,7 @@ import {
   runModeBJob,
 } from './api-writers.js';
 import { runAuditSelfTest, type AuditSelfTestOutcome } from './audit-self-test.js';
+import type { AuditHistoryQueryParams } from './audit-history.js';
 import { AuditLifecycle, type AuditLeaseRecord, type LeaseStore } from './audit-lifecycle.js';
 import type { AuditStage } from './audit-prompts.js';
 import type { AuditExecutor } from './audit-stage-runner.js';
@@ -335,9 +336,9 @@ export class ReviewApi implements ApiHost {
     return publishAuditStagesForSession(this, sessionId, publication, signal);
   }
 
-  async queryAuditHistory(sessionId: string, disposition?: string): Promise<unknown> {
+  async queryAuditHistory(sessionId: string, query?: AuditHistoryQueryParams | string): Promise<unknown> {
     await this.ready();
-    return queryAuditHistoryForSession(this, sessionId, disposition);
+    return queryAuditHistoryForSession(this, sessionId, query);
   }
 
   /** 供中央托管节点与测试直接调用，不经 HTTP 传输层。 */

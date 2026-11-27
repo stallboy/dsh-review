@@ -7,7 +7,7 @@ import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
 import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
 import { resolveOwner } from '../packages/dsh-plugin/dist/host/reviewers.js';
-import { formatMemorySummary } from '../packages/dsh-plugin/dist/host/memory.js';
+import { queryAuditHistoryEnvelope } from '../packages/dsh-plugin/dist/host/audit-history.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
 import { writeCandidate } from './fixtures/contract.mjs';
 
@@ -123,7 +123,7 @@ test('§6.3：/audit/manual 创建可追踪 audit Job；active 租约 release 40
 test('AC-ROUTING-01：reviewers 规则 paths+tags 必须 AND 命中才参与', () => {
   const base = {
     defaultOwner: 'default', rules: [], staleDays: 14,
-    rejectionMemoryDays: 30, maxAntiPatterns: 20, exists: true, valid: true, errors: [],
+    rejectionMemoryDays: 30, exists: true, valid: true, errors: [],
   };
   const config = {
     ...base,
@@ -137,15 +137,31 @@ test('AC-ROUTING-01：reviewers 规则 paths+tags 必须 AND 命中才参与', (
   assert.equal(resolveOwner({ ...base, rules: [] }, { paths: ['x'], tags: [] }).owner, 'default');
 });
 
-test('AC-MEMORY-01：负向记忆摘要包含 target_files/audit_type，未知分类归 unspecified', () => {
-  const text = formatMemorySummary([{
-    candidateId: '2026-11/x', findingId: 'fx', module: 'net', title: '标题', targetFiles: ['src/a.ts'], auditType: 'bugfix',
-    rejectedAt: '2026-11-01T00:00:00Z', rejectedAtMs: Date.now(), reason: '原因', category: 'unspecified',
-    relatedSymbols: [], fingerprint: '[]',
-  }]);
-  assert.match(text, /src\/a\.ts/);
-  assert.match(text, /bugfix/);
-  assert.match(text, /unspecified/);
+test('AC-MEMORY-01：queryAuditHistoryEnvelope 包含 targetFiles/auditType，未知分类归 unspecified', () => {
+  const env = queryAuditHistoryEnvelope([{
+    id: '2026-11/x',
+    month: '2026-11',
+    slug: 'x',
+    dirPath: '/tmp/x',
+    reviewPath: '/tmp/x/review.md',
+    body: '',
+    sections: { problem: '', rootCause: '', solution: '', humanJudgment: '', evidence: '', history: '' },
+    humanJudgment: [],
+    humanJudgmentDeclared: true,
+    meta: {
+      schemaVersion: 1, findingId: 'fx', module: 'net', title: 'net: 标题', targetFiles: ['src/a.ts'], auditType: 'bugfix',
+      issueKind: 'confirm', dependsOn: null, priority: 'P2', baseRevision: 'abc',
+      createdAt: '2026-11-01T00:00:00Z', updatedAt: '2026-11-01T00:00:00Z', owner: 'alice', tags: [], ticket: null,
+      status: 'rejected', recordRevision: 1, patches: [], options: [], observations: [], decisions: [],
+      repairAttempts: [], comments: [], humanDecisions: [], approval: null, approvalHistory: [],
+      rejection: { rejectedBy: 'alice', rejectedAt: '2026-11-01T00:00:00Z', reason: '原因', category: 'custom_unknown' },
+      commitMessage: null,
+    },
+  }], '.', { hasRejectionHistory: true }, 30, Date.parse('2026-11-05T00:00:00Z'));
+  assert.equal(env.total, 1);
+  assert.deepEqual(env.items[0].targetFiles, ['src/a.ts']);
+  assert.equal(env.items[0].auditType, 'bugfix');
+  assert.equal(env.items[0].lastRejection?.category, 'unspecified');
 });
 
 test('§5.7：取消运行中的 headless audit 会终止 Runner 进程并返回 ABORTED', async () => {

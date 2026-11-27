@@ -41,12 +41,13 @@ const CONTRACT: Record<AuditTemplate, string> = {
   orchestrator: [
     '按正确性、安全性、负载下的稳定性、测试、性能和精简的顺序安排覆盖。',
     'P0 为严重数据损坏、关键权限边界失效或核心服务大范围不可用；P1 为典型条件下有实质影响的核心路径错误；P2 为局部或受限缺陷；P3 为有证据的低收益改进。',
+    '两阶段历史查阅纪律：当任务上下文显示存在历史问题时，先调用 queryAuditHistory 查阅待跟进项（awaiting_verification / defer / human_takeover / undecided）；严禁将历史 accept_as_is 拒绝理由透传给 scan 或 verify 子阶段；待 verify 独立确认发现后，再按 module / pathPrefix 调用 queryAuditHistory(hasRejectionHistory=true) 核对既往拒绝日期、理由、相关符号与阻止窗口。',
     'A 类（repair）须消除根因、收敛影响、保持公开 API/协议/持久化格式兼容，并推荐置信度最高的 1–2 个互斥完整补丁，审查阶段仅做只读预检、不应用补丁验证修复效果。',
     'B 类（confirm）交付可直接交给外部执行人的完整文字方案；Deferred（deferred）须提供稳定前置 finding_id（depends_on）。',
     '遵循「软引导 + Host 强还原」策略：优先在 .ai-review/ 与 .tmp/ 工作，Agent 退出前将有效证据归档到 evidence/，Host 在子阶段交接及收尾前强制还原所有非 .ai-review/ 改动并清空 .tmp/。',
     AUDIT_TYPE_GUIDE,
   ].join(''),
-  scan: '只读初审。在项目原工作目录的完整 Harness Loop 中自主搜索与读取源码（不受 scope 限制跨目录追踪调用方与测试），从入口追到真实分支、状态变化与保护逻辑。缺陷须有可观察后果，精简须有全仓引用搜索证据。未覆盖项记入 limits。',
+  scan: `只读初审。在项目原工作目录的完整 Harness Loop 中自主搜索与读取源码（不受 scope 限制跨目录追踪调用方与测试），从入口追到真实分支、状态变化与保护逻辑。缺陷须有可观察后果，精简须有全仓引用搜索证据。未覆盖项记入 limits。${AUDIT_TYPE_GUIDE}`,
   verify: '固定基线，独立验证一条中性问题，不继承初审推理、等级或修法。对可达性、实际后果与阻止触发的保护都须核对。成立、排除或证据不足都要给具体理由；确定结论须附可回读的路径、行号、原文和理由。必要取证优先在 .ai-review/ 与 .tmp/ 工作，有效材料须在退出前归档到 evidence/。',
   patch: [
     '在项目原工作目录的完整 Harness Loop 中自主读取文件，消除根因并保持公开 API、协议和持久化格式。',

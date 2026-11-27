@@ -82,7 +82,11 @@ test('previewAuditPrompt includes scope, owner routing and existing negative mem
   assert.match(preview.prompt, new RegExp(head));
   assert.match(preview.prompt, /重点检查边界条件/);
   assert.match(preview.prompt, /tester/);
-  assert.match(preview.prompt, /业务特意保留减法/);
+  // SPEC §4.6：禁止向提示词预注入历史拒绝理由，仅提供计数与 queryAuditHistory / 预览降级指引。
+  assert.doesNotMatch(preview.prompt, /业务特意保留减法/);
+  assert.match(preview.prompt, /"acceptedAsIs": 1/);
+  assert.match(preview.prompt, /queryAuditHistory/);
+  assert.match(preview.prompt, /GET \/findings/);
 });
 
 test('previewAuditPrompt session mode instructs orchestrator without allowing VCS commits', async () => {

@@ -40,7 +40,6 @@ export interface ReviewersConfig {
   rules: ReviewerRule[];
   staleDays: number;
   rejectionMemoryDays: number;
-  maxAntiPatterns: number;
   shadowGit: ShadowGitConfig;
   exists: boolean;
   valid: boolean;
@@ -57,7 +56,6 @@ export interface OwnerResolution {
 
 export const DEFAULT_STALE_DAYS = 14;
 export const DEFAULT_REJECTION_MEMORY_DAYS = 30;
-export const DEFAULT_MAX_ANTI_PATTERNS = 20;
 
 export function reviewersPath(repoRoot: string): string {
   return path.join(repoRoot, '.ai-review', 'reviewers.yml');
@@ -71,7 +69,6 @@ export function serializeInitialReviewers(defaultOwner: string): string {
     rules: [],
     stale_days: DEFAULT_STALE_DAYS,
     rejection_memory_days: DEFAULT_REJECTION_MEMORY_DAYS,
-    max_anti_patterns: DEFAULT_MAX_ANTI_PATTERNS,
   };
   return `# dsh-code-review 负责人路由与周期配置\n${dump(doc, { lineWidth: -1, noRefs: true })}`;
 }
@@ -108,7 +105,6 @@ export function parseReviewersYaml(text: string): ReviewersConfig {
       rules: [],
       staleDays: DEFAULT_STALE_DAYS,
       rejectionMemoryDays: DEFAULT_REJECTION_MEMORY_DAYS,
-      maxAntiPatterns: DEFAULT_MAX_ANTI_PATTERNS,
       shadowGit: defaultShadowGitConfig(),
       exists: true,
       valid: false,
@@ -121,7 +117,6 @@ export function parseReviewersYaml(text: string): ReviewersConfig {
       rules: [],
       staleDays: DEFAULT_STALE_DAYS,
       rejectionMemoryDays: DEFAULT_REJECTION_MEMORY_DAYS,
-      maxAntiPatterns: DEFAULT_MAX_ANTI_PATTERNS,
       shadowGit: defaultShadowGitConfig(),
       exists: true,
       valid: false,
@@ -139,12 +134,7 @@ export function parseReviewersYaml(text: string): ReviewersConfig {
     'rejection_memory_days',
     errors,
   );
-  const maxAntiPatterns = positiveInt(
-    record['max_anti_patterns'],
-    DEFAULT_MAX_ANTI_PATTERNS,
-    'max_anti_patterns',
-    errors,
-  );
+  // AC-ROUTING-01：历史废弃键（如 max_anti_patterns）及其他未知顶层键按未知键静默忽略。
 
   const rules: ReviewerRule[] = [];
   if (record['rules'] !== undefined) {
@@ -204,7 +194,6 @@ export function parseReviewersYaml(text: string): ReviewersConfig {
     rules,
     staleDays,
     rejectionMemoryDays,
-    maxAntiPatterns,
     shadowGit,
     exists: true,
     valid: errors.length === 0,
@@ -233,7 +222,6 @@ export async function loadReviewers(
       rules: [],
       staleDays: DEFAULT_STALE_DAYS,
       rejectionMemoryDays: DEFAULT_REJECTION_MEMORY_DAYS,
-      maxAntiPatterns: DEFAULT_MAX_ANTI_PATTERNS,
       shadowGit: defaultShadowGitConfig(),
       exists: false,
       valid: false,
