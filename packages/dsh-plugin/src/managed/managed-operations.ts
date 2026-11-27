@@ -2,19 +2,23 @@ import { realpath, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import type {
+    ApprovalStage,
+    ApprovalStageEntry,
+    AuditLeaseSummary,
     AuditSummary,
     CandidateSummary,
     IssueFindingView,
     JsonRecord,
     ManagedCommand,
-    ManagedOperation,
     ManagedQuery,
     ManagedQueryResult,
     ManagedResult,
+    Operation,
     ProjectRecord,
     ProjectSnapshot,
     WorkspaceRegistration,
 } from '@dsh-review/protocol';
+import type { ProgressEmitter } from './managed-node.js';
 import { ReviewApi } from '../host/api.js';
 import { withSharedView } from '../host/api-context.js';
 import type { ManagedAuditSessions } from './managed-config.js';
@@ -39,7 +43,7 @@ export interface ManagedWorkspace {
     settings?: Partial<Pick<AppSettings, 'runner' | 'dshCommand' | 'externalCommand' | 'gateTimeoutMs' | 'syncBeforeApprove' | 'autoFixOnFailure' | 'stageExecutors' | 'shadowGitRoot'>>;
 }
 
-const routes: Record<Exclude<ManagedOperation, 'audit-self-test'>, string> = {
+const routes: Record<Exclude<Operation, 'audit-self-test'>, string> = {
     approve: '/approve',
     comments: '/comments',
     'comments-batch': '/comments/batch',
@@ -54,6 +58,7 @@ const routes: Record<Exclude<ManagedOperation, 'audit-self-test'>, string> = {
     'audit-finalize': '/audit/finalize',
     'audit-release': '/audit/release',
     'candidate-finalize': '/candidate/finalize',
+    'recovery-clear': '/recovery/clear',
     sync: '/sync',
 };
 
@@ -309,7 +314,7 @@ export class ManagedOperations {
     async execute(
         command: ManagedCommand,
         signal: AbortSignal,
-        emit: (line: string) => void,
+        emit: ProgressEmitter,
         project: ProjectRecord,
         reportStopping?: (line: string) => Promise<void>,
         nodeShutdown?: AbortSignal,
@@ -340,6 +345,56 @@ export class ManagedOperations {
                 outcome: outcome as unknown as ManagedResult['outcome'],
                 delivery: { state: 'not_required' },
             };
+            this.options.journal.checkpoint(command.commandId, { phase: 'finished', result });
+            return result;
+        }
+        if (command.operation === 'recovery-clear') {
+            this.options.journal.checkpoint(command.commandId, { phase: 'invoking', workspaceId: project.workspaceId });
+            const response = await runtime.api.invoke({
+                method: 'POST',
+                path: '/recovery/clear',
+                body: { ...command.payload },
+                actor: { ...command.actor, commandId: command.commandId },
+            });
+            const data = object(response.body);
+            let outcome: ManagedResult['outcome'];
+            if (response.status >= 400) {
+                const error = object(data.error), details = object(error.details);
+                outcome = {
+                    status: 'ABORTED',
+                    reason: details.reason ?? error.code ?? 'RECOVERY_STILL_BLOCKED',
+                    cleared: false,
+                    message: error.message ?? '无法解除恢复阻塞，请先清理工作区',
+                    httpStatus: response.status,
+                };
+            } else if (data.cleared === true) {
+                outcome = { ...data, status: 'SUCCEEDED', cleared: true, message: '已核验工作区并解除恢复阻塞' };
+            } else {
+                // 本地未记录持久化 recoveryStore 阻塞时，仍须核验工作区、.ai-review/、Git 活动状态与审查租约后才允许解除中央恢复态。
+                const verified = await runtime.api.withWriteLock(runtime.root, async () => {
+                    const current = await runtime.api.runtimeFor(new URL('http://managed/'));
+                    const clean = await current.vcs.ensureCleanWorkspace();
+                    if (!clean.clean) return { ok: false, message: `无法解除恢复阻塞：业务工作区仍不干净（${clean.dirtyPaths.join(', ') || clean.message}）` };
+                    const aiDirty = await current.vcs.hasUncommittedAiReviewChanges?.().catch(() => null);
+                    if (aiDirty === true || aiDirty === null) {
+                        return { ok: false, message: aiDirty === null ? '无法解除恢复阻塞：无法读取 .ai-review/ 的 VCS 状态' : '无法解除恢复阻塞：.ai-review/ 仍存在未提交改动' };
+                    }
+                    if (current.vcs.type === 'git' && (await current.vcs.hasActiveGitOperation?.())) {
+                        return { ok: false, message: '无法解除恢复阻塞：Git 仍处于未完成的合并/变基状态' };
+                    }
+                    if (runtime.api.auditLifecycle.blockingLeaseFor(runtime.root)) {
+                        return { ok: false, message: '无法解除恢复阻塞：存在未释放的审查租约，请先在任务页对原审查任务执行恢复核验（recover）' };
+                    }
+                    return { ok: true, message: '已核验工作区与 VCS 状态干净，恢复阻塞已解除' };
+                });
+                outcome = verified.ok
+                    ? { status: 'SUCCEEDED', cleared: true, message: verified.message }
+                    : { status: 'ABORTED', reason: 'RECOVERY_STILL_BLOCKED', cleared: false, message: verified.message };
+            }
+            const result: ManagedResult = { outcome, delivery: { state: 'not_required' } };
+            if (outcome.status === 'SUCCEEDED' && outcome.cleared === true) {
+                this.options.journal.settleProjectRecoveryCleared(command.projectId, command.commandId);
+            }
             this.options.journal.checkpoint(command.commandId, { phase: 'finished', result });
             return result;
         }
@@ -395,6 +450,8 @@ export class ManagedOperations {
         } else if (typeof data.jobId === 'string') {
             this.options.journal.checkpoint(command.commandId, { ...this.options.journal.recoveryData(command.commandId), phase: 'job', workspaceId: project.workspaceId, jobId: data.jobId, ...session });
             let offset = 0;
+            let lastStageKey = '';
+            let lastStages: ApprovalStageEntry[] | undefined;
             const cancel = () => runtime.api.jobManager.abort(String(data.jobId));
             if (!inSession) {
                 signal.addEventListener('abort', cancel, { once: true });
@@ -405,7 +462,25 @@ export class ManagedOperations {
                     const job = runtime.api.jobManager.get(data.jobId);
                     if (!job) throw new Error('执行 Job 记录丢失，需要核验现场');
                     const start = job.logStartOffset ?? 0;
-                    for (const line of job.log.slice(Math.max(0, offset - start))) emit(line);
+                    const newLines = job.log.slice(Math.max(0, offset - start));
+                    const stageMeta = (job.stage || job.stages?.length)
+                        ? {
+                            ...(job.stage ? { stage: job.stage as ApprovalStage } : {}),
+                            ...(job.stages?.length ? { stages: structuredClone(job.stages) as ApprovalStageEntry[] } : {}),
+                        }
+                        : undefined;
+                    if (stageMeta?.stages) lastStages = stageMeta.stages;
+                    const stageKey = stageMeta ? JSON.stringify(stageMeta) : '';
+                    const stageChanged = Boolean(stageMeta && stageKey !== lastStageKey);
+                    if (newLines.length > 0) {
+                        for (let i = 0; i < newLines.length; i += 1) {
+                            emit(newLines[i]!, i === newLines.length - 1 && stageChanged ? stageMeta : undefined);
+                        }
+                        if (stageChanged) lastStageKey = stageKey;
+                    } else if (stageChanged) {
+                        emit('', stageMeta);
+                        lastStageKey = stageKey;
+                    }
                     offset = start + job.log.length;
                     if (job.status === 'running' && nodeShutdown?.aborted && session && runtime.api.isAuditStopping(session.auditId)) nodeShutdown.throwIfAborted();
                     if (job.status !== 'running') {
@@ -417,6 +492,12 @@ export class ManagedOperations {
                     await new Promise(resolve => setTimeout(resolve, 100));
                 }
             } finally { signal.removeEventListener('abort', cancel); }
+            if (lastStages && command.operation === 'approve') {
+                this.options.journal.checkpoint(command.commandId, {
+                    ...this.options.journal.recoveryData(command.commandId),
+                    stages: lastStages,
+                });
+            }
         } else {
             const commitRevision = data.commitRevision ?? object(data.commit).commitRevision;
             outcome = { ...data, status: typeof commitRevision === 'string' ? 'COMMITTED' : 'SUCCEEDED', ...(typeof commitRevision === 'string' ? { commitRevision } : {}) };
@@ -439,7 +520,34 @@ export class ManagedOperations {
                 : commit ? { state: 'pending', commitRevision: commit } : { state: 'not_required' },
         };
         this.options.journal.checkpoint(command.commandId, { phase: 'business_finished', result, ...session });
-        if (commit && !unverifiedRecovery) result.delivery = await runtime.api.withWriteLock(runtime.root, () => runtime.delivery.deliver(commit!));
+        if (commit && !unverifiedRecovery) {
+            const savedStages = Array.isArray(this.options.journal.recoveryData(command.commandId)?.stages)
+                ? structuredClone(this.options.journal.recoveryData(command.commandId)!.stages) as ApprovalStageEntry[]
+                : undefined;
+            if (savedStages) {
+                const deliverStart = new Date().toISOString();
+                const withRunning: ApprovalStageEntry[] = [
+                    ...savedStages.filter(s => s.stage !== 'deliver'),
+                    { stage: 'deliver', status: 'running', startedAt: deliverStart },
+                ];
+                emit('正在交付远端…', { stage: 'deliver', stages: withRunning });
+                result.delivery = await runtime.api.withWriteLock(runtime.root, () => runtime.delivery.deliver(commit!));
+                const deliveredOk = result.delivery.state === 'delivered' || result.delivery.state === 'not_required';
+                const withDone: ApprovalStageEntry[] = [
+                    ...savedStages.filter(s => s.stage !== 'deliver'),
+                    {
+                        stage: 'deliver',
+                        status: deliveredOk ? 'completed' : 'failed',
+                        startedAt: deliverStart,
+                        finishedAt: new Date().toISOString(),
+                        ...(result.delivery.reason ? { detail: result.delivery.reason } : {}),
+                    },
+                ];
+                emit(deliveredOk ? '远端交付完成' : `远端交付未完成：${result.delivery.reason ?? result.delivery.state}`, { stage: 'deliver', stages: withDone });
+            } else {
+                result.delivery = await runtime.api.withWriteLock(runtime.root, () => runtime.delivery.deliver(commit!));
+            }
+        }
         this.options.journal.checkpoint(command.commandId, { phase: 'finished', result, ...session });
         return result;
     }
@@ -453,6 +561,18 @@ export class ManagedOperations {
                     reason: 'NODE_RESTARTED',
                     step: checkpoint?.step ?? 'coordinator',
                     message: '自检执行中断，请重新发起自检',
+                },
+                delivery: { state: 'not_required' },
+            };
+        }
+        if (command.operation === 'recovery-clear') {
+            const checkpoint = this.options.journal.recoveryData(command.commandId);
+            return checkpoint?.result as ManagedResult | undefined ?? {
+                outcome: {
+                    status: 'ABORTED',
+                    reason: 'NODE_RESTARTED',
+                    cleared: false,
+                    message: '恢复核验指令执行中断，未产生业务提交；请重新发起核验',
                 },
                 delivery: { state: 'not_required' },
             };
@@ -585,7 +705,7 @@ export class ManagedOperations {
         });
     }
 
-    async snapshot(project: ProjectRecord): Promise<Pick<ProjectSnapshot, 'vcsSnapshot' | 'currentBase' | 'counts' | 'queue' | 'findings' | 'audits' | 'errors'>> {
+    async snapshot(project: ProjectRecord): Promise<Pick<ProjectSnapshot, 'vcsSnapshot' | 'currentBase' | 'counts' | 'queue' | 'findings' | 'audits' | 'errors' | 'auditLease'>> {
         const runtime = await this.runtime(project);
         await this.checkTarget(runtime);
         const pinned = await managedSource(runtime.root, runtime.registration.vcsType);
@@ -604,6 +724,10 @@ export class ManagedOperations {
             for (const [k, v] of Object.entries(rawCounts)) {
                 if (typeof v === 'number' && Number.isFinite(v)) counts[k] = v;
             }
+            const rawLease = queue.auditLease;
+            const auditLease = rawLease && typeof rawLease === 'object' && !Array.isArray(rawLease)
+                ? rawLease as AuditLeaseSummary
+                : undefined;
             return {
                 vcsSnapshot: pinned.identity,
                 currentBase: typeof queue.currentBase === 'string' ? queue.currentBase : null,
@@ -612,6 +736,7 @@ export class ManagedOperations {
                 findings: (findings.findings ?? []) as IssueFindingView[],
                 audits: (audits.audits ?? []) as AuditSummary[],
                 errors: [...(queue.errors as string[] ?? []), ...(findings.errors as string[] ?? []), ...(audits.errors as string[] ?? [])],
+                ...(auditLease ? { auditLease } : {}),
             };
         });
     }

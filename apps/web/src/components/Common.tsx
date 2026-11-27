@@ -1,22 +1,27 @@
 import { createContext, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import {
+  APPROVAL_STAGE_LABELS,
+  APPROVAL_STAGE_STATUS_LABELS,
+  COMMENT_STATUS_LABELS,
+  issueKindLabel,
+  OUTCOME_LABELS,
+  REVIEW_STATUS_LABELS,
+} from '@dsh-review/protocol';
 import { request, type ProjectView, type Session } from '../api.js';
 import s from '../App.module.css';
 
 export const UserContext = createContext<Session['user']>(null!);
 
 export const labels: Record<string, string> = {
+  ...COMMENT_STATUS_LABELS,
+  ...REVIEW_STATUS_LABELS,
+  ...OUTCOME_LABELS,
+  ...APPROVAL_STAGE_LABELS,
+  ...APPROVAL_STAGE_STATUS_LABELS,
+  repair: '补丁修复',
+  confirm: '文字方案',
   online: '在线',
-  unresolved: '未解决',
-  partial: '部分处理',
-  resolved: '已解决',
-  pending: '待审核',
-  changes_requested: '待修订',
-  repair_failed: '修复失败',
-  human_takeover: '人工接手',
-  awaiting_verification: '待复查验证',
-  approved: '已批准',
-  rejected: '已接受现状',
   deferred: '已延期',
   queued: '排队中',
   dispatched: '已分派',
@@ -34,16 +39,6 @@ export const labels: Record<string, string> = {
   not_required: '无需交付',
   conflict: '交付冲突',
   unknown: '结果待核验',
-  COMMITTED: '已提交',
-  REPAIR_FAILED: '修复失败，已还原',
-  FALLBACK_TO_PENDING: '退回待审核',
-  ABORTED: '已中止',
-  RECOVERY_REQUIRED: '需要恢复',
-  SUCCEEDED: '已完成',
-  MANUAL_REQUIRED: '需要人工处理',
-  VALIDATION_FAILED: '校验未通过',
-  repair: '补丁修复',
-  confirm: '文字方案',
 };
 
 export const label = (value: string): string => labels[value] ?? value;
@@ -58,8 +53,9 @@ export const candidateUrl = (projectId: string, id: string): string => (
   `/projects/${projectId}/candidates/${id.split('/').map(encodeURIComponent).join('/')}`
 );
 
-export function Badge({ value, delivery = false }: { value: string; delivery?: boolean }) {
-  return <span className={`${s.badge} ${s[value] ?? ''}`}>{delivery && value === 'pending' ? '待交付远端' : label(value)}</span>;
+export function Badge({ value, delivery = false, kind = false }: { value: string; delivery?: boolean; kind?: boolean }) {
+  const text = kind ? issueKindLabel(value) : delivery && value === 'pending' ? '待交付远端' : label(value);
+  return <span className={`${s.badge} ${s[value] ?? ''}`}>{text}</span>;
 }
 
 export function ErrorBox({ error }: { error: unknown }) {

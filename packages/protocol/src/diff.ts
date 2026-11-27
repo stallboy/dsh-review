@@ -665,14 +665,32 @@ export function relocateInlineComments(
     const key = `${comment.side ?? 'RIGHT'}:${String(comment.line)}`;
     if (lineKeys.has(key)) continue;
 
+    const sameSideNeighbor = (idx: number, step: -1 | 1, side: 'LEFT' | 'RIGHT'): UnifiedDiffLine | undefined => {
+      for (let cursor = idx + step; cursor >= 0 && cursor < file.lines.length; cursor += step) {
+        const probe = file.lines[cursor]!;
+        if (probe.kind === 'meta') break;
+        if (side === 'LEFT' ? probe.oldNo !== null : probe.newNo !== null) return probe;
+      }
+      return undefined;
+    };
+
     let bestIndex = -1;
     let bestScore = -1;
     for (let idx = 0; idx < file.lines.length; idx += 1) {
       const candidate = file.lines[idx]!;
       if (candidate.kind === 'meta' || candidate.text !== comment.anchor.snippet) continue;
+      const targetSide = comment.side === 'LEFT' && candidate.oldNo !== null ? 'LEFT' : rowSideOf(candidate);
       let score = 1;
-      if (comment.anchor.before !== undefined && idx > 0 && file.lines[idx - 1]?.text === comment.anchor.before) score += 2;
-      if (comment.anchor.after !== undefined && idx + 1 < file.lines.length && file.lines[idx + 1]?.text === comment.anchor.after) score += 2;
+      if (
+        comment.anchor.before !== undefined
+        && ((idx > 0 && file.lines[idx - 1]?.text === comment.anchor.before)
+          || sameSideNeighbor(idx, -1, targetSide)?.text === comment.anchor.before)
+      ) score += 2;
+      if (
+        comment.anchor.after !== undefined
+        && ((idx + 1 < file.lines.length && file.lines[idx + 1]?.text === comment.anchor.after)
+          || sameSideNeighbor(idx, 1, targetSide)?.text === comment.anchor.after)
+      ) score += 2;
       if (score > bestScore) {
         bestScore = score;
         bestIndex = idx;
@@ -680,8 +698,8 @@ export function relocateInlineComments(
     }
     if (bestIndex >= 0) {
       const target = file.lines[bestIndex]!;
-      const side = rowSideOf(target);
-      const lineNo = rowNoOf(target);
+      const side = comment.side === 'LEFT' && target.oldNo !== null ? 'LEFT' : rowSideOf(target);
+      const lineNo = side === 'LEFT' ? target.oldNo : target.newNo;
       if (lineNo !== null) relocated.set(comment.id, { side, line: lineNo });
     }
   }

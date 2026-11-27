@@ -47,8 +47,13 @@
 .badge { display: inline-flex; border-radius: 4px; background: #eef1f5; color: #657184; padding: 3px 7px; font-size: 11px; font-weight: 500; white-space: nowrap; }
 .pending, .queued, .accepted, .waiting { color: #93610e; background: #fff4dc; }
 .changes_requested, .recovery_required, .conflict, .RECOVERY_REQUIRED, .stale { color: #9b5619; background: #fff0df; }
+.repair_failed, .broken, .ABORTED, .VALIDATION_FAILED { color: #b42318; background: #fdecec; }
+.human_takeover { color: #5925dc; background: #f4f3ff; }
+.awaiting_verification { color: #175cd3; background: #eff8ff; }
 .approved, .delivered, .COMMITTED, .synced, .SUCCEEDED, .online { color: #187349; background: #e8f5ed; }
-.rejected, .ABORTED, .VALIDATION_FAILED { color: #ad3b3b; background: #fbecec; }
+.rejected { color: #475467; background: #f2f4f7; }
+.resolved { color: #027a48; background: #ecfdf3; }
+.deferred { color: #7a2e0e; background: #fff6ed; }
 .executing, .dispatched { color: #087e83; background: #e6f4f2; }
 .diffStat { color: #258b62; font: 11px Consolas, monospace; }
 .diffStat em { font-style: normal; color: #bb6060; margin-left: 5px; }
@@ -118,6 +123,18 @@ a.projectCard:hover { text-decoration: none; border-color: #8fc4c5; }
 .mono { font-family: Consolas, monospace; font-size: 11px; overflow-wrap: anywhere; }
 .back { display: inline-block; color: #697787; font-size: 12px; margin-bottom: 20px; }
 .candidateHeader { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 15px; margin-bottom: 22px; font-size: 12px; color: #697787; }
+.candidateHeaderSticky { position: sticky; top: 0; z-index: 12; background: #f5f7f9ee; backdrop-filter: blur(4px); padding: 12px 14px; border: 1px solid #e1e6ed; border-radius: 8px; }
+.approveInlinePanel { background: #fff; border: 1px solid #8fc4c5; border-radius: 8px; padding: 20px 22px; margin-bottom: 20px; display: flex; flex-direction: column; gap: 14px; }
+.approveInlinePanel h2 { font-size: 17px; margin: 0; }
+.approveInlinePanel h3 { font-size: 13px; margin: 0 0 8px; color: #263747; }
+.approveInlinePanel p { color: #526474; font-size: 13px; line-height: 1.7; margin: 0; }
+.stageBar { display: flex; flex-wrap: wrap; gap: 8px; }
+.stageItem { flex: 1 1 110px; border: 1px solid #e1e6ed; border-radius: 6px; padding: 8px 10px; background: #fafbfc; display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: #596a7a; }
+.stageItem b { font-size: 12px; color: #263747; }
+.stageRunning { border-color: #087e83; background: #e6f4f2; color: #086466; }
+.stageCompleted { border-color: #abefc6; background: #ecfdf3; color: #067647; }
+.stageFailed { border-color: #fecdca; background: #fef3f2; color: #b42318; }
+.stageSkipped { border-color: #e4e7ec; background: #f2f4f7; color: #667085; }
 .tabs { display: flex; gap: 24px; border-bottom: 1px solid #dfe6eb; margin-bottom: 23px; overflow: auto; }
 .tabs button { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 12px 0; color: #697787; white-space: nowrap; font-size: 12px; }
 .tabs button[aria-selected="true"] { color: #087e83; border-bottom-color: #087e83; font-weight: 600; }
@@ -140,7 +157,10 @@ a.projectCard:hover { text-decoration: none; border-color: #8fc4c5; }
 .diffTools { display: flex; align-items: center; gap: 8px; padding: 10px 18px; border-bottom: 1px solid #e1e6ed; }
 .diffTools small { margin-right: auto; color: #697787; }
 .diffFileTree { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 18px; background: #fafbfc; border-bottom: 1px solid #e1e6ed; font: 11px Consolas, monospace; }
-.diffFileTree a { color: #087e83; padding: 2px 6px; border-radius: 4px; background: #edf6f5; }
+.diffFileTree button { color: #087e83; padding: 2px 8px; border-radius: 4px; background: #edf6f5; border: 1px solid #d8ece8; font: inherit; cursor: pointer; min-height: 24px; }
+.diffFileTree button:hover { border-color: #087e83; }
+.relocatedTag { margin-left: 6px; padding: 1px 5px; border-radius: 3px; background: #eff8ff; color: #175cd3; font-size: 10px; }
+.unmatchedComments { padding: 10px 16px; background: #fff6ed; border-bottom: 1px solid #f7d9b8; display: flex; flex-direction: column; gap: 8px; font-size: 12px; color: #7a2e0e; }
 .inlineCommentRow td { background: #f8fbfb; border-top: 1px solid #e1e6ed; border-bottom: 1px solid #e1e6ed; padding: 8px 16px; }
 .inlineComment { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .inlineComment p { margin: 0; white-space: pre-wrap; color: #233243; }

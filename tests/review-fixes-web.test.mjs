@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import * as jsx from 'react/jsx-runtime';
 import Markdown from 'react-markdown';
 import ts from 'typescript';
+import * as protocol from '../packages/protocol/dist/index.js';
 import { parseDiff } from '../apps/web/src/diff-parser.ts';
 
 function loadComponent(source, globals = {}) {
@@ -12,7 +13,17 @@ function loadComponent(source, globals = {}) {
         compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
     }).outputText;
     const module = { exports: {} };
-    const context = vm.createContext({ exports: module.exports, require: name => name === 'react/jsx-runtime' ? jsx : name.endsWith('diff-parser.js') ? { parseDiff } : { default: {} }, ...globals });
+    const context = vm.createContext({
+        exports: module.exports,
+        require: name => name === 'react/jsx-runtime'
+            ? jsx
+            : name === '@dsh-review/protocol'
+                ? protocol
+                : name.endsWith('diff-parser.js')
+                    ? { parseDiff }
+                    : { default: {} },
+        ...globals,
+    });
     vm.runInContext(javascript, context);
     return context;
 }
@@ -81,6 +92,7 @@ function candidateFixture(extra = {}) {
         sessionStorage: { getItem: key => saved.get(key) ?? null, setItem: (key, item) => saved.set(key, item), removeItem: key => saved.delete(key) },
         Diff, Markdown, Link: () => null, Heading: () => null, Panel: () => null, ErrorBox: () => null,
         Empty: () => null, Badge: () => null, label: item => item, time: item => item, s: {},
+        evaluateHumanDecisions: protocol.evaluateHumanDecisions,
     });
     const render = () => { for (let turn = 0; turn < 2; turn++) { index = 0; tree = context.Page(); while (effects.length) effects.shift()(); } };
     const find = predicate => nodes(tree).find(predicate);

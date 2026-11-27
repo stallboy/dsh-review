@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
     PROTOCOL_VERSION,
     validateCommand,
+    type ApprovalStage,
+    type ApprovalStageEntry,
     type CommandRecord,
     type ManagedCommand,
     type ManagedQuery,
@@ -14,7 +16,9 @@ import {
 import { ManagedJournal } from './managed-journal.js';
 
 export type SnapshotPayload = Pick<ProjectSnapshot, 'vcsSnapshot' | 'queue' | 'findings' | 'audits' | 'errors'> &
-    Partial<Pick<ProjectSnapshot, 'currentBase' | 'counts'>>;
+    Partial<Pick<ProjectSnapshot, 'currentBase' | 'counts' | 'auditLease'>>;
+
+export type ProgressEmitter = (line: string, stageMeta?: { stage?: ApprovalStage; stages?: ApprovalStageEntry[] }) => void;
 
 export interface ManagedNodeOptions {
     config: {
@@ -31,7 +35,7 @@ export interface ManagedNodeOptions {
     execute(
         command: ManagedCommand,
         signal: AbortSignal,
-        emit: (line: string) => void,
+        emit: ProgressEmitter,
         project: ProjectRecord,
         reportStopping?: (line: string) => Promise<void>,
         nodeShutdown?: AbortSignal,
@@ -451,7 +455,9 @@ export class ManagedNode {
                     result = await this.options.execute(
                         command,
                         controller.signal,
-                        line => { this.options.journal.emit(command.commandId, 'progress', [line]); },
+                        (line, stageMeta) => {
+                            this.options.journal.emit(command.commandId, 'progress', line ? [line] : undefined, undefined, undefined, stageMeta);
+                        },
                         project,
                         async line => {
                             this.options.journal.checkpoint(command.commandId, { ...this.options.journal.recoveryData(command.commandId), timeoutStopping: true });

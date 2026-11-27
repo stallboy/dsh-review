@@ -1,7 +1,8 @@
 import { Link } from 'react-router-dom';
+import { issueKindLabel } from '@dsh-review/protocol';
 import type { QueueItem } from '../api.js';
 import s from '../App.module.css';
-import { Badge, candidateUrl, Empty, label } from './Common.js';
+import { Badge, candidateUrl, Empty } from './Common.js';
 
 export function CandidateList({ items, loading }: { items: QueueItem[]; loading?: boolean }) {
   if (!items.length) return <Empty>{loading ? '正在加载问题…' : '当前没有匹配的问题。'}</Empty>;
@@ -17,7 +18,7 @@ export function CandidateList({ items, loading }: { items: QueueItem[]; loading?
             <div className={s.rowMeta}>
               <span>{item.projectName}</span>
               <span>{item.priority}</span>
-              <span>{label(item.issueKind)}</span>
+              <span>{issueKindLabel(item.issueKind)}</span>
               {item.options.length === 0 && <span>无补丁</span>}
               <span>{item.owner}</span>
               <span>记录 {item.recordRevision}</span>
@@ -41,6 +42,7 @@ export function CandidateList({ items, loading }: { items: QueueItem[]; loading?
           <div className={s.end}>
             <Badge value={item.status} />
             {item.deferred && <Badge value="deferred" />}
+            {item.isBaseBehind && <span className={`${s.badge} ${s.stale}`}>基线落后</span>}
             {item.local && <small>本地诊断</small>}
             {item.options.length > 0
               ? <span className={s.diffStat}>+{item.patchStats?.additions ?? 0} <em>−{item.patchStats?.deletions ?? 0}</em></span>

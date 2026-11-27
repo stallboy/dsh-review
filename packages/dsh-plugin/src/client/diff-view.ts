@@ -1,7 +1,10 @@
 import {
+  buildLineCommentAnchor,
   buildSplitRows,
-  relocateInlineComments,
-  type RelocatedAnchor,
+  commentsForDiffLine,
+  partitionFileInlineComments,
+  removedFileInlineComments,
+  type InlineCommentPartition,
   type UnifiedDiffFile,
   type UnifiedDiffLine,
 } from '@dsh-review/protocol';
@@ -99,12 +102,14 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
       || /^# 跨基线 Hunk 对比/m.test(diff?.unifiedDiff ?? '');
     const splitView = !crossBaseFallback
       && (diffLayout === 'split' || (diffLayout === 'auto' && diffWidth !== null && diffWidth >= SPLIT_MIN_WIDTH));
+    const removedFileComments = removedFileInlineComments(diffFiles, detail.comments, detail.selection?.optionId);
 
-    const threadNode = (comment: ReviewComment): unknown => h('div', { key: comment.id, className: `dcr-thread${splitView ? ' split' : ''}` },
+    const threadNode = (comment: ReviewComment, relocated = false): unknown => h('div', { key: comment.id, className: `dcr-thread${splitView ? ' split' : ''}` },
       h('div', { className: 'dcr-thread-head' },
         h('span', null, comment.author),
-        h('span', null, `记录 ${String(comment.revision)}${comment.optionId ? ` / ${comment.optionId} / patch ${String(comment.patchId ?? '')}` : ''}`),
+        h('span', null, `记录 ${String(comment.revision)}${comment.optionId ? ` / ${comment.optionId} / patch ${String(comment.patchId ?? '')}` : ''} · ${comment.side ?? 'RIGHT'}`),
         h('span', { className: comment.status === 'resolved' ? 'dcr-st-resolved' : comment.status === 'partial' ? 'dcr-st-partial' : 'dcr-st-unresolved' }, commentText(comment.status)),
+        relocated ? h('span', { className: 'dcr-chip' }, '已按锚点重定位') : null,
         h('span', { className: 'dcr-grow' }),
         canAct ? h('select', {
           className: 'dcr-select',
@@ -119,18 +124,17 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
       h(RichText, { text: comment.content }),
     );
 
-    const commentsForRow = (
-      file: UnifiedDiffFile,
-      relocated: Map<string, RelocatedAnchor>,
-      side: 'LEFT' | 'RIGHT',
-      rowNo: number | null,
-    ): ReviewComment[] => (rowNo === null ? [] : detail.comments.filter((comment) => {
-      if (comment.file !== file.path || (detail.selection && comment.optionId && comment.optionId !== detail.selection.optionId)) return false;
-      const exact = comment.line === rowNo && (comment.side ?? 'RIGHT') === side;
-      const re = relocated.get(comment.id);
-      const relocatedHere = re !== undefined && re.line === rowNo && re.side === side;
-      return exact || relocatedHere;
-    }));
+    const unmatchedNotice = (partition: InlineCommentPartition<ReviewComment>): unknown => (
+      partition.unmatched.length === 0
+        ? null
+        : h('div', { className: 'dcr-banner warn', style: { margin: 8 } },
+            h('strong', null, `跨补丁重定位失败的行内意见（${String(partition.unmatched.length)} 条，原代码行在当前补丁中已不存在或变更）：`),
+            ...partition.unmatched.map((comment) => h('div', { key: comment.id, style: { marginTop: 6 } },
+              h('div', { className: 'dcr-small dcr-muted' }, `原定位 ${comment.file}:${String(comment.line)} (${comment.side ?? 'RIGHT'}) · ${comment.author} · 记录 ${String(comment.revision)}`),
+              threadNode(comment, false),
+            )),
+          )
+    );
 
     const plusNode = (file: UnifiedDiffFile, side: 'LEFT' | 'RIGHT', rowNo: number | null): unknown =>
       (canAct && rowNo !== null
@@ -166,7 +170,7 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
       );
     };
 
-    const renderSplitFile = (file: UnifiedDiffFile, relocated: Map<string, RelocatedAnchor>): unknown => {
+    const renderSplitFile = (file: UnifiedDiffFile, partition: InlineCommentPartition<ReviewComment>): unknown => {
       const isCollapsed = Boolean(collapsed[file.path]);
       const half = (line: UnifiedDiffLine | null, side: 'LEFT' | 'RIGHT'): unknown => {
         if (!line) {
@@ -174,7 +178,7 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
             h('span', { className: 'dcr-num' }), h('span', { className: 'dcr-sign' }), h('span', { className: 'dcr-code' }));
         }
         const no = side === 'LEFT' ? line.oldNo : line.newNo;
-        const commentSide = side === 'LEFT' ? line.kind === 'del' : line.kind !== 'del';
+        const commentSide = side === 'LEFT' ? (line.kind === 'del' || line.kind === 'context') : line.kind !== 'del';
         return h('div', { className: `dcr-shalf ${line.kind}` },
           h('span', { className: 'dcr-num' }, no === null ? '' : String(no)),
           h('span', { className: 'dcr-sign' }, line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ''),
@@ -184,19 +188,14 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
       };
       return h('div', { key: file.path, id: `dcr-file-${file.path}` },
         renderFileHeader(file),
+        isCollapsed ? null : unmatchedNotice(partition),
         isCollapsed ? null : h('div', { className: 'dcr-srows' }, ...buildSplitRows(file.lines).map((row, index) => {
           const key = `${file.path}-${String(index)}`;
           if (row.kind === 'meta') return h('div', { key, className: 'dcr-smeta' }, row.meta?.text ?? '');
-          const context = row.left !== null && row.right !== null && row.left === row.right;
-          const rowComments = context
-            ? commentsForRow(file, relocated, 'RIGHT', row.right?.newNo ?? null)
-            : [
-                ...commentsForRow(file, relocated, 'LEFT', row.left?.oldNo ?? null),
-                ...commentsForRow(file, relocated, 'RIGHT', row.right?.newNo ?? null),
-              ];
+          const rowComments = commentsForDiffLine(partition, row.left?.oldNo, row.right?.newNo);
           return h('div', { key },
             h('div', { className: 'dcr-srow' }, half(row.left, 'LEFT'), half(row.right, 'RIGHT')),
-            ...rowComments.map(threadNode),
+            ...rowComments.map((comment) => threadNode(comment, partition.relocatedIds.has(comment.id))),
           );
         })),
       );
@@ -247,21 +246,29 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
         }, file.path)),
       ) : null,
       diff?.notes?.length ? h('div', { className: 'dcr-banner info', style: { margin: 8 } }, diff.notes.join(' ')) : null,
+      removedFileComments.length > 0 ? h('div', { className: 'dcr-banner warn', style: { margin: 8 } },
+        h('strong', null, `以下行内意见归属的文件已不在当前补丁中（${String(removedFileComments.length)} 条）：`),
+        ...removedFileComments.map((comment) => h('div', { key: comment.id, style: { marginTop: 6 } },
+          h('div', { className: 'dcr-small dcr-muted' }, `原定位 ${comment.file}:${String(comment.line)} (${comment.side ?? 'RIGHT'}) · ${comment.author} · 记录 ${String(comment.revision)}`),
+          threadNode(comment, false),
+        )),
+      ) : null,
       crossBaseFallback
         ? h('div', { style: { padding: 10 } },
             h('div', { className: 'dcr-banner warn', style: { marginBottom: 8 } }, '跨基线且旧补丁无法三方应用：当前为 Hunk 级近似对比，不代表逐行真实 diff。'),
             h('pre', { className: 'dcr-raw' }, diff?.unifiedDiff || '（无差异）'),
           )
         : h('div', { className: 'dcr-diff-body' }, ...diffFiles.map((file) => {
-            const relocated = relocateInlineComments(file, detail.comments, detail.selection?.optionId);
-            if (splitView) return renderSplitFile(file, relocated);
+            const partition = partitionFileInlineComments(file, detail.comments, detail.selection?.optionId);
+            if (splitView) return renderSplitFile(file, partition);
             const isCollapsed = Boolean(collapsed[file.path]);
             return h('div', { key: file.path, id: `dcr-file-${file.path}` },
               renderFileHeader(file),
+              isCollapsed ? null : unmatchedNotice(partition),
               ...(isCollapsed ? [] : file.lines.map((line, index) => {
                 const rowSide: 'LEFT' | 'RIGHT' = line.kind === 'del' ? 'LEFT' : 'RIGHT';
                 const rowNo = rowSide === 'LEFT' ? line.oldNo : line.newNo;
-                const comments = commentsForRow(file, relocated, rowSide, rowNo);
+                const comments = commentsForDiffLine(partition, line.oldNo, line.newNo);
                 return h('div', { key: `${file.path}-${String(index)}` },
                   h('div', { className: `dcr-line ${line.kind}` },
                     h('span', { className: 'dcr-num' }, line.oldNo === null ? '' : String(line.oldNo)),
@@ -270,14 +277,14 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
                     h('span', { className: 'dcr-code' }, line.text),
                     line.kind !== 'meta' ? plusNode(file, rowSide, rowNo) : null,
                   ),
-                  ...comments.map(threadNode),
+                  ...comments.map((comment) => threadNode(comment, partition.relocatedIds.has(comment.id))),
                 );
               })),
             );
           })),
       draft ? h('div', { style: { padding: '0 10px 10px' } },
         h('div', { className: 'dcr-card' },
-          h('h3', null, `行内意见 ${draft.file}:${String(draft.line)}`),
+          h('h3', null, `行内意见 ${draft.file}:${String(draft.line)} (${draft.side})`),
           h('textarea', {
             className: 'dcr-textarea',
             autoFocus: true,
@@ -294,16 +301,7 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
                 const { file: draftFile, line: draftLine } = draft;
                 const entry = diffFiles.find((item) => item.path === draftFile);
                 const idx = entry ? entry.lines.findIndex((l) => (side === 'LEFT' ? l.oldNo : l.newNo) === draftLine) : -1;
-                const target = entry && idx >= 0 ? entry.lines[idx] : undefined;
-                const prevLine = entry && idx > 0 ? entry.lines[idx - 1] : undefined;
-                const nextLine = entry && idx >= 0 ? entry.lines[idx + 1] : undefined;
-                const anchor = target && target.text.trim().length > 0
-                  ? {
-                      snippet: target.text,
-                      ...(prevLine ? { before: prevLine.text } : {}),
-                      ...(nextLine ? { after: nextLine.text } : {}),
-                    }
-                  : undefined;
+                const anchor = entry && idx >= 0 ? buildLineCommentAnchor(entry.lines, idx, side) : undefined;
                 void onAddComment(draftFile, draftLine, value, false, side, anchor).then((ok) => {
                   if (ok) setDraft(null);
                 });

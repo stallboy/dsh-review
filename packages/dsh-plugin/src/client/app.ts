@@ -1,4 +1,11 @@
-import { parseUnifiedDiff, safeExternalHref } from '@dsh-review/protocol';
+import {
+  approvalStageLabel,
+  approvalStageStatusLabel,
+  evaluateHumanDecisions,
+  outcomeLabel,
+  parseUnifiedDiff,
+  safeExternalHref,
+} from '@dsh-review/protocol';
 import { API_ROOT, createApi, dateText, short } from './api.js';
 import type { DetailViewComponent } from './detail-view.js';
 import type { DiffDraft } from './diff-view.js';
@@ -86,6 +93,7 @@ export function createApp(
     const [auditLeaseId, setAuditLeaseId] = useState('');
     const [releaseArmed, setReleaseArmed] = useState(false);
     const [finalizeArmed, setFinalizeArmed] = useState(false);
+    const [leaseBusy, setLeaseBusy] = useState(false);
     const ownerInitializedRef = useRef(false);
     const [filter, setFilterState] = useState<QueueFilterState>({
       owner: '',
@@ -150,8 +158,12 @@ export function createApp(
         for (const key of ['statuses', 'tag', 'dir', 'text'] as const) {
           if (filter[key]) query.set(key, filter[key]);
         }
-        if (filter.createdAfter) query.set('createdAfter', new Date(filter.createdAfter).toISOString());
-        if (filter.createdBefore) query.set('createdBefore', new Date(filter.createdBefore).toISOString());
+        if (filter.createdAfter && Number.isFinite(Date.parse(filter.createdAfter))) {
+          query.set('createdAfter', new Date(filter.createdAfter).toISOString());
+        }
+        if (filter.createdBefore && Number.isFinite(Date.parse(filter.createdBefore))) {
+          query.set('createdBefore', new Date(filter.createdBefore).toISOString());
+        }
         const value = await api.get<Queue>(`/queue${query.size > 0 ? `?${query.toString()}` : ''}`);
         setQueue(value);
         if (value.configured) {
@@ -536,10 +548,8 @@ export function createApp(
       if (!detail || !detail.selection) return;
       setPanel('');
       const decisions = detail.candidate.meta.humanDecisions ?? [];
-      const confirmedDecisions = decisions.filter((item) => ack[item.id]).map((item) => item.id);
-      const waivedDecisions = decisions
-        .filter((item) => !ack[item.id] && (waiveReason[item.id] ?? '').trim().length > 0)
-        .map((item) => ({ id: item.id, reason: (waiveReason[item.id] ?? '').trim() }));
+      const confirmedIds = decisions.filter((item) => ack[item.id]).map((item) => item.id);
+      const { confirmedDecisions, waivedDecisions } = evaluateHumanDecisions(decisions, confirmedIds, waiveReason);
       void startJob('/approve', {
         id: detail.candidate.id,
         ...guard(),
@@ -752,6 +762,8 @@ export function createApp(
         const value = await api.post<{ auditId: string; prompt: string; job: Job }>('/audit/manual', {
           targetPath: auditTarget,
           note: auditNote,
+          focus: auditNote.trim() ? [auditNote.trim()] : [],
+          extraRequirements: auditExtra.split(/\r?\n/).map((text) => text.trim()).filter(Boolean),
         });
         setAuditLeaseId(value.auditId);
         setAuditPrompt(value.prompt);
@@ -759,7 +771,7 @@ export function createApp(
         jobLogRef.current = [];
         jobLogOffsetRef.current = null;
         setJob(value.job);
-        setBusy(true);
+        setBusy(value.job.status === 'running');
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       } finally {
@@ -767,12 +779,13 @@ export function createApp(
       }
     };
 
-    /** 释放将解除共享写入占用，需再次确认外部执行已停止。 */
+    /** 释放将解除共享写入占用，需再次确认外部执行已停止；不依赖通用 busy，避免运行中审查任务死锁释放入口。 */
     const releaseAuditLease = async (): Promise<void> => {
       const leaseId = queue?.auditLease?.auditId ?? auditLeaseId;
       if (!leaseId) return;
       if (!releaseArmed) { setReleaseArmed(true); return; }
-      setBusy(true);
+      setLeaseBusy(true);
+      setError('');
       try {
         await api.post('/audit/release', {
           auditId: leaseId,
@@ -782,12 +795,13 @@ export function createApp(
         setAuditLeaseId('');
         setReleaseArmed(false);
         setJob(null);
+        setBusy(false);
         await loadQueue();
         await refreshHealth();
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       } finally {
-        setBusy(false);
+        setLeaseBusy(false);
       }
     };
 
@@ -822,14 +836,15 @@ export function createApp(
     const auditReady = Boolean(queue?.currentBase ?? health?.currentBase);
     useEffect(() => { setReleaseArmed(false); setFinalizeArmed(false); }, [queue?.auditLease?.auditId, queue?.auditLease?.state]);
 
-    /** 活跃租约要求二次确认，降低审查仍在写候选时误触收尾的风险。 */
+    /** 活跃租约要求二次确认，降低审查仍在写候选时误触收尾的风险；不受审查运行中 busy 锁死。 */
     const finalizeAuditLease = (): void => {
       const info = queue?.auditLease;
       if (!info) return;
       if (info.state === 'active' && !finalizeArmed) { setFinalizeArmed(true); return; }
       setReleaseArmed(false);
       setFinalizeArmed(false);
-      void startJob('/audit/finalize', { auditId: info.auditId });
+      setLeaseBusy(true);
+      void startJob('/audit/finalize', { auditId: info.auditId }).finally(() => setLeaseBusy(false));
     };
 
     const releaseFixSessionOccupancy = async (): Promise<void> => {
@@ -879,14 +894,14 @@ export function createApp(
           info.commitOutcomeUnknown ? null : h('button',
             {
               className: 'dcr-btn p',
-              disabled: busy,
+              disabled: leaseBusy,
               onClick: finalizeAuditLease,
               ...(active ? { title: '审查会话可能仍在执行：再次点击确认收尾' } : {}),
             },
             active
               ? (finalizeArmed ? '确认收尾（审查仍在执行）' : '收尾并提交候选')
               : '收尾并提交候选'),
-          active ? null : h('button', { className: 'dcr-btn', disabled: busy, onClick: () => { void releaseAuditLease(); } },
+          active ? null : h('button', { className: 'dcr-btn', disabled: leaseBusy, onClick: () => { void releaseAuditLease(); } },
             info.commitOutcomeUnknown
               ? (releaseArmed ? '再次确认已核验并释放' : '确认已核验并释放')
               : (releaseArmed ? '确认释放（不提交）' : '释放租约')),
@@ -911,25 +926,17 @@ export function createApp(
       const lastLine = job.log.length > 0 ? job.log[job.log.length - 1] : '等待输出…';
       // 业务结果（如 ABORTED / REPAIR_FAILED / RECOVERY_REQUIRED）可能伴随 succeeded 态的 Job 返回。
       const outcome = typeof result?.status === 'string' ? result.status : null;
-      const outcomeText: Record<string, string> = {
-        COMMITTED: '业务提交成功',
-        REPAIR_FAILED: '修复失败，已还原',
-        FALLBACK_TO_PENDING: '退回待审核',
-        ABORTED: '已中止',
-        RECOVERY_REQUIRED: '需人工恢复',
-        MANUAL_REQUIRED: '需手动执行',
-        VALIDATION_FAILED: '校验未全部通过',
-      };
       const outcomeChip = outcome === 'COMMITTED' ? 'approved' : outcome && outcome !== 'MANUAL_REQUIRED' ? 'rejected' : 'pending';
       const outcomeIsErr = outcome !== null && outcome !== 'COMMITTED' && outcome !== 'MANUAL_REQUIRED';
       // ApprovalOutcome 使用 manualPrompt，而 AiFixOutcome.MANUAL_REQUIRED 与 AuditOutcome 使用 prompt。
       const promptText = result?.manualPrompt || result?.prompt || '';
+      const stages = Array.isArray(job.stages) ? job.stages : [];
 
       return h('div', { className: `dcr-card dcr-job ${failed || outcomeIsErr ? 'failed' : ''}` },
         h('div', { className: 'dcr-row' },
           h('strong', null, job.type === 'approve' ? '批准与验证' : job.type === 'audit' ? '仓库审查' : 'AI 修复'),
           h('span', { className: `dcr-chip ${running ? 'pending' : outcome ? outcomeChip : job.status === 'succeeded' ? 'approved' : failed ? 'rejected' : 'pending'}` },
-            running ? '执行中' : outcome ? (outcomeText[outcome] ?? outcome) : job.status === 'succeeded' ? '完成' : '失败'),
+            running ? '执行中' : outcome ? outcomeLabel(outcome) : job.status === 'succeeded' ? '完成' : '失败'),
           h('span', { className: 'dcr-small dcr-muted' }, dateText(job.startedAt)),
           h('span', { className: 'dcr-grow' }),
           running ? h('button', {
@@ -948,6 +955,21 @@ export function createApp(
             },
           }, '关闭') : null,
         ),
+        stages.length > 0 ? h('div', { className: 'dcr-row', style: { marginTop: 8, gap: 6, flexWrap: 'wrap' }, 'aria-label': '审批阶段进度' },
+          ...stages.map((entry, idx) => h('span', {
+            key: entry.stage,
+            className: `dcr-chip ${
+              entry.status === 'completed'
+                ? 'approved'
+                : entry.status === 'failed'
+                  ? 'rejected'
+                  : entry.status === 'running'
+                    ? 'pending'
+                    : ''
+            }`,
+            title: entry.detail ?? approvalStageStatusLabel(entry.status),
+          }, `${String(idx + 1)}. ${approvalStageLabel(entry.stage)} · ${approvalStageStatusLabel(entry.status)}`)),
+        ) : null,
         running ? h('div', { className: 'dcr-small dcr-muted dcr-mono', style: { marginTop: 6, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, lastLine) : null,
         job.error ? h('div', { className: 'dcr-banner err', style: { marginTop: 8 } }, job.error) : null,
         result?.reason ? h('div', { className: 'dcr-small dcr-muted', style: { marginTop: 6 } }, `reason：${String(result.reason)}`) : null,
@@ -1011,6 +1033,7 @@ export function createApp(
         defaultOwner: settings?.owner || health?.owner || '',
         loading,
         busy,
+        leaseBusy,
         error,
         auditOpen,
         auditReady,
@@ -1099,6 +1122,12 @@ export function createApp(
         onCopyFixPrompt: copyFixPrompt,
         onOpenCandidate: openCandidate,
         onSaveFindingDecision: (body: Record<string, unknown>) => { void runWrite('/finding/decision', body); },
+        onLoadPatchText: async (candidateId: string, patchName: string): Promise<string> => {
+          const res = await api.get<{ name?: string; text?: string }>(
+            `/patch?id=${encodeURIComponent(candidateId)}&name=${encodeURIComponent(patchName)}`,
+          );
+          return res.text ?? '';
+        },
       });
     }
 

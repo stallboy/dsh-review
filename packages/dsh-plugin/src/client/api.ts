@@ -1,3 +1,4 @@
+import { commentStatusLabel, reviewStatusLabel } from '@dsh-review/protocol';
 import type { ConnectionIssue, PatchStats } from './types.js';
 
 export const API_ROOT = '/dsh-code-review/api';
@@ -95,17 +96,7 @@ export function dateText(value: string | null | undefined): string {
 }
 
 export function statusText(status: string): string {
-  const map: Record<string, string> = {
-    pending: '待审核',
-    changes_requested: '待修订',
-    repair_failed: '修复失败',
-    human_takeover: '人工接手',
-    awaiting_verification: '待复查验证',
-    approved: '已批准',
-    rejected: '已接受现状',
-    resolved: '已解决',
-  };
-  return map[status] ?? status;
+  return reviewStatusLabel(status);
 }
 
 export function statsText(stats: PatchStats | null | undefined): string {
@@ -114,5 +105,5 @@ export function statsText(stats: PatchStats | null | undefined): string {
 }
 
 export function commentText(status: string): string {
-  return status === 'resolved' ? '已处理' : status === 'partial' ? '部分处理' : '未处理';
+  return commentStatusLabel(status);
 }
