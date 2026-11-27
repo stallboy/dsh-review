@@ -19,15 +19,16 @@
  *   --json             只输出最终 JSON
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import { fileURLToPath } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
 
 const API_PREFIX = '/dsh-code-review/api';
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
-const PROMPT_MARKER = '仓库审查任务（独立 DSH 会话）';
+export const PROMPT_MARKER = '# 仓库审查总调度';
 
 function parseArgs(argv) {
   const options = {
@@ -103,7 +104,7 @@ async function waitFor(label, predicate, timeoutMs, intervalMs = 500) {
     try {
       last = await predicate();
       if (last) return last;
-    } catch (error) {
+    } catch {
       last = undefined;
     }
     await sleep(intervalMs);
@@ -217,10 +218,14 @@ function promptText(event) {
   return content.filter((part) => part?.type === 'text').map((part) => part.text).join('\n');
 }
 
-function auditSnapshot(repo) {
+/** 扫描规范目录式审查档案 `.ai-review/audits/<auditId>/audit.md` 与问题目录 `YYYY-MM/<slug>/review.md`。 */
+export function auditSnapshot(repo) {
   const auditsDir = path.join(repo, '.ai-review', 'audits');
   const reports = existsSync(auditsDir)
-    ? readdirSync(auditsDir).filter((name) => name.endsWith('.md')).sort()
+    ? readdirSync(auditsDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && existsSync(path.join(auditsDir, entry.name, 'audit.md')))
+        .map((entry) => `${entry.name}/audit.md`)
+        .sort()
     : [];
   const candidateDir = path.join(repo, '.ai-review');
   const candidates = existsSync(candidateDir)
@@ -246,7 +251,7 @@ async function workspaceAttached(sessionId, repo) {
   return Boolean(workspace && Array.isArray(workspace.sessionIds) && workspace.sessionIds.includes(sessionId));
 }
 
-function summarizeSession(events) {
+export function summarizeSession(events) {
   const userMessages = events.filter((event) => event.type === 'user/message');
   const turnStarts = events.filter((event) => event.type === 'turn/start').length;
   const assistantMessages = events.filter((event) => event.type === 'assistant/message').length;
@@ -355,12 +360,26 @@ async function main() {
   return 0;
 }
 
-main()
-  .then((code) => {
-    process.exitCode = code ?? 0;
-  })
-  .catch((error) => {
-    if (globalThis.__verifyJson) process.stdout.write(`${JSON.stringify({ ok: false, error: error.message }, null, 2)}\n`);
-    else process.stderr.write(`\n❌ ${error.message}\n`);
-    process.exitCode = 1;
-  });
+function isCliEntrypoint() {
+  if (!process.argv[1]) return false;
+  const resolveReal = (target) => {
+    try {
+      return realpathSync(target);
+    } catch {
+      return path.resolve(target);
+    }
+  };
+  return resolveReal(path.resolve(process.argv[1])) === resolveReal(fileURLToPath(import.meta.url));
+}
+
+if (isCliEntrypoint()) {
+  main()
+    .then((code) => {
+      process.exitCode = code ?? 0;
+    })
+    .catch((error) => {
+      if (globalThis.__verifyJson) process.stdout.write(`${JSON.stringify({ ok: false, error: error.message }, null, 2)}\n`);
+      else process.stderr.write(`\n❌ ${error.message}\n`);
+      process.exitCode = 1;
+    });
+}
