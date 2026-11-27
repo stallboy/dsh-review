@@ -35,6 +35,7 @@ function canonicalRepoKey(repoRoot: string): string {
 
 export class RepoRecoveryStore {
   private readonly records = new Map<string, RepoRecoveryRecord>();
+  private saveQueue: Promise<void> = Promise.resolve();
 
   constructor(private readonly filePath: string) {}
 
@@ -74,12 +75,16 @@ export class RepoRecoveryStore {
     }
   }
 
-  private async save(): Promise<void> {
-    const payload: PersistedRecoveryFile = {
-      version: 1,
-      records: [...this.records.values()],
-    };
-    await atomicWriteJson(this.filePath, payload);
+  private save(): Promise<void> {
+    const next = this.saveQueue.then(async () => {
+      const payload: PersistedRecoveryFile = {
+        version: 1,
+        records: [...this.records.values()],
+      };
+      await atomicWriteJson(this.filePath, payload);
+    });
+    this.saveQueue = next.catch(() => undefined);
+    return next;
   }
 
   blockerFor(repoRoot: string): RepoRecoveryRecord | undefined {
@@ -166,6 +171,16 @@ export class RepoRecoveryStore {
         'conflict',
         `无法解除恢复阻塞：业务工作区仍不干净（${clean.dirtyPaths.join(', ') || clean.message}）`,
         { dirtyPaths: clean.dirtyPaths },
+      );
+    }
+    const aiReviewDirty = await vcs.hasUncommittedAiReviewChanges?.().catch(() => null);
+    if (aiReviewDirty === true || aiReviewDirty === null) {
+      throw new ApiError(
+        409,
+        'conflict',
+        aiReviewDirty === null
+          ? '无法解除恢复阻塞：无法读取 .ai-review/ 的 VCS 状态'
+          : '无法解除恢复阻塞：.ai-review/ 仍存在未提交或未追踪改动',
       );
     }
     if (vcs.type === 'git' && (await vcs.hasActiveGitOperation?.())) {

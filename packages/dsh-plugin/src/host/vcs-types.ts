@@ -148,6 +148,8 @@ export interface VcsAdapter {
   /** 相关提交落地时探针必须变化。返回 null 时，调用方无法据此确定提交结果。 */
   getCommitProbe(paths: string[]): Promise<string | null>;
   getRemoteCommitProbe?(path: string): Promise<string | null>;
+  /** 核验 .ai-review/ 是否存在未提交或未追踪改动（返回 null 表示无法读取状态）。 */
+  hasUncommittedAiReviewChanges?(): Promise<boolean | null>;
   readFileAt(revision: string, relPath: string): Promise<string | null>;
   listCommitPaths?(revision: string): Promise<string[] | null>;
   applyPatch(patchPath: string, threeWay: boolean): Promise<ApplyPatchResult>;
@@ -321,9 +323,10 @@ export async function svn(root: string, args: string[], timeoutMs = VCS_TIMEOUT_
 
 export function describeProcess(result: ProcessResult): string {
   const output = [result.stdout, result.stderr].filter((part) => part.trim().length > 0).join('\n').trim();
-  if (result.error) return [result.error, output].filter(Boolean).join('\n');
-  if (result.timedOut) return `命令超时（${String(VCS_TIMEOUT_MS)}ms）\n${output}`;
-  return output || `退出码 ${String(result.code ?? 'null')}`;
+  const suffix = result.truncated ? '\n（输出超过 8 MiB 上限已截断）' : '';
+  if (result.error) return [result.error, output].filter(Boolean).join('\n') + suffix;
+  if (result.timedOut) return `命令超时（${String(VCS_TIMEOUT_MS)}ms）\n${output}${suffix}`;
+  return (output || `退出码 ${String(result.code ?? 'null')}`) + suffix;
 }
 
 /** 解析 git status --porcelain=v1 -z 输出（正确拆解 R/C 重命名与复制的双路径记录）。 */

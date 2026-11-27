@@ -49,8 +49,8 @@ export class GitAdapter implements VcsAdapter {
 
   async ensureCleanWorkspace(): Promise<CleanResult> {
     const result = await git(this.root, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
-    if (result.code !== 0) {
-      return { clean: false, dirtyPaths: [], message: `无法读取 git 状态：${describeProcess(result)}` };
+    if (result.code !== 0 || result.truncated) {
+      return { clean: false, dirtyPaths: [], message: `无法完整读取 git 状态：${describeProcess(result)}` };
     }
     const dirtyPaths = parseGitPorcelainZ(result.stdout).filter(acceptedDirtyPath);
     if (await hasTmpDir(this.root)) {
@@ -59,9 +59,15 @@ export class GitAdapter implements VcsAdapter {
     if (dirtyPaths.length === 0) return { clean: true, dirtyPaths, message: '工作区干净（忽略 .ai-review 数据）' };
     return {
       clean: false,
-      dirtyPaths: dirtyPaths.slice(0, 50),
-      message: `工作区存在未提交改动：\n${dirtyPaths.slice(0, 20).join('\n')}`,
+      dirtyPaths,
+      message: `工作区存在未提交改动：\n${dirtyPaths.slice(0, 20).join('\n')}${dirtyPaths.length > 20 ? `\n…共 ${String(dirtyPaths.length)} 项` : ''}`,
     };
+  }
+
+  async hasUncommittedAiReviewChanges(): Promise<boolean | null> {
+    const result = await git(this.root, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.ai-review']);
+    if (result.code !== 0 || result.truncated) return null;
+    return parseGitPorcelainZ(result.stdout).length > 0;
   }
 
   async getCurrentBase(): Promise<string | null> {
@@ -533,15 +539,28 @@ export class GitAdapter implements VcsAdapter {
     await rm(path.join(this.root, '.tmp'), { recursive: true, force: true });
   }
 
-  private async withWorktree<T>(base: string, run: (dir: string) => Promise<T>): Promise<T> {
+  /**
+   * 在系统临时目录初始化隔离只读 alternates 仓库计算跨版本 diff，绝不向真实仓库 .git/worktrees 或 .git/objects 写入。
+   */
+  private async withIsolatedDiffRepo<T>(base: string, run: (dir: string) => Promise<T>): Promise<T> {
+    const commonDirRes = await git(this.root, ['rev-parse', '--git-common-dir']);
+    if (commonDirRes.code !== 0 || !commonDirRes.stdout.trim()) {
+      throw new Error(`无法定位 Git 对象目录：${describeProcess(commonDirRes)}`);
+    }
+    const gitCommonDir = path.resolve(this.root, commonDirRes.stdout.trim());
+    const objectsDir = path.join(gitCommonDir, 'objects');
     const dir = path.join(tmpdir(), 'dsh-code-review-diff', randomUUID());
-    await mkdir(path.dirname(dir), { recursive: true });
-    const add = await git(this.root, ['worktree', 'add', '--detach', dir, base]);
-    if (add.code !== 0) throw new Error(`无法创建临时 worktree：${describeProcess(add)}`);
+    await mkdir(dir, { recursive: true });
     try {
+      const init = await git(dir, ['init', '-q']);
+      if (init.code !== 0) throw new Error(`无法初始化临时 diff 仓库：${describeProcess(init)}`);
+      const altFile = path.join(dir, '.git', 'objects', 'info', 'alternates');
+      await mkdir(path.dirname(altFile), { recursive: true });
+      await writeFile(altFile, `${objectsDir.replaceAll('\\', '/')}\n`, 'utf8');
+      const checkout = await git(dir, ['checkout', '-q', '--detach', base]);
+      if (checkout.code !== 0) throw new Error(`无法检出临时 diff 基线 ${base}：${describeProcess(checkout)}`);
       return await run(dir);
     } finally {
-      await git(this.root, ['worktree', 'remove', '--force', dir]).catch(() => undefined);
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
   }
@@ -583,7 +602,7 @@ export class GitAdapter implements VcsAdapter {
     if (sameBase) {
       try {
         const unifiedDiff = await this.withTempPatches(input.fromPatchText, input.toPatchText, (fromFile, toFile) =>
-          this.withWorktree(input.fromBase, async (dir) => {
+          this.withIsolatedDiffRepo(input.fromBase, async (dir) => {
             const left = await this.materialize(dir, fromFile, `rev ${String(input.fromRevision)}`);
             await git(dir, ['reset', '--hard', input.fromBase]);
             await git(dir, ['clean', '-fdq', '-e', '.ai-review']);
@@ -617,7 +636,7 @@ export class GitAdapter implements VcsAdapter {
 
     try {
       const unifiedDiff = await this.withTempPatches(input.fromPatchText, input.toPatchText, (fromFile, toFile) =>
-        this.withWorktree(input.toBase, async (dir) => {
+        this.withIsolatedDiffRepo(input.toBase, async (dir) => {
           const appliable = await git(dir, ['apply', '--3way', '--binary', fromFile]);
           if (appliable.code !== 0) {
             throw new Error(`旧补丁无法三方应用：${describeProcess(appliable)}`);

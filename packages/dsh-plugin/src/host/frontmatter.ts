@@ -100,7 +100,38 @@ export const TOP_LEVEL_KEY_ORDER = [
 
 const KNOWN_TOP_KEYS = new Set<string>(TOP_LEVEL_KEY_ORDER);
 
-export const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+export const ISO_TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+/** 严格校验含时区 ISO-8601 时间戳（含公历闰年/月末校验，拒绝 2026-02-31 与非法时区偏移），成功返回规范 UTC ISO 字符串。 */
+export function parseIsoTimestamp(raw: string): string | null {
+  const trimmed = raw.trim();
+  const match = ISO_TIMESTAMP_PATTERN.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  if (match[7]) {
+    const offH = Number(match[8]);
+    const offM = Number(match[9]);
+    if (offH > 23 || offM > 59) return null;
+  }
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  if (
+    probe.getUTCFullYear() !== year
+    || probe.getUTCMonth() + 1 !== month
+    || probe.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString();
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Date);
@@ -126,18 +157,12 @@ function asNullableString(value: unknown, field: string): string | null {
 }
 
 function asTimestamp(value: unknown, field: string): string {
-  if (value instanceof Date) {
-    if (Number.isNaN(value.getTime())) throw new Error(`字段 ${field} 不是合法时间戳`);
-    return value.toISOString();
+  if (typeof value !== 'string') throw new Error(`字段 ${field} 必须是含时区的 ISO-8601 时间戳字符串`);
+  const normalized = parseIsoTimestamp(value);
+  if (!normalized) {
+    throw new Error(`字段 ${field} 不是合法的含时区 ISO-8601 时间戳：${value.trim()}`);
   }
-  if (typeof value !== 'string') throw new Error(`字段 ${field} 必须是 ISO-8601 时间戳字符串`);
-  const trimmed = value.trim();
-  if (!ISO_TIMESTAMP_PATTERN.test(trimmed)) {
-    throw new Error(`字段 ${field} 必须是含时区的 ISO-8601 时间戳：${trimmed}`);
-  }
-  const ms = Date.parse(trimmed);
-  if (!Number.isFinite(ms)) throw new Error(`字段 ${field} 时间戳无效：${trimmed}`);
-  return new Date(ms).toISOString();
+  return normalized;
 }
 
 function asOptionalTimestamp(value: unknown, field: string): string | undefined {
@@ -147,10 +172,6 @@ function asOptionalTimestamp(value: unknown, field: string): string | undefined 
 
 function asOptionalUtcDate(value: unknown, field: string): string | undefined {
   if (value === undefined) return undefined;
-  if (value instanceof Date) {
-    if (Number.isNaN(value.getTime())) throw new Error(`字段 ${field} 日期无效`);
-    return value.toISOString().slice(0, 10);
-  }
   if (typeof value !== 'string') throw new Error(`字段 ${field} 必须是 YYYY-MM-DD 字符串`);
   const trimmed = value.trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) throw new Error(`字段 ${field} 必须是 YYYY-MM-DD 格式`);
@@ -470,6 +491,7 @@ export function parseReviewMarkdown(text: string): {
   sections: ReviewSections;
   humanJudgment: HumanJudgmentItem[];
   humanJudgmentDeclared: boolean;
+  declaredSections: ReadonlySet<keyof ReviewSections>;
 } {
   const { doc, body } = readMarkdownFrontmatter(text, 'review.md');
   if (!isPlainRecord(doc)) throw new Error('review.md Frontmatter 顶层必须是对象');
@@ -551,10 +573,10 @@ export function parseReviewMarkdown(text: string): {
     ...(extra ? { extra } : {}),
   };
 
-  const { sections, humanJudgmentDeclared } = parseBodySections(body);
+  const { sections, humanJudgmentDeclared, declaredSections } = parseBodySections(body);
   const humanJudgment = parseHumanJudgmentItems(sections.humanJudgment);
 
-  return { meta, body, sections, humanJudgment, humanJudgmentDeclared };
+  return { meta, body, sections, humanJudgment, humanJudgmentDeclared, declaredSections };
 }
 
 function serializeApproval(approval: ApprovalInfo): Record<string, unknown> {
@@ -725,7 +747,11 @@ export function serializeReviewMarkdown(meta: ReviewFrontmatter, body: string): 
   return `---\n${yamlText}---\n\n${normalizedBody}\n`;
 }
 
-export function parseBodySections(body: string): { sections: ReviewSections; humanJudgmentDeclared: boolean } {
+export function parseBodySections(body: string): {
+  sections: ReviewSections;
+  humanJudgmentDeclared: boolean;
+  declaredSections: ReadonlySet<keyof ReviewSections>;
+} {
   const sections: ReviewSections = {
     problem: '',
     rootCause: '',
@@ -734,6 +760,7 @@ export function parseBodySections(body: string): { sections: ReviewSections; hum
     evidence: '',
     history: '',
   };
+  const declaredSections = new Set<keyof ReviewSections>();
   let humanJudgmentDeclared = false;
   let current: keyof ReviewSections | null = null;
   let inFence = false;
@@ -756,15 +783,28 @@ export function parseBodySections(body: string): { sections: ReviewSections; hum
       const heading = /^#\s+(.+?)\s*$/.exec(line);
       if (heading) {
         const title = (heading[1] ?? '').trim();
-        if (/^问题与影响|^问题/.test(title)) current = 'problem';
-        else if (/^根因|^根本原因/.test(title)) current = 'rootCause';
-        else if (/^当前修复方案|^修复方案/.test(title)) current = 'solution';
-        else if (/^需人工判断项|^人工判断/.test(title)) {
+        if (/^问题与影响|^问题/.test(title)) {
+          current = 'problem';
+          declaredSections.add('problem');
+        } else if (/^根因|^根本原因/.test(title)) {
+          current = 'rootCause';
+          declaredSections.add('rootCause');
+        } else if (/^当前修复方案|^修复方案/.test(title)) {
+          current = 'solution';
+          declaredSections.add('solution');
+        } else if (/^需人工判断项|^人工判断/.test(title)) {
           current = 'humanJudgment';
           humanJudgmentDeclared = true;
-        } else if (/^验证证据/.test(title)) current = 'evidence';
-        else if (/^审核记录/.test(title)) current = 'history';
-        else current = null;
+          declaredSections.add('humanJudgment');
+        } else if (/^验证证据/.test(title)) {
+          current = 'evidence';
+          declaredSections.add('evidence');
+        } else if (/^审核记录/.test(title)) {
+          current = 'history';
+          declaredSections.add('history');
+        } else {
+          current = null;
+        }
         continue;
       }
     }
@@ -774,7 +814,11 @@ export function parseBodySections(body: string): { sections: ReviewSections; hum
   for (const key of Object.keys(buffers) as (keyof ReviewSections)[]) {
     sections[key] = buffers[key].join('\n').trim();
   }
-  return { sections, humanJudgmentDeclared: humanJudgmentDeclared && sections.humanJudgment.trim().length > 0 };
+  return {
+    sections,
+    humanJudgmentDeclared: humanJudgmentDeclared && sections.humanJudgment.trim().length > 0,
+    declaredSections,
+  };
 }
 
 export function isEmptyHumanJudgmentText(raw: string): boolean {

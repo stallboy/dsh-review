@@ -676,32 +676,28 @@ export class AuditStageSession {
     }
 
     const realRoot = await realpath(this.options.root);
+    const realArtifactAbs = await realpath(artifactAbs);
+    const normalizeCmp = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const isInsideDir = (baseDir: string, candidate: string): boolean => {
+      const rel = path.relative(normalizeCmp(baseDir), normalizeCmp(candidate));
+      return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+    };
     const patchPathRaw = typeof data['patchPath'] === 'string' ? data['patchPath'].trim() : '';
     let patchAbs = patchPathRaw ? path.resolve(realRoot, patchPathRaw) : '';
     if (patchPathRaw && path.isAbsolute(patchPathRaw)) {
-      const relFromConfiguredRoot = path.relative(path.resolve(this.options.root), patchAbs);
-      if (
-        relFromConfiguredRoot
-        && relFromConfiguredRoot !== '..'
-        && !relFromConfiguredRoot.startsWith(`..${path.sep}`)
-        && !path.isAbsolute(relFromConfiguredRoot)
-      ) {
+      const configuredRoot = path.resolve(this.options.root);
+      if (isInsideDir(configuredRoot, patchAbs)) {
+        const relFromConfiguredRoot = path.relative(configuredRoot, patchAbs);
         patchAbs = path.resolve(realRoot, relFromConfiguredRoot);
       }
     }
-    const relFromArtifact = patchAbs ? path.relative(artifactAbs, patchAbs) : '';
-    if (
-      !patchPathRaw
-      || !relFromArtifact
-      || relFromArtifact === '..'
-      || relFromArtifact.startsWith(`..${path.sep}`)
-      || path.isAbsolute(relFromArtifact)
-    ) {
+    const realPatchAbs = patchAbs ? await realpath(patchAbs).catch(() => null) : null;
+    if (!patchPathRaw || !realPatchAbs || !isInsideDir(realArtifactAbs, realPatchAbs)) {
       await rm(artifactAbs, { recursive: true, force: true }).catch(() => undefined);
       return { ok: false, stage, taskId, reason: 'invalid_output', diagnostic: `patchPath 必须位于本阶段产物目录内：${patchPathRaw}` };
     }
 
-    const patchPathRel = path.relative(realRoot, patchAbs).split(path.sep).join('/');
+    const patchPathRel = path.relative(realRoot, realPatchAbs).split(path.sep).join('/');
     const patchRead = await auditFiles(this.options.root, { op: 'read', paths: [patchPathRel] }).catch(() => null);
     const patchBytes = patchRead?.bytes ?? null;
     if (!patchBytes || patchBytes.length === 0) {

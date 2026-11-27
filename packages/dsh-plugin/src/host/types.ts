@@ -1,5 +1,8 @@
 import type {
   ApprovalInfo,
+  ApprovalStage,
+  ApprovalStageEntry,
+  ApprovalStageStatus,
   AuditType,
   CandidateSummary,
   CommentAnchor,
@@ -40,6 +43,9 @@ import { REVIEW_STATUSES } from '@dsh-review/protocol';
 export { REVIEW_STATUSES };
 export type {
   ApprovalInfo,
+  ApprovalStage,
+  ApprovalStageEntry,
+  ApprovalStageStatus,
   AuditType,
   CandidateSummary,
   CommentAnchor,
@@ -258,6 +264,8 @@ export interface JobRecord {
   status: 'running' | 'succeeded' | 'failed';
   startedAt: string;
   finishedAt?: string;
+  stage?: ApprovalStage;
+  stages?: ApprovalStageEntry[];
   log: string[];
   logStartOffset?: number;
   result?: unknown;

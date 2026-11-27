@@ -5,7 +5,6 @@
  */
 
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   currentTrustedActor,
@@ -85,7 +84,16 @@ async function readSharedBackupText(
   return readRes.bytes.toString('utf8');
 }
 
-/** SPEC §8.3 同步写操作统一三分支提交恢复。 */
+/** 解析并严格校验评论行号：非法类型、小数或负数返回 422。 */
+function parseCommentLine(raw: unknown): number {
+  if (raw === undefined) return 0;
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) {
+    throw new ApiError(422, 'bad_request', '评论 line 必须是非负整数');
+  }
+  return raw;
+}
+
+/** SPEC §8.3 同步写操作统一三分支提交恢复（含崩溃重启写入窗口保护）。 */
 async function commitSingleReviewWithRecovery(
   host: ApiHost,
   runtime: Runtime,
@@ -94,25 +102,38 @@ async function commitSingleReviewWithRecovery(
   commitMessage: string,
 ): Promise<string> {
   const relReview = `.ai-review/${candidate.id}/review.md`;
-  const expectedBlob = gitBlobHash(await readFile(candidate.reviewPath));
-  const outcome = await commitWithThreeBranchRecovery({
-    vcs: runtime.vcs,
-    probePaths: [relReview],
-    commitInput: {
-      message: commitMessage,
-      paths: [relReview],
-      verifyEntries: [{ path: relReview, blobHash: expectedBlob }],
-    },
-    verifyOnProbeChange: async (probeAfter) => {
-      const committedText = await runtime.vcs.readFileAt(probeAfter, relReview).catch(() => null);
-      return committedText !== null && gitBlobHash(committedText) === expectedBlob;
-    },
-    restoreOnProvenNotCommitted: async () => {
-      await auditFiles(runtime.root, { op: 'write', paths: [relReview], text: backupText });
-    },
-    recoveryStore: host.recoveryStore,
-    recoveryContext: { repoRoot: runtime.root, kind: 'commit', candidateId: candidate.id },
+  const readRes = await auditFiles(runtime.root, { op: 'read', paths: [relReview] });
+  if (!readRes.bytes) throw new ApiError(404, 'not_found', `问题记录不存在：${relReview}`);
+  const expectedBlob = gitBlobHash(readRes.bytes);
+  await host.recoveryStore.beginWriteWindow(runtime.root, {
+    kind: 'commit',
+    reason: 'SINGLE_REVIEW_COMMIT',
+    detail: commitMessage,
+    candidateId: candidate.id,
   });
+  let outcome;
+  try {
+    outcome = await commitWithThreeBranchRecovery({
+      vcs: runtime.vcs,
+      probePaths: [relReview],
+      commitInput: {
+        message: commitMessage,
+        paths: [relReview],
+        verifyEntries: [{ path: relReview, blobHash: expectedBlob }],
+      },
+      verifyOnProbeChange: async (probeAfter) => {
+        const committedText = await runtime.vcs.readFileAt(probeAfter, relReview).catch(() => null);
+        return committedText !== null && gitBlobHash(committedText) === expectedBlob;
+      },
+      restoreOnProvenNotCommitted: async () => {
+        await auditFiles(runtime.root, { op: 'write', paths: [relReview], text: backupText });
+      },
+      recoveryStore: host.recoveryStore,
+      recoveryContext: { repoRoot: runtime.root, kind: 'commit', candidateId: candidate.id },
+    });
+  } finally {
+    await host.recoveryStore.finishWriteWindow(runtime.root).catch(() => undefined);
+  }
 
   if (outcome.status === 'committed') return outcome.commitRevision;
   if (outcome.status === 'recovery_required') {
@@ -185,29 +206,38 @@ export async function handleReviewersInit(host: ApiHost, req: ApiRequest, res: A
   }
 
   const content = serializeInitialReviewers(requestedOwner);
-  await mkdir(path.dirname(diskPath), { recursive: true });
-  await writeFile(diskPath, content, { encoding: 'utf8', flag: 'wx' });
-
   const relPath = '.ai-review/reviewers.yml';
+  await auditFiles(runtime.root, { op: 'write', paths: [relPath], text: content, createOnly: true });
+
   const expectedBlob = gitBlobHash(Buffer.from(content, 'utf8'));
-  const commitOutcome = await commitWithThreeBranchRecovery({
-    vcs: runtime.vcs,
-    probePaths: [relPath],
-    commitInput: {
-      message: `review: 初始化 reviewers.yml（default_owner: ${requestedOwner}） [skip ci]`,
-      paths: [relPath],
-      verifyEntries: [{ path: relPath, blobHash: expectedBlob }],
-    },
-    verifyOnProbeChange: async (probeAfter) => {
-      const committedText = await runtime.vcs.readFileAt(probeAfter, relPath).catch(() => null);
-      return committedText !== null && gitBlobHash(committedText) === expectedBlob;
-    },
-    restoreOnProvenNotCommitted: async () => {
-      await rm(diskPath, { force: true });
-    },
-    recoveryStore: host.recoveryStore,
-    recoveryContext: { repoRoot: runtime.root, kind: 'commit' },
+  await host.recoveryStore.beginWriteWindow(runtime.root, {
+    kind: 'commit',
+    reason: 'REVIEWERS_INIT_COMMIT',
+    detail: '初始化 reviewers.yml',
   });
+  let commitOutcome;
+  try {
+    commitOutcome = await commitWithThreeBranchRecovery({
+      vcs: runtime.vcs,
+      probePaths: [relPath],
+      commitInput: {
+        message: `review: 初始化 reviewers.yml（default_owner: ${requestedOwner}） [skip ci]`,
+        paths: [relPath],
+        verifyEntries: [{ path: relPath, blobHash: expectedBlob }],
+      },
+      verifyOnProbeChange: async (probeAfter) => {
+        const committedText = await runtime.vcs.readFileAt(probeAfter, relPath).catch(() => null);
+        return committedText !== null && gitBlobHash(committedText) === expectedBlob;
+      },
+      restoreOnProvenNotCommitted: async () => {
+        await auditFiles(runtime.root, { op: 'remove', paths: [relPath] });
+      },
+      recoveryStore: host.recoveryStore,
+      recoveryContext: { repoRoot: runtime.root, kind: 'commit' },
+    });
+  } finally {
+    await host.recoveryStore.finishWriteWindow(runtime.root).catch(() => undefined);
+  }
 
   if (commitOutcome.status === 'recovery_required') {
     throw new ApiError(409, 'conflict', `提交 reviewers.yml 结果不明，现场保留：${commitOutcome.detail}`, {
@@ -242,7 +272,13 @@ export async function handleComment(host: ApiHost, req: ApiRequest, res: ApiResp
   assertOwner(detail.candidate.meta.owner, actor, '提交审核意见');
 
   const file = stringField(body, 'file').trim();
-  const line = numberField(body, 'line');
+  const line = parseCommentLine(body['line']);
+  if (!file && line > 0) {
+    throw new ApiError(422, 'bad_request', '总体评论的 line 必须为 0');
+  }
+  if (file && line <= 0) {
+    throw new ApiError(422, 'bad_request', '行内评论必须提供正整数 line');
+  }
   const rawSide = stringField(body, 'side').trim();
   const side = rawSide ? (rawSide as CommentSide) : undefined;
   const rawRevision = body['revision'] === undefined ? undefined : numberField(body, 'revision');
@@ -354,7 +390,13 @@ export async function handleCommentsBatch(host: ApiHost, req: ApiRequest, res: A
     const content = stringField(item, 'content').trim();
     if (!content) throw new ApiError(422, 'bad_request', '评论内容不能为空');
     const file = stringField(item, 'file').trim();
-    const line = numberField(item, 'line');
+    const line = parseCommentLine(item['line']);
+    if (!file && line > 0) {
+      throw new ApiError(422, 'bad_request', '总体评论的 line 必须为 0');
+    }
+    if (file && line <= 0) {
+      throw new ApiError(422, 'bad_request', '行内评论必须提供正整数 line');
+    }
     const rawSide = stringField(item, 'side').trim();
     const side = rawSide ? (rawSide as CommentSide) : undefined;
     const rawRevision = item['revision'] === undefined ? undefined : numberField(item, 'revision');
@@ -713,7 +755,7 @@ async function verifyAndCommitModeBProposal(params: {
   const addedPatch = meta.patches.length === oldMeta.patches.length + 1
     ? meta.patches[meta.patches.length - 1]
     : undefined;
-  // 仅包含 .ai-review/ 元数据提交时业务树未变化，新补丁沿用原业务基线视为合法（SPEC §4.5）。
+  // 仅包含 .ai-review/ 元数据提交时业务树未变化，新补丁沿用原业务基线视为合法（SPEC §5.7）。
   let baseCompatible = false;
   if (addedPatch) {
     if (addedPatch.baseRevision === targetBase) {
@@ -746,13 +788,16 @@ async function verifyAndCommitModeBProposal(params: {
   errors.push(...(await runtime.store.validateFullCandidate(localCandidate)));
 
   let newPatchAbs = '';
+  let newPatchRel = '';
   if (newPatch) {
     newPatchAbs = path.join(localCandidate.dirPath, newPatch.patch);
+    newPatchRel = `.ai-review/${id}/${newPatch.patch}`;
     const check = await runtime.vcs.checkPatch(newPatchAbs);
     if (!check.ok) {
       errors.push(`新补丁 ${newPatch.patch} 只读应用预检失败：${check.message}`);
     }
-    const patchBytes = await readFile(newPatchAbs).catch(() => null);
+    const patchRead = await auditFiles(runtime.root, { op: 'read', paths: [newPatchRel] }).catch(() => null);
+    const patchBytes = patchRead?.bytes ?? null;
     if (!patchBytes || sha256Hex(patchBytes) !== newPatch.sha256) {
       errors.push(`新补丁 ${newPatch.patch} SHA-256 校验不匹配`);
     } else {
@@ -771,31 +816,47 @@ async function verifyAndCommitModeBProposal(params: {
   }
 
   const relReview = `.ai-review/${id}/review.md`;
-  const relPatch = `.ai-review/${id}/${newPatch!.patch}`;
-  const reviewBlob = gitBlobHash(await readFile(localCandidate.reviewPath));
-  const patchBlob = gitBlobHash(await readFile(newPatchAbs));
+  const relPatch = newPatchRel;
+  const reviewRead = await auditFiles(runtime.root, { op: 'read', paths: [relReview] }).catch(() => null);
+  const patchReadFinal = await auditFiles(runtime.root, { op: 'read', paths: [relPatch] }).catch(() => null);
+  if (!reviewRead?.bytes || !patchReadFinal?.bytes) {
+    return { status: 'ABORTED', reason: 'INVALID_CANDIDATE', message: '无法安全读取修订产物文件' };
+  }
+  const reviewBlob = gitBlobHash(reviewRead.bytes);
+  const patchBlob = gitBlobHash(patchReadFinal.bytes);
   log(`Mode B 校验通过，提交 ${relReview} 与 ${relPatch}`);
 
   const probePaths = [relReview, relPatch];
-  const commitOutcome = await commitWithThreeBranchRecovery({
-    vcs: runtime.vcs,
-    probePaths,
-    commitInput: {
-      message: `review(${id}): 修订方案 ${selection.optionId}，追加补丁 ${newPatch!.patch} [skip ci]`,
-      paths: probePaths,
-      verifyEntries: [
-        { path: relReview, blobHash: reviewBlob },
-        { path: relPatch, blobHash: patchBlob },
-      ],
-    },
-    verifyOnProbeChange: async (probeAfter) => {
-      const committedReview = await runtime.vcs.readFileAt(probeAfter, relReview).catch(() => null);
-      return committedReview !== null && gitBlobHash(committedReview) === reviewBlob;
-    },
-    restoreOnProvenNotCommitted: async () => undefined,
-    recoveryStore: host.recoveryStore,
-    recoveryContext: { repoRoot: runtime.root, kind: 'commit', candidateId: id },
+  await host.recoveryStore.beginWriteWindow(runtime.root, {
+    kind: 'commit',
+    reason: 'MODE_B_PROPOSAL_COMMIT',
+    detail: `修订方案 ${selection.optionId}，追加补丁 ${newPatch!.patch}`,
+    candidateId: id,
   });
+  let commitOutcome;
+  try {
+    commitOutcome = await commitWithThreeBranchRecovery({
+      vcs: runtime.vcs,
+      probePaths,
+      commitInput: {
+        message: `review(${id}): 修订方案 ${selection.optionId}，追加补丁 ${newPatch!.patch} [skip ci]`,
+        paths: probePaths,
+        verifyEntries: [
+          { path: relReview, blobHash: reviewBlob },
+          { path: relPatch, blobHash: patchBlob },
+        ],
+      },
+      verifyOnProbeChange: async (probeAfter) => {
+        const committedReview = await runtime.vcs.readFileAt(probeAfter, relReview).catch(() => null);
+        return committedReview !== null && gitBlobHash(committedReview) === reviewBlob;
+      },
+      restoreOnProvenNotCommitted: async () => undefined,
+      recoveryStore: host.recoveryStore,
+      recoveryContext: { repoRoot: runtime.root, kind: 'commit', candidateId: id },
+    });
+  } finally {
+    await host.recoveryStore.finishWriteWindow(runtime.root).catch(() => undefined);
+  }
 
   if (commitOutcome.status === 'committed') {
     return {
@@ -1087,6 +1148,11 @@ export async function handleSync(host: ApiHost, _req: ApiRequest, res: ApiRespon
   const runtime = await host.runtimeFor(url);
   const result = await runtime.vcs.syncAndGetLatestBase();
   if (result.uncertain) {
+    await host.recoveryStore.markRecoveryRequired(runtime.root, {
+      kind: 'sync',
+      reason: 'SYNC_STATE_UNKNOWN',
+      detail: result.message,
+    });
     throw new ApiError(409, 'conflict', `同步后仓库状态不明，请人工核查：${result.message}`, {
       status: 'RECOVERY_REQUIRED',
       reason: 'SYNC_STATE_UNKNOWN',

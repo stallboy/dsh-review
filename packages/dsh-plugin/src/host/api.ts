@@ -10,6 +10,7 @@ import {
   API_PREFIX,
   currentTrustedActor,
   internalRequest,
+  readJson,
   RepoLock,
   sendError,
   sendJson,
@@ -377,9 +378,9 @@ export class ReviewApi implements ApiHost {
         if (route.blockedByActiveAudit || route.path === '/audit/release' || route.path === '/audit/finalize') {
           await this.auditLifecycle.expireOverdue();
         }
-        if (route.blockedByActiveAudit || route.category === 'repo_write') {
+        if (route.blockedByRecovery || route.blockedByActiveAudit) {
           const runtime = await this.runtimeFor(url);
-          if (route.category === 'repo_write') {
+          if (route.blockedByRecovery) {
             this.recoveryStore.assertNotBlocked(runtime.root);
           }
           if (route.blockedByActiveAudit) {
@@ -439,6 +440,13 @@ export class ReviewApi implements ApiHost {
           case 'POST /audit/finalize': return handleAuditFinalize(this, req, res, url);
           case 'POST /audit/release': return handleAuditRelease(this, req, res, url);
           case 'POST /recovery/clear': {
+            const body = await readJson(req);
+            if (body['confirmWorkspaceChecked'] !== undefined && typeof body['confirmWorkspaceChecked'] !== 'boolean') {
+              throw new ApiError(422, 'bad_request', 'confirmWorkspaceChecked 必须是布尔值');
+            }
+            if (body['confirmWorkspaceChecked'] === false) {
+              throw new ApiError(422, 'bad_request', '解除恢复阻塞必须确认已检查工作区（confirmWorkspaceChecked 不能为 false）');
+            }
             const runtime = await this.runtimeFor(url);
             const result = await this.recoveryStore.clearIfVerified(runtime.root, runtime.vcs);
             return sendJson(res, 200, result);

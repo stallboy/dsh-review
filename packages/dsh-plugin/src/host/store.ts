@@ -5,6 +5,7 @@
 
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { filterQueueItems } from '@dsh-review/protocol';
 import { auditFiles } from './audit-files.js';
 import { parseReviewMarkdown, serializeReviewMarkdown } from './frontmatter.js';
 import { fullReviewInvariants, MONTH_PATTERN, quickReviewInvariants, SLUG_PATTERN, validateSafeBusinessPath } from './invariants.js';
@@ -182,7 +183,7 @@ function emptyFrontmatter(): ReviewFrontmatter {
     findingId: '',
     title: '',
     module: '',
-    auditType: '',
+    auditType: 'bugfix',
     issueKind: 'confirm',
     dependsOn: null,
     priority: 'P2',
@@ -486,7 +487,7 @@ export class ReviewStore {
           findingId: meta.findingId,
           title: meta.title || candidate.id,
           module: meta.module,
-          auditType: meta.auditType,
+          auditType: null,
           issueKind: meta.issueKind,
           dependsOn: meta.dependsOn,
           priority: meta.priority,
@@ -603,7 +604,7 @@ export class ReviewStore {
       summaries.push(await toSummary(candidate, fsSrc, { local: true, localOnly: true }));
     }
 
-    const filtered = summaries.filter((item) => matchesFilter(item, filter));
+    const { items: filtered } = filterQueueItems(summaries, filter);
     filtered.sort((left, right) => {
       const lMs = Date.parse(left.updatedAt) || 0;
       const rMs = Date.parse(right.updatedAt) || 0;
@@ -679,7 +680,7 @@ export class ReviewStore {
       ? await activeSource.hasLocalChanges(month, slug).catch(() => true)
       : false;
     const validation = await this.validateFullCandidate(candidate, activeSource);
-    if (!candidate.parseError && !isLocal && candidate.meta.findingId && source) {
+    if (!candidate.parseError && !isLocal && candidate.meta.findingId) {
       const dupDirs = await this.findDuplicateFindingIdDirs(candidate.id, candidate.meta.findingId, activeSource);
       if (dupDirs.length > 0) {
         validation.push(`重复的 finding_id（${candidate.meta.findingId}）同时存在于：${dupDirs.join(', ')}`);
@@ -1099,39 +1100,4 @@ export class ReviewStore {
     const id = meta.patches.length + 1;
     return { id, patch: formatPatchFilename(id) };
   }
-}
-
-function matchesFilter(item: CandidateSummary, filter: ReviewFilter): boolean {
-  if (filter.owner !== undefined && filter.owner !== '' && item.owner !== filter.owner) return false;
-  if (filter.statuses && filter.statuses.length > 0 && item.status !== 'broken' && !filter.statuses.includes(item.status)) {
-    return false;
-  }
-  if (filter.tag) {
-    const wanted = filter.tag.trim().toLowerCase();
-    if (!item.tags.includes(wanted)) return false;
-  }
-  if (filter.dir) {
-    const prefix = filter.dir.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
-    const matchPath = (filePath: string): boolean => filePath === prefix || filePath.startsWith(`${prefix}/`);
-    const touched = item.patchStats.entries.some((e) => matchPath(e.path))
-      || (item.targetFiles?.some(matchPath) ?? false)
-      || item.options.some((opt) => opt.patchStats.entries.some((e) => matchPath(e.path)));
-    if (!touched && item.module !== prefix) return false;
-  }
-  if (filter.text) {
-    const needle = filter.text.trim().toLowerCase();
-    const haystack = `${item.id} ${item.findingId} ${item.title} ${item.module} ${item.owner} ${item.tags.join(' ')}`.toLowerCase();
-    if (!haystack.includes(needle)) return false;
-  }
-  if (filter.createdAfter) {
-    const afterMs = Date.parse(filter.createdAfter);
-    const createdMs = Date.parse(item.createdAt);
-    if (Number.isFinite(afterMs) && Number.isFinite(createdMs) && createdMs < afterMs) return false;
-  }
-  if (filter.createdBefore) {
-    const beforeMs = Date.parse(filter.createdBefore);
-    const createdMs = Date.parse(item.createdAt);
-    if (Number.isFinite(beforeMs) && Number.isFinite(createdMs) && createdMs > beforeMs) return false;
-  }
-  return true;
 }

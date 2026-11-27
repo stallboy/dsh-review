@@ -448,23 +448,33 @@ export async function finalizeIssueAudit(
   }
   if (deps.signal?.aborted) return aborted('审查收尾已取消');
 
-  const commitOutcome = await commitWithThreeBranchRecovery({
-    vcs,
-    probePaths: commitPathList,
-    commitInput: {
-      message: `audit(${scope === '.' ? 'repo' : scope}): 仓库审查归档 ${String(validIssueIds.length)} 个问题 [skip ci]`,
-      paths: commitPathList,
-      verifyEntries: snapshot.entries,
-    },
-    verifyOnProbeChange: async (probeAfter) => {
-      const committedReport = await vcs.readFileAt(probeAfter, reportPath).catch(() => null);
-      return committedReport !== null && gitBlobHash(committedReport) === gitBlobHash(finalAuditText);
-    },
-    restoreOnProvenNotCommitted: async () => undefined,
-    ...(deps.recoveryStore
-      ? { recoveryStore: deps.recoveryStore, recoveryContext: { repoRoot: store.repoRoot, kind: 'audit' as const } }
-      : {}),
+  await deps.recoveryStore?.beginWriteWindow(store.repoRoot, {
+    kind: 'audit',
+    reason: 'AUDIT_FINALIZE_COMMIT',
+    detail: `审查收尾提交 ${input.auditId}`,
   });
+  let commitOutcome;
+  try {
+    commitOutcome = await commitWithThreeBranchRecovery({
+      vcs,
+      probePaths: commitPathList,
+      commitInput: {
+        message: `audit(${scope === '.' ? 'repo' : scope}): 仓库审查归档 ${String(validIssueIds.length)} 个问题 [skip ci]`,
+        paths: commitPathList,
+        verifyEntries: snapshot.entries,
+      },
+      verifyOnProbeChange: async (probeAfter) => {
+        const committedReport = await vcs.readFileAt(probeAfter, reportPath).catch(() => null);
+        return committedReport !== null && gitBlobHash(committedReport) === gitBlobHash(finalAuditText);
+      },
+      restoreOnProvenNotCommitted: async () => undefined,
+      ...(deps.recoveryStore
+        ? { recoveryStore: deps.recoveryStore, recoveryContext: { repoRoot: store.repoRoot, kind: 'audit' as const } }
+        : {}),
+    });
+  } finally {
+    await deps.recoveryStore?.finishWriteWindow(store.repoRoot).catch(() => undefined);
+  }
 
   if (commitOutcome.status === 'committed') {
     const hasInvalid = created.some((item) => item.errors.length > 0);

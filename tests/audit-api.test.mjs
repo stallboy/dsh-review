@@ -176,6 +176,7 @@ async function writeQueueCandidate(root, slug, status, baseRevision) {
       commitMessage: `${slug}: 队列过滤夹具`,
       ...(status === 'approved'
         ? {
+            recordRevision: 2,
             repairAttempts: `[{id: 1, option_id: opt-a, patch_id: 1, base_revision: ${JSON.stringify(baseRevision)}, actor: tester, at: "2026-10-31T21:00:00+08:00", apply_mode: program_strict, result: applied, restored: false, evidence: "ok"}]`,
             approval: `{option_id: opt-a, patch_id: 1, record_revision: 1, repair_attempt_id: 1, base_revision: ${JSON.stringify(baseRevision)}, patch_sha256: "${sha}", approved_by: tester, approved_at: "2026-10-31T21:00:00+08:00", gate_checks: ["node --version"], gate_results: [{command: "node --version", exit_code: 0, duration_ms: 1}], confirmed_decisions: [], waived_decisions: []}`,
           }

@@ -846,7 +846,7 @@ export function createApp(
 
     const renderLeaseBanner = (): unknown => {
       const info = queue?.auditLease;
-      const fixOcc = queue?.fixSession;
+      const fixOcc = queue?.fixSessionOccupancy;
       if (!info && !fixOcc) return null;
       if (!info && fixOcc) {
         return h('div', { className: 'dcr-card' },

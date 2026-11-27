@@ -30,6 +30,7 @@ test('D10：loadAuditHistory 过滤 approved 不进入待查列表，保留 awai
             findingId: 'approved-item',
             baseRevision: JSON.stringify(base),
             status: 'approved',
+            recordRevision: 2,
             repairAttempts: `[{id: 1, option_id: opt-a, patch_id: 1, base_revision: ${JSON.stringify(base)}, actor: tester, at: "2026-11-17T09:00:00Z", apply_mode: program_strict, result: applied, restored: false, evidence: "ok"}]`,
             approval: `{option_id: opt-a, patch_id: 1, record_revision: 1, repair_attempt_id: 1, base_revision: ${JSON.stringify(base)}, patch_sha256: "${sha}", approved_by: tester, approved_at: "2026-11-17T09:00:00Z", gate_checks: ["node --version"], gate_results: [{command: "node --version", exit_code: 0, duration_ms: 1}], confirmed_decisions: [], waived_decisions: []}`,
         },

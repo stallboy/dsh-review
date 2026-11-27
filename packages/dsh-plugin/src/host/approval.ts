@@ -409,8 +409,13 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
           // Case B 下，门禁不得在已提交树之上留下任何未提交工作区改动或 .tmp 产物
           if (!statusNow.clean) contentChanged = true;
         } else {
-          const extraDirty = statusNow.dirtyPaths.filter((p) => !businessPathsToVerify.includes(p));
-          if (extraDirty.length > 0) contentChanged = true;
+          // status 命令失败或输出超限截断时返回 clean=false 且 dirtyPaths=[]，必须 fail-closed 拦截。
+          if (!statusNow.clean && statusNow.dirtyPaths.length === 0) {
+            contentChanged = true;
+          } else {
+            const extraDirty = statusNow.dirtyPaths.filter((p) => !businessPathsToVerify.includes(p));
+            if (extraDirty.length > 0) contentChanged = true;
+          }
         }
       }
 
