@@ -89,6 +89,7 @@ export interface AppSettings {
   repoRoot: string;
   owner: string;
   vcsType: 'auto' | VcsType;
+  shadowGitRoot?: string;
   baseBranch: string;
   runner: RunnerType;
   dshCommand: string;

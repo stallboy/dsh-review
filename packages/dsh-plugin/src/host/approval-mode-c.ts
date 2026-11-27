@@ -52,7 +52,11 @@ export async function runModeCAssist(params: {
   preSvnUrl: string | null;
   preSvnRemoteProbe: string | null;
   preSvnMaxWcRev: number | null;
+  preShadowGitHead?: string | null;
   preAiReviewDigest: string;
+  patchRestore?: () => Promise<void>;
+  getShadowGitHead?: () => Promise<string | null>;
+  clearSvnShadowMerge?: () => Promise<void>;
 }): Promise<ModeCAssistOutcome> {
   const {
     deps,
@@ -65,7 +69,11 @@ export async function runModeCAssist(params: {
     preSvnUrl,
     preSvnRemoteProbe,
     preSvnMaxWcRev,
+    preShadowGitHead = null,
     preAiReviewDigest,
+    patchRestore,
+    getShadowGitHead,
+    clearSvnShadowMerge,
   } = params;
   const { store, vcs, settings, jobId, log } = deps;
   const { candidate, option, patchEntry, patchText, approvedPatchPaths } = snapshot;
@@ -106,6 +114,7 @@ export async function runModeCAssist(params: {
       preBranch,
       preSvnUrl,
       preAiReviewDigest,
+      ...(patchRestore ? { patchRestore } : {}),
     });
     if (!reverted.ok) {
       return recoverOutcome('RESTORE_INCOMPLETE', reverted.detail);
@@ -188,15 +197,26 @@ export async function runModeCAssist(params: {
     }
   }
 
+  const postShadowGitHead = vcs.type === 'svn' && getShadowGitHead
+    ? (await getShadowGitHead().catch(() => null))
+    : null;
+  const shadowHeadChanged = vcs.type === 'svn'
+    && preShadowGitHead !== null
+    && postShadowGitHead !== preShadowGitHead;
+
   const vcsStateChanged = postHead !== preHead
     || (vcs.type === 'git' && postBranch !== preBranch)
-    || (vcs.type === 'svn' && preSvnUrl !== null && postSvnUrl !== preSvnUrl);
+    || (vcs.type === 'svn' && preSvnUrl !== null && postSvnUrl !== preSvnUrl)
+    || shadowHeadChanged;
 
   const postAiReviewDigest = await digestAiReviewDir(vcs.root).catch(() => null);
   const aiReviewTampered = postAiReviewDigest === null || postAiReviewDigest !== preAiReviewDigest;
   const allowedSet = new Set(approvedPatchPaths);
 
   const safeRevertOrRecover = async (includeAiReview: boolean): Promise<ModeCAssistOutcome | null> => {
+    if (vcs.type === 'svn' && clearSvnShadowMerge) {
+      await clearSvnShadowMerge().catch(() => undefined);
+    }
     const res = await revertAndVerifyClean({
       vcs,
       preHead,
@@ -254,6 +274,8 @@ export async function runModeCAssist(params: {
       if (revertFail) return revertFail;
       return abort('RUNNER_FAILED', `清理合并态失败并已还原：${error instanceof Error ? error.message : String(error)}`);
     }
+  } else if (clearSvnShadowMerge) {
+    await clearSvnShadowMerge().catch(() => undefined);
   }
 
   const postClean = await vcs.ensureCleanWorkspace();

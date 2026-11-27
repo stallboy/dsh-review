@@ -62,6 +62,7 @@ export interface Settings {
   repoRoot: string;
   owner: string;
   vcsType: 'auto' | 'git' | 'svn';
+  shadowGitRoot?: string;
   baseBranch: string;
   runner: 'dsh' | 'manual' | 'external';
   dshCommand: string;

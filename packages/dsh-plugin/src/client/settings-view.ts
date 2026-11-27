@@ -66,6 +66,15 @@ export function createSettingsView(React: ReactLike): SettingsViewComponent {
                 onChange: (e: { target: { value: string } }) => update({ baseBranch: e.target.value }),
               }),
             ),
+            h('div', { className: 'dcr-field', style: { gridColumn: '1 / -1' } },
+              h('label', null, 'SVN 影子 Git 存储根目录（shadowGitRoot，仅 SVN 生效，留空回落 DSH_HOME）'),
+              h('input', {
+                className: 'dcr-input',
+                value: settings.shadowGitRoot ?? '',
+                placeholder: '版本机大容量数据盘目录（例如 D:\\dsh-shadow-git）',
+                onChange: (e: { target: { value: string } }) => update({ shadowGitRoot: e.target.value }),
+              }),
+            ),
             h('div', { className: 'dcr-field' },
               h('label', null, 'AI 修复执行器'),
               h('select', {

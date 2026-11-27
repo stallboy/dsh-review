@@ -22,7 +22,8 @@ import { AuditArchive } from '../host/audit-archive.js';
 import { ManagedDelivery, decorateManagedVcs } from './managed-delivery.js';
 import { ManagedJournal } from './managed-journal.js';
 import { managedSource } from './managed-source.js';
-import { DEFAULT_SETTINGS } from '../host/settings.js';
+import { DEFAULT_SETTINGS, inspectVcsDirectory } from '../host/settings.js';
+import { validateExternalShadowGitPath } from '../host/svn-shadow-git.js';
 import { scheduledReviewDataClean, scheduledReviewDataStatus } from '../host/scheduled-audit-vcs.js';
 import { readSvnAuditUrl } from '../host/audit-stage-artifacts.js';
 import { runProcess } from '../host/shell.js';
@@ -35,7 +36,7 @@ export interface ManagedWorkspace {
     enabled?: boolean;
     vcsType?: 'git' | 'svn';
     target?: string;
-    settings?: Partial<Pick<AppSettings, 'runner' | 'dshCommand' | 'externalCommand' | 'gateTimeoutMs' | 'syncBeforeApprove' | 'autoFixOnFailure' | 'stageExecutors'>>;
+    settings?: Partial<Pick<AppSettings, 'runner' | 'dshCommand' | 'externalCommand' | 'gateTimeoutMs' | 'syncBeforeApprove' | 'autoFixOnFailure' | 'stageExecutors' | 'shadowGitRoot'>>;
 }
 
 const routes: Record<Exclude<ManagedOperation, 'audit-self-test'>, string> = {
@@ -66,8 +67,14 @@ interface WorkspaceRuntime {
 const object = (value: unknown): JsonRecord => value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
 const unknownResult = (detail: string): ManagedResult => ({ outcome: { status: 'RECOVERY_REQUIRED', reason: 'COMMIT_OUTCOME_UNKNOWN', detail }, delivery: { state: 'unknown' } });
 
+function normalizedShadowGitRoot(value?: string): string {
+    const trimmed = typeof value === 'string' ? value.trim() : '';
+    return trimmed.length > 0 ? path.resolve(trimmed) : '';
+}
+
 function executionConfigHash(config: ManagedWorkspace): string {
     const settings = { ...DEFAULT_SETTINGS, ...config.settings };
+    const shadowGitRoot = normalizedShadowGitRoot(settings.shadowGitRoot);
     return createHash('sha256').update(JSON.stringify({
         runner: settings.runner,
         dshCommand: settings.dshCommand,
@@ -76,6 +83,7 @@ function executionConfigHash(config: ManagedWorkspace): string {
         syncBeforeApprove: settings.syncBeforeApprove,
         autoFixOnFailure: settings.autoFixOnFailure,
         stageExecutors: settings.stageExecutors,
+        ...(shadowGitRoot ? { shadowGitRoot } : {}),
     })).digest('hex');
 }
 
@@ -179,13 +187,41 @@ export class ManagedOperations {
         this.roots.set(identity, config.workspaceId);
         let api: ReviewApi | undefined;
         try {
-            const probe = await runProcess('git', ['rev-parse', '--show-toplevel'], { cwd: root, timeoutMs: 10000 });
-            const type = probe.code === 0 ? 'git' : 'svn';
-            if (config.vcsType && config.vcsType !== type) throw new Error(`workspace ${config.workspaceId} 的 VCS 类型不匹配`);
-            if (type === 'git' && await realpath(probe.stdout.trim()) !== root) throw new WorkspaceConfigurationError('workspace 必须是仓库根目录');
-            if (type === 'svn') {
-                const wcRoot = await runProcess('svn', ['info', '--show-item', 'wc-root', '.'], { cwd: root, timeoutMs: 30000 });
-                if (wcRoot.code !== 0 || await realpath(wcRoot.stdout.trim()) !== root) throw new WorkspaceConfigurationError('SVN workspace 必须是工作副本根目录');
+            const inspected = inspectVcsDirectory(root);
+            if (inspected.ambiguous && !config.vcsType) {
+                throw new WorkspaceConfigurationError('工作副本根目录同时存在 .svn 与 .git，请在节点配置中显式指定 vcsType 为 "svn" 或 "git"');
+            }
+            let type: 'git' | 'svn';
+            if (config.vcsType) {
+                type = config.vcsType;
+                if (type === 'git') {
+                    const probe = await runProcess('git', ['rev-parse', '--show-toplevel'], { cwd: root, timeoutMs: 10000 });
+                    if (probe.code !== 0 || await realpath(probe.stdout.trim()) !== root) {
+                        throw new WorkspaceConfigurationError('Git workspace 必须是仓库根目录');
+                    }
+                } else {
+                    const wcRoot = await runProcess('svn', ['info', '--show-item', 'wc-root', '.'], { cwd: root, timeoutMs: 30000 });
+                    if (wcRoot.code !== 0 || await realpath(wcRoot.stdout.trim()) !== root) {
+                        throw new WorkspaceConfigurationError('SVN workspace 必须是工作副本根目录');
+                    }
+                }
+            } else {
+                if (!inspected.vcsType) {
+                    throw new WorkspaceConfigurationError('工作副本目录不在 Git 或 SVN 仓库内');
+                }
+                type = inspected.vcsType;
+                if (type === 'git') {
+                    const probe = await runProcess('git', ['rev-parse', '--show-toplevel'], { cwd: root, timeoutMs: 10000 });
+                    if (probe.code !== 0 || await realpath(probe.stdout.trim()) !== root) throw new WorkspaceConfigurationError('workspace 必须是仓库根目录');
+                } else {
+                    const wcRoot = await runProcess('svn', ['info', '--show-item', 'wc-root', '.'], { cwd: root, timeoutMs: 30000 });
+                    if (wcRoot.code !== 0 || await realpath(wcRoot.stdout.trim()) !== root) throw new WorkspaceConfigurationError('SVN workspace 必须是工作副本根目录');
+                }
+            }
+            const shadowGitRoot = normalizedShadowGitRoot(config.settings?.shadowGitRoot);
+            if (type === 'svn' && shadowGitRoot) {
+                const shadowCheck = await validateExternalShadowGitPath(root, shadowGitRoot);
+                if (!shadowCheck.ok) throw new WorkspaceConfigurationError(shadowCheck.detail);
             }
             const targetResult = await runProcess(
                 type,
@@ -200,6 +236,7 @@ export class ManagedOperations {
             const settings: AppSettings = {
                 ...DEFAULT_SETTINGS,
                 ...config.settings,
+                shadowGitRoot,
                 repoRoot: root,
                 vcsType: type,
                 baseBranch: target,

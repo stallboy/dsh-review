@@ -127,6 +127,7 @@ export async function landApprovalCommit(params: {
   gateResults: GateCheckResult[];
   businessPathsToVerify: string[];
   preGateBusiness: { entries: ExpectedCommitEntry[]; missing: string[] };
+  patchRestore?: () => Promise<void>;
   attemptNumber: number;
   maxRetries: number;
 }): Promise<{ retry: true } | { retry: false; outcome: ApprovalOutcome }> {
@@ -144,6 +145,7 @@ export async function landApprovalCommit(params: {
     gateResults,
     businessPathsToVerify,
     preGateBusiness,
+    patchRestore,
     attemptNumber,
     maxRetries,
   } = params;
@@ -255,7 +257,11 @@ export async function landApprovalCommit(params: {
     },
     restoreOnProvenNotCommitted: async () => {
       await auditFiles(vcs.root, { op: 'write', paths: [relReviewPath], text: reviewBackup });
-      await vcs.revertBusinessWorkspace();
+      if (patchRestore) {
+        await patchRestore();
+      } else {
+        await vcs.revertBusinessWorkspace();
+      }
     },
     // 纯核验，不再重复执行二次 revertBusinessWorkspace。
     verifyRestored: async () => {

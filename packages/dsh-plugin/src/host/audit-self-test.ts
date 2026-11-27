@@ -21,6 +21,7 @@ import {
   type ExecutorProbeStatus,
 } from './audit-stage-runner.js';
 import { buildIssuePublication } from './issue-publication.js';
+import { DEFAULT_SHADOW_GIT_CONFIG } from './reviewers.js';
 import { validateReviewData } from './review-data-validation.js';
 import { runProcess } from './shell.js';
 
@@ -273,6 +274,7 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
         staleDays: 14,
         rejectionMemoryDays: 90,
         maxAntiPatterns: 50,
+        shadowGit: { ...DEFAULT_SHADOW_GIT_CONFIG },
         rules: [],
         exists: true,
         valid: true,
