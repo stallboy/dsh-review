@@ -135,6 +135,135 @@ async function applyAuditLeaseOutcome(
   }
 }
 
+function createStageSessionForLease(params: {
+  host: ApiHost;
+  runtime: Runtime;
+  lease: AuditLeaseRecord;
+  note: string;
+  now: Date;
+  source?: SharedCandidateSource;
+}): AuditStageSession {
+  const { host, runtime, lease, note, now, source } = params;
+  return new AuditStageSession({
+    auditId: lease.auditId,
+    root: runtime.root,
+    scope: lease.targetPath || '.',
+    baseRevision: lease.baseRevision,
+    ...(lease.svnUrl ? { svnUrl: lease.svnUrl } : {}),
+    trigger: lease.trigger,
+    owner: lease.owner,
+    note,
+    deadlineAt: new Date(now.getTime() + AUDIT_TIMEOUT_MS).toISOString(),
+    vcs: runtime.vcs,
+    store: runtime.store,
+    ...(source ? { source } : {}),
+    stageExecutors: host.currentSettings().stageExecutors,
+    ...(host.currentSettings().dshCommand ? { dshCommand: host.currentSettings().dshCommand } : {}),
+    ...(host.deps.auditStageExecutor ? { executor: host.deps.auditStageExecutor } : {}),
+    onSeal: async (manifest, issueIds) => {
+      lease.stageSeal = manifest;
+      lease.publishedIssueIds = issueIds;
+      await host.auditLifecycle.create(lease);
+    },
+    onStageStateChange: async (active) => {
+      if (active) lease.stageProcessActive = true;
+      else delete lease.stageProcessActive;
+      await host.auditLifecycle.create(lease);
+    },
+  });
+}
+
+/** 统一审查启动前置检查与持久化租约创建（手动、Headless、定时与可见会话共用）。 */
+async function prepareAuditRun(params: {
+  host: ApiHost;
+  runtime: Runtime;
+  rawTarget: string;
+  trigger: 'manual' | 'scheduled';
+  scheduled?: { target: string; signal: AbortSignal };
+  commandId?: string;
+}): Promise<{
+  lease: AuditLeaseRecord;
+  target: { targetPath: string; absolutePath: string };
+  owner: string;
+  source: SharedCandidateSource | undefined;
+  now: Date;
+}> {
+  const { host, runtime, rawTarget, trigger, scheduled, commandId } = params;
+  host.ensureNoAuditRunning(runtime.root);
+  if (host.jobManager.list().some((j) => j.status === 'running')) {
+    throw new ApiError(409, 'conflict', '当前有正在执行的后台任务，不能启动新审查');
+  }
+
+  let source: SharedCandidateSource | undefined;
+  let target: { targetPath: string; absolutePath: string };
+  let base: string | null;
+
+  if (scheduled) {
+    // 定时审查需先校验并快进绑定工作副本，再从同步后的共享快照校验 reviewers.yml。
+    const clean = await runtime.vcs.ensureCleanWorkspace();
+    if (!clean.clean) {
+      throw new ApiError(409, 'conflict', `仓库审查要求业务工作区干净：${clean.message}`, {
+        reason: 'SCHEDULE_WORKSPACE_DIRTY',
+      });
+    }
+    base = await runtime.vcs.getCurrentBase();
+    if (!base) {
+      throw new ApiError(412, 'not_configured', '当前仓库没有可用的基线提交', {
+        reason: 'SCHEDULE_WORKSPACE_NO_BASE',
+      });
+    }
+    await assertScheduledCheckout(runtime);
+    if (!(await scheduledReviewDataClean(runtime))) {
+      throw new ApiError(409, 'conflict', '.ai-review/ 存在未提交改动，已跳过定时审查', {
+        reason: 'SCHEDULE_WORKSPACE_DIRTY',
+      });
+    }
+    base = await syncScheduledAudit(runtime, scheduled.target, base, scheduled.signal);
+    source = await sharedSourceFor(runtime);
+    await requireValidReviewers(runtime.root, source);
+    target = await resolveAuditTarget(runtime.root, rawTarget);
+  } else {
+    source = await sharedSourceFor(runtime);
+    await requireValidReviewers(runtime.root, source);
+    const clean = await runtime.vcs.ensureCleanWorkspace();
+    if (!clean.clean) throw new ApiError(409, 'conflict', `仓库审查要求业务工作区干净：${clean.message}`);
+    target = await resolveAuditTarget(runtime.root, rawTarget);
+    base = await runtime.vcs.getCurrentBase();
+    if (!base) throw new ApiError(412, 'not_configured', '当前仓库没有可用的基线提交');
+  }
+
+  const owner = await host.ownerFor(runtime.root);
+  const now = new Date();
+  const archive = new AuditArchive(runtime.root);
+  const auditId = await archive.nextAuditId(target.targetPath, now);
+  const svnUrl = runtime.vcsType === 'svn' ? await readSvnAuditUrl(runtime.root).catch(() => undefined) : undefined;
+  if (runtime.vcsType === 'svn') {
+    await ensureSvnShadowBaseline({
+      svnRoot: runtime.root,
+      currentSvnRev: base,
+      ...(host.currentSettings().shadowGitRoot ? { shadowGitRoot: host.currentSettings().shadowGitRoot } : {}),
+    }).catch(() => undefined);
+  }
+  const candidateIdsBefore = await runtime.store.listCandidateIds();
+
+  const lease: AuditLeaseRecord = {
+    auditId,
+    root: runtime.root,
+    targetPath: target.targetPath,
+    trigger,
+    baseRevision: base,
+    ...(svnUrl ? { svnUrl } : {}),
+    owner,
+    createdAt: now.toISOString(),
+    candidateIdsBefore,
+    state: 'active',
+    ...(commandId ? { commandId } : {}),
+  };
+  await host.auditLifecycle.create(lease);
+
+  return { lease, target, owner, source, now };
+}
+
 async function openManualStageChannel(params: {
   host: ApiHost;
   runtime: Runtime;
@@ -147,32 +276,13 @@ async function openManualStageChannel(params: {
   const auditId = lease.auditId;
   let channelClose: (() => void) | undefined;
   try {
-    const stageSession = new AuditStageSession({
-      auditId,
-      root: runtime.root,
-      scope: lease.targetPath || '.',
-      baseRevision: lease.baseRevision,
-      ...(lease.svnUrl ? { svnUrl: lease.svnUrl } : {}),
-      trigger: lease.trigger,
-      owner: lease.owner,
+    const stageSession = createStageSessionForLease({
+      host,
+      runtime,
+      lease,
       note,
-      deadlineAt: new Date(now.getTime() + AUDIT_TIMEOUT_MS).toISOString(),
-      vcs: runtime.vcs,
-      store: runtime.store,
+      now,
       ...(source ? { source } : {}),
-      stageExecutors: host.currentSettings().stageExecutors,
-      ...(host.currentSettings().dshCommand ? { dshCommand: host.currentSettings().dshCommand } : {}),
-      ...(host.deps.auditStageExecutor ? { executor: host.deps.auditStageExecutor } : {}),
-      onSeal: async (manifest, issueIds) => {
-        lease.stageSeal = manifest;
-        lease.publishedIssueIds = issueIds;
-        await host.auditLifecycle.create(lease);
-      },
-      onStageStateChange: async (active) => {
-        if (active) lease.stageProcessActive = true;
-        else delete lease.stageProcessActive;
-        await host.auditLifecycle.create(lease);
-      },
     });
     const orchestratorPrompt = await stageSession.buildOrchestratorPrompt('manual');
     const channel = await openAuditStageChannel(async (input, reqSignal) => {
@@ -249,45 +359,13 @@ export async function handleAuditManual(host: ApiHost, req: ApiRequest, res: Api
   const runtime = await host.runtimeFor(url);
 
   const result = await host.withWriteLock(runtime.root, async () => {
-    host.ensureNoAuditRunning(runtime.root);
-    if (host.jobManager.list().some((j) => j.status === 'running')) {
-      throw new ApiError(409, 'conflict', '当前有正在执行的后台任务，不能启动新审查');
-    }
-    const source = await sharedSourceFor(runtime);
-    await requireValidReviewers(runtime.root, source);
-    const clean = await runtime.vcs.ensureCleanWorkspace();
-    if (!clean.clean) throw new ApiError(409, 'conflict', `仓库审查要求业务工作区干净：${clean.message}`);
-    const target = await resolveAuditTarget(runtime.root, rawTarget);
-    const base = await runtime.vcs.getCurrentBase();
-    if (!base) throw new ApiError(412, 'not_configured', '当前仓库没有可用的基线提交');
-
-    const owner = await host.ownerFor(runtime.root);
-    const now = new Date();
-    const archive = new AuditArchive(runtime.root);
-    const auditId = await archive.nextAuditId(target.targetPath, now);
-    const svnUrl = runtime.vcsType === 'svn' ? await readSvnAuditUrl(runtime.root).catch(() => undefined) : undefined;
-    if (runtime.vcsType === 'svn') {
-      await ensureSvnShadowBaseline({
-        svnRoot: runtime.root,
-        currentSvnRev: base,
-        ...(host.currentSettings().shadowGitRoot ? { shadowGitRoot: host.currentSettings().shadowGitRoot } : {}),
-      }).catch(() => undefined);
-    }
-    const candidateIdsBefore = await runtime.store.listCandidateIds();
-
-    const lease: AuditLeaseRecord = {
-      auditId,
-      root: runtime.root,
-      targetPath: target.targetPath,
+    const { lease, target, owner, source, now } = await prepareAuditRun({
+      host,
+      runtime,
+      rawTarget,
       trigger: 'manual',
-      baseRevision: base,
-      ...(svnUrl ? { svnUrl } : {}),
-      owner,
-      createdAt: now.toISOString(),
-      candidateIdsBefore,
-      state: 'active',
-    };
-    await host.auditLifecycle.create(lease);
+    });
+    const { auditId, baseRevision: base } = lease;
 
     const fullPrompt = await openManualStageChannel({
       host,
@@ -340,72 +418,14 @@ export async function handleAuditStart(host: ApiHost, req: ApiRequest, res: ApiR
   const trigger: 'manual' | 'scheduled' = scheduled ? 'scheduled' : 'manual';
 
   const setup = await host.withWriteLock(runtime.root, async () => {
-    host.ensureNoAuditRunning(runtime.root);
-    if (host.jobManager.list().some((j) => j.status === 'running')) {
-      throw new ApiError(409, 'conflict', '当前有正在执行的后台任务，不能启动新审查');
-    }
-    const clean = await runtime.vcs.ensureCleanWorkspace();
-    if (!clean.clean) {
-      throw new ApiError(
-        409,
-        'conflict',
-        `仓库审查要求业务工作区干净：${clean.message}`,
-        scheduled ? { reason: 'SCHEDULE_WORKSPACE_DIRTY' } : undefined,
-      );
-    }
-
-    let base = await runtime.vcs.getCurrentBase();
-    if (!base) {
-      throw new ApiError(
-        412,
-        'not_configured',
-        '当前仓库没有可用的基线提交',
-        scheduled ? { reason: 'SCHEDULE_WORKSPACE_NO_BASE' } : undefined,
-      );
-    }
-
-    if (scheduled) {
-      await assertScheduledCheckout(runtime);
-      if (!(await scheduledReviewDataClean(runtime))) {
-        throw new ApiError(409, 'conflict', '.ai-review/ 存在未提交改动，已跳过定时审查', {
-          reason: 'SCHEDULE_WORKSPACE_DIRTY',
-        });
-      }
-      base = await syncScheduledAudit(runtime, scheduled.target, base, scheduled.signal);
-    }
-
-    const source = await sharedSourceFor(runtime);
-    await requireValidReviewers(runtime.root, source);
-
-    const target = await resolveAuditTarget(runtime.root, rawTarget);
-    const owner = await host.ownerFor(runtime.root);
-    const now = new Date();
-    const archive = new AuditArchive(runtime.root);
-    const auditId = await archive.nextAuditId(target.targetPath, now);
-    const svnUrl = runtime.vcsType === 'svn' ? await readSvnAuditUrl(runtime.root).catch(() => undefined) : undefined;
-    if (runtime.vcsType === 'svn') {
-      await ensureSvnShadowBaseline({
-        svnRoot: runtime.root,
-        currentSvnRev: base,
-        ...(host.currentSettings().shadowGitRoot ? { shadowGitRoot: host.currentSettings().shadowGitRoot } : {}),
-      }).catch(() => undefined);
-    }
-    const candidateIdsBefore = await runtime.store.listCandidateIds();
-
-    const lease: AuditLeaseRecord = {
-      auditId,
-      root: runtime.root,
-      targetPath: target.targetPath,
+    const { lease, target, owner, source, now } = await prepareAuditRun({
+      host,
+      runtime,
+      rawTarget,
       trigger,
-      baseRevision: base,
-      ...(svnUrl ? { svnUrl } : {}),
-      owner,
-      createdAt: now.toISOString(),
-      candidateIdsBefore,
-      state: 'active',
+      ...(scheduled ? { scheduled } : {}),
       ...(trusted?.commandId ? { commandId: trusted.commandId } : {}),
-    };
-    await host.auditLifecycle.create(lease);
+    });
 
     if (host.currentSettings().runner === 'manual') {
       const fullPrompt = await openManualStageChannel({
@@ -504,73 +524,21 @@ export async function handleAuditSession(host: ApiHost, req: ApiRequest, res: Ap
   const trusted = currentTrustedActor();
 
   const prepared = await host.withWriteLock(runtime.root, async () => {
-    host.ensureNoAuditRunning(runtime.root);
-    if (host.jobManager.list().some((j) => j.status === 'running')) {
-      throw new ApiError(409, 'conflict', '当前有正在执行的后台任务，不能启动新审查');
-    }
-    const source = await sharedSourceFor(runtime);
-    await requireValidReviewers(runtime.root, source);
-    const clean = await runtime.vcs.ensureCleanWorkspace();
-    if (!clean.clean) throw new ApiError(409, 'conflict', `仓库审查要求业务工作区干净：${clean.message}`);
-    const target = await resolveAuditTarget(runtime.root, rawTarget);
-    const base = await runtime.vcs.getCurrentBase();
-    if (!base) throw new ApiError(412, 'not_configured', '当前仓库没有可用的基线提交');
-
-    const owner = await host.ownerFor(runtime.root);
-    const now = new Date();
-    const archive = new AuditArchive(runtime.root);
-    const auditId = await archive.nextAuditId(target.targetPath, now);
-    const svnUrl = runtime.vcsType === 'svn' ? await readSvnAuditUrl(runtime.root).catch(() => undefined) : undefined;
-    if (runtime.vcsType === 'svn') {
-      await ensureSvnShadowBaseline({
-        svnRoot: runtime.root,
-        currentSvnRev: base,
-        ...(host.currentSettings().shadowGitRoot ? { shadowGitRoot: host.currentSettings().shadowGitRoot } : {}),
-      }).catch(() => undefined);
-    }
-    const candidateIdsBefore = await runtime.store.listCandidateIds();
-
-    const lease: AuditLeaseRecord = {
-      auditId,
-      root: runtime.root,
-      targetPath: target.targetPath,
+    const { lease, target, owner, source, now } = await prepareAuditRun({
+      host,
+      runtime,
+      rawTarget,
       trigger: 'manual',
-      baseRevision: base,
-      ...(svnUrl ? { svnUrl } : {}),
-      owner,
-      createdAt: now.toISOString(),
-      candidateIdsBefore,
-      state: 'active',
       ...(trusted?.commandId ? { commandId: trusted.commandId } : {}),
-    };
-    await host.auditLifecycle.create(lease);
+    });
 
-    const stageSession = new AuditStageSession({
-      auditId,
-      root: runtime.root,
-      scope: target.targetPath || '.',
-      baseRevision: base,
-      ...(svnUrl ? { svnUrl } : {}),
-      trigger: 'manual',
-      owner,
+    const stageSession = createStageSessionForLease({
+      host,
+      runtime,
+      lease,
       note,
-      deadlineAt: new Date(now.getTime() + AUDIT_TIMEOUT_MS).toISOString(),
-      vcs: runtime.vcs,
-      store: runtime.store,
+      now,
       ...(source ? { source } : {}),
-      stageExecutors: host.currentSettings().stageExecutors,
-      ...(host.currentSettings().dshCommand ? { dshCommand: host.currentSettings().dshCommand } : {}),
-      ...(host.deps.auditStageExecutor ? { executor: host.deps.auditStageExecutor } : {}),
-      onSeal: async (manifest, issueIds) => {
-        lease.stageSeal = manifest;
-        lease.publishedIssueIds = issueIds;
-        await host.auditLifecycle.create(lease);
-      },
-      onStageStateChange: async (active) => {
-        if (active) lease.stageProcessActive = true;
-        else delete lease.stageProcessActive;
-        await host.auditLifecycle.create(lease);
-      },
     });
 
     const prompt = await stageSession.buildOrchestratorPrompt('session');

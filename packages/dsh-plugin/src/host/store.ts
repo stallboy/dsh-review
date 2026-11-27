@@ -337,20 +337,33 @@ export class ReviewStore {
     return errors;
   }
 
-  /** 读取共享快照中的全部合法问题记录（用于跨问题校验、负向记忆、KPI 统计与 /findings 投影；排除有本地未提交改动与补丁不完整的 broken 候选，遵循 AC-READ-01 / SPEC §5.1）。 */
-  async listSharedCandidates(source?: CandidateSource): Promise<{ candidates: ReviewCandidate[]; errors: string[] }> {
-    const activeSource: CandidateSource = source ?? this.fsSource();
-    const ids = await this.listCandidateIds(activeSource);
+  /** 扫描共享快照中的全部问题记录，执行完整不变量校验并标记全仓重复的 finding_id（I1）。 */
+  private async scanSharedSnapshot(
+    activeSource: CandidateSource,
+    options: { includeLocal: boolean; collectCandidateErrors: boolean },
+  ): Promise<{
+    sharedIds: string[];
+    entries: Array<{ candidate: ReviewCandidate; local: boolean }>;
+    errors: string[];
+  }> {
+    const sharedIds = await this.listCandidateIds(activeSource);
     const localChanged = activeSource.localChangedCandidateIds ? await activeSource.localChangedCandidateIds() : null;
-    const candidates: ReviewCandidate[] = [];
+    const entries: Array<{ candidate: ReviewCandidate; local: boolean }> = [];
     const errors: string[] = [];
     const findingIdMap = new Map<string, string[]>();
 
-    for (const id of ids) {
+    for (const id of sharedIds) {
       const [month, slug] = id.split('/');
       if (!month || !slug) continue;
-      if (localChanged?.has(id)) continue;
-      if (!localChanged && activeSource.hasLocalChanges && await activeSource.hasLocalChanges(month, slug)) continue;
+      let isLocal = false;
+      if (localChanged !== null) {
+        isLocal = localChanged.has(id);
+      } else if (activeSource.hasLocalChanges) {
+        isLocal = options.includeLocal
+          ? await activeSource.hasLocalChanges(month, slug).catch(() => true)
+          : await activeSource.hasLocalChanges(month, slug);
+      }
+      if (!options.includeLocal && isLocal) continue;
       const candidate = await this.loadCandidate(month, slug, activeSource);
       if (!candidate) continue;
       if (!candidate.parseError) {
@@ -359,30 +372,42 @@ export class ReviewStore {
           candidate.parseError = fullErrors.join('；');
         }
       }
-      if (!candidate.parseError && candidate.meta.findingId) {
+      if (candidate.parseError) {
+        if (options.collectCandidateErrors) errors.push(`${candidate.id}: ${candidate.parseError}`);
+      } else if (!isLocal && candidate.meta.findingId) {
         const list = findingIdMap.get(candidate.meta.findingId) ?? [];
         list.push(id);
         findingIdMap.set(candidate.meta.findingId, list);
       }
-      candidates.push(candidate);
+      entries.push({ candidate, local: isLocal });
     }
 
     for (const [findingId, dupIds] of findingIdMap) {
       if (dupIds.length > 1) {
         const message = `重复的 finding_id（${findingId}）出现在多个问题目录：${dupIds.join(', ')}`;
         errors.push(message);
-        for (const candidate of candidates) {
-          if (dupIds.includes(candidate.id)) {
-            candidate.parseError = candidate.parseError ? `${candidate.parseError}；${message}` : message;
+        for (const item of entries) {
+          if (dupIds.includes(item.candidate.id)) {
+            item.candidate.parseError = item.candidate.parseError ? `${item.candidate.parseError}；${message}` : message;
           }
         }
       }
     }
 
-    return { candidates, errors };
+    return { sharedIds, entries, errors };
   }
 
-  /** AC-READ-01 / §3.1：检测 .ai-review/ 下非规范目录或开发期遗留文件（如 findings/），仅诊断不阻断合法问题。 */
+  /** 读取共享快照中的全部合法问题记录（用于跨问题校验、负向记忆、KPI 统计与 /findings 投影；排除有本地未提交改动与补丁不完整的 broken 候选，遵循 AC-READ-01）。 */
+  async listSharedCandidates(source?: CandidateSource): Promise<{ candidates: ReviewCandidate[]; errors: string[] }> {
+    const activeSource: CandidateSource = source ?? this.fsSource();
+    const { entries, errors } = await this.scanSharedSnapshot(activeSource, {
+      includeLocal: false,
+      collectCandidateErrors: false,
+    });
+    return { candidates: entries.map((entry) => entry.candidate), errors };
+  }
+
+  /** AC-READ-01：检测 .ai-review/ 下非规范目录或开发期遗留文件（如 findings/），仅诊断不阻断合法问题。 */
   async nonCanonicalReviewEntries(source?: CandidateSource): Promise<string[]> {
     const activeSource = source ?? this.fsSource();
     const entries = activeSource.listTopLevelReviewEntries
@@ -405,10 +430,13 @@ export class ReviewStore {
     reviewersSource?: { readReviewersText(): Promise<string | null> },
   ): Promise<ListResult> {
     const activeSource: CandidateSource = source ?? this.fsSource();
-    const errors: string[] = await this.nonCanonicalReviewEntries(activeSource);
-    const sharedIds = await this.listCandidateIds(activeSource);
+    const nonCanonicalErrors = await this.nonCanonicalReviewEntries(activeSource);
+    const { sharedIds, entries: loadedShared, errors: scanErrors } = await this.scanSharedSnapshot(activeSource, {
+      includeLocal: true,
+      collectCandidateErrors: true,
+    });
+    const errors: string[] = [...nonCanonicalErrors, ...scanErrors];
     const sharedSet = new Set(sharedIds);
-    const localChanged = activeSource.localChangedCandidateIds ? await activeSource.localChangedCandidateIds() : null;
     const localOnlyDirs = activeSource.listLocalOnlyDirs
       ? (await activeSource.listLocalOnlyDirs()).filter((id: string) => !sharedSet.has(id))
       : [];
@@ -417,49 +445,6 @@ export class ReviewStore {
     const staleDays = reviewers?.staleDays ?? 14;
     const rejectionWindowDays = reviewers?.rejectionMemoryDays ?? 30;
     const staleThresholdMs = staleDays * 24 * 60 * 60 * 1000;
-
-    // 加载全部共享候选，用于 I1 finding_id 唯一性校验与负向记忆重复计算
-    const loadedShared: Array<{ candidate: ReviewCandidate; local: boolean }> = [];
-    const findingIdMap = new Map<string, string[]>();
-
-    for (const id of sharedIds) {
-      const [month, slug] = id.split('/');
-      if (!month || !slug) continue;
-      let isLocal = false;
-      if (localChanged !== null) {
-        isLocal = localChanged.has(id);
-      } else if (activeSource.hasLocalChanges) {
-        isLocal = await activeSource.hasLocalChanges(month, slug).catch(() => true);
-      }
-      const candidate = await this.loadCandidate(month, slug, activeSource);
-      if (!candidate) continue;
-      if (!candidate.parseError) {
-        const fullErrors = await this.validateFullCandidate(candidate, activeSource);
-        if (fullErrors.length > 0) {
-          candidate.parseError = fullErrors.join('；');
-        }
-      }
-      if (candidate.parseError) {
-        errors.push(`${candidate.id}: ${candidate.parseError}`);
-      } else if (!isLocal && candidate.meta.findingId) {
-        const list = findingIdMap.get(candidate.meta.findingId) ?? [];
-        list.push(id);
-        findingIdMap.set(candidate.meta.findingId, list);
-      }
-      loadedShared.push({ candidate, local: isLocal });
-    }
-
-    for (const [findingId, dupIds] of findingIdMap) {
-      if (dupIds.length > 1) {
-        const message = `重复的 finding_id（${findingId}）出现在多个问题目录：${dupIds.join(', ')}`;
-        errors.push(message);
-        for (const item of loadedShared) {
-          if (dupIds.includes(item.candidate.id)) {
-            item.candidate.parseError = item.candidate.parseError ? `${item.candidate.parseError}；${message}` : message;
-          }
-        }
-      }
-    }
 
     const cleanSharedCandidates = loadedShared
       .filter((entry) => !entry.local && !entry.candidate.parseError)

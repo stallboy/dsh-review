@@ -201,11 +201,12 @@ export interface QuickInvariantInput {
   meta: ReviewFrontmatter;
 }
 
-/** 仅依据 review.md 与目录身份执行的快速不变量校验（I1–I16）。 */
-export function quickReviewInvariants(input: QuickInvariantInput): string[] {
-  const { month, slug, meta } = input;
-  const errors: string[] = [];
-
+function validateIdentityAndFields(
+  month: string,
+  slug: string,
+  meta: ReviewFrontmatter,
+  errors: string[],
+): Set<string> {
   if (!MONTH_PATTERN.test(month)) errors.push(`目录月份格式非法：${month}`);
   if (!SLUG_PATTERN.test(slug)) errors.push(`问题目录 slug 必须为小写 ASCII（^[a-z0-9][a-z0-9._-]*$）：${slug}`);
   if (meta.schemaVersion !== 1) errors.push(`schema_version 必须为 1，当前为 ${String(meta.schemaVersion)}`);
@@ -255,7 +256,7 @@ export function quickReviewInvariants(input: QuickInvariantInput): string[] {
     errors.push('updated_at 不能早于 created_at');
   }
 
-  // I5: target_files non-empty, unique, safe relative paths
+  // I5: target_files
   const targetFileSet = new Set<string>();
   if (meta.targetFiles.length === 0) {
     errors.push('target_files 不能为空');
@@ -272,7 +273,17 @@ export function quickReviewInvariants(input: QuickInvariantInput): string[] {
     errors.push('record_revision 必须是正整数');
   }
 
-  // I3 & I4: patches[]
+  return targetFileSet;
+}
+
+function validatePatchesAndRetired(
+  meta: ReviewFrontmatter,
+  errors: string[],
+): {
+  patchById: Map<number, (typeof meta.patches)[number]>;
+  historicApprovedOptionIds: Set<string>;
+  historicApprovedPatchIds: Set<number>;
+} {
   const patchById = new Map<number, (typeof meta.patches)[number]>();
   meta.patches.forEach((patch, idx) => {
     const expectedId = idx + 1;
@@ -321,7 +332,16 @@ export function quickReviewInvariants(input: QuickInvariantInput): string[] {
     }
   }
 
-  // I6: options[]
+  return { patchById, historicApprovedOptionIds, historicApprovedPatchIds };
+}
+
+function validateOptions(
+  meta: ReviewFrontmatter,
+  patchById: Map<number, (typeof meta.patches)[number]>,
+  historicApprovedOptionIds: Set<string>,
+  historicApprovedPatchIds: Set<number>,
+  errors: string[],
+): void {
   if (meta.issueKind === 'repair') {
     if (meta.options.length < 1 || meta.options.length > 2) {
       errors.push(`issue_kind 为 repair 时 options 数量必须为 1–2，当前为 ${String(meta.options.length)}`);
@@ -360,8 +380,14 @@ export function quickReviewInvariants(input: QuickInvariantInput): string[] {
       errors.push(`options[${String(idx)}].gate_checks 必须非空且每条命令非空`);
     }
   });
+}
 
-  // I5: observations[] & evidence coverage（SPEC §3.3 / §4.1 / I5：处于 rejected 冻结区间内追加的观察，即使后续人工 resume_review 恢复审核，仍持续豁免 target_files 覆盖校验）
+function validateObservationsAndDecisions(
+  meta: ReviewFrontmatter,
+  targetFileSet: Set<string>,
+  errors: string[],
+): void {
+  // I5：处于 rejected 冻结区间内追加的观察，即使后续人工 resume_review 恢复审核，仍持续豁免 target_files 覆盖校验。
   const frozenIntervals: Array<{ startMs: number; endMs: number }> = [];
   let activeFreezeStart: number | null = null;
   for (const decision of meta.decisions) {
@@ -377,13 +403,13 @@ export function quickReviewInvariants(input: QuickInvariantInput): string[] {
   if (activeFreezeStart !== null) {
     frozenIntervals.push({ startMs: activeFreezeStart, endMs: Number.POSITIVE_INFINITY });
   }
-  // 兼容仅填写顶层 rejection 而无 decisions[] 历史记录的夹具或历史数据
   if (meta.status === 'rejected' && meta.rejection !== null) {
     const rejMs = Date.parse(meta.rejection.rejectedAt);
     if (Number.isFinite(rejMs) && !frozenIntervals.some((iv) => rejMs >= iv.startMs && rejMs < iv.endMs)) {
       frozenIntervals.push({ startMs: rejMs, endMs: Number.POSITIVE_INFINITY });
     }
   }
+
   meta.observations.forEach((obs, idx) => {
     if (!obs.auditId.trim()) errors.push(`observations[${String(idx)}].audit_id 不能为空`);
     if (!obs.baseRevision.trim()) errors.push(`observations[${String(idx)}].base_revision 不能为空`);
@@ -427,7 +453,13 @@ export function quickReviewInvariants(input: QuickInvariantInput): string[] {
       validateRelatedSymbols(decision.relatedSymbols, `${field}.related_symbols`, errors);
     }
   });
+}
 
+function validateAttemptsHumanDecisionsAndComments(
+  meta: ReviewFrontmatter,
+  patchById: Map<number, (typeof meta.patches)[number]>,
+  errors: string[],
+): void {
   // I3: repair_attempts[]
   meta.repairAttempts.forEach((attempt, idx) => {
     const expectedId = idx + 1;
@@ -498,7 +530,9 @@ export function quickReviewInvariants(input: QuickInvariantInput): string[] {
       }
     }
   });
+}
 
+function validateApprovalRejectionAndCommitMessage(meta: ReviewFrontmatter, errors: string[]): void {
   // I8 & I9: approval / approval_history / rejection
   if (meta.status === 'approved' && meta.approval === null) {
     errors.push('status 为 approved 时 approval 不能为空');
@@ -571,7 +605,18 @@ export function quickReviewInvariants(input: QuickInvariantInput): string[] {
       }
     }
   }
+}
 
+/** 仅依据 review.md 与目录身份执行的快速不变量校验（I1–I16）。 */
+export function quickReviewInvariants(input: QuickInvariantInput): string[] {
+  const { month, slug, meta } = input;
+  const errors: string[] = [];
+  const targetFileSet = validateIdentityAndFields(month, slug, meta, errors);
+  const { patchById, historicApprovedOptionIds, historicApprovedPatchIds } = validatePatchesAndRetired(meta, errors);
+  validateOptions(meta, patchById, historicApprovedOptionIds, historicApprovedPatchIds, errors);
+  validateObservationsAndDecisions(meta, targetFileSet, errors);
+  validateAttemptsHumanDecisionsAndComments(meta, patchById, errors);
+  validateApprovalRejectionAndCommitMessage(meta, errors);
   return errors;
 }
 

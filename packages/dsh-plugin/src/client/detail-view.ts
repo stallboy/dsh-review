@@ -61,7 +61,6 @@ export interface DetailViewProps {
     file: string,
     line: number,
     text: string,
-    autoFix?: boolean,
     side?: 'LEFT' | 'RIGHT',
     anchor?: { snippet: string; before?: string; after?: string },
   ): Promise<boolean>;
@@ -539,7 +538,7 @@ export function createDetailView(
               disabled: !canAct || busy || (batchDrafts.length === 0 && !general.trim()),
               onClick: () => {
                 const drafts = [...batchDrafts, ...(general.trim() ? [general.trim()] : [])];
-                const pending = drafts.length > 1 ? onSubmitBatch(drafts) : drafts[0] ? onAddComment('', 0, drafts[0], false) : Promise.resolve(false);
+                const pending = drafts.length > 1 ? onSubmitBatch(drafts) : drafts[0] ? onAddComment('', 0, drafts[0]) : Promise.resolve(false);
                 void pending.then((ok) => {
                   if (ok) { setBatchDrafts([]); setGeneral(''); }
                 });

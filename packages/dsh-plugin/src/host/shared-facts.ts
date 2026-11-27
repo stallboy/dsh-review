@@ -2,6 +2,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { FilesystemCandidateSource, type CandidateSource } from './store.js';
 import { runProcess, runProcessBuffer, type ProcessResult } from './shell.js';
+import { decodeXmlEntities } from './vcs-types.js';
 
 function listWorktreeCandidateDirs(root: string): Promise<string[]> {
   return new FilesystemCandidateSource(root).listCandidateDirs();
@@ -331,7 +332,7 @@ export class SvnBaseCandidateSource implements SharedCandidateSource {
       if (!Number.isSafeInteger(revision) || revision <= 0 || /<schedule>add<\/schedule>/.test(match[2] ?? '')) continue;
       latest = Math.max(latest, revision);
       const entryPath = /\bpath="([^"]+)"/.exec(match[1] ?? '')?.[1]?.replaceAll('\\', '/');
-      if (entryPath === '.ai-review') url = /<url>([^<]+)<\/url>/.exec(match[2] ?? '')?.[1]?.replaceAll('&amp;', '&') ?? '';
+      if (entryPath === '.ai-review') url = decodeXmlEntities(/<url>([^<]+)<\/url>/.exec(match[2] ?? '')?.[1] ?? '');
     }
     if (!latest || !url) return null;
     const revision = String(latest);
@@ -340,10 +341,8 @@ export class SvnBaseCandidateSource implements SharedCandidateSource {
     const files = new Set<string>();
     for (const match of list.stdout.matchAll(/<entry\b([^>]*)>([\s\S]*?)<\/entry>/g)) {
       if (!/\bkind="file"/.test(match[1] ?? '')) continue;
-      const name = /<name>([^<]+)<\/name>/.exec(match[2] ?? '')?.[1]?.replace(
-        /&(amp|lt|gt|quot|apos);/g,
-        (_, entity: string) => ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[entity] ?? '',
-      );
+      const rawName = /<name>([^<]+)<\/name>/.exec(match[2] ?? '')?.[1];
+      const name = rawName ? decodeXmlEntities(rawName) : undefined;
       if (name) files.add(name);
     }
     return { revision, url, files };

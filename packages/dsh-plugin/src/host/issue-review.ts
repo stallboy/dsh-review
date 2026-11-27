@@ -106,19 +106,6 @@ export function hasUnbannedOption(meta: ReviewFrontmatter): boolean {
   return meta.options.some((option) => !banned.has(patchKey(option.id, option.currentPatch)));
 }
 
-/** 非延期 repair_failed 仅当存在另一未失败的当前方案时，才允许 resume_review 解锁改选。 */
-export function canResumeRepairFailed(meta: ReviewFrontmatter): boolean {
-  return meta.status === 'repair_failed' && !isDeferred(meta) && hasUnbannedOption(meta);
-}
-
-export function findOption(meta: ReviewFrontmatter, optionId: string): RepairOption | undefined {
-  return meta.options.find((option) => option.id === optionId);
-}
-
-export function findPatch(meta: ReviewFrontmatter, patchId: number): PatchEntry | undefined {
-  return meta.patches.find((patch) => patch.id === patchId);
-}
-
 export function resolveOptionSelection(
   meta: ReviewFrontmatter,
   requested?: { optionId?: string; patchId?: number },

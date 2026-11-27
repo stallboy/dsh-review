@@ -8,6 +8,7 @@ import { parseReviewMarkdown } from './frontmatter.js';
 import {
   approvalIdentityKey,
   decodeSvnPath,
+  decodeXmlEntities,
   describeProcess,
   extractReviewApproval,
   git,
@@ -34,13 +35,6 @@ function patchPathsFromReviewText(reviewPath: string, reviewText: string | null,
   } catch {
     return fallback;
   }
-}
-
-function decodeXmlEntities(value: string): string {
-  return value.replace(
-    /&(amp|lt|gt|quot|apos);/g,
-    (_, name: string) => ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[name] ?? '',
-  );
 }
 
 export async function deriveGitApprovalCommit(

@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, readdir, readlink } from 'node:fs/promises';
+import { lstat, readlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { Runtime } from './api-context.js';
 import { runProcess } from './shell.js';
 import { ApiError } from './types.js';
-import type { ApplyPatchResult, VcsType } from './types.js';
+import type { ApplyPatchResult } from './types.js';
 import { svnPatchReportsConflict, type VcsAdapter } from './vcs.js';
 
 export async function matchesAuditTarget(runtime: Runtime, target: string): Promise<boolean> {
@@ -144,57 +144,4 @@ export async function undoScheduledGatePatch(vcs: VcsAdapter, patchPath: string,
         if (restored.code !== 0) return false;
     }
     return true;
-}
-
-export async function reviewWorktreeFingerprint(root: string, vcsType: VcsType): Promise<string> {
-    const { paths, versionControl } = await captureReviewWorktree(root, vcsType);
-    return createHash('sha256').update(JSON.stringify([[...paths], versionControl])).digest('hex');
-}
-
-export interface ReviewWorktreeState {
-    paths: ReadonlyMap<string, string>;
-    versionControl: string;
-}
-
-export async function captureReviewWorktree(root: string, vcsType: VcsType, allowUnversioned = false): Promise<ReviewWorktreeState> {
-    const paths = new Map<string, string>();
-    const directory = path.join(root, '.ai-review');
-    const visit = async (absolute: string): Promise<void> => {
-        const info = await lstat(absolute).catch((error: NodeJS.ErrnoException) => {
-            if (error.code === 'ENOENT' && absolute === directory) return null;
-            throw error;
-        });
-        const relative = path.relative(root, absolute).split(path.sep).join('/');
-        if (!info) return;
-        if (info.isSymbolicLink()) {
-            paths.set(relative, JSON.stringify(['symlink', await readlink(absolute)]));
-        } else if (info.isDirectory()) {
-            paths.set(relative, 'directory');
-            for (const entry of (await readdir(absolute)).sort()) await visit(path.join(absolute, entry));
-        } else if (info.isFile()) {
-            const contents = createHash('sha256');
-            for await (const chunk of createReadStream(absolute)) contents.update(chunk);
-            paths.set(relative, JSON.stringify(['file', info.mode, contents.digest('hex')]));
-        } else {
-            throw new Error(`无法核验非常规评审文件：${relative}`);
-        }
-    };
-    await visit(directory);
-    const commands = vcsType === 'git'
-        ? [['ls-files', '--stage', '-z', '--', '.ai-review']]
-        : [['--non-interactive', 'status', '--xml', '--ignore-externals', allowUnversioned ? '.ai-review' : '.']];
-    if (vcsType === 'svn' && !allowUnversioned) commands.push(['--non-interactive', 'diff', '--properties-only', '.']);
-    const maxBytes = 16 * 1024 * 1024;
-    const versionControl = [];
-    for (const args of commands) {
-        const result = await runProcess(vcsType, args, { cwd: root, timeoutMs: 30000, maxBytes });
-        if (result.code !== 0 || Buffer.byteLength(result.stdout) >= maxBytes) throw new Error('无法核验评审工作区的版本控制状态');
-        if (vcsType === 'svn' && allowUnversioned && args.includes('status')) {
-            versionControl.push([...result.stdout.matchAll(/<entry\b[\s\S]*?<\/entry>/g)].map(([entry]) => entry)
-                .filter(entry => !/\bitem="unversioned"/.test(entry)));
-        } else {
-            versionControl.push(result.stdout);
-        }
-    }
-    return { paths, versionControl: JSON.stringify(versionControl) };
 }

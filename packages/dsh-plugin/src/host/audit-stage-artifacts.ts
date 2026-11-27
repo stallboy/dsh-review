@@ -49,10 +49,6 @@ async function auditVcs(command: 'git' | 'svn', root: string, args: string[], si
   return result.stdout;
 }
 
-export async function auditGit(root: string, args: string[], signal: AbortSignal, maximum = 1024 * 1024): Promise<string> {
-  return auditVcs('git', root, ['-c', 'core.autocrlf=false', '-c', 'core.hooksPath=', ...args], signal, maximum);
-}
-
 export async function readSvnAuditUrl(root: string, signal = AbortSignal.timeout(30_000)): Promise<string> {
   const url = (await auditVcs('svn', root, ['--non-interactive', 'info', '--show-item', 'url', '--', '.'], signal, 16 * 1024)).trim();
   if (!url) throw new Error('无法确定 SVN 固定基线的目录');
