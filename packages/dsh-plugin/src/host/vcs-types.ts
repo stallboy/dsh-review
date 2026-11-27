@@ -194,6 +194,13 @@ export function gitBlobHash(content: Buffer | string): string {
   return createHash('sha1').update(`blob ${String(buffer.length)}\0`).update(buffer).digest('hex');
 }
 
+export function decodeXmlEntities(value: string): string {
+  return value.replace(
+    /&(amp|lt|gt|quot|apos);/g,
+    (_, name: string) => ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[name] ?? '',
+  );
+}
+
 export function normalizeCommitPath(root: string, value: string): string {
   const relativePath = path.isAbsolute(value) ? path.relative(root, value) : value;
   return toRepoRelative(relativePath);

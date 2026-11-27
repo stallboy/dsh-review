@@ -273,15 +273,6 @@ export class AuditArchive {
     }
   }
 
-  async readDraft(auditId: string): Promise<string | null> {
-    try {
-      return await readFile(this.auditFilePath(auditId), 'utf8');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-      throw error;
-    }
-  }
-
   async writeAudit(meta: AuditFrontmatter, body: string): Promise<void> {
     const errors = auditInvariantErrors(meta, meta.auditId, body);
     if (errors.length > 0) throw new Error(`审查档案不变量失败：${errors.join('；')}`);

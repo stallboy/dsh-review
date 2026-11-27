@@ -1,19 +1,31 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { PROTOCOL_VERSION, type PendingCommandSummary, type ProjectRecord } from '@dsh-review/protocol';
+import { PROTOCOL_VERSION } from '@dsh-review/protocol';
 import { startManagedNode, type ManagedHandle, type ManagedConfiguration } from '../managed/managed-config.js';
-import { ManagedJournal, type UnconfirmedEvents } from '../managed/managed-journal.js';
 import { NodeRegistrationError } from '../managed/managed-node.js';
 import { normalizeCenterUrl, readJson, saveJson, type Candidate, type ConnectionConfig, type ConnectionSecrets } from './config.js';
 import { CentralGateway, CENTRAL_PREFIX, requestBody } from './gateway.js';
 import { LocalCentralProcess } from './local-process.js';
 import { LocalCentralRuntime, type RuntimeProgress } from './local-runtime.js';
+import {
+    CentralOfflineError,
+    CentralRequestError,
+    collectLocalBlockers,
+    ConnectionIssueError,
+    ConnectionOwnershipLock,
+    isCentralOffline,
+    mergePendingIssue,
+    registrationIssue,
+    type CentralCheck,
+    type ConnectionIssue,
+    type NodeStatus,
+} from './ownership.js';
 
 export const CONNECTION_PREFIX = '/dsh-code-review/connection';
+
+const REMOTE_STATUS_POLL_TTL_MS = 10_000;
 
 interface ControllerOptions {
     directory: string;
@@ -22,74 +34,6 @@ interface ControllerOptions {
     auditSessions?: ManagedConfiguration['auditSessions'];
     localEntry?: URL;
     beforeConfigure?: () => void;
-}
-
-interface NodeStatus {
-    centralId: string;
-    nodeId: string;
-    instanceId: string;
-    activeInstance: boolean;
-    online: boolean;
-    projects: ProjectRecord[];
-    pending: number;
-    pendingCommands?: PendingCommandSummary[];
-}
-
-type RegistrationCompatibility = 'supported' | 'unknown' | 'incompatible';
-
-interface CentralCheck {
-    centralId: string;
-    protocolVersion: number;
-    registrationCompatibility: RegistrationCompatibility;
-}
-
-interface ConnectionBlocker {
-    commandId: string;
-    projectId?: string;
-    project?: string;
-    operation?: string;
-    state?: PendingCommandSummary['state'];
-    detail?: string;
-    events?: Pick<UnconfirmedEvents, 'count' | 'first' | 'last'>;
-}
-
-interface ConnectionIssue {
-    stage: 'address' | 'server' | 'credentials' | 'registration' | 'startup';
-    code: string;
-    detail?: string;
-    blockers?: ConnectionBlocker[];
-    registrationCompatibility?: RegistrationCompatibility;
-}
-
-class ConnectionIssueError extends Error implements ConnectionIssue {
-    constructor(readonly stage: ConnectionIssue['stage'], readonly code: string, message: string, readonly detail?: string,
-        readonly registrationCompatibility?: RegistrationCompatibility, readonly blockers?: ConnectionBlocker[]) {
-        super(message);
-    }
-}
-
-class CentralRequestError extends Error {
-    constructor(readonly status: number, message: string, readonly code?: string) { super(message); }
-}
-
-class CentralOfflineError extends ConnectionIssueError {
-    constructor() { super('server', 'server_unavailable', '无法读取中央服务器信息'); }
-}
-
-const offlineCodes = new Set(['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT']);
-
-function isCentralOffline(error: unknown): boolean {
-    if (error instanceof CentralOfflineError) return true;
-    if (!(error instanceof Error)) return false;
-    const cause = error.cause as { code?: string } | undefined;
-    return error.name === 'TimeoutError' || offlineCodes.has(cause?.code ?? '');
-}
-
-function registrationIssue(error: NodeRegistrationError): ConnectionIssueError {
-    const message = error.code === 'workspace_rejected' ? '中央服务器拒绝了工作副本信息'
-        : error.code === 'registration_field_invalid' ? '中央服务器拒绝了节点注册信息' : error.message;
-    const detail = error.protocolField ? `HTTP ${error.status} · ${error.message}` : error.status ? `HTTP ${error.status}` : undefined;
-    return new ConnectionIssueError('registration', error.code, message, detail);
 }
 
 export class ConnectionController {
@@ -109,23 +53,40 @@ export class ConnectionController {
     private generation = 0;
     private queue: Promise<unknown> = Promise.resolve();
     private disposed = false;
-    private locked = false;
-    private ownership: DatabaseSync | null = null;
+    private readonly ownershipLock: ConnectionOwnershipLock;
+    private remoteStatusSeq = 0;
+    private remoteStatusCache?: {
+        centralId: string;
+        instanceId: string;
+        generation: number;
+        expiresAt: number;
+        status: NodeStatus | null;
+        reachable: boolean;
+    };
+    private inflightPollStatus?: Promise<{ status: NodeStatus | null; reachable: boolean }>;
     private legacy = false;
     private legacyConnection: { centerUrl: string; nodeId: string } | null = null;
     private claimed = false;
     private readonly logs: string[] = [];
 
     constructor(private readonly options: ControllerOptions) {
+        this.ownershipLock = new ConnectionOwnershipLock(options.directory);
         this.gateway = new CentralGateway(options.directory);
         this.runtime = new LocalCentralRuntime(options.directory);
         this.local = new LocalCentralProcess(options.localEntry, () => {
             if (this.phase === 'ready' && !this.disposed) {
+                this.clearRemoteStatusCache();
                 this.phase = 'error';
                 this.fail(new ConnectionIssueError('startup', 'local_exited', '本机中央已退出，请点击重试；未决任务须核验后恢复'), '本机中央已退出');
                 this.gateway.close();
             }
         });
+    }
+
+    private clearRemoteStatusCache(): void {
+        this.remoteStatusSeq += 1;
+        this.remoteStatusCache = undefined;
+        this.inflightPollStatus = undefined;
     }
 
     get configured(): boolean { return this.config !== null || this.claimed; }
@@ -275,35 +236,11 @@ export class ConnectionController {
     }
 
     private async acquire(): Promise<void> {
-        if (this.locked) return;
-        await mkdir(this.options.directory, { recursive: true, mode: 0o700 });
-        let ownership: DatabaseSync | undefined;
-        try {
-            ownership = new DatabaseSync(path.join(this.options.directory, 'connection-owner.sqlite'));
-            ownership.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE');
-            const previous = await readJson<{ pid: number }>(path.join(this.options.directory, 'connection.lock'));
-            if (previous) {
-                if (!Number.isSafeInteger(previous.pid) || previous.pid <= 0) throw new Error('旧中央连接锁损坏，请核对旧插件进程');
-                let active = true;
-                try { process.kill(previous.pid, 0); }
-                catch (probe) { if ((probe as NodeJS.ErrnoException).code === 'ESRCH') active = false; }
-                if (active) throw new Error('此 DSH 数据目录已有活动中央连接，请先停止旧插件实例');
-            }
-            this.ownership = ownership;
-            this.locked = true;
-        } catch (error) {
-            ownership?.close();
-            if ((Number((error as { errcode?: number }).errcode) & 255) === 5) throw new Error('此 DSH 数据目录已有活动中央连接，请先停止旧插件实例');
-            throw error;
-        }
+        return this.ownershipLock.acquire();
     }
 
     private async release(): Promise<void> {
-        if (!this.locked) return;
-        this.locked = false;
-        const ownership = this.ownership;
-        this.ownership = null;
-        ownership?.close();
+        return this.ownershipLock.release();
     }
 
     private async persist(): Promise<void> {
@@ -312,7 +249,7 @@ export class ConnectionController {
     }
 
     private async withOwnership<T>(task: () => Promise<T>): Promise<T> {
-        const owned = this.locked;
+        const owned = this.ownershipLock.isLocked;
         await this.acquire();
         try {
             if (this.disposed) throw new Error('插件正在停止');
@@ -339,6 +276,7 @@ export class ConnectionController {
         this.runtimeUpdate = undefined;
         try {
             await this.acquire();
+            this.clearRemoteStatusCache();
             if (config.mode === 'local') {
                 entry ??= await this.localEntry(true);
                 if (!entry && await this.runtime.offer()) throw new Error('缺少已校验的中央运行包，请在中央连接中启动并确认下载');
@@ -455,42 +393,13 @@ export class ConnectionController {
     }
 
     private localBlockers(centralId: string): ConnectionIssueError | undefined {
-        const journalFile = path.join(this.options.directory, 'connections', centralId, 'journal.sqlite');
         const activeNode = this.node && this.config?.centralId === centralId ? this.node : undefined;
-        const journal = !activeNode && existsSync(journalFile) ? new ManagedJournal(journalFile) : undefined;
-        try {
-            const unsettled = (activeNode ?? journal)?.unsettled();
-            if (!unsettled) return;
-            const blockers = new Map<string, ConnectionBlocker>();
-            for (const command of unsettled.commands) blockers.set(command.commandId, command);
-            for (const { commandId, projectId, operation, ...events } of unsettled.events) {
-                blockers.set(commandId, { commandId, projectId, operation, ...blockers.get(commandId), events });
-            }
-            if (blockers.size) {
-                const projects = this.config?.profiles[centralId]?.workspaces ?? [];
-                const details = [...blockers.values()].slice(0, 30).map(blocker => ({ ...blocker,
-                    project: projects.find(project => project.projectId === blocker.projectId)?.label }));
-                return new ConnectionIssueError('startup', 'connection_busy', `本机节点有 ${blockers.size} 条未决任务或待确认回报`, undefined, undefined, details);
-            }
-        } finally { journal?.close(); }
+        const projects = this.config?.profiles[centralId]?.workspaces ?? [];
+        return collectLocalBlockers(this.options.directory, centralId, activeNode, projects);
     }
 
     private pendingIssue(status: NodeStatus, local?: ConnectionIssueError): ConnectionIssueError | undefined {
-        if (!status.pending) return local;
-        const blockers = new Map<string, ConnectionBlocker>();
-        if (Array.isArray(status.pendingCommands)) {
-            for (const command of status.pendingCommands.slice(0, 30)) {
-                blockers.set(command.commandId, { ...command, project: status.projects.find(project => project.projectId === command.projectId)?.name });
-            }
-        }
-        for (const blocker of local?.blockers ?? []) {
-            const previous = blockers.get(blocker.commandId);
-            blockers.set(blocker.commandId, { ...previous, ...blocker,
-                detail: blocker.detail ?? previous?.detail, project: blocker.project ?? previous?.project });
-        }
-        const centralMessage = `原中央有 ${status.pending} 条未决任务`;
-        return new ConnectionIssueError('startup', 'connection_busy', local ? `${local.message}。 ${centralMessage}` : centralMessage,
-            undefined, undefined, [...blockers.values()]);
+        return mergePendingIssue(status, local);
     }
 
     private async idle(includeCentral = false): Promise<NodeStatus | null> {
@@ -754,6 +663,7 @@ export class ConnectionController {
             if (!workspace) throw new Error('项目接入记录不存在');
             workspace.enabled = input.enabled;
             const state = await this.idle();
+            this.clearRemoteStatusCache();
             this.phase = 'starting';
             try {
                 const project = state?.projects.find(project => project.workspaceId === workspace.workspaceId);
@@ -782,7 +692,62 @@ export class ConnectionController {
         }));
     }
 
-    async status(sessionId?: string): Promise<Record<string, unknown>> {
+    private async fetchRemoteStatus(
+        config: ConnectionConfig,
+        token: string | undefined,
+        instanceId: string,
+        allowCachedRemote: boolean,
+    ): Promise<{ status: NodeStatus | null; reachable: boolean }> {
+        const generation = this.generation;
+        if (allowCachedRemote) {
+            const cached = this.remoteStatusCache;
+            if (
+                cached
+                && cached.centralId === config.centralId
+                && cached.instanceId === instanceId
+                && cached.generation === generation
+                && Date.now() < cached.expiresAt
+            ) {
+                return { status: cached.status, reachable: cached.reachable };
+            }
+            if (this.inflightPollStatus) return this.inflightPollStatus;
+        } else {
+            // 显式实时探测使既有轮询复用失效，避免后续轮询附着到已被覆盖的旧请求（AC-PLUGIN-CENTRAL-07）。
+            this.inflightPollStatus = undefined;
+        }
+
+        const seq = ++this.remoteStatusSeq;
+        const probe = (async (): Promise<{ status: NodeStatus | null; reachable: boolean }> => {
+            try {
+                const remote = await this.request(config.centerUrl, 'node-api/v1/status', token, {}) as NodeStatus;
+                const reachable = remote?.centralId === config.centralId;
+                if (seq === this.remoteStatusSeq && this.generation === generation && this.node?.instanceId === instanceId) {
+                    this.remoteStatusCache = {
+                        centralId: config.centralId,
+                        instanceId,
+                        generation,
+                        expiresAt: Date.now() + REMOTE_STATUS_POLL_TTL_MS,
+                        status: remote,
+                        reachable,
+                    };
+                }
+                return { status: remote, reachable };
+            } catch {
+                if (seq === this.remoteStatusSeq) this.remoteStatusCache = undefined;
+                return { status: null, reachable: false };
+            }
+        })();
+
+        if (!allowCachedRemote) return probe;
+        this.inflightPollStatus = probe;
+        try {
+            return await probe;
+        } finally {
+            if (this.inflightPollStatus === probe) this.inflightPollStatus = undefined;
+        }
+    }
+
+    async status(sessionId?: string, options?: { allowCachedRemote?: boolean }): Promise<Record<string, unknown>> {
         const config = this.config;
         const profile = config?.profiles[config.centralId];
         const projects = structuredClone(profile?.workspaces ?? []);
@@ -790,16 +755,30 @@ export class ConnectionController {
         let nodeOnline = false;
         if (this.phase === 'ready' && this.node && config) {
             const credentials = this.secrets.nodes[config.centralId];
-            try {
-                const status = await this.request(config.centerUrl, 'node-api/v1/status', credentials?.token, {});
-                serverReachable = status?.centralId === config.centralId;
-                nodeOnline = serverReachable && status.nodeId === credentials?.nodeId
-                    && status.online === true && status.activeInstance === true && status.instanceId === this.node.instanceId;
-                if (nodeOnline) for (const workspace of projects) {
+            const instanceId = this.node.instanceId;
+            const remote = await this.fetchRemoteStatus(
+                config,
+                credentials?.token,
+                instanceId,
+                options?.allowCachedRemote === true,
+            );
+            serverReachable = remote.reachable;
+            const status = remote.status;
+            nodeOnline = Boolean(
+                status
+                && serverReachable
+                && status.nodeId === credentials?.nodeId
+                && status.online === true
+                && status.activeInstance === true
+                && this.node?.instanceId === instanceId
+                && status.instanceId === instanceId,
+            );
+            if (nodeOnline && status && Array.isArray(status.projects)) {
+                for (const workspace of projects) {
                     const project = status.projects.find((value: { workspaceId: string }) => value.workspaceId === workspace.workspaceId);
                     if (project) { workspace.enabled = project.enabled; workspace.label = project.name; }
                 }
-            } catch { serverReachable = false; }
+            }
         }
         const localAvailable = Boolean(await this.localEntry(false));
         const localRuntimeDownload = localAvailable ? undefined : await this.runtime.offer();
@@ -840,7 +819,8 @@ export class ConnectionController {
             if (req.method === 'GET' && !endpoint) {
                 res.setHeader('cache-control', 'no-store');
                 res.setHeader('content-type', 'application/json; charset=utf-8');
-                res.end(JSON.stringify(await this.status(url.searchParams.get('sessionId') ?? undefined)));
+                const allowCachedRemote = url.searchParams.get('poll') === '1';
+                res.end(JSON.stringify(await this.status(url.searchParams.get('sessionId') ?? undefined, { allowCachedRemote })));
                 return;
             }
             if (req.method !== 'POST' || req.headers['x-dsh-review-control'] !== this.controlToken) {
@@ -871,6 +851,7 @@ export class ConnectionController {
     }
 
     private async shutdown(releaseLock = true, disconnectNode = true): Promise<void> {
+        this.clearRemoteStatusCache();
         this.phase = 'stopped';
         this.localAccess = false;
         this.gateway.close();

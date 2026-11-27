@@ -44,7 +44,6 @@ export interface DiffViewProps {
     file: string,
     line: number,
     text: string,
-    autoFix: boolean,
     side: 'LEFT' | 'RIGHT',
     anchor?: { snippet: string; before?: string; after?: string },
   ): Promise<boolean>;
@@ -302,7 +301,7 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
                 const entry = diffFiles.find((item) => item.path === draftFile);
                 const idx = entry ? entry.lines.findIndex((l) => (side === 'LEFT' ? l.oldNo : l.newNo) === draftLine) : -1;
                 const anchor = entry && idx >= 0 ? buildLineCommentAnchor(entry.lines, idx, side) : undefined;
-                void onAddComment(draftFile, draftLine, value, false, side, anchor).then((ok) => {
+                void onAddComment(draftFile, draftLine, value, side, anchor).then((ok) => {
                   if (ok) setDraft(null);
                 });
               },

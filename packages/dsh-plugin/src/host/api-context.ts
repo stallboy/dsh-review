@@ -3,7 +3,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { IncomingMessage, IncomingHttpHeaders } from 'node:http';
 import type { ManagedCommand } from '@dsh-review/protocol';
-import path from 'node:path';
 import {
   ApiError,
   REVIEW_STATUSES,
@@ -255,10 +254,6 @@ export function idFrom(url: URL): string {
   const id = url.searchParams.get('id') ?? '';
   if (!id) throw new ApiError(400, 'bad_request', '缺少问题 id');
   return id;
-}
-
-export function relative(root: string, absolute: string): string {
-  return path.relative(root, absolute).replaceAll('\\', '/');
 }
 
 export function filterFrom(url: URL, owner: string): ReviewFilter {
