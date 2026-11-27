@@ -82,11 +82,25 @@ export async function stampSvnApprovalSource(vcs: VcsAdapter, patchEntry: PatchE
     const previous = patchEntry.svnApprovalSource;
     let binding = await vcs.getCurrentBase().catch(() => null) === patchEntry.baseRevision
         ? await readSvnApprovalBinding(vcs.root).catch(() => null) : null;
-    if (binding) {
-        const snapshot = await readApprovalMergeSnapshots(vcs, {
-            sourceRevision: patchEntry.baseRevision, targetRevision: patchEntry.baseRevision, files, svnBinding: binding,
-        });
-        if (snapshot.status !== 'ready' || snapshot.files.some(file => !file.source.equals(file.target))) binding = null;
+    if (binding && files.length > 0) {
+        // 核验现存已版本化目标路径均归属同一 SVN 仓库与非 switched 子树（放行新增/重命名/二进制/带属性文件）。
+        const decodeRel = (value: string): string => {
+            try { return decodeURIComponent(value); } catch { return value; }
+        };
+        const rootRel = decodeRel(binding.relativeUrl).replace(/\/$/, '');
+        for (const file of files) {
+            if (!isRepoRelativePath(file) || /[:\\\r\n\t\0]/.test(file)) { binding = null; break; }
+            const workingTarget = file.includes('@') ? `${file}@` : file;
+            const infoXml = await svn(vcs.root, ['info', '--xml', '--', workingTarget]).catch(() => null);
+            if (!infoXml) continue;
+            const info = svnInfo(infoXml.toString('utf8'));
+            if (!info) continue;
+            const expectedPath = `${rootRel}/${file}`;
+            if (info.uuid !== binding.uuid || decodeRel(info.relativeUrl) !== expectedPath) {
+                binding = null;
+                break;
+            }
+        }
     }
     if (binding) {
         const metadata = svnApprovalSourceMetadata(binding);

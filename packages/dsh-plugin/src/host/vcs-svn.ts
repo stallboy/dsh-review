@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { buildHunkFallbackDiff, isAiReviewPath, parsePatch } from './patch.js';
 import { runProcess, runProcessBuffer, tailLines, type ProcessResult } from './shell.js';
 import type { ApplyPatchResult, ApprovalCommitLookup, AuthorStatBucket, AuthorStats, InterRevisionDiff } from './types.js';
+import { checkSvnPatchViaShadowGit } from './svn-shadow-git.js';
 import { deriveSvnApprovalCommit } from './vcs-commit-derive.js';
 import {
   acceptedDirtyPath,
@@ -476,6 +477,18 @@ export class SvnAdapter implements VcsAdapter {
   }
 
   async checkPatch(patchPath: string): Promise<ApplyPatchResult> {
+    if (!existsSync(patchPath)) return { ok: false, conflict: false, message: `补丁不存在：${patchPath}` };
+    const patchText = await readFile(patchPath, 'utf8').catch(() => '');
+    const parsed = parsePatch(patchText);
+    const needsShadowCheck = parsed.binary || /^(?:rename|copy) (?:from|to) /m.test(patchText);
+    if (needsShadowCheck) {
+      // 非 SVN 工作副本必须保持 fail-closed，避免在普通目录误判通过。
+      const wcCheck = await svn(this.root, ['info', '--show-item', 'wc-root', '--', '.']);
+      if (wcCheck.code !== 0 || !wcCheck.stdout.trim()) {
+        return { ok: false, conflict: false, message: `当前目录不是有效的 SVN 工作副本：${describeProcess(wcCheck)}` };
+      }
+      return checkSvnPatchViaShadowGit({ svnRoot: this.root, patchPath, patchText });
+    }
     const check = await runProcess('svn', ['--non-interactive', 'patch', '--dry-run', '--', patchPath], {
       cwd: this.root,
       timeoutMs: VCS_TIMEOUT_MS,

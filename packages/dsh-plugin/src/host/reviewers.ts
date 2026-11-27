@@ -9,12 +9,39 @@ export interface ReviewerRule {
   tags: string[];
 }
 
+export interface ShadowGitConfig {
+  includePaths: string[];
+  excludePaths: string[];
+  maxFileBytes: number;
+  maxTotalFiles: number;
+  maxTotalBytes: number;
+}
+
+export const DEFAULT_SHADOW_GIT_CONFIG: Readonly<ShadowGitConfig> = {
+  includePaths: [],
+  excludePaths: [],
+  maxFileBytes: 5 * 1024 * 1024,
+  maxTotalFiles: 50_000,
+  maxTotalBytes: 512 * 1024 * 1024,
+};
+
+export function defaultShadowGitConfig(): ShadowGitConfig {
+  return {
+    includePaths: [],
+    excludePaths: [],
+    maxFileBytes: DEFAULT_SHADOW_GIT_CONFIG.maxFileBytes,
+    maxTotalFiles: DEFAULT_SHADOW_GIT_CONFIG.maxTotalFiles,
+    maxTotalBytes: DEFAULT_SHADOW_GIT_CONFIG.maxTotalBytes,
+  };
+}
+
 export interface ReviewersConfig {
   defaultOwner: string;
   rules: ReviewerRule[];
   staleDays: number;
   rejectionMemoryDays: number;
   maxAntiPatterns: number;
+  shadowGit: ShadowGitConfig;
   exists: boolean;
   valid: boolean;
   errors: string[];
@@ -82,6 +109,7 @@ export function parseReviewersYaml(text: string): ReviewersConfig {
       staleDays: DEFAULT_STALE_DAYS,
       rejectionMemoryDays: DEFAULT_REJECTION_MEMORY_DAYS,
       maxAntiPatterns: DEFAULT_MAX_ANTI_PATTERNS,
+      shadowGit: defaultShadowGitConfig(),
       exists: true,
       valid: false,
       errors: [`reviewers.yml YAML 解析失败：${error instanceof Error ? error.message : String(error)}`],
@@ -94,6 +122,7 @@ export function parseReviewersYaml(text: string): ReviewersConfig {
       staleDays: DEFAULT_STALE_DAYS,
       rejectionMemoryDays: DEFAULT_REJECTION_MEMORY_DAYS,
       maxAntiPatterns: DEFAULT_MAX_ANTI_PATTERNS,
+      shadowGit: defaultShadowGitConfig(),
       exists: true,
       valid: false,
       errors: ['reviewers.yml 顶层必须是对象'],
@@ -144,12 +173,39 @@ export function parseReviewersYaml(text: string): ReviewersConfig {
     }
   }
 
+  const shadowGit: ShadowGitConfig = defaultShadowGitConfig();
+  if (record['shadow_git'] !== undefined) {
+    const rawShadow = record['shadow_git'];
+    if (typeof rawShadow !== 'object' || rawShadow === null || Array.isArray(rawShadow)) {
+      errors.push('shadow_git 必须是对象');
+    } else {
+      const sg = rawShadow as Record<string, unknown>;
+      const rawIncludes = stringArray(sg['include_paths'], 'shadow_git.include_paths', errors);
+      const validIncludes: string[] = [];
+      for (const item of rawIncludes) {
+        const norm = item.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+        const bad = !norm
+          || norm.startsWith('/')
+          || /^[A-Za-z]:/.test(norm)
+          || norm.split('/').some((seg) => seg === '' || seg === '.' || seg === '..' || /^(?:\.git|\.svn|\.ai-review|\.tmp|node_modules)$/i.test(seg));
+        if (bad) errors.push(`shadow_git.include_paths 包含非法或受禁路径：${item}`);
+        else validIncludes.push(norm);
+      }
+      shadowGit.includePaths = validIncludes;
+      shadowGit.excludePaths = stringArray(sg['exclude_paths'], 'shadow_git.exclude_paths', errors);
+      shadowGit.maxFileBytes = positiveInt(sg['max_file_bytes'], DEFAULT_SHADOW_GIT_CONFIG.maxFileBytes, 'shadow_git.max_file_bytes', errors);
+      shadowGit.maxTotalFiles = positiveInt(sg['max_total_files'], DEFAULT_SHADOW_GIT_CONFIG.maxTotalFiles, 'shadow_git.max_total_files', errors);
+      shadowGit.maxTotalBytes = positiveInt(sg['max_total_bytes'], DEFAULT_SHADOW_GIT_CONFIG.maxTotalBytes, 'shadow_git.max_total_bytes', errors);
+    }
+  }
+
   return {
     defaultOwner,
     rules,
     staleDays,
     rejectionMemoryDays,
     maxAntiPatterns,
+    shadowGit,
     exists: true,
     valid: errors.length === 0,
     errors,
@@ -178,6 +234,7 @@ export async function loadReviewers(
       staleDays: DEFAULT_STALE_DAYS,
       rejectionMemoryDays: DEFAULT_REJECTION_MEMORY_DAYS,
       maxAntiPatterns: DEFAULT_MAX_ANTI_PATTERNS,
+      shadowGit: defaultShadowGitConfig(),
       exists: false,
       valid: false,
       errors: ['缺少 .ai-review/reviewers.yml（请初始化并配置 default_owner）'],

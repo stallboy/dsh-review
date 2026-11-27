@@ -73,7 +73,7 @@ import { DesktopAuditSessionCoordinator } from './desktop-audit-coordinator.js';
 import { JobManager } from './jobs.js';
 import { RepoRecoveryStore } from './recovery-store.js';
 import { matchRoute } from './routes.js';
-import { atomicWriteJson, detectVcsType, dshHome, validateSettings } from './settings.js';
+import { atomicWriteJson, dshHome, inspectVcsDirectory, validateSettings } from './settings.js';
 import { ReviewStore } from './store.js';
 import { ApiError, type AppSettings, type ConcurrencyGuard, type IssueSelection, type JobRecord, type VcsType } from './types.js';
 import { createVcs } from './vcs.js';
@@ -272,13 +272,22 @@ export class ReviewApi implements ApiHost {
       }
     }
 
-    const detected = detectVcsType(targetRoot);
+    const inspected = inspectVcsDirectory(targetRoot);
+    let detected: VcsType | null = inspected.vcsType;
+    if (inspected.ambiguous) {
+      if (this.settings.vcsType === 'auto') {
+        this._detectedVcsType = null;
+        this._lastConfigErrors = [`工作副本目录同时存在 .svn 与 .git（${targetRoot}），请在设置中显式指定 vcsType 为 "svn" 或 "git"`];
+        throw new ApiError(412, 'not_configured', this._lastConfigErrors[0]!);
+      }
+      detected = this.settings.vcsType;
+    }
     this._detectedVcsType = detected;
     if (!detected) {
       this._lastConfigErrors = [`目录不在 Git 或 SVN 仓库内：${targetRoot}`];
       throw new ApiError(412, 'not_configured', `目录不受 Git 或 SVN 版本控制：${targetRoot}`);
     }
-    if (this.settings.vcsType !== 'auto' && this.settings.vcsType !== detected) {
+    if (!inspected.ambiguous && this.settings.vcsType !== 'auto' && this.settings.vcsType !== detected) {
       this._lastConfigErrors = [`配置的 VCS 类型（${this.settings.vcsType}）与实际仓库（${detected}）不一致`];
       throw new ApiError(412, 'not_configured', this._lastConfigErrors[0]!);
     }

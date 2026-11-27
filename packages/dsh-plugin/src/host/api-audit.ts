@@ -37,6 +37,7 @@ import {
   syncScheduledAudit,
 } from './scheduled-audit-vcs.js';
 import type { SharedCandidateSource } from './shared-facts.js';
+import { ensureSvnShadowBaseline } from './svn-shadow-git.js';
 import { ApiError } from './types.js';
 
 export function runAuditStageForSession(
@@ -267,6 +268,13 @@ export async function handleAuditManual(host: ApiHost, req: ApiRequest, res: Api
     const archive = new AuditArchive(runtime.root);
     const auditId = await archive.nextAuditId(target.targetPath, now);
     const svnUrl = runtime.vcsType === 'svn' ? await readSvnAuditUrl(runtime.root).catch(() => undefined) : undefined;
+    if (runtime.vcsType === 'svn') {
+      await ensureSvnShadowBaseline({
+        svnRoot: runtime.root,
+        currentSvnRev: base,
+        ...(host.currentSettings().shadowGitRoot ? { shadowGitRoot: host.currentSettings().shadowGitRoot } : {}),
+      }).catch(() => undefined);
+    }
     const candidateIdsBefore = await runtime.store.listCandidateIds();
 
     const lease: AuditLeaseRecord = {
@@ -377,6 +385,13 @@ export async function handleAuditStart(host: ApiHost, req: ApiRequest, res: ApiR
     const archive = new AuditArchive(runtime.root);
     const auditId = await archive.nextAuditId(target.targetPath, now);
     const svnUrl = runtime.vcsType === 'svn' ? await readSvnAuditUrl(runtime.root).catch(() => undefined) : undefined;
+    if (runtime.vcsType === 'svn') {
+      await ensureSvnShadowBaseline({
+        svnRoot: runtime.root,
+        currentSvnRev: base,
+        ...(host.currentSettings().shadowGitRoot ? { shadowGitRoot: host.currentSettings().shadowGitRoot } : {}),
+      }).catch(() => undefined);
+    }
     const candidateIdsBefore = await runtime.store.listCandidateIds();
 
     const lease: AuditLeaseRecord = {
@@ -503,6 +518,13 @@ export async function handleAuditSession(host: ApiHost, req: ApiRequest, res: Ap
     const archive = new AuditArchive(runtime.root);
     const auditId = await archive.nextAuditId(target.targetPath, now);
     const svnUrl = runtime.vcsType === 'svn' ? await readSvnAuditUrl(runtime.root).catch(() => undefined) : undefined;
+    if (runtime.vcsType === 'svn') {
+      await ensureSvnShadowBaseline({
+        svnRoot: runtime.root,
+        currentSvnRev: base,
+        ...(host.currentSettings().shadowGitRoot ? { shadowGitRoot: host.currentSettings().shadowGitRoot } : {}),
+      }).catch(() => undefined);
+    }
     const candidateIdsBefore = await runtime.store.listCandidateIds();
 
     const lease: AuditLeaseRecord = {

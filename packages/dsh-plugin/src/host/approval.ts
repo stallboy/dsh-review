@@ -4,19 +4,11 @@
  * 实际门禁复算、门禁后防篡改核验、单次线性原子落地提交与持久化恢复守卫。
  */
 
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import {
-  gitMergePatchFromBase,
-  mergeApprovedText,
-  supportedApprovalMergePatch,
-} from './approval-merge.js';
-import {
-  readApprovalMergeSnapshots,
-  replaceApprovalMergeFile,
-  svnApprovalBinding,
-} from './approval-merge-snapshots.js';
+import { gitMergePatchFromBase } from './approval-merge.js';
 import { landApprovalCommit, landRepairFailureCommit } from './approval-landing.js';
 import { runModeCAssist } from './approval-mode-c.js';
 import {
@@ -29,6 +21,13 @@ import {
 } from './approval-preconditions.js';
 import { isRepoRelativePath } from './invariants.js';
 import { isAiReviewPath } from './patch.js';
+import { defaultShadowGitConfig, loadReviewers } from './reviewers.js';
+import {
+  ensureSvnShadowBaseline,
+  mergeSvnPatchWithShadowGit,
+  resolveShadowGitDir,
+  type ShadowGitHandle,
+} from './svn-shadow-git.js';
 import { runGateChecks } from './validator.js';
 import { collectCommitEntries } from './vcs.js';
 import type { ApprovalOutcome, ApprovalStage, ApprovalStageEntry, RepairApplyMode } from './types.js';
@@ -191,6 +190,7 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
       let conflictPaths: string[] = [];
       let hasRealConflict = false;
       let patchRestore: (() => Promise<void>) | undefined;
+      let svnShadowHandle: ShadowGitHandle | null = null;
 
       // 从已校验共享快照 rawBytes 物化临时补丁文件执行严格应用，不直接依赖磁盘补丁路径。
       const tempPatchDir = await mkdtemp(path.join(tmpdir(), 'dcr-approve-patch-'));
@@ -298,46 +298,90 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
             });
           }
         } else {
-          // SVN（阶段 2B 升级为外部影子 Git 前保留文本三方合并回退）
-          if (strict.conflict && strict.canMerge !== false && supportedApprovalMergePatch(patchText)) {
-            log('严格应用遇到上下文冲突，尝试隔离环境确定性三方合并');
-            const mergeSnapshots = await readApprovalMergeSnapshots(vcs, {
-              sourceRevision: patchEntry.baseRevision,
-              targetRevision: currentBase,
-              files: approvedPatchPaths,
-              svnBinding: svnApprovalBinding(patchEntry.svnApprovalSource),
-              signal: deps.signal,
+          // SVN（SPEC §5.2.1）：经项目外纯元数据影子 Git 基于 Base 构造 P_k 并执行原生三方合并
+          log('严格应用遇到上下文冲突，尝试经外部纯元数据影子 Git 基于 Base 执行三方合并');
+          const reviewersConfig = await loadReviewers(vcs.root, snapshot.source).catch(() => null);
+          const shadowConfig = reviewersConfig?.shadowGit ?? defaultShadowGitConfig();
+          const shadowMerged = await mergeSvnPatchWithShadowGit({
+            svnRoot: vcs.root,
+            ...(settings.shadowGitRoot ? { shadowGitRoot: settings.shadowGitRoot } : {}),
+            config: shadowConfig,
+            baseRevision: patchEntry.baseRevision,
+            preSvnRev: currentBase,
+            patchBytes: rawBytes,
+            patchText,
+            approvedPatchPaths,
+            ...(patchEntry.svnApprovalSource ? { svnApprovalSource: patchEntry.svnApprovalSource } : {}),
+            ...(deps.signal ? { signal: deps.signal } : {}),
+          });
+          if (shadowMerged.status === 'merged') {
+            appliedOk = true;
+            applyMode = 'program_3way';
+            applySummary = '经外部纯元数据影子 Git 基于 Base 完成三方合并';
+            svnShadowHandle = shadowMerged.handle;
+            patchRestore = () => shadowMerged.handle.restoreOwned();
+          } else if (shadowMerged.status === 'invalid_candidate') {
+            emitStage('apply', 'failed', shadowMerged.detail);
+            emitStage('agent_assist', 'skipped');
+            return finalizeOutcome(abort('INVALID_CANDIDATE', shadowMerged.detail));
+          } else if (shadowMerged.status === 'source_mismatch') {
+            emitStage('apply', 'failed', shadowMerged.detail);
+            emitStage('agent_assist', 'skipped');
+            return finalizeOutcome({
+              status: 'FALLBACK_TO_PENDING',
+              jobId,
+              reason: 'PATCH_CONFLICT',
+              message: `补丁程序性应用受阻（${conflictMessage.slice(0, 300)}）；SVN 影子 Git 基线或来源不匹配（${shadowMerged.detail}），已退回待审核`,
             });
-            if (mergeSnapshots.status === 'ready') {
-              const merged = await mergeApprovedText(patchText, mergeSnapshots.files, deps.signal);
-              if (merged.status === 'merged') {
-                try {
-                  for (const file of mergeSnapshots.files) {
-                    const nextContent = merged.files.get(file.path);
-                    if (!nextContent) throw new Error(`三方合并缺少文件结果：${file.path}`);
-                    await replaceApprovalMergeFile(vcs.root, file.path, file.target, nextContent);
-                  }
-                  appliedOk = true;
-                  applyMode = 'program_3way';
-                  applySummary = '程序确定性三方合并应用成功（逐 hunk 核验一致）';
-                } catch (error) {
-                  conflictMessage = error instanceof Error ? error.message : String(error);
-                  const rev = await revertAndVerifyClean({ vcs, preHead, preBranch, preSvnUrl, preAiReviewDigest });
-                  if (!rev.ok) {
-                    emitStage('apply', 'failed', rev.detail);
-                    return finalizeOutcome(recoverOutcome('RESTORE_INCOMPLETE', rev.detail));
-                  }
-                }
-              } else {
-                conflictMessage = merged.detail;
-                hasRealConflict = merged.status === 'conflict';
-              }
+          } else if (shadowMerged.status === 'sync_failed') {
+            emitStage('apply', 'failed', shadowMerged.detail);
+            emitStage('agent_assist', 'skipped');
+            return finalizeOutcome(abort('SYNC_FAILED', shadowMerged.detail));
+          } else if (shadowMerged.status === 'process_tree_not_stopped') {
+            emitStage('apply', 'failed', shadowMerged.detail);
+            emitStage('agent_assist', 'skipped');
+            return finalizeOutcome(recoverOutcome('RESTORE_INCOMPLETE', shadowMerged.detail));
+          } else if (shadowMerged.status === 'conflict') {
+            svnShadowHandle = shadowMerged.handle;
+            patchRestore = () => shadowMerged.handle.restoreOwned();
+            conflictMessage = shadowMerged.detail;
+            conflictPaths = shadowMerged.conflictPaths;
+            if (conflictPaths.length > 0) {
+              hasRealConflict = true;
             } else {
-              conflictMessage = `${strict.message}\n三方合并不可用：${mergeSnapshots.detail}`;
-              hasRealConflict = strict.conflict;
+              const rev = await revertAndVerifyClean({
+                vcs,
+                preHead,
+                preBranch,
+                preSvnUrl,
+                preAiReviewDigest,
+                patchRestore,
+              });
+              if (!rev.ok) {
+                emitStage('apply', 'failed', rev.detail);
+                return finalizeOutcome(recoverOutcome('RESTORE_INCOMPLETE', rev.detail));
+              }
+              emitStage('apply', 'failed', shadowMerged.detail);
+              emitStage('agent_assist', 'skipped');
+              return finalizeOutcome({
+                status: 'FALLBACK_TO_PENDING',
+                jobId,
+                reason: 'PATCH_CONFLICT',
+                message: `SVN 影子 Git 三方合并未产生有效业务变更（${shadowMerged.detail}），已退回待审核`,
+              });
             }
           } else {
-            hasRealConflict = strict.conflict;
+            emitStage('apply', 'failed', shadowMerged.detail);
+            emitStage('agent_assist', 'skipped');
+            if (deps.signal?.aborted) {
+              return finalizeOutcome(abort('RUNNER_FAILED', '批准任务已取消'));
+            }
+            return finalizeOutcome({
+              status: 'FALLBACK_TO_PENDING',
+              jobId,
+              reason: 'PATCH_CONFLICT',
+              message: `SVN 影子 Git 三方合并不可用（${shadowMerged.detail}），已退回待审核`,
+            });
           }
         }
       }
@@ -364,6 +408,7 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
         emitStage('apply', 'completed', '合并产生冲突，转入冲突解决');
         emitStage('agent_assist', 'running');
         applyMode = 'agent_assisted';
+        const preShadowGitHead = svnShadowHandle ? await svnShadowHandle.getHead().catch(() => null) : null;
         const assist = await runModeCAssist({
           deps,
           snapshot,
@@ -375,7 +420,13 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
           preSvnUrl,
           preSvnRemoteProbe,
           preSvnMaxWcRev,
+          preShadowGitHead,
           preAiReviewDigest,
+          ...(patchRestore ? { patchRestore } : {}),
+          ...(svnShadowHandle ? {
+            getShadowGitHead: () => svnShadowHandle!.getHead(),
+            clearSvnShadowMerge: () => svnShadowHandle!.clearMergeState(),
+          } : {}),
         });
         if (assist.kind === 'terminal') {
           emitStage('agent_assist', assist.outcome.status === 'FALLBACK_TO_PENDING' && !settings.autoFixOnFailure ? 'skipped' : 'failed', assist.outcome.message);
@@ -559,12 +610,28 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
         gateResults,
         businessPathsToVerify,
         preGateBusiness,
+        ...(patchRestore ? { patchRestore } : {}),
         attemptNumber,
         maxRetries: MAX_COMMIT_RETRIES,
       });
       if (landed.retry) {
         emitStage('commit', 'running', '提交撞车，准备重试');
         continue;
+      }
+      if (landed.outcome.status === 'COMMITTED' && vcs.type === 'svn') {
+        if (svnShadowHandle) {
+          await svnShadowHandle.advanceAfterCommit(landed.outcome.commitRevision).catch(() => undefined);
+        } else {
+          // 即使严格应用未触发三方合并，若影子 Git 目录已存在也同步推进 revMap 保持祖先链连续。
+          const resolvedShadow = await resolveShadowGitDir(vcs.root, settings.shadowGitRoot).catch(() => null);
+          if (resolvedShadow && existsSync(resolvedShadow.metaPath)) {
+            await ensureSvnShadowBaseline({
+              svnRoot: vcs.root,
+              currentSvnRev: landed.outcome.commitRevision,
+              ...(settings.shadowGitRoot ? { shadowGitRoot: settings.shadowGitRoot } : {}),
+            }).catch(() => undefined);
+          }
+        }
       }
       emitStage('commit', landed.outcome.status === 'COMMITTED' ? 'completed' : 'failed', landed.outcome.message);
       return finalizeOutcome(landed.outcome);
