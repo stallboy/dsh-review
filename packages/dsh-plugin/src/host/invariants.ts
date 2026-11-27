@@ -1,11 +1,11 @@
 /** 问题记录数据不变量校验器（对应 SPEC §10.1 I1–I16，严格单一格式 schema_version: 1）。 */
 
 import { isAiReviewPath, isRepoRelativePath, parsePatch } from './patch.js';
-import { AUDIT_TYPES, ISO_TIMESTAMP_PATTERN, ISSUE_KINDS, REVIEW_PRIORITIES, REVIEW_STATUS_LIST } from './frontmatter.js';
+import { AUDIT_TYPES, ISSUE_KINDS, parseIsoTimestamp, REVIEW_PRIORITIES, REVIEW_STATUS_LIST } from './frontmatter.js';
 import { formatPatchFilename, sha256Hex } from './issue-review.js';
-import type { ApprovalInfo, ReviewFrontmatter } from './types.js';
+import type { ApprovalInfo, ReviewFrontmatter, WaivedDecision } from './types.js';
 
-export const MONTH_PATTERN = /^\d{4}-\d{2}$/;
+export const MONTH_PATTERN = /^\d{4}-(?:0[1-9]|1[0-2])$/;
 /** I1：问题目录 slug 仅允许小写 ASCII 字母、数字与 . _ -，避免跨平台大小写碰撞。 */
 export const SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 export const FINDING_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -15,16 +15,64 @@ export const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 export { isRepoRelativePath };
 
 export function parseTime(value: string, field: string, errors: string[]): number | null {
-  if (!ISO_TIMESTAMP_PATTERN.test(value)) {
-    errors.push(`${field} 必须是含时区的 ISO-8601 时间戳`);
+  const normalized = parseIsoTimestamp(value);
+  if (!normalized) {
+    errors.push(`${field} 不是合法的含时区 ISO-8601 时间戳`);
     return null;
   }
-  const ms = Date.parse(value);
+  const ms = Date.parse(normalized);
   if (!Number.isFinite(ms)) {
     errors.push(`${field} 不是有效时间戳`);
     return null;
   }
   return ms;
+}
+
+/** I10：校验 confirmedDecisions 与 waivedDecisions 构成当前 human_decisions 的精确无重无交划分。 */
+export function validateHumanDecisionsCoverage(
+  meta: ReviewFrontmatter,
+  confirmedDecisions: readonly string[],
+  waivedDecisions: readonly WaivedDecision[],
+): string | null {
+  const declared = new Set(meta.humanDecisions.map((item) => item.id));
+  const confirmed = new Set<string>();
+  for (const id of confirmedDecisions) {
+    if (confirmed.has(id)) return `confirmedDecisions 包含重复判断项：${id}`;
+    if (!declared.has(id)) return `confirmedDecisions 包含未知判断项：${id}`;
+    confirmed.add(id);
+  }
+  const waived = new Set<string>();
+  for (const item of waivedDecisions) {
+    if (!item || typeof item.id !== 'string' || typeof item.reason !== 'string') {
+      return 'waivedDecisions 项格式非法';
+    }
+    if (waived.has(item.id)) return `waivedDecisions 包含重复判断项：${item.id}`;
+    if (!declared.has(item.id)) return `waivedDecisions 包含未知判断项：${item.id}`;
+    if (confirmed.has(item.id)) return `判断项 ${item.id} 同时出现在 confirmedDecisions 与 waivedDecisions`;
+    if (!item.reason.trim()) return `判断项 ${item.id} 的放弃理由（reason）不能为空`;
+    waived.add(item.id);
+  }
+  for (const id of declared) {
+    if (!confirmed.has(id) && !waived.has(id)) {
+      return `遗漏必须处理的人工判断项：${id}`;
+    }
+  }
+  return null;
+}
+
+function validateRelatedSymbols(symbols: readonly string[], field: string, errors: string[]): void {
+  if (symbols.length > 16) {
+    errors.push(`${field} 最多允许 16 条`);
+  }
+  const seenSymbols = new Set<string>();
+  for (const sym of symbols) {
+    const trimmed = sym.trim();
+    if (!trimmed || trimmed.length > 120 || trimmed !== sym || seenSymbols.has(trimmed)) {
+      errors.push(`${field} 包含空值、超长或重复符号`);
+      break;
+    }
+    seenSymbols.add(trimmed);
+  }
 }
 
 export function validateSafeBusinessPath(file: string, field: string, errors: string[]): boolean {
@@ -46,6 +94,8 @@ function validateApprovalSnapshot(
   parseTime(approval.approvedAt, `${field}.approved_at`, errors);
   if (!Number.isInteger(approval.recordRevision) || approval.recordRevision < 1) {
     errors.push(`${field}.record_revision 必须是正整数`);
+  } else if (Number.isInteger(meta.recordRevision) && approval.recordRevision >= meta.recordRevision) {
+    errors.push(`${field}.record_revision（${String(approval.recordRevision)}）必须小于当前 record_revision（${String(meta.recordRevision)}）`);
   }
   if (!OPTION_ID_PATTERN.test(approval.optionId)) {
     errors.push(`${field}.option_id 格式无效`);
@@ -125,26 +175,10 @@ function validateApprovalSnapshot(
       }
     }
 
-    // I10：精确覆盖当前 human_decisions。
-    const declaredIds = new Set(meta.humanDecisions.map((d) => d.id));
-    const confirmedSet = new Set<string>();
-    for (const id of approval.confirmedDecisions) {
-      if (confirmedSet.has(id)) errors.push(`${field}.confirmed_decisions 包含重复项：${id}`);
-      if (!declaredIds.has(id)) errors.push(`${field}.confirmed_decisions 包含未知判断项：${id}`);
-      confirmedSet.add(id);
-    }
-    const waivedSet = new Set<string>();
-    for (const waived of approval.waivedDecisions) {
-      if (waivedSet.has(waived.id)) errors.push(`${field}.waived_decisions 包含重复项：${waived.id}`);
-      if (!declaredIds.has(waived.id)) errors.push(`${field}.waived_decisions 包含未知判断项：${waived.id}`);
-      if (confirmedSet.has(waived.id)) errors.push(`${field} 中判断项 ${waived.id} 同时出现在 confirmed 与 waived`);
-      if (!waived.reason.trim()) errors.push(`${field}.waived_decisions[${waived.id}] 理由不能为空`);
-      waivedSet.add(waived.id);
-    }
-    for (const id of declaredIds) {
-      if (!confirmedSet.has(id) && !waivedSet.has(id)) {
-        errors.push(`${field} 遗漏了必须处理的人工判断项：${id}`);
-      }
+    // I10：精确覆盖当前 human_decisions（复用单一校验函数）。
+    const coverageError = validateHumanDecisionsCoverage(meta, approval.confirmedDecisions, approval.waivedDecisions);
+    if (coverageError) {
+      errors.push(`${field}：${coverageError}`);
     }
   } else {
     // 历史批准只校验自身结构内部无重、无交集且 waive 理由非空，不强求匹配当前 options[] 或当前 human_decisions。
@@ -330,18 +364,22 @@ export function quickReviewInvariants(input: QuickInvariantInput): string[] {
     }
   });
 
-  // I5: observations[] & evidence coverage
+  // I5: observations[] & evidence coverage（SPEC §3.3 / I5：status == rejected 冻结期间追加的观察豁免 target_files 覆盖校验）
+  const rejectedAtMs = meta.status === 'rejected' && meta.rejection !== null
+    ? Date.parse(meta.rejection.rejectedAt)
+    : Number.NaN;
   meta.observations.forEach((obs, idx) => {
     if (!obs.auditId.trim()) errors.push(`observations[${String(idx)}].audit_id 不能为空`);
     if (!obs.baseRevision.trim()) errors.push(`observations[${String(idx)}].base_revision 不能为空`);
-    parseTime(obs.at, `observations[${String(idx)}].at`, errors);
+    const obsMs = parseTime(obs.at, `observations[${String(idx)}].at`, errors);
     if (!obs.reason.trim()) errors.push(`observations[${String(idx)}].reason 不能为空`);
     if ((obs.verdict === 'confirmed' || obs.verdict === 'resolved') && obs.evidence.length === 0) {
       errors.push(`observations[${String(idx)}] 结论为 ${obs.verdict} 时必须包含至少一条代码证据`);
     }
+    const exemptFrozenTargetFiles = Number.isFinite(rejectedAtMs) && obsMs !== null && obsMs >= rejectedAtMs;
     obs.evidence.forEach((ev, evIdx) => {
       const ok = validateSafeBusinessPath(ev.path, `observations[${String(idx)}].evidence[${String(evIdx)}].path`, errors);
-      if (ok && !targetFileSet.has(ev.path)) {
+      if (ok && !exemptFrozenTargetFiles && !targetFileSet.has(ev.path)) {
         errors.push(`target_files 未覆盖观察证据路径：${ev.path}`);
       }
       if (!Number.isInteger(ev.line) || ev.line < 1) {
@@ -369,18 +407,7 @@ export function quickReviewInvariants(input: QuickInvariantInput): string[] {
       if (decision.category !== undefined) errors.push(`${field}.category 仅允许用于 accept_as_is`);
       if (decision.relatedSymbols !== undefined) errors.push(`${field}.related_symbols 仅允许用于 accept_as_is`);
     } else if (decision.relatedSymbols !== undefined) {
-      if (decision.relatedSymbols.length > 16) {
-        errors.push(`${field}.related_symbols 最多允许 16 条`);
-      }
-      const seenSymbols = new Set<string>();
-      for (const sym of decision.relatedSymbols) {
-        const trimmed = sym.trim();
-        if (!trimmed || trimmed.length > 120 || trimmed !== sym || seenSymbols.has(trimmed)) {
-          errors.push(`${field}.related_symbols 包含空值、超长或重复符号`);
-          break;
-        }
-        seenSymbols.add(trimmed);
-      }
+      validateRelatedSymbols(decision.relatedSymbols, `${field}.related_symbols`, errors);
     }
   });
 
@@ -483,15 +510,22 @@ export function quickReviewInvariants(input: QuickInvariantInput): string[] {
     if (!meta.rejection.rejectedBy.trim()) errors.push('rejection.rejected_by 不能为空');
     const rejMs = parseTime(meta.rejection.rejectedAt, 'rejection.rejected_at', errors);
     if (!meta.rejection.reason.trim()) errors.push('rejection.reason 不能为空');
+    if (meta.rejection.relatedSymbols !== undefined) {
+      validateRelatedSymbols(meta.rejection.relatedSymbols, 'rejection.related_symbols', errors);
+    }
     if (meta.status === 'rejected') {
-      const latestAcceptAsIs = [...meta.decisions].reverse().find((d) => d.action === 'accept_as_is');
-      if (!latestAcceptAsIs) {
-        errors.push('I8: status 为 rejected 时 decisions[] 必须包含同步的 accept_as_is 记录');
+      const latestLifecycle = [...meta.decisions]
+        .reverse()
+        .find((d) => d.action === 'accept_as_is' || d.action === 'resume_review' || d.action === 'human_takeover' || d.action === 'external_completed');
+      if (!latestLifecycle || latestLifecycle.action !== 'accept_as_is') {
+        errors.push('I8: status 为 rejected 时 decisions[] 的最新生命周期处置必须为同步的 accept_as_is 记录');
       } else {
-        const decMs = Date.parse(latestAcceptAsIs.at);
+        const decMs = Date.parse(latestLifecycle.at);
+        const categoryMatches = (latestLifecycle.category ?? undefined) === (meta.rejection.category ?? undefined);
         if (
-          latestAcceptAsIs.actor !== meta.rejection.rejectedBy
-          || latestAcceptAsIs.reason !== meta.rejection.reason
+          latestLifecycle.actor !== meta.rejection.rejectedBy
+          || latestLifecycle.reason !== meta.rejection.reason
+          || !categoryMatches
           || (rejMs !== null && Number.isFinite(decMs) && decMs !== rejMs)
         ) {
           errors.push('I8: rejection 必须与 decisions[] 中最新 accept_as_is 决定保持同步');

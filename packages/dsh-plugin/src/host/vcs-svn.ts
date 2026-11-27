@@ -161,8 +161,8 @@ export class SvnAdapter implements VcsAdapter {
 
   async ensureCleanWorkspace(): Promise<CleanResult> {
     const result = await svn(this.root, ['status']);
-    if (result.code !== 0) {
-      return { clean: false, dirtyPaths: [], message: `无法读取 svn 状态：${describeProcess(result)}` };
+    if (result.code !== 0 || result.truncated) {
+      return { clean: false, dirtyPaths: [], message: `无法完整读取 svn 状态：${describeProcess(result)}` };
     }
     const dirtyPaths = parseSvnStatus(result.stdout).filter(acceptedDirtyPath);
     if (await hasTmpDir(this.root)) {
@@ -171,9 +171,16 @@ export class SvnAdapter implements VcsAdapter {
     if (dirtyPaths.length === 0) return { clean: true, dirtyPaths, message: '工作区干净（忽略 .ai-review 数据）' };
     return {
       clean: false,
-      dirtyPaths: dirtyPaths.slice(0, 50),
-      message: `工作区存在未提交改动：\n${dirtyPaths.slice(0, 20).join('\n')}`,
+      dirtyPaths,
+      message: `工作区存在未提交改动：\n${dirtyPaths.slice(0, 20).join('\n')}${dirtyPaths.length > 20 ? `\n…共 ${String(dirtyPaths.length)} 项` : ''}`,
     };
+  }
+
+  async hasUncommittedAiReviewChanges(): Promise<boolean | null> {
+    // 禁止用 existsSync 早退：已跟踪但被本地 svn delete / rm -rf 删除的 .ai-review 仍须通过 svn status 检出。
+    const result = await svn(this.root, ['status', '--', '.ai-review']);
+    if (result.code !== 0 || result.truncated) return null;
+    return parseSvnStatus(result.stdout).length > 0;
   }
 
   async getCurrentBase(): Promise<string | null> {
@@ -212,16 +219,23 @@ export class SvnAdapter implements VcsAdapter {
     const target = toRepoRelative(relPath);
     if (target.length === 0) return null;
     const result = await svn(this.root, ['cat', '-r', rev, '--', `${target}@${rev}`]);
-    return result.code === 0 ? result.stdout : null;
+    if (result.code === 0) return result.stdout;
+    // 本地工作副本尚未推进到远端新 revision（如提交超时但远端已落盘）时，改按仓库 URL@rev 读取核验。
+    const info = await svn(this.root, ['info', '--show-item', 'url', '--', '.']);
+    if (info.code !== 0 || !info.stdout.trim()) return null;
+    const url = `${info.stdout.trim().replace(/\/$/, '')}/${target.split('/').map(encodeURIComponent).join('/')}`;
+    const remote = await svn(this.root, ['cat', '-r', rev, '--', `${url}@${rev}`]);
+    return remote.code === 0 ? remote.stdout : null;
   }
 
   async getRemoteCommitProbe(file: string): Promise<string | null> {
-    const relative = toRepoRelative(file);
-    if (!relative) return null;
     const info = await svn(this.root, ['info', '--show-item', 'url', '--', '.']);
     if (info.code !== 0 || !info.stdout.trim()) return null;
-    const url = `${info.stdout.trim().replace(/\/$/, '')}/${relative.split('/').map(encodeURIComponent).join('/')}`;
-    const result = await svn(this.root, ['info', '-r', 'HEAD', '--show-item', 'last-changed-revision', '--', `${url}@HEAD`]);
+    const baseUrl = info.stdout.trim().replace(/\/$/, '');
+    const relative = file.trim() === '.' ? '' : toRepoRelative(file);
+    const url = relative ? `${baseUrl}/${relative.split('/').map(encodeURIComponent).join('/')}` : baseUrl;
+    const item = relative ? 'last-changed-revision' : 'revision';
+    const result = await svn(this.root, ['info', '-r', 'HEAD', '--show-item', item, '--', `${url}@HEAD`]);
     const revision = result.stdout.trim();
     return result.code === 0 && /^\d+$/.test(revision) ? revision : null;
   }
@@ -629,14 +643,12 @@ export class SvnAdapter implements VcsAdapter {
     if (commit.code !== 0) {
       const output = describeProcess(commit);
       const outOfDate = /out of date|E160028|E155011|remains in conflict/i.test(output);
-      const rejected = !commit.timedOut && !commit.aborted && commit.code !== null
-        && /^svn: E(?:160028|155011):|^svn: E165001:.*pre-commit hook/im.test(commit.stderr);
+      // 仅在真实提交后核验失败时才置 verificationFailed；非零退出交由 commit-recovery 经本地/远端探针三分支裁定。
       return {
         success: false,
         commitRevision: null,
         outOfDate,
         errorOutput: output,
-        ...(!rejected ? { verificationFailed: true } : {}),
         restorePreparation: async () => {
           const error = await restorePreparation('');
           if (error) throw new Error(error.trim());

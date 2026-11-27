@@ -125,6 +125,7 @@ test('P10: approved 无可派生提交 → lookup unknown 仅诊断', async () =
       title: 'net: bf',
       commitMessage: 'net: bf',
       status: 'approved',
+      recordRevision: 2,
       createdAt: '2026-11-05T09:00:00+08:00',
       updatedAt: '2026-11-05T10:00:00+08:00',
       repairAttempts: '\n  - id: 1\n    option_id: opt-a\n    patch_id: 1\n    base_revision: "1"\n    actor: tester\n    at: "2026-11-05T10:00:00+08:00"\n    apply_mode: program_strict\n    result: applied\n    restored: false\n    evidence: "ok"',

@@ -26,6 +26,8 @@ export function buildCommitSubject(candidate: ReviewCandidate, optionId?: string
   return `review(${candidate.id}): ${title}${patchTag}`;
 }
 
+const TRUNCATION_SUFFIX = '\n…（正文已截断）';
+
 export function composeCommitMessage(
   candidate: ReviewCandidate,
   detail: CommitMessageDetail,
@@ -36,8 +38,9 @@ export function composeCommitMessage(
   if (detail === 'simple') return subject;
   const trimmed = body.trim();
   if (!trimmed) return subject;
+  const maxPrefix = Math.max(0, DETAILED_BODY_MAX_CHARS - TRUNCATION_SUFFIX.length);
   const clamped = trimmed.length > DETAILED_BODY_MAX_CHARS
-    ? `${trimmed.slice(0, DETAILED_BODY_MAX_CHARS)}\n…（正文已截断）`
+    ? `${trimmed.slice(0, maxPrefix)}${TRUNCATION_SUFFIX}`
     : trimmed;
   return `${subject}\n\n${clamped}`;
 }
@@ -120,7 +123,7 @@ export async function buildCommitDetails(
     .map((p) => `patch ${String(p.id)}`);
   if (humanPatches.length > 0) source.push(`人工修订 ${humanPatches.join(' / ')}`);
   source.push(`审查类型 ${meta.auditType || '未填写'}`);
-  if (meta.ticket) source.push(`工单 ${meta.ticket}`);
+  source.push(`工单 ${meta.ticket?.trim() || '未填写'}`);
   const auditIds = [...new Set(meta.observations.map((o) => o.auditId).filter(Boolean))];
   if (auditIds.length > 0) source.push(`审查来源 ${auditIds.join(' / ')}`);
   lines.push('', '来源元数据：', ...source.map((item) => `- ${item}`));

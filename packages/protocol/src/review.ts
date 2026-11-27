@@ -56,6 +56,25 @@ export type FindingDisposition =
 export type RepairApplyMode = 'program_strict' | 'program_3way' | 'agent_assisted';
 export type RepairAttemptResult = 'applied' | 'verification_failed';
 
+export type ApprovalStage =
+  | 'workspace_check'
+  | 'sync'
+  | 'apply'
+  | 'agent_assist'
+  | 'gate_checks'
+  | 'commit'
+  | 'deliver';
+
+export type ApprovalStageStatus = 'pending' | 'running' | 'completed' | 'skipped' | 'failed';
+
+export interface ApprovalStageEntry {
+  stage: ApprovalStage;
+  status: ApprovalStageStatus;
+  startedAt?: string;
+  finishedAt?: string;
+  detail?: string;
+}
+
 export interface SvnApprovalSource {
   uuid: string;
   relativeUrl: string;
@@ -205,7 +224,7 @@ export interface ReviewFrontmatter {
   findingId: string;
   title: string;
   module: string;
-  auditType: AuditType | '';
+  auditType: AuditType;
   issueKind: IssueKind;
   dependsOn: string | null;
   priority: ReviewPriority;
@@ -303,7 +322,7 @@ export interface CandidateSummary {
   findingId: string;
   title: string;
   module: string;
-  auditType: AuditType | '';
+  auditType: AuditType | null;
   issueKind: IssueKind;
   dependsOn: string | null;
   priority: ReviewPriority;
@@ -347,7 +366,7 @@ export interface IssueFindingView {
   title: string;
   summary: string;
   module: string;
-  auditType: AuditType | '';
+  auditType: AuditType;
   priority: ReviewPriority;
   issueStatus: ReviewStatus;
   issueKind: IssueKind;

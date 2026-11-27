@@ -67,13 +67,13 @@ export type StageSeal = Record<string, string>;
 
 const hash = gitBlobHash;
 
-async function artifactPath(root: string, relative: string, create: boolean, created: string[] = []): Promise<string> {
+async function artifactPath(realRoot: string, relative: string, create: boolean, created: string[] = []): Promise<string> {
   const parts = relative.split('/');
   if (parts.shift() !== '.ai-review' || parts.some((part) => !part || /[\\:\r\n\0]/.test(part) || ['.', '..'].includes(part))) {
     throw new Error('审查产物路径非法');
   }
   const file = parts.pop();
-  let dir = await realpath(root);
+  let dir = realRoot;
   for (const part of ['.ai-review', ...parts]) {
     dir = path.join(dir, part);
     let info = await lstat(dir).catch((error) => {
@@ -91,7 +91,8 @@ async function artifactPath(root: string, relative: string, create: boolean, cre
 }
 
 export async function createArtifactDirectory(root: string, relative: string): Promise<string> {
-  return path.dirname(await artifactPath(root, `${relative}/.directory`, true));
+  const realRoot = await realpath(root);
+  return path.dirname(await artifactPath(realRoot, `${relative}/.directory`, true));
 }
 
 export async function publishStageArtifacts(
@@ -121,11 +122,11 @@ export async function publishStageArtifacts(
     }
   }
   const realRoot = await realpath(root);
-  const files: string[] = [];
+  const writtenFiles: Array<{ file: string; relative: string }> = [];
   const dirs: string[] = [];
   try {
     for (const [relative, content] of artifacts) {
-      const file = await artifactPath(root, relative, true, dirs);
+      const file = await artifactPath(realRoot, relative, true, dirs);
       const previous = replacements.get(relative);
       if (previous !== undefined) {
         if ((await readFile(file, 'utf8')) !== previous) throw new Error('问题记录已变化，不能覆盖发布');
@@ -133,41 +134,41 @@ export async function publishStageArtifacts(
       } else {
         await writeFile(file, content, { encoding: 'utf8', flag: 'wx' });
       }
-      files.push(file);
+      writtenFiles.push({ file, relative });
     }
     const manifest = Object.fromEntries([...artifacts].map(([name, content]) => [name, hash(content)]));
 
     const collectEvidence = async (relative: string): Promise<void> => {
-      const local = path.join(root, relative);
+      const local = path.join(realRoot, relative);
       for (const entry of await readdir(local, { withFileTypes: true })) {
         const name = `${relative}/${entry.name}`;
         if (entry.isSymbolicLink()) throw new Error('审查证据不允许符号链接');
         if (entry.isDirectory()) await collectEvidence(name);
-        else if (entry.isFile()) manifest[name] = hash(await readFile(await artifactPath(root, name, false)));
+        else if (entry.isFile()) manifest[name] = hash(await readFile(await artifactPath(realRoot, name, false)));
         else throw new Error('审查证据不是普通文件');
       }
     };
     const auditEvidence = `${path.posix.dirname(reportPath)}/evidence`;
-    if (await lstat(path.join(root, auditEvidence)).catch(() => null)) {
+    if (await lstat(path.join(realRoot, auditEvidence)).catch(() => null)) {
       await collectEvidence(auditEvidence);
     }
     for (const item of candidates) {
       const issueEvidence = `.ai-review/${item.id}/evidence`;
-      if (await lstat(path.join(root, issueEvidence)).catch(() => null)) {
+      if (await lstat(path.join(realRoot, issueEvidence)).catch(() => null)) {
         await collectEvidence(issueEvidence);
       }
       if (!item.expectedReview) continue;
       const before = parseReviewMarkdown(item.expectedReview).meta;
       for (const patch of before.patches) {
         const name = `.ai-review/${item.id}/${patch.patch}`;
-        const actual = await readFile(await artifactPath(root, name, false));
+        const actual = await readFile(await artifactPath(realRoot, name, false));
         manifest[name] = hash(actual);
       }
     }
     await seal(manifest);
   } catch (error) {
-    const cleanup = await Promise.allSettled(files.map(async (file) => {
-      const relative = path.relative(realRoot, file).split(path.sep).join('/');
+    // 回滚直接使用写入时记录的 (file, relative) 映射，杜绝符号链接或盘符大小写导致误 unlink 既有 review.md。
+    const cleanup = await Promise.allSettled(writtenFiles.map(async ({ file, relative }) => {
       const previous = replacements.get(relative);
       if (previous !== undefined) {
         if ((await readFile(file, 'utf8')) !== artifacts.get(relative)) throw new Error('清理前问题记录再次变化');
@@ -185,6 +186,7 @@ export async function publishStageArtifacts(
 }
 
 export async function assertStageArtifacts(root: string, manifest: StageSeal, issueIds: string[]): Promise<void> {
+  const realRoot = await realpath(root);
   const declared = Object.keys(manifest)
     .filter((file) => /^\.ai-review\/\d{4}-\d{2}\/[a-z0-9][a-z0-9._-]*\/review\.md$/.test(file))
     .map((file) => file.slice(11, -10))
@@ -194,7 +196,7 @@ export async function assertStageArtifacts(root: string, manifest: StageSeal, is
   }
   const files = Object.keys(manifest);
   for (const [relative, expected] of Object.entries(manifest)) {
-    const file = await artifactPath(root, relative, false);
+    const file = await artifactPath(realRoot, relative, false);
     const parent = path.posix.dirname(relative);
     const expectedNames = files
       .filter((entry) => path.posix.dirname(entry) === parent)

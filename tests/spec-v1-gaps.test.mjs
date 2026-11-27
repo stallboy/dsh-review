@@ -656,17 +656,17 @@ test('对抗审查回归 Round2 P1-1：POST /fix-session 向 createFixSession �
   assert.equal(idleRequestId, createdRequestId, 'withAuditSessionIdle 必须收到与 createFixSession 相同的 requestId');
 
   const beforeQueue = await api.invoke({ method: 'GET', path: '/queue' });
-  assert.equal(beforeQueue.body.fixSession?.sessionId, 'fix-sess-idle-1');
+  assert.equal(beforeQueue.body.fixSessionOccupancy?.sessionId, 'fix-sess-idle-1');
 
   // 触发 withAuditSessionIdle 回调，应通过 releaseVerified 自动释放占用并清理两个监听器
   triggerIdle();
   for (let i = 0; i < 50; i += 1) {
     const queue = await api.invoke({ method: 'GET', path: '/queue' });
-    if (!queue.body.fixSession) break;
+    if (!queue.body.fixSessionOccupancy) break;
     await new Promise((r) => setTimeout(r, 20));
   }
   const afterQueue = await api.invoke({ method: 'GET', path: '/queue' });
-  assert.equal(afterQueue.body.fixSession, undefined);
+  assert.equal(afterQueue.body.fixSessionOccupancy, undefined);
   assert.equal(onTurnEndUnsubscribed, true);
   assert.equal(idleAborted, true);
 });

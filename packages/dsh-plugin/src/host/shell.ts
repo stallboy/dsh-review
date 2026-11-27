@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path, { delimiter, join } from 'node:path';
@@ -13,6 +13,7 @@ export interface ProcessResult {
   aborted?: boolean;
   stdout: string;
   stderr: string;
+  truncated?: boolean;
   error?: string;
   stdinError?: string;
   processTreeStopped?: boolean;
@@ -55,7 +56,7 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** 发送终止信号后子进程可能仍未退出，因此短时探测进程组是否消失。 */
+/** 发送终止信号后子进程可能派生新孙进程或尚未退出，循环补发 SIGKILL 并探测进程组消失（兼容 macOS XNU 退出态瞬态 EPERM）。 */
 async function waitProcessGroupGone(pid: number): Promise<boolean> {
   for (let attempt = 0; attempt < 40; attempt += 1) {
     try {
@@ -63,6 +64,13 @@ async function waitProcessGroupGone(pid: number): Promise<boolean> {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ESRCH') return true;
       // macOS (XNU) 在进程组仅剩尚未被 waitpid 回收的退出中/僵尸进程时可能短暂返回 EPERM，需继续等待回收直至 ESRCH。
+    }
+    if (attempt > 0) {
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch {
+        try { process.kill(pid, 'SIGKILL'); } catch {}
+      }
     }
     await delay(50);
   }
@@ -102,36 +110,53 @@ function killTree(pid: number | undefined): Promise<boolean> {
   return waitProcessGroupGone(pid);
 }
 
+function isRegularFile(candidate: string): boolean {
+  try {
+    return statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Windows 共享可执行文件解析：拒绝同名目录，同时支持带路径分隔符/绝对路径按 PATHEXT 补全后缀。 */
+export function resolveWindowsExecutable(command: string, cwd: string): string | null {
+  const hasSep = command.includes('/') || command.includes('\\');
+  const hasExt = path.extname(command).length > 0;
+  const exts = hasExt
+    ? ['']
+    : (process.env['PATHEXT'] ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+
+  if (hasSep) {
+    const base = path.isAbsolute(command) ? command : path.resolve(cwd, command);
+    if (isRegularFile(base)) return base;
+    if (!hasExt) {
+      for (const ext of exts) {
+        const candidate = `${base}${ext}`;
+        if (isRegularFile(candidate)) return candidate;
+      }
+    }
+    return null;
+  }
+
+  for (const dir of [cwd, ...(process.env['PATH'] ?? '').split(delimiter)]) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = join(dir, `${command}${ext}`);
+      if (isRegularFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
 /** 在 Windows 非 Job 路径下解析 PATH 中的 .cmd/.bat，改由 cmd.exe 包装执行以兼容 Node 24。 */
 function resolveSpawnTarget(exe: string, args: string[], cwd: string): { command: string; args: string[] } {
   if (process.platform !== 'win32') return { command: exe, args };
-  const hasSep = exe.includes('/') || exe.includes('\\');
-  const hasExt = path.extname(exe).length > 0;
-  let resolved: string | null = null;
-  if (hasSep) {
-    if (existsSync(exe)) resolved = exe;
-    else if (!hasExt) {
-      const exts = (process.env['PATHEXT'] ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
-      for (const ext of exts) {
-        if (existsSync(`${exe}${ext}`)) { resolved = `${exe}${ext}`; break; }
-      }
-    }
-  } else {
-    const exts = hasExt ? [''] : (process.env['PATHEXT'] ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
-    for (const dir of [cwd, ...(process.env['PATH'] ?? '').split(delimiter)]) {
-      if (!dir) continue;
-      for (const ext of exts) {
-        const candidate = join(dir, `${exe}${ext}`);
-        if (existsSync(candidate)) { resolved = candidate; break; }
-      }
-      if (resolved) break;
-    }
-  }
+  const resolved = resolveWindowsExecutable(exe, cwd);
   if (resolved && /\.(?:cmd|bat)$/i.test(resolved)) {
     const comspec = process.env['ComSpec'] ?? process.env['COMSPEC'] ?? 'cmd.exe';
     return { command: comspec, args: ['/d', '/c', 'call', resolved, ...args] };
   }
-  return { command: exe, args };
+  return { command: resolved ?? exe, args };
 }
 
 export function runProcess(exe: string, args: string[], options: ProcessOptions): Promise<ProcessResult> {
@@ -171,6 +196,7 @@ export function runProcess(exe: string, args: string[], options: ProcessOptions)
     let stderr = '';
     let stdoutBytes = 0;
     let stderrBytes = 0;
+    let truncated = false;
     let pendingStdout = '';
     let pendingStderr = '';
     let timedOut = false;
@@ -215,16 +241,32 @@ export function runProcess(exe: string, args: string[], options: ProcessOptions)
     child.stdout?.setEncoding('utf8');
     child.stderr?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => {
-      if (captureStdout && stdoutBytes < maxBytes) {
-        stdout += chunk;
-        stdoutBytes += Buffer.byteLength(chunk);
+      if (captureStdout) {
+        const bytes = Buffer.byteLength(chunk);
+        if (stdoutBytes + bytes <= maxBytes) {
+          stdout += chunk;
+          stdoutBytes += bytes;
+        } else {
+          truncated = true;
+          if (stdoutBytes < maxBytes) {
+            stdout += Buffer.from(chunk, 'utf8').subarray(0, maxBytes - stdoutBytes).toString('utf8');
+            stdoutBytes = maxBytes;
+          }
+        }
       }
       emit('stdout', chunk);
     });
     child.stderr?.on('data', (chunk: string) => {
-      if (stderrBytes < maxBytes) {
+      const bytes = Buffer.byteLength(chunk);
+      if (stderrBytes + bytes <= maxBytes) {
         stderr += chunk;
-        stderrBytes += Buffer.byteLength(chunk);
+        stderrBytes += bytes;
+      } else {
+        truncated = true;
+        if (stderrBytes < maxBytes) {
+          stderr += Buffer.from(chunk, 'utf8').subarray(0, maxBytes - stderrBytes).toString('utf8');
+          stderrBytes = maxBytes;
+        }
       }
       emit('stderr', chunk);
     });
@@ -262,7 +304,7 @@ export function runProcess(exe: string, args: string[], options: ProcessOptions)
           try { runnerError = (JSON.parse(jobResult) as { error?: string }).error; }
           catch { runnerError = 'Windows 进程 Job 未返回可核验的停止结果'; }
         }
-        resolve({ code, signal, timedOut, aborted, stdout, stderr, ...((error ?? runnerError) ? { error: error ?? runnerError } : {}),
+        resolve({ code, signal, timedOut, aborted, stdout, stderr, ...(truncated ? { truncated: true } : {}), ...((error ?? runnerError) ? { error: error ?? runnerError } : {}),
           ...(stdinError ? { stdinError } : {}), ...(timedOut || aborted || options.killTreeOnExit ? { processTreeStopped } : {}) });
       });
     };
@@ -402,15 +444,13 @@ export async function runShell(command: string, options: ProcessOptions): Promis
 }
 
 export function commandExists(command: string): boolean {
-  if (command.includes('/') || command.includes('\\')) return existsSync(command);
-  const extensions = process.platform === 'win32'
-    ? (process.env['PATHEXT'] ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
-    : [''];
+  if (process.platform === 'win32') {
+    return resolveWindowsExecutable(command, process.cwd()) !== null;
+  }
+  if (command.includes('/')) return isRegularFile(command);
   for (const dir of (process.env['PATH'] ?? '').split(delimiter)) {
     if (!dir) continue;
-    for (const extension of extensions) {
-      if (existsSync(join(dir, `${command}${extension}`))) return true;
-    }
+    if (isRegularFile(join(dir, command))) return true;
   }
   return false;
 }

@@ -168,6 +168,7 @@ export interface Health {
 }
 
 export interface SettingsResponse {
+  configured: boolean;
   settings: Settings;
   validation: { ok: boolean; errors: string[]; vcsType: 'git' | 'svn' | null };
   suggestedOwner: string;
@@ -206,7 +207,7 @@ export interface Queue {
   me: string;
   repoRoot?: string;
   auditLease?: AuditLeaseInfo;
-  fixSession?: FixSessionInfo;
+  fixSessionOccupancy?: FixSessionInfo;
 }
 
 export interface CandidateMeta {

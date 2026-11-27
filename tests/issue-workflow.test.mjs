@@ -232,6 +232,7 @@ test('只修订方案 B 时保持 A001，将 B 推进到 003，记录版本单�
 test('已批准问题复发沿用原目录，转存 approval_history[] 并退役旧 option_id', async t => {
     const f = await fixture(t);
     f.meta.status = 'approved';
+    f.meta.recordRevision = 6;
     f.meta.repairAttempts = [{
         id: 1,
         optionId: 'b',

@@ -36,16 +36,17 @@ export function emptyReviewCounts(): Record<ReviewStatus, number> {
 }
 
 function normalizeScope(scope: string): string {
-  const cleaned = scope.trim().replaceAll('\\', '/').replace(/^\.\/+/, '').replace(/\/+$/, '');
+  const cleaned = scope.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
   return cleaned === '' || cleaned === '.' ? '.' : cleaned;
 }
 
+/** 读侧目录匹配：统一按路径段前缀判定且采用有交集即命中（some），自动规范化 ./ 前缀。 */
 export function scopeMatchesPaths(scope: string, paths: readonly string[]): boolean {
   const normalized = normalizeScope(scope);
   if (normalized === '.') return true;
   const prefix = `${normalized}/`;
   return paths.some((raw) => {
-    const p = raw.replaceAll('\\', '/').replace(/^\.\/+/, '');
+    const p = raw.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '');
     return p === normalized || p.startsWith(prefix);
   });
 }
@@ -56,7 +57,7 @@ function parseList(value: string | readonly string[] | undefined): string[] {
   return String(value).split(',').map((s) => s.trim()).filter(Boolean);
 }
 
-/** 按负责人、状态、标签、目录、全文与创建时间区间筛选队列项，同时产出负责人维度全量 8 状态统计。 */
+/** 按负责人、状态、标签、目录（路径段前缀）、全文与创建时间区间筛选队列项，同时产出负责人维度全量 8 状态统计。 */
 export function filterQueueItems<T extends Partial<CandidateSummary>>(
   items: readonly T[],
   params: QueueFilterParams = {},
@@ -64,7 +65,13 @@ export function filterQueueItems<T extends Partial<CandidateSummary>>(
   const owner = (params.owner ?? '').trim();
   const statuses = new Set(parseList(params.statuses));
   const tag = (params.tag ?? '').trim().toLowerCase();
-  const dir = (params.dir ?? '').trim().replaceAll('\\', '/').toLowerCase();
+  const dirNormalized = normalizeScope(params.dir ?? '').toLowerCase();
+  const hasDir = Boolean((params.dir ?? '').trim()) && dirNormalized !== '.';
+  const dirPrefix = `${dirNormalized}/`;
+  const matchDirPath = (rawPath: string): boolean => {
+    const p = rawPath.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').toLowerCase();
+    return p === dirNormalized || p.startsWith(dirPrefix);
+  };
   const text = (params.text ?? '').trim().toLowerCase();
   const afterMs = params.createdAfter ? Date.parse(params.createdAfter) : Number.NaN;
   const beforeMs = params.createdBefore ? Date.parse(params.createdBefore) : Number.NaN;
@@ -74,16 +81,24 @@ export function filterQueueItems<T extends Partial<CandidateSummary>>(
 
   for (const item of items) {
     if (owner && item.owner !== owner) continue;
-    const status = item.status as ReviewStatus | undefined;
-    if (!item.local && !item.localOnly && status && REVIEW_STATUSES.includes(status)) {
+    const status = item.status;
+    if (!item.local && !item.localOnly && status && status !== 'broken' && REVIEW_STATUSES.includes(status)) {
       counts[status] += 1;
     }
 
-    if (statuses.size > 0 && (!status || !statuses.has(status))) continue;
+    // 保留 broken 诊断条目，避免用户开启状态筛选后丢失损坏记录告警。
+    if (statuses.size > 0 && status !== 'broken' && (!status || !statuses.has(status))) continue;
     if (tag && !(item.tags ?? []).some((t) => t.toLowerCase() === tag)) continue;
-    if (dir && !(item.targetFiles ?? []).some((p) => p.replaceAll('\\', '/').toLowerCase().includes(dir))) continue;
+    if (hasDir) {
+      const matchedPath = (item.targetFiles ?? []).some(matchDirPath)
+        || (item.patchStats?.entries ?? []).some((entry) => matchDirPath(entry.path))
+        || (item.options ?? []).some((opt) => (opt.patchStats?.entries ?? []).some((entry) => matchDirPath(entry.path)))
+        || (item.module ?? '').trim().toLowerCase() === dirNormalized;
+      if (!matchedPath) continue;
+    }
     if (text) {
-      const hay = `${item.id ?? ''} ${item.findingId ?? ''} ${item.title ?? ''} ${item.ticket ?? ''} ${item.module ?? ''}`.toLowerCase();
+      const tagsText = (item.tags ?? []).join(' ');
+      const hay = `${item.id ?? ''} ${item.findingId ?? ''} ${item.title ?? ''} ${item.ticket ?? ''} ${item.module ?? ''} ${item.owner ?? ''} ${tagsText}`.toLowerCase();
       if (!hay.includes(text)) continue;
     }
     if (Number.isFinite(afterMs) || Number.isFinite(beforeMs)) {
@@ -98,7 +113,7 @@ export function filterQueueItems<T extends Partial<CandidateSummary>>(
   return { items: filtered, counts };
 }
 
-/** 按范围、处置态（含 awaiting_verification）、负责人、关键词与 findingId 筛选问题发现列表。 */
+/** 按范围（some 交集）、处置态（含 awaiting_verification）、负责人、关键词与 findingId 筛选问题发现列表。 */
 export function filterFindingViews<T extends Partial<IssueFindingView>>(
   findings: readonly T[],
   params: FindingsFilterParams = {},

@@ -97,6 +97,7 @@ test('修复：I9——approval 快照与所选方案 gate_checks 不一致标 b
     title: 'net: snap',
     commitMessage: 'net: snap',
     status: 'approved',
+    recordRevision: 2,
     patchText,
     patchSha256: sha,
     repairAttempts: [
@@ -210,6 +211,7 @@ test('修复：approval 不再保存 commit_revision——派生 unknown 仅诊�
       title: 'net: bf',
       commitMessage: 'net: bf',
       status: 'approved',
+      recordRevision: 2,
       updatedAt: '2026-11-04T11:00:00+08:00',
       patchText,
       patchSha256: sha,

@@ -702,7 +702,7 @@ test('§5.6：finalize 提交报错后完整内容不符必须 RECOVERY_REQUIRED
   await seedReviewers(root);
   const baseRevision = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
   const candidate = await commitCandidate(root, '20261111-finalize-tampered-commit', {
-    review: { baseRevision: JSON.stringify(baseRevision), bodyLines: ['# 需人工判断项', '', '- 无'] },
+    review: { baseRevision: JSON.stringify(baseRevision) },
     commit: false,
   });
   const store = new ReviewStore(root);
@@ -861,7 +861,6 @@ test('AC-AUDIT-01：finalize 只读预检期间取消不得提交档案或释放
   await commitCandidate(root, '20261111-finalize-cancel', {
     review: {
       baseRevision: JSON.stringify(runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim()),
-      bodyLines: ['# 需人工判断项', '', '- 无'],
     },
     commit: false,
   });

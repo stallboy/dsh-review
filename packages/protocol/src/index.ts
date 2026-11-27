@@ -1,7 +1,7 @@
 export * from './review.js';
 export * from './diff.js';
 export * from './filter.js';
-import type { CandidateSummary, IssueFindingView } from './review.js';
+import { REVIEW_STATUSES, type CandidateSummary, type IssueFindingView } from './review.js';
 
 export const PROTOCOL_VERSION = 1;
 export const SCHEDULED_AUDIT_WAIT_MS = 30 * 60_000;
@@ -153,6 +153,18 @@ export interface AuditSummary {
   issues: string[];
 }
 
+export interface AuditLeaseSummary {
+  auditId: string;
+  state: 'active' | 'releasable';
+  trigger: 'manual' | 'scheduled';
+  createdAt: string;
+  owner: string;
+  baseRevision: string;
+  targetPath: string;
+  sessionId?: string;
+  commitOutcomeUnknown?: true;
+}
+
 export interface ProjectSnapshot {
   projectId: string;
   bindingGeneration: number;
@@ -166,6 +178,7 @@ export interface ProjectSnapshot {
   audits: AuditSummary[];
   findings: IssueFindingView[];
   errors: string[];
+  auditLease?: AuditLeaseSummary;
   artifacts?: { hash: string; size: number }[];
 }
 
@@ -310,6 +323,36 @@ export function validateSnapshot(value: unknown): ProjectSnapshot {
         if (!/^[a-f0-9]{64}$/.test(hash)) throw new ProtocolError('bad_request', 'artifact.hash 必须是 SHA-256 摘要');
         return { hash, size: nonNegativeInteger(entry.size, 'artifact.size') };
       });
+  const auditLeaseInput = input.auditLease === undefined || input.auditLease === null
+    ? undefined
+    : record(input.auditLease, 'auditLease');
+  let auditLease: AuditLeaseSummary | undefined;
+  if (auditLeaseInput) {
+    const leaseState = auditLeaseInput.state;
+    if (leaseState !== 'active' && leaseState !== 'releasable') {
+      throw new ProtocolError('bad_request', 'auditLease.state 必须是 active 或 releasable');
+    }
+    const leaseTrigger = auditLeaseInput.trigger;
+    if (leaseTrigger !== 'manual' && leaseTrigger !== 'scheduled') {
+      throw new ProtocolError('bad_request', 'auditLease.trigger 必须是 manual 或 scheduled');
+    }
+    const leaseCreatedAt = textValue(auditLeaseInput.createdAt, 'auditLease.createdAt', 64);
+    if (Number.isNaN(Date.parse(leaseCreatedAt))) {
+      throw new ProtocolError('bad_request', 'auditLease.createdAt 格式无效');
+    }
+    auditLease = {
+      auditId: textValue(auditLeaseInput.auditId, 'auditLease.auditId', 120),
+      state: leaseState,
+      trigger: leaseTrigger,
+      createdAt: leaseCreatedAt,
+      owner: textValue(auditLeaseInput.owner, 'auditLease.owner', 160),
+      baseRevision: textValue(auditLeaseInput.baseRevision, 'auditLease.baseRevision', 200),
+      targetPath: textValue(auditLeaseInput.targetPath, 'auditLease.targetPath', 200),
+      ...(auditLeaseInput.sessionId !== undefined ? { sessionId: textValue(auditLeaseInput.sessionId, 'auditLease.sessionId', 160) } : {}),
+      ...(auditLeaseInput.commitOutcomeUnknown === true ? { commitOutcomeUnknown: true } : {}),
+    };
+  }
+  const validQueueStatuses = new Set<string>([...REVIEW_STATUSES, 'broken']);
   return {
     projectId: entityId(input.projectId, 'projectId'),
     bindingGeneration: positiveInteger(input.bindingGeneration, 'bindingGeneration'),
@@ -319,22 +362,39 @@ export function validateSnapshot(value: unknown): ProjectSnapshot {
     collectedAt,
     currentBase: input.currentBase === undefined || input.currentBase === null ? null : textValue(input.currentBase, 'currentBase', 200),
     counts: normalizedCounts,
-    queue: input.queue.map((item, index) => record(item, `queue[${index}]`) as unknown as CandidateSummary),
+    queue: input.queue.map((item, index) => {
+      const entry = record(item, `queue[${index}]`);
+      textValue(entry.id, `queue[${index}].id`, 200);
+      if (typeof entry.title !== 'string') throw new ProtocolError('bad_request', `无效协议字段：queue[${index}].title`);
+      if (typeof entry.owner !== 'string') throw new ProtocolError('bad_request', `无效协议字段：queue[${index}].owner`);
+      if (typeof entry.status !== 'string' || !validQueueStatuses.has(entry.status)) {
+        throw new ProtocolError('bad_request', `无效协议字段：queue[${index}].status`);
+      }
+      return entry as unknown as CandidateSummary;
+    }),
     audits: input.audits.map((item, index) => {
       const entry = record(item, `audits[${index}]`);
       const issues = Array.isArray(entry.issues) ? entry.issues.map((v, i) => textValue(v, `audits[${index}].issues[${i}]`, 200)) : [];
+      const auditCreatedAt = textValue(entry.createdAt, `audits[${index}].createdAt`, 64);
+      if (Number.isNaN(Date.parse(auditCreatedAt))) {
+        throw new ProtocolError('bad_request', `audits[${index}].createdAt 格式无效`);
+      }
+      if (entry.trigger !== 'manual' && entry.trigger !== 'scheduled') {
+        throw new ProtocolError('bad_request', `audits[${index}].trigger 必须是 manual 或 scheduled`);
+      }
       return {
         auditId: textValue(entry.auditId, 'auditId', 120),
-        createdAt: textValue(entry.createdAt, 'createdAt', 64),
+        createdAt: auditCreatedAt,
         baseRevision: textValue(entry.baseRevision, 'baseRevision', 200),
         scope: textValue(entry.scope, 'scope', 200),
-        trigger: entry.trigger === 'scheduled' ? 'scheduled' : 'manual',
+        trigger: entry.trigger,
         issueCount: entry.issueCount === undefined ? issues.length : nonNegativeInteger(entry.issueCount, 'issueCount'),
         issues,
       };
     }),
     findings: findings.map((item, index) => record(item, `findings[${index}]`) as unknown as IssueFindingView),
     errors: input.errors.map((item, index) => textValue(item, `errors[${index}]`, 2000)),
+    ...(auditLease ? { auditLease } : {}),
     ...(artifacts ? { artifacts } : {}),
   };
 }
@@ -361,11 +421,17 @@ export function validateCommand(value: unknown): ManagedCommand {
   if (GUARDED_OPERATIONS.has(operation) && !guardInput) {
     throw new ProtocolError('bad_request', `${operation} 缺少必需的 guard`);
   }
-  const guard = guardInput ? {
-    expectedRevision: positiveInteger(guardInput.expectedRevision, 'guard.expectedRevision'),
-    expectedOwner: textValue(guardInput.expectedOwner, 'guard.expectedOwner', 160),
-    expectedUpdatedAt: textValue(guardInput.expectedUpdatedAt, 'guard.expectedUpdatedAt', 64),
-  } : undefined;
+  const guard = guardInput ? (() => {
+    const expectedUpdatedAt = textValue(guardInput.expectedUpdatedAt, 'guard.expectedUpdatedAt', 64);
+    if (Number.isNaN(Date.parse(expectedUpdatedAt))) {
+      throw new ProtocolError('bad_request', 'guard.expectedUpdatedAt 格式无效');
+    }
+    return {
+      expectedRevision: positiveInteger(guardInput.expectedRevision, 'guard.expectedRevision'),
+      expectedOwner: textValue(guardInput.expectedOwner, 'guard.expectedOwner', 160),
+      expectedUpdatedAt,
+    };
+  })() : undefined;
   const payload = record(input.payload, 'payload');
   if ('owner' in payload && operation !== 'takeover') {
     throw new ProtocolError('bad_request', '禁止在 payload.owner 伪造负责人');
@@ -375,7 +441,10 @@ export function validateCommand(value: unknown): ManagedCommand {
   }
   if (operation === 'comments') {
     const file = typeof payload.file === 'string' ? payload.file : '';
-    const line = payload.line === undefined ? 0 : Number(payload.line);
+    if (payload.line !== undefined && typeof payload.line !== 'number') {
+      throw new ProtocolError('bad_request', 'payload.line 必须是数字');
+    }
+    const line = payload.line === undefined ? 0 : payload.line;
     if (file !== '' && (!Number.isSafeInteger(line) || line <= 0)) {
       throw new ProtocolError('bad_request', '行内评论的 payload.line 必须是正整数');
     }

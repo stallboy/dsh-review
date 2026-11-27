@@ -1,6 +1,6 @@
 /**
  * 统一三分支提交恢复原语（SPEC §8.3）：
- * 所有共享提交路径统一经过本模块：提交异常或核验失败先探针确认，绝不盲目回滚已落地提交；
+ * 所有共享提交路径统一经过本模块：提交异常或核验失败先经本地与远端探针确认，绝不盲目回滚已落地提交；
  * 结果不明或还原不完整时落盘持久化 RECOVERY_REQUIRED 阻塞后续写入。
  */
 
@@ -15,7 +15,7 @@ export type ThreeBranchCommitOutcome =
 export interface ThreeBranchCommitParams {
   vcs: VcsAdapter;
   probePaths: string[];
-  /** 默认执行 vcs.atomicCommit(commitInput)；Mode C 本地 amend/collapse 等场景可传入自定义提交执行器。 */
+  /** 默认执行 vcs.atomicCommit(commitInput)；自定义场景可传入提交执行器。 */
   commitInput?: CommitInput;
   executeCommit?: () => Promise<CommitResult>;
   /** 探针变化时核验目标提交是否与本次预期写入完全一致。 */
@@ -31,6 +31,19 @@ export interface ThreeBranchCommitParams {
     jobId?: string;
     candidateId?: string;
   };
+}
+
+async function readRemoteProbe(
+  vcs: VcsAdapter,
+  probePaths: readonly string[],
+): Promise<{ head: string | null; file: string | null } | null> {
+  if (!vcs.getRemoteCommitProbe) return null;
+  const primary = probePaths[0] ?? '.';
+  const [head, file] = await Promise.all([
+    vcs.getRemoteCommitProbe('.').catch(() => null),
+    primary === '.' ? Promise.resolve<string | null>(null) : vcs.getRemoteCommitProbe(primary).catch(() => null),
+  ]);
+  return { head, file };
 }
 
 export async function commitWithThreeBranchRecovery(
@@ -64,7 +77,10 @@ export async function commitWithThreeBranchRecovery(
     return { status: 'recovery_required', reason, detail };
   };
 
-  const probeBefore = await vcs.getCommitProbe(probePaths).catch(() => null);
+  const [probeBefore, remoteBefore] = await Promise.all([
+    vcs.getCommitProbe(probePaths).catch(() => null),
+    readRemoteProbe(vcs, probePaths),
+  ]);
   let commit: CommitResult;
   let commitThrew = false;
   try {
@@ -98,7 +114,11 @@ export async function commitWithThreeBranchRecovery(
     return markRecovery('COMMIT_OUTCOME_UNKNOWN', `提交目标引用或分支发生变化，已停止提交并保留现场：${commit.errorOutput}`);
   }
 
-  const probeAfter = await vcs.getCommitProbe(probePaths).catch(() => null);
+  const [probeAfter, remoteAfter] = await Promise.all([
+    vcs.getCommitProbe(probePaths).catch(() => null),
+    readRemoteProbe(vcs, probePaths),
+  ]);
+
   if (probeBefore !== null && probeAfter !== null && probeAfter !== probeBefore) {
     const verified = await verifyOnProbeChange(probeAfter).catch(() => false);
     if (verified) {
@@ -110,6 +130,43 @@ export async function commitWithThreeBranchRecovery(
     );
   }
 
+  // SVN 远端提交探针（AC-RECOVERY-01）：提交超时/断连后本地 WC 可能未推进但远端已落盘，必须核验远端探针。
+  if (vcs.getRemoteCommitProbe) {
+    const fileRevChanged = remoteAfter?.file !== null
+      && remoteAfter?.file !== undefined
+      && remoteAfter.file !== remoteBefore?.file;
+    const headRevChanged = remoteBefore?.head !== null
+      && remoteBefore?.head !== undefined
+      && remoteAfter?.head !== null
+      && remoteAfter?.head !== undefined
+      && remoteAfter.head !== remoteBefore.head;
+
+    const targetFileExistedAndUnchanged = remoteBefore?.file !== null
+      && remoteBefore?.file !== undefined
+      && remoteAfter?.file === remoteBefore.file
+      && commit.outOfDate;
+
+    if (fileRevChanged || (headRevChanged && !targetFileExistedAndUnchanged)) {
+      const candidateRev = (fileRevChanged ? remoteAfter?.file : remoteAfter?.head) ?? '';
+      const verified = candidateRev ? await verifyOnProbeChange(candidateRev).catch(() => false) : false;
+      if (verified) {
+        return { status: 'committed', commitRevision: candidateRev, recoveredFromProbe: true };
+      }
+      return markRecovery(
+        'COMMIT_OUTCOME_UNKNOWN',
+        `SVN 远端探针已推进至 r${candidateRev}，但内容无法核对一致，现场保留：${commit.errorOutput}`,
+      );
+    }
+
+    const remoteUnreadable = remoteBefore?.head === null || remoteAfter?.head === null;
+    if (remoteUnreadable) {
+      return markRecovery(
+        'COMMIT_OUTCOME_UNKNOWN',
+        `无法读取 SVN 远端提交探针，无法证明提交未落地，现场保留：${commit.errorOutput}`,
+      );
+    }
+  }
+
   if (commitThrew || probeBefore === null || probeAfter === null) {
     return markRecovery(
       'COMMIT_OUTCOME_UNKNOWN',
@@ -117,7 +174,7 @@ export async function commitWithThreeBranchRecovery(
     );
   }
 
-  // 分支 3：探针未变且提交命令明确返回非零失败 -> 已证明未提交，先撤暂存再恢复备份并核验
+  // 分支 3：本地与远端探针均证明未提交 -> 先撤暂存再恢复备份并核验
   try {
     await commit.restorePreparation?.();
     await restoreOnProvenNotCommitted();

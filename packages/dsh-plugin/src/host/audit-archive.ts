@@ -3,7 +3,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { auditFiles } from './audit-files.js';
-import { ISO_TIMESTAMP_PATTERN } from './frontmatter.js';
+import { parseIsoTimestamp } from './frontmatter.js';
 import { isRepoRelativePath, MONTH_PATTERN, parseTime, SLUG_PATTERN } from './invariants.js';
 import { isAiReviewPath } from './patch.js';
 import { dump, readMarkdownFrontmatter } from './yaml.js';
@@ -94,20 +94,12 @@ export function parseAuditMarkdown(text: string): { meta: AuditFrontmatter; body
   const auditId = doc['audit_id'];
   if (typeof auditId !== 'string' || !auditId.trim()) throw new Error('audit_id 必须是非空字符串');
   const rawCreated = doc['created_at'];
-  let createdAt = '';
-  if (rawCreated instanceof Date) {
-    if (!Number.isFinite(rawCreated.getTime())) throw new Error('created_at 不是有效日期时间');
-    createdAt = rawCreated.toISOString();
-  } else if (typeof rawCreated === 'string') {
-    const trimmed = rawCreated.trim();
-    if (!trimmed || !ISO_TIMESTAMP_PATTERN.test(trimmed)) {
-      throw new Error('created_at 必须是含时区的 ISO-8601 时间戳');
-    }
-    const parsedMs = Date.parse(trimmed);
-    if (!Number.isFinite(parsedMs)) throw new Error('created_at 不是有效时间戳');
-    createdAt = new Date(parsedMs).toISOString();
-  } else {
-    throw new Error('created_at 必须是非空 ISO-8601 字符串');
+  if (typeof rawCreated !== 'string') {
+    throw new Error('created_at 必须是非空含时区 ISO-8601 字符串');
+  }
+  const createdAt = parseIsoTimestamp(rawCreated);
+  if (!createdAt) {
+    throw new Error('created_at 不是合法的含时区 ISO-8601 时间戳');
   }
   const baseRevision = doc['base_revision'];
   if (typeof baseRevision !== 'string' || !baseRevision.trim()) throw new Error('base_revision 必须是非空字符串');
@@ -203,6 +195,12 @@ export function auditInvariantErrors(meta: AuditFrontmatter, dirName: string, bo
     const endMatches = body.match(new RegExp(REPORT_MARKER_END, 'g')) ?? [];
     if (startMatches.length > 1 || endMatches.length > 1 || startMatches.length !== endMatches.length) {
       errors.push('audit.md 正文中的插件核验标记块必须至多出现一次且成对闭合');
+    } else if (startMatches.length === 1) {
+      const startIndex = body.indexOf(REPORT_MARKER_START);
+      const endIndex = body.indexOf(REPORT_MARKER_END);
+      if (startIndex < 0 || endIndex < 0 || startIndex >= endIndex) {
+        errors.push('audit.md 正文中的插件核验标记块起止顺序非法');
+      }
     }
   }
 

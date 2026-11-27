@@ -98,6 +98,7 @@ test('P6: API /audits 与 /findings 统一来自单一问题账本（含 8 状�
     review: {
       findingId: 'f-approved',
       status: 'approved',
+      recordRevision: 2,
       patchText,
       patchSha256: sha,
       repairAttempts: '\n  - id: 1\n    option_id: opt-a\n    patch_id: 1\n    base_revision: "1"\n    actor: tester\n    at: "2026-11-04T10:00:00+08:00"\n    apply_mode: program_strict\n    result: applied\n    restored: false\n    evidence: "ok"',

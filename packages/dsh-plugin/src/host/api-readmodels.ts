@@ -14,7 +14,8 @@ import {
   type ApiResponse,
   type Runtime,
 } from './api-context.js';
-import { AuditArchive, scopeCovers } from './audit-archive.js';
+import { scopeMatchesPaths } from '@dsh-review/protocol';
+import { AuditArchive } from './audit-archive.js';
 import { buildFindingView, isPatchBanned, resolveOptionSelection } from './issue-review.js';
 import { parsePatch } from './patch.js';
 import { buildModeBPrompt, loadProposalSystemPrompt, wrapAgentPrompt } from './runner.js';
@@ -199,6 +200,7 @@ async function businessBehindChecker(runtime: Runtime): Promise<(fromBase: strin
 
 export async function handleHealth(host: ApiHost, _req: ApiRequest, res: ApiResponse, url: URL): Promise<void> {
   const settings = host.currentSettings();
+  await host.auditLifecycle.expireOverdue().catch(() => undefined);
   try {
     const runtime = await host.runtimeFor(url);
     const view = await sharedViewFor(runtime);
@@ -207,6 +209,7 @@ export async function handleHealth(host: ApiHost, _req: ApiRequest, res: ApiResp
     const counts = await runtime.store.listStatusCounts(undefined, view?.source);
     const reviewers = await loadReviewers(runtime.root, view?.source).catch(() => null);
     const lease = host.auditLifecycle.blockingLeaseFor(runtime.root);
+    const fixOccupancy = host.fixSessionGuard.activeFor(runtime.root);
     const recoveryBlocker = host.recoveryStore.blockerFor(runtime.root);
     const diagnostics = [
       ...host.lastConfigErrors,
@@ -224,9 +227,27 @@ export async function handleHealth(host: ApiHost, _req: ApiRequest, res: ApiResp
       currentBase,
       diagnostics,
       counts,
+      ...(lease
+        ? {
+          auditLease: {
+            auditId: lease.auditId,
+            state: lease.state,
+            trigger: lease.trigger,
+            createdAt: lease.createdAt,
+            owner: lease.owner,
+            baseRevision: lease.baseRevision,
+            targetPath: lease.targetPath,
+            ...(lease.sessionId ? { sessionId: lease.sessionId } : {}),
+            ...(lease.commitOutcomeUnknown ? { commitOutcomeUnknown: true } : {}),
+          },
+        }
+        : {}),
+      ...(fixOccupancy ? { fixSessionOccupancy: fixOccupancy } : {}),
       ...(recoveryBlocker ? { recoveryBlocker } : {}),
     });
-  } catch {
+  } catch (error) {
+    // 已配置仓库但 expectedRepoRoot 不符时必须返回 409，严禁静默吞掉伪装成 configured: false。
+    if (error instanceof ApiError && error.status !== 412) throw error;
     sendJson(res, 200, {
       app: 'dsh-code-review',
       version: APP_VERSION,
@@ -244,15 +265,19 @@ export async function handleHealth(host: ApiHost, _req: ApiRequest, res: ApiResp
 export async function handleGetSettings(host: ApiHost, _req: ApiRequest, res: ApiResponse, url: URL): Promise<void> {
   const settings = host.currentSettings();
   const validation = await validateSettings(settings);
+  let configured = false;
   let suggestedOwner = settings.owner;
-  if (!suggestedOwner && settings.repoRoot) {
-    try {
-      const runtime = await host.runtimeFor(url);
+  try {
+    const runtime = await host.runtimeFor(url);
+    configured = true;
+    if (!suggestedOwner) {
       suggestedOwner = await host.ownerFor(runtime.root);
-    } catch {
     }
+  } catch (error) {
+    if (error instanceof ApiError && error.status !== 412) throw error;
   }
   sendJson(res, 200, {
+    configured,
     settings,
     validation,
     suggestedOwner,
@@ -272,6 +297,7 @@ export async function handleQueue(
   caches: ReadModelCaches,
 ): Promise<void> {
   const settings = host.currentSettings();
+  await host.auditLifecycle.expireOverdue().catch(() => undefined);
   let runtime: Runtime;
   try {
     runtime = await host.runtimeFor(url);
@@ -381,7 +407,7 @@ export async function handleQueue(
         },
       }
       : {}),
-    ...(fixOccupancy ? { fixSession: fixOccupancy } : {}),
+    ...(fixOccupancy ? { fixSessionOccupancy: fixOccupancy } : {}),
   });
 }
 
@@ -670,7 +696,7 @@ export async function handleFindings(host: ApiHost, _req: ApiRequest, res: ApiRe
   const findings = candidates
     .filter((c) => !c.parseError)
     .filter((c) => !findingIdFilter || c.meta.findingId === findingIdFilter)
-    .filter((c) => scopeCovers(scope, c.meta.targetFiles))
+    .filter((c) => scopeMatchesPaths(scope, c.meta.targetFiles))
     .map((c) => buildFindingView(c))
     .filter((item) => !wantedDispositions || wantedDispositions.has(item.disposition))
     .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0) || a.id.localeCompare(b.id));
