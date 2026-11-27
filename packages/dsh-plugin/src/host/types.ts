@@ -172,11 +172,10 @@ export type ApprovalAbortReason =
 export type ApprovalRecoveryReason =
   | 'COMMIT_OUTCOME_UNKNOWN'
   | 'SYNC_STATE_UNKNOWN'
-  | 'RESTORE_INCOMPLETE'
-  | 'REMOTE_PUSH_UNREVERTIBLE';
+  | 'RESTORE_INCOMPLETE';
 
 export type ApprovalOutcome =
-  | { status: 'COMMITTED'; jobId: string; commitRevision: string; closingCommitRevision?: string; message: string; gateResults?: GateCheckResult[] }
+  | { status: 'COMMITTED'; jobId: string; commitRevision: string; message: string; gateResults?: GateCheckResult[] }
   | { status: 'REPAIR_FAILED'; jobId: string; reason: 'GATE_CHECK_FAILED'; commitRevision: string; message: string; gateResults: GateCheckResult[] }
   | { status: 'FALLBACK_TO_PENDING'; jobId: string; reason: ApprovalFallbackReason; newRevision?: number; manualPrompt?: string; message: string }
   | { status: 'ABORTED'; jobId: string; reason: ApprovalAbortReason; duplicateOf?: string; detail?: string; message: string }

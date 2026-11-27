@@ -1,13 +1,23 @@
-import type { JobRecord } from './types.js';
+import type { ApprovalStage, ApprovalStageEntry, JobRecord } from './types.js';
 
 export type JobType = JobRecord['type'];
 
 const MAX_JOBS = 40;
 const MAX_LOG_LINES = 4000;
 
+const LOCAL_APPROVE_STAGES: readonly ApprovalStage[] = [
+  'workspace_check',
+  'sync',
+  'apply',
+  'agent_assist',
+  'gate_checks',
+  'commit',
+];
+
 export interface JobContext {
   id: string;
   log: (line: string) => void;
+  setStage: (stage: ApprovalStage, status: ApprovalStageEntry['status'], detail?: string) => void;
   signal: AbortSignal;
 }
 
@@ -33,15 +43,23 @@ export class JobManager {
       type,
       status: 'running',
       startedAt: new Date().toISOString(),
+      ...(type === 'approve'
+        ? {
+          stages: LOCAL_APPROVE_STAGES.map((stage): ApprovalStageEntry => ({ stage, status: 'pending' })),
+        }
+        : {}),
       log: [],
       logStartOffset: 0,
     };
     this.jobs.set(id, record);
     this.prune();
     const log = (line: string): void => this.appendLog(id, line);
+    const setStage = (stage: ApprovalStage, status: ApprovalStageEntry['status'], detail?: string): void => {
+      this.updateStage(id, stage, status, detail);
+    };
     void (async () => {
       try {
-        record.result = await task({ id, log, signal: controller.signal });
+        record.result = await task({ id, log, setStage, signal: controller.signal });
         record.status = 'succeeded';
       } catch (error) {
         record.status = 'failed';
@@ -53,6 +71,33 @@ export class JobManager {
       }
     })();
     return record;
+  }
+
+  updateStage(id: string, stage: ApprovalStage, status: ApprovalStageEntry['status'], detail?: string): void {
+    const record = this.jobs.get(id);
+    if (!record) return;
+    record.stage = stage;
+    const stages = record.stages ?? [];
+    if (!record.stages) record.stages = stages;
+    const now = new Date().toISOString();
+    let entry = stages.find((item) => item.stage === stage);
+    if (!entry) {
+      entry = { stage, status };
+      stages.push(entry);
+    }
+    entry.status = status;
+    if (status === 'running') {
+      entry.startedAt = now;
+      delete entry.finishedAt;
+    } else if (status === 'completed' || status === 'skipped' || status === 'failed') {
+      entry.startedAt ??= now;
+      entry.finishedAt = now;
+    }
+    if (detail !== undefined) {
+      entry.detail = detail;
+    } else if (status === 'running') {
+      delete entry.detail;
+    }
   }
 
   appendLog(id: string, line: string): void {

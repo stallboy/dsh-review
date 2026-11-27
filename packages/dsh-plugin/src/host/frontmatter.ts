@@ -429,9 +429,6 @@ function parseApproval(value: unknown, field: string): ApprovalInfo {
   if (!Array.isArray(rawGateResults)) throw new Error(`字段 ${field}.gate_results 必须是数组`);
   const rawWaived = value['waived_decisions'];
   if (!Array.isArray(rawWaived)) throw new Error(`字段 ${field}.waived_decisions 必须是数组`);
-  const businessCommit = value['business_commit'] === undefined
-    ? undefined
-    : asString(value['business_commit'], `${field}.business_commit`);
   const extra = pickExtra(
     value,
     new Set([
@@ -447,7 +444,6 @@ function parseApproval(value: unknown, field: string): ApprovalInfo {
       'gate_results',
       'confirmed_decisions',
       'waived_decisions',
-      'business_commit',
     ]),
   );
   return {
@@ -463,7 +459,6 @@ function parseApproval(value: unknown, field: string): ApprovalInfo {
     gateResults: rawGateResults.map((item, idx) => parseGateResult(item, `${field}.gate_results[${String(idx)}]`)),
     confirmedDecisions: asStringArray(value['confirmed_decisions'], `${field}.confirmed_decisions`),
     waivedDecisions: rawWaived.map((item, idx) => parseWaivedDecision(item, `${field}.waived_decisions[${String(idx)}]`)),
-    ...(businessCommit !== undefined ? { businessCommit } : {}),
     ...(extra ? { extra } : {}),
   };
 }
@@ -602,7 +597,6 @@ function serializeApproval(approval: ApprovalInfo): Record<string, unknown> {
       reason: waived.reason,
       ...(waived.extra ?? {}),
     })),
-    ...(approval.businessCommit !== undefined ? { business_commit: approval.businessCommit } : {}),
     ...(approval.extra ?? {}),
   };
 }

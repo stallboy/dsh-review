@@ -94,30 +94,11 @@ export interface ApprovalDeriveInput {
   approval?: ApprovalInfo;
 }
 
-export interface ModeCTopologyCheck {
-  ok: boolean;
-  preHead: string;
-  postHead: string;
-  netChangedPaths: string[];
-  mergedParents: string[];
-  commitCount: number;
-  aiReviewTouched: boolean;
-  diagnostic?: string;
-}
-
 export type ApprovalPatchAttempt = ApplyPatchResult & {
   workspace: 'untouched' | 'applied' | 'unknown';
   canMerge?: boolean;
   restore?: () => Promise<void>;
 };
-
-export type RemoteTipResult =
-  | { ok: true; remote: { remoteRef: string; tip: string } | null }
-  | { ok: false; error: string };
-
-export type RemoteRefTipsResult =
-  | { ok: true; tips: Map<string, string>; hasRemotes: boolean }
-  | { ok: false; error: string };
 
 export interface VcsAdapter {
   readonly type: VcsType;
@@ -127,30 +108,28 @@ export interface VcsAdapter {
   getCurrentBase(): Promise<string | null>;
   getApprovalTarget?(): Promise<GitApprovalTarget | null>;
   getCurrentBranch?(): Promise<string | null>;
-  getRemoteTip?(branch?: string): Promise<RemoteTipResult>;
-  listAllRefTips?(): Promise<Map<string, string>>;
-  listRemoteRefTips?(): Promise<RemoteRefTipsResult>;
+  getSvnUrl?(): Promise<string | null>;
+  /** 返回 SVN 工作副本内所有已版本化条目的最大 revision，用于检测 Mode C 期间任意路径的偷跑提交。 */
+  getSvnMaxWorkingRevision?(): Promise<number | null>;
+  /** 列出 SVN 远端 (fromRev : toRev] 区间全部路径变更（不排除 .ai-review/），用于检测 Mode C 偷跑删除提交。 */
+  listSvnRemoteChangesBetween?(fromRevision: string, toRevision: string): Promise<Array<{ action: string; path: string }> | null>;
   commitExists?(revision: string): Promise<boolean>;
   checkoutBranch?(branch: string): Promise<void>;
   hasActiveGitOperation?(): Promise<boolean>;
+  hasNonMergeGitOperation?(): Promise<boolean>;
+  clearMergeState?(): Promise<void>;
+  abortMerge?(): Promise<void>;
   getTreeHash?(revision?: string): Promise<string | null>;
   isAncestor?(ancestor: string, descendant: string): Promise<boolean>;
-  computeModeCNetChangedPaths?(preHead: string, postHead: string, trustedUpstreamTips?: readonly string[]): Promise<ModeCTopologyCheck>;
   resetHard?(revision: string, options?: { includeAiReview?: boolean }): Promise<void>;
-  amendCommitWithReview?(input: { reviewPath: string; expectedReviewBlob: string; message: string }): Promise<CommitResult>;
-  collapseLocalCommitsWithReview?(input: {
-    preHead: string;
-    mergedParents: string[];
-    reviewPath: string;
-    expectedReviewBlob: string;
-    message: string;
-  }): Promise<CommitResult>;
   /** 相关提交落地时探针必须变化。返回 null 时，调用方无法据此确定提交结果。 */
   getCommitProbe(paths: string[]): Promise<string | null>;
   getRemoteCommitProbe?(path: string): Promise<string | null>;
   /** 核验 .ai-review/ 是否存在未提交或未追踪改动（返回 null 表示无法读取状态）。 */
   hasUncommittedAiReviewChanges?(): Promise<boolean | null>;
   readFileAt(revision: string, relPath: string): Promise<string | null>;
+  /** 返回指定版本下文件的 Git blob SHA-1（同时兼容文本与二进制文件）；路径不存在时返回 null。 */
+  getBlobHashAt?(revision: string, relPath: string): Promise<string | null>;
   listCommitPaths?(revision: string): Promise<string[] | null>;
   applyPatch(patchPath: string, threeWay: boolean): Promise<ApplyPatchResult>;
   applyPatchForApproval?(patchPath: string, signal?: AbortSignal): Promise<ApprovalPatchAttempt>;

@@ -590,7 +590,6 @@ export function createDetailView(
                 h('span', null, `批准人 ${item.approvedBy}`),
                 h('span', { className: 'dcr-muted' }, dateText(item.approvedAt)),
                 h('span', { className: 'dcr-mono dcr-muted' }, `base ${short(item.baseRevision)}`),
-                item.businessCommit ? h('span', { className: 'dcr-mono dcr-muted' }, `commit ${short(item.businessCommit)}`) : null,
               ),
             )),
           ) : null,

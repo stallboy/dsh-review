@@ -1,11 +1,10 @@
 /**
  * Git VCS 适配器：
- * 封装干净工作区检测（含 -z 重命名与 .tmp）、安全同步、严格/三方应用、隔离 worktree 增量对比、
- * Mode C 本地提交收拢与原子审批提交。
+ * 封装干净工作区检测（含 -z 重命名与 .tmp）、安全同步、严格/三方应用、隔离 worktree 增量对比与原子审批提交。
  */
 
-import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { constants, existsSync } from 'node:fs';
+import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -13,7 +12,6 @@ import { buildHunkFallbackDiff, isAiReviewPath } from './patch.js';
 import { runProcess, tailLines, type ProcessResult } from './shell.js';
 import type { ApplyPatchResult, ApprovalCommitLookup, AuthorStats, InterRevisionDiff } from './types.js';
 import { deriveGitApprovalCommit } from './vcs-commit-derive.js';
-import { computeGitModeCNetChangedPaths, hasActiveGitOp, isGitAncestor } from './vcs-mode-c.js';
 import {
   acceptedDirtyPath,
   describeProcess,
@@ -32,15 +30,24 @@ import {
   type CommitResult,
   type DiffInput,
   type GitApprovalTarget,
-  type ModeCTopologyCheck,
-  type RemoteRefTipsResult,
-  type RemoteTipResult,
   type SyncResult,
   type VcsAdapter,
 } from './vcs-types.js';
 
+const ALL_GIT_OP_MARKERS = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'] as const;
+const NON_MERGE_GIT_OP_MARKERS = ['CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'] as const;
+const MERGE_STATE_MARKERS = ['MERGE_HEAD', 'MERGE_MSG', 'MERGE_MODE'] as const;
+
+async function hasGitMarkers(root: string, markers: readonly string[]): Promise<boolean> {
+  const res = await git(root, ['rev-parse', ...markers.flatMap((file) => ['--git-path', file])]);
+  if (res.code !== 0) return true;
+  const paths = res.stdout.trimEnd().split(/\r?\n/);
+  return paths.some((file) => file.length > 0 && existsSync(path.resolve(root, file)));
+}
+
 export class GitAdapter implements VcsAdapter {
   readonly type = 'git' as const;
+  private gitHookRunSupported: boolean | null = null;
 
   constructor(
     readonly root: string,
@@ -105,6 +112,46 @@ export class GitAdapter implements VcsAdapter {
     return current?.ref === target.ref && current.base === target.base;
   }
 
+  /** 兼容 Git < 2.36（无 `git hook run` 子命令）：先探测 `git hook run -h`（现代 Git 返回 129 且含 `--ignore-missing`），不支持时按 `core.hooksPath` 或 `.git/hooks` 回落。 */
+  private async runGitHook(name: string, args: string[] = []): Promise<ProcessResult> {
+    if (this.gitHookRunSupported === null) {
+      const probe = await git(this.root, ['hook', 'run', '-h']);
+      const usage = `${probe.stdout}\n${probe.stderr}`;
+      this.gitHookRunSupported = (probe.code === 129 || probe.code === 0) && /--ignore-missing/.test(usage);
+    }
+    if (this.gitHookRunSupported) {
+      const hookArgs = args.length > 0 ? ['hook', 'run', '--ignore-missing', name, '--', ...args] : ['hook', 'run', '--ignore-missing', name];
+      return runProcess('git', hookArgs, {
+        cwd: this.root,
+        timeoutMs: VCS_TIMEOUT_MS,
+        env: { GIT_EDITOR: ':' },
+      });
+    }
+    let hookFile = '';
+    const customHooksPath = await git(this.root, ['config', '--get', 'core.hooksPath']);
+    if (customHooksPath.code === 0 && customHooksPath.stdout.trim()) {
+      hookFile = path.resolve(this.root, customHooksPath.stdout.trim(), name);
+    } else {
+      const hooksPathRes = await git(this.root, ['rev-parse', '--git-path', `hooks/${name}`]);
+      if (hooksPathRes.code !== 0 || !hooksPathRes.stdout.trim()) {
+        return { code: 0, signal: null, timedOut: false, stdout: '', stderr: '' };
+      }
+      hookFile = path.resolve(this.root, hooksPathRes.stdout.trim());
+    }
+    if (!existsSync(hookFile)) {
+      return { code: 0, signal: null, timedOut: false, stdout: '', stderr: '' };
+    }
+    if (process.platform !== 'win32') {
+      const executable = await access(hookFile, constants.X_OK).then(() => true).catch(() => false);
+      if (!executable) return { code: 0, signal: null, timedOut: false, stdout: '', stderr: '' };
+    }
+    return runProcess(hookFile, args, {
+      cwd: this.root,
+      timeoutMs: VCS_TIMEOUT_MS,
+      env: { GIT_EDITOR: ':' },
+    });
+  }
+
   private async commitApprovedTree(target: GitApprovalTarget, tree: string, message: string): Promise<CommitResult> {
     const failed = (
       errorOutput: string,
@@ -119,12 +166,12 @@ export class GitAdapter implements VcsAdapter {
     try {
       const messageFile = path.join(directory, 'COMMIT_EDITMSG');
       await writeFile(messageFile, `${message}\n`, 'utf8');
-      for (const args of [['pre-commit'], ['prepare-commit-msg', '--', messageFile, 'message'], ['commit-msg', '--', messageFile]]) {
-        const hook = await runProcess('git', ['hook', 'run', '--ignore-missing', ...args], {
-          cwd: this.root,
-          timeoutMs: VCS_TIMEOUT_MS,
-          env: { GIT_EDITOR: ':' },
-        });
+      for (const [hookName, hookArgs] of [
+        ['pre-commit', []],
+        ['prepare-commit-msg', [messageFile, 'message']],
+        ['commit-msg', [messageFile]],
+      ] as const) {
+        const hook = await this.runGitHook(hookName, [...hookArgs]);
         if (hook.code !== 0) return failed(describeProcess(hook));
       }
       const afterHooks = await git(this.root, ['write-tree']);
@@ -169,7 +216,7 @@ export class GitAdapter implements VcsAdapter {
           return failed(describeProcess(updated), { verificationFailed: true });
         }
       }
-      await git(this.root, ['hook', 'run', '--ignore-missing', 'post-commit']);
+      await this.runGitHook('post-commit').catch(() => undefined);
       return { success: true, commitRevision: oid, outOfDate: false, errorOutput: '' };
     } finally {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined);
@@ -187,6 +234,17 @@ export class GitAdapter implements VcsAdapter {
     if (target.length === 0) return null;
     const result = await git(this.root, ['show', `${rev}:${target}`]);
     return result.code === 0 ? result.stdout : null;
+  }
+
+  async getBlobHashAt(revision: string, relPath: string): Promise<string | null> {
+    const rev = revision.trim();
+    if (!/^[0-9a-fA-F]+$/.test(rev)) return null;
+    const target = toRepoRelative(relPath);
+    if (target.length === 0) return null;
+    const result = await git(this.root, ['--literal-pathspecs', 'ls-tree', '-z', rev, '--', target]);
+    if (result.code !== 0 || !result.stdout) return null;
+    const match = /^\d{6} blob ([0-9a-f]+)\t([^\0]+)\0$/.exec(result.stdout);
+    return match && toRepoRelative(match[2] ?? '') === target ? (match[1] ?? null) : null;
   }
 
   async listCommitPaths(revision: string): Promise<string[] | null> {
@@ -244,73 +302,51 @@ export class GitAdapter implements VcsAdapter {
     return branch && branch !== 'HEAD' ? branch : null;
   }
 
-  async getRemoteTip(branch?: string): Promise<RemoteTipResult> {
-    const remotes = await git(this.root, ['remote']);
-    if (remotes.code !== 0) return { ok: false, error: `无法列出远端：${describeProcess(remotes)}` };
-    if (!remotes.stdout.trim()) return { ok: true, remote: null };
-    const targetBranch = branch ?? (await this.getCurrentBranch()) ?? undefined;
-    if (!targetBranch) return { ok: true, remote: null };
-    const upstream = await git(this.root, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
-    let remoteName = 'origin';
-    let remoteBranch = targetBranch;
-    if (upstream.code === 0 && upstream.stdout.trim().includes('/')) {
-      const full = upstream.stdout.trim();
-      const slash = full.indexOf('/');
-      remoteName = full.slice(0, slash);
-      remoteBranch = full.slice(slash + 1);
-    }
-    const remoteRef = `refs/heads/${remoteBranch}`;
-    const ls = await git(this.root, ['ls-remote', remoteName, remoteRef]);
-    if (ls.code !== 0) return { ok: false, error: `ls-remote ${remoteName} 失败：${describeProcess(ls)}` };
-    const firstLine = ls.stdout.trim().split(/\r?\n/)[0]?.trim() ?? '';
-    const tip = firstLine.split(/\s+/)[0] ?? '';
-    if (!/^[0-9a-f]{40,64}$/i.test(tip)) return { ok: true, remote: null };
-    return { ok: true, remote: { remoteRef: `${remoteName}/${remoteBranch}`, tip } };
-  }
-
-  async listAllRefTips(): Promise<Map<string, string>> {
-    const result = await git(this.root, ['for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads', 'refs/remotes', 'refs/tags']);
-    const refs = new Map<string, string>();
-    if (result.code !== 0) return refs;
-    for (const line of result.stdout.split(/\r?\n/)) {
-      const parts = line.trim().split(/\s+/);
-      if (parts[0] && parts[1] && /^[0-9a-f]{40,64}$/i.test(parts[1])) {
-        refs.set(parts[0], parts[1]);
-      }
-    }
-    return refs;
-  }
-
-  async listRemoteRefTips(): Promise<RemoteRefTipsResult> {
-    const tips = new Map<string, string>();
-    const remotes = await git(this.root, ['remote']);
-    if (remotes.code !== 0) return { ok: false, error: `无法列出远端：${describeProcess(remotes)}` };
-    const remoteNames = remotes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    if (remoteNames.length === 0) return { ok: true, tips, hasRemotes: false };
-    for (const remoteName of remoteNames) {
-      const ls = await git(this.root, ['ls-remote', '--heads', remoteName]);
-      if (ls.code !== 0) {
-        return { ok: false, error: `ls-remote --heads ${remoteName} 失败：${describeProcess(ls)}` };
-      }
-      for (const line of ls.stdout.split(/\r?\n/)) {
-        const parts = line.trim().split(/\s+/);
-        const oid = parts[0];
-        const ref = parts[1];
-        if (oid && ref && /^[0-9a-f]{40,64}$/i.test(oid)) {
-          tips.set(`${remoteName}:${ref}`, oid);
-        }
-      }
-    }
-    return { ok: true, tips, hasRemotes: true };
-  }
-
   async checkoutBranch(branch: string): Promise<void> {
     const res = await git(this.root, ['checkout', '-q', '--force', branch]);
     if (res.code !== 0) throw new Error(`git checkout ${branch} 失败：${describeProcess(res)}`);
   }
 
   hasActiveGitOperation(): Promise<boolean> {
-    return hasActiveGitOp(this.root);
+    return hasGitMarkers(this.root, ALL_GIT_OP_MARKERS);
+  }
+
+  hasNonMergeGitOperation(): Promise<boolean> {
+    return hasGitMarkers(this.root, NON_MERGE_GIT_OP_MARKERS);
+  }
+
+  /** 清理 MERGE_HEAD / MERGE_MSG / MERGE_MODE 并重置非 .ai-review 索引项（保留工作区文件），使最终提交为单父线性提交且无残留未合并/过期暂存项。 */
+  async clearMergeState(): Promise<void> {
+    const pathsRes = await git(this.root, ['rev-parse', ...MERGE_STATE_MARKERS.flatMap((file) => ['--git-path', file])]);
+    if (pathsRes.code !== 0) {
+      throw new Error(`无法定位 Git 合并状态文件：${describeProcess(pathsRes)}`);
+    }
+    const resolvedPaths = pathsRes.stdout.trimEnd().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    for (const rel of resolvedPaths) {
+      await rm(path.resolve(this.root, rel), { force: true });
+    }
+    const mergeHeadFile = resolvedPaths[0] ? path.resolve(this.root, resolvedPaths[0]) : '';
+    if (mergeHeadFile && existsSync(mergeHeadFile)) {
+      throw new Error('清理 MERGE_HEAD 失败：合并状态文件仍然存在');
+    }
+    const reset = await git(this.root, ['reset', '-q', 'HEAD', '--', '.', ':(exclude).ai-review']);
+    if (reset.code !== 0 && !/did not match any file\(s\) known to git/i.test(reset.stderr)) {
+      throw new Error(`清理合并索引失败：${describeProcess(reset)}`);
+    }
+  }
+
+  async abortMerge(): Promise<void> {
+    const mergeHeadRes = await git(this.root, ['rev-parse', '--git-path', 'MERGE_HEAD']);
+    const hasMerge = mergeHeadRes.code === 0
+      && mergeHeadRes.stdout.trim().length > 0
+      && existsSync(path.resolve(this.root, mergeHeadRes.stdout.trim()));
+    if (!hasMerge) return;
+    const aborted = await git(this.root, ['merge', '--abort']);
+    if (aborted.code !== 0) {
+      await this.clearMergeState();
+      const reset = await git(this.root, ['reset', '-q', '--', '.']);
+      if (reset.code !== 0) throw new Error(`中止合并失败：${describeProcess(aborted)}`);
+    }
   }
 
   async getTreeHash(revision = 'HEAD'): Promise<string | null> {
@@ -318,19 +354,13 @@ export class GitAdapter implements VcsAdapter {
     return result.code === 0 ? result.stdout.trim() : null;
   }
 
-  isAncestor(ancestor: string, descendant: string): Promise<boolean> {
-    return isGitAncestor(this.root, ancestor, descendant);
-  }
-
-  computeModeCNetChangedPaths(
-    preHead: string,
-    postHead: string,
-    trustedUpstreamTips?: readonly string[],
-  ): Promise<ModeCTopologyCheck> {
-    return computeGitModeCNetChangedPaths(this.root, preHead, postHead, trustedUpstreamTips);
+  async isAncestor(ancestor: string, descendant: string): Promise<boolean> {
+    const result = await git(this.root, ['merge-base', '--is-ancestor', ancestor, descendant]);
+    return result.code === 0;
   }
 
   async resetHard(revision: string, options?: { includeAiReview?: boolean }): Promise<void> {
+    await this.abortMerge().catch(() => undefined);
     const res = await git(this.root, ['reset', '--hard', revision]);
     if (res.code !== 0) throw new Error(`git reset --hard ${revision} 失败：${describeProcess(res)}`);
     const cleanArgs = options?.includeAiReview ? ['clean', '-fdq'] : ['clean', '-fdq', '-e', '.ai-review'];
@@ -343,108 +373,75 @@ export class GitAdapter implements VcsAdapter {
     await this.resetHard(preHead, { includeAiReview });
   }
 
-  /** SPEC §5.5 情况 B-本地（单提交/单合并）：将 review.md 并入当前提交，保留合并父关系。 */
-  async amendCommitWithReview(input: { reviewPath: string; expectedReviewBlob: string; message: string }): Promise<CommitResult> {
-    const relReview = normalizeCommitPath(this.root, input.reviewPath);
-    const add = await git(this.root, ['add', '--', relReview]);
-    if (add.code !== 0) return { success: false, commitRevision: null, outOfDate: false, errorOutput: describeProcess(add) };
-    const staged = await git(this.root, ['ls-files', '-s', '-z', '--', relReview]);
-    const parsed = parseStagedIndex(staged.stdout);
-    if (parsed.get(relReview)?.hash !== input.expectedReviewBlob) {
-      await git(this.root, ['reset', '-q', '--', relReview]).catch(() => undefined);
-      return { success: false, commitRevision: null, outOfDate: false, errorOutput: 'amend 前 review.md 暂存内容与已核对快照不一致' };
-    }
-    const amend = await git(this.root, ['commit', '--amend', '-m', input.message]);
-    if (amend.code !== 0) {
-      const output = describeProcess(amend);
-      return {
-        success: false,
-        commitRevision: null,
-        outOfDate: /index\.lock|cannot lock ref|Another git process/i.test(output),
-        errorOutput: output,
-      };
-    }
-    const head = await this.getCurrentBase();
-    return { success: true, commitRevision: head, outOfDate: false, errorOutput: '' };
-  }
-
-  /** SPEC §5.5 情况 B-本地（多提交）：以 preHead 与 mergedParents 为父列表构造单一原子提交。 */
-  async collapseLocalCommitsWithReview(input: {
-    preHead: string;
-    mergedParents: string[];
-    reviewPath: string;
-    expectedReviewBlob: string;
-    message: string;
-  }): Promise<CommitResult> {
-    const relReview = normalizeCommitPath(this.root, input.reviewPath);
-    const target = await this.getApprovalTarget();
-    if (!target) return { success: false, commitRevision: null, outOfDate: false, errorOutput: '无法锁定 Git 目标引用' };
-    const add = await git(this.root, ['add', '--', relReview]);
-    if (add.code !== 0) return { success: false, commitRevision: null, outOfDate: false, errorOutput: describeProcess(add) };
-    const staged = await git(this.root, ['ls-files', '-s', '-z', '--', relReview]);
-    const parsed = parseStagedIndex(staged.stdout);
-    if (parsed.get(relReview)?.hash !== input.expectedReviewBlob) {
-      await git(this.root, ['reset', '-q', '--', relReview]).catch(() => undefined);
-      return { success: false, commitRevision: null, outOfDate: false, errorOutput: 'commit-tree 前 review.md 内容与已核对快照不一致' };
-    }
-    const writtenTree = await git(this.root, ['write-tree']);
-    if (writtenTree.code !== 0) return { success: false, commitRevision: null, outOfDate: false, errorOutput: describeProcess(writtenTree) };
-    const tree = writtenTree.stdout.trim();
-    const parents = [input.preHead, ...input.mergedParents];
-    const parentArgs = parents.flatMap((p) => ['-p', p]);
-    const commitArgs = ['commit-tree', tree, ...parentArgs, '-m', input.message];
-    const created = await git(this.root, commitArgs);
-    const oid = created.stdout.trim();
-    if (created.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(oid)) {
-      return { success: false, commitRevision: null, outOfDate: false, errorOutput: describeProcess(created) };
-    }
-    const updated = await git(this.root, ['update-ref', target.ref, oid, target.base]);
-    if (updated.code !== 0) {
-      const output = describeProcess(updated);
-      return {
-        success: false,
-        commitRevision: null,
-        outOfDate: /cannot lock ref|lock|expected/i.test(output),
-        errorOutput: output,
-      };
-    }
-    await git(this.root, ['reset', '--mixed', '-q', oid]).catch(() => undefined);
-    return { success: true, commitRevision: oid, outOfDate: false, errorOutput: '' };
-  }
-
   async syncAndGetLatestBase(): Promise<SyncResult> {
     const before = await this.getCurrentBase();
     const remotes = await git(this.root, ['remote']);
-    if (remotes.code !== 0 || remotes.stdout.trim().length === 0) {
+    if (remotes.code !== 0) {
+      return { base: before, synced: false, failed: true, message: `无法列出远端：${describeProcess(remotes)}` };
+    }
+    const remoteList = remotes.stdout.split(/\r?\n/).map((r) => r.trim()).filter(Boolean);
+    if (remoteList.length === 0) {
       return { base: before, synced: false, message: '本地仓库没有远端，跳过同步（使用当前 HEAD 作为基线）' };
     }
-    if (this.baseBranch.trim().length > 0) {
-      const fetch = await git(this.root, ['fetch', 'origin', this.baseBranch]);
+    const targetBranch = this.baseBranch.trim();
+    if (targetBranch.length > 0) {
+      const currentBranch = await this.getCurrentBranch();
+      if (!currentBranch) {
+        return { base: before, synced: false, failed: true, message: 'Git 仓库处于 detached HEAD，无法对齐目标 baseBranch' };
+      }
+      if (currentBranch !== targetBranch) {
+        return {
+          base: before,
+          synced: false,
+          failed: true,
+          message: `当前检出分支（${currentBranch}）与配置的 baseBranch（${targetBranch}）不一致，请先切换分支或清空 baseBranch`,
+        };
+      }
+      const trackingRemote = await git(this.root, ['config', '--get', `branch.${targetBranch}.remote`]);
+      const remoteName = trackingRemote.code === 0 && trackingRemote.stdout.trim()
+        ? trackingRemote.stdout.trim()
+        : remoteList.includes('origin')
+          ? 'origin'
+          : remoteList.length === 1
+            ? remoteList[0]!
+            : '';
+      if (!remoteName) {
+        return {
+          base: before,
+          synced: false,
+          failed: true,
+          message: `分支 ${targetBranch} 未配置跟踪远端且存在多个远端（${remoteList.join(', ')}），无法确定同步目标`,
+        };
+      }
+      const fetch = await git(this.root, ['fetch', remoteName, targetBranch]);
+      if (fetch.timedOut || fetch.aborted) {
+        return { base: null, synced: false, uncertain: true, message: `同步中断或超时，基线状态不明：${describeProcess(fetch)}` };
+      }
       if (fetch.code !== 0) {
         return { base: before, synced: false, failed: true, message: `同步失败：${describeProcess(fetch)}` };
       }
-      const current = await git(this.root, ['rev-parse', '--abbrev-ref', 'HEAD']);
-      const onBranch = current.code === 0 && current.stdout.trim() === this.baseBranch;
-      if (onBranch) {
-        // 已显式 fetch origin <baseBranch> 至 FETCH_HEAD，直接 ff-only 合并以避免无 upstream tracking 报错
-        const merge = await git(this.root, ['merge', '--ff-only', 'FETCH_HEAD']);
-        if (merge.code !== 0) return { base: before, synced: false, failed: true, message: `同步失败：${describeProcess(merge)}` };
-      } else {
-        const advance = await git(this.root, ['fetch', 'origin', `${this.baseBranch}:${this.baseBranch}`]);
-        if (advance.code !== 0) return { base: before, synced: false, failed: true, message: `同步失败：${describeProcess(advance)}` };
+      // 已显式 fetch <remote> <targetBranch> 至 FETCH_HEAD，直接 ff-only 合并以避免无 upstream tracking 报错
+      const merge = await git(this.root, ['merge', '--ff-only', 'FETCH_HEAD']);
+      if (merge.timedOut || merge.aborted) {
+        return { base: null, synced: false, uncertain: true, message: `合并基线中断或超时，状态不明：${describeProcess(merge)}` };
       }
-      const head = await git(this.root, ['rev-parse', this.baseBranch]);
-      if (head.code !== 0) {
-        return { base: null, synced: false, uncertain: true, message: `同步后无法读取 ${this.baseBranch} 基线：${describeProcess(head)}` };
+      if (merge.code !== 0) {
+        return { base: before, synced: false, failed: true, message: `同步失败：${describeProcess(merge)}` };
       }
-      const base = head.stdout.trim();
-      return { base, synced: base !== before, message: base === before ? '已是最新基线' : `已同步 ${this.baseBranch} 到 ${String(base).slice(0, 12)}` };
+      const base = await this.getCurrentBase();
+      if (!base) {
+        return { base: null, synced: false, uncertain: true, message: `同步后无法读取 ${targetBranch} 当前 HEAD` };
+      }
+      return { base, synced: base !== before, message: base === before ? '已是最新基线' : `已同步 ${targetBranch} 到 ${String(base).slice(0, 12)}` };
     }
     const upstream = await git(this.root, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
     if (upstream.code !== 0) {
       return { base: before, synced: false, message: '当前分支没有 upstream，跳过同步（使用当前 HEAD 作为基线）' };
     }
     const pull = await git(this.root, ['pull', '--ff-only']);
+    if (pull.timedOut || pull.aborted) {
+      return { base: null, synced: false, uncertain: true, message: `同步中断或超时，基线状态不明：${describeProcess(pull)}` };
+    }
     if (pull.code !== 0) {
       return { base: before, synced: false, failed: true, message: `同步失败：${describeProcess(pull)}` };
     }
@@ -519,10 +516,10 @@ export class GitAdapter implements VcsAdapter {
     if (rel.length === 0) return '';
     const existing = rel.filter((item) => existsSync(path.join(this.root, item)));
     if (existing.length > 0) {
-      await git(this.root, ['add', '-N', '--', ...existing]).catch(() => undefined);
+      await git(this.root, ['--literal-pathspecs', 'add', '-N', '--', ...existing]).catch(() => undefined);
     }
-    const diff = await git(this.root, ['diff', '--binary', '--no-ext-diff', base, '--', ...rel]);
-    await git(this.root, ['reset', '-q', '--', ...rel]).catch(() => undefined);
+    const diff = await git(this.root, ['--literal-pathspecs', 'diff', '--binary', '--no-ext-diff', base, '--', ...rel]);
+    await git(this.root, ['--literal-pathspecs', 'reset', '-q', '--', ...rel]).catch(() => undefined);
     if (diff.code !== 0) throw new Error(`导出工作区 diff 失败：${describeProcess(diff)}`);
     return diff.stdout;
   }

@@ -169,41 +169,55 @@ test('Batch 2: GitAdapter ensureCleanWorkspace 检测 .tmp/ 与 -z 重命名；c
   await rm(poisonedPath, { force: true });
 });
 
-test('Batch 2: computeModeCNetChangedPaths 捕获多父合并借 U2 覆盖 U1 与工作区残留改动', async t => {
+test('Batch 2: Git 基于 Base 临时索引合并拒绝非祖先 Base 且不唤起 Mode C', async t => {
   const root = await createGitFixture();
   t.after(() => rm(root, { recursive: true, force: true }));
   const vcs = new GitAdapter(root);
+  const store = new ReviewStore(root);
   const mainBranch = runCommand('git', ['branch', '--show-current'], root).stdout.trim();
-  const base = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
+  const rootBase = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
 
-  // 创建 U1（修改 src/extra.js）与 U2（未改 src/extra.js，改了另一个文件）
-  runCommand('git', ['checkout', '-qb', 'u1', base], root);
-  await writeFile(path.join(root, 'src', 'extra.js'), 'export const u1 = 1;\n', 'utf8');
-  runCommand('git', ['add', 'src/extra.js'], root);
-  runCommand('git', ['commit', '-qm', 'u1 adds extra'], root);
-  const u1 = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
-
-  runCommand('git', ['checkout', '-qb', 'u2', base], root);
-  await writeFile(path.join(root, 'src', 'other.js'), 'export const u2 = 2;\n', 'utf8');
-  runCommand('git', ['add', 'src/other.js'], root);
-  runCommand('git', ['commit', '-qm', 'u2 adds other'], root);
-  const u2 = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
-
+  // 在侧分支制造一个非当前 HEAD 祖先的提交作为补丁的 base_revision
+  runCommand('git', ['checkout', '-qb', 'other-branch', rootBase], root);
+  await writeFile(path.join(root, 'src', 'math.js'), 'export const add = (a, b) => a - b; // side\n', 'utf8');
+  runCommand('git', ['add', 'src/math.js'], root);
+  runCommand('git', ['commit', '-qm', 'side base'], root);
+  const nonAncestorBase = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
   runCommand('git', ['checkout', '-q', mainBranch], root);
-  const preHead = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
 
-  // 合并 U1 和 U2，但偷偷删掉 U1 新增的 src/extra.js（使其与 U2 的不存在状态相同）
-  runCommand('git', ['merge', '--no-ff', '--no-commit', 'u1', 'u2'], root);
-  await rm(path.join(root, 'src', 'extra.js'), { force: true });
-  runCommand('git', ['add', '-A'], root);
-  runCommand('git', ['commit', '-qm', 'octopus merge reverting u1'], root);
-  const postHead = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
+  const candidate = await commitCandidate(root, '20261127-non-ancestor', {
+    review: { findingId: 'non-ancestor', baseRevision: JSON.stringify(nonAncestorBase), bodyLines: ['# 需人工判断项', '', '- 无'] },
+  });
+  // 让工作副本产生上下文变化使严格应用失败，触发 Base 祖先链检查
+  await writeFile(path.join(root, 'src', 'math.js'), 'export const add = (x, y) => x * y;\n', 'utf8');
+  runCommand('git', ['add', 'src/math.js'], root);
+  runCommand('git', ['commit', '-qm', 'diverge main'], root);
 
-  const topology = await vcs.computeModeCNetChangedPaths(preHead, postHead, [preHead, u1, u2]);
-  assert.equal(topology.ok, true);
-  // src/other.js 来自 U2 且 U1 未动 -> 纯继承不计入；src/extra.js 被删覆盖了 U1 -> 必须计入净改动！
-  assert.equal(topology.netChangedPaths.includes('src/extra.js'), true, JSON.stringify(topology.netChangedPaths));
-  assert.equal(topology.netChangedPaths.includes('src/other.js'), false, JSON.stringify(topology.netChangedPaths));
+  const detail = await store.get(candidate.id, null, await GitHeadCandidateSource.create(root));
+  const guard = {
+    expectedRevision: detail.candidate.meta.recordRevision,
+    expectedOwner: detail.candidate.meta.owner,
+    expectedUpdatedAt: detail.candidate.meta.updatedAt,
+  };
+  let modeCCalled = false;
+  const outcome = await runApprovalTransaction(
+    {
+      store,
+      vcs,
+      settings: { ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git', runner: 'external', autoFixOnFailure: true, syncBeforeApprove: false },
+      jobId: 'job-non-ancestor',
+      log: () => {},
+      sharedSource: () => GitHeadCandidateSource.create(root),
+      runModeC: async () => {
+        modeCCalled = true;
+        return { ok: true, assistantText: '{"verdict":"equivalent","summary":"should not run"}', outputTail: '' };
+      },
+    },
+    { id: candidate.id, guard, optionId: 'opt-a', patchId: 1, confirmedDecisions: [], waivedDecisions: [], actor: 'tester' },
+  );
+  assert.equal(modeCCalled, false, '非祖先 Base 严禁唤起 Mode C');
+  assert.equal(outcome.status, 'FALLBACK_TO_PENDING', JSON.stringify(outcome));
+  assert.equal(outcome.reason, 'PATCH_CONFLICT');
 });
 
 test('Batch 2: 批准步骤 8 门禁进程树未停止转 RECOVERY_REQUIRED；步骤 9 检测门禁期间本地 .ai-review 篡改', async t => {
@@ -262,7 +276,7 @@ test('Batch 2: 批准步骤 8 门禁进程树未停止转 RECOVERY_REQUIRED；�
   assert.equal(await readFile(candidate.reviewPath, 'utf8'), originalReview);
 });
 
-test('Batch 2: deriveApprovalCommit 拒绝不在当前祖先链中的伪造 business_commit', async t => {
+test('Batch 2: deriveApprovalCommit 不采信侧分支未合并的伪造审批提交', async t => {
   const root = await createGitFixture();
   t.after(() => rm(root, { recursive: true, force: true }));
   const vcs = new GitAdapter(root);
@@ -274,7 +288,6 @@ test('Batch 2: deriveApprovalCommit 拒绝不在当前祖先链中的伪造 busi
   await writeFile(path.join(root, 'src', 'math.js'), 'export const add = (a, b) => a + b;\n', 'utf8');
   runCommand('git', ['add', 'src/math.js'], root);
   runCommand('git', ['commit', '-qm', 'unmerged fix'], root);
-  const unmergedCommit = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
   runCommand('git', ['checkout', '-q', mainBranch], root);
 
   const sha = gitBlobHash(patchFixture());
@@ -296,9 +309,7 @@ test('Batch 2: deriveApprovalCommit 拒绝不在当前祖先链中的伪造 busi
       gateResults: [{ command: 'node --version', exitCode: 0, durationMs: 1 }],
       confirmedDecisions: [],
       waivedDecisions: [],
-      businessCommit: unmergedCommit,
     },
   });
   assert.equal(lookup.lookup, 'unknown');
-  assert.match(lookup.diagnostic ?? '', /祖先链/);
 });

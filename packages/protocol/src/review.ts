@@ -205,8 +205,6 @@ export interface ApprovalInfo {
   gateResults: GateCheckResult[];
   confirmedDecisions: string[];
   waivedDecisions: WaivedDecision[];
-  /** 仅在 Mode C 提前推送远端后的独立元数据关闭提交中由 Host 写入，用于派生定位业务提交。 */
-  businessCommit?: string;
   extra?: Record<string, unknown>;
 }
 

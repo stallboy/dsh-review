@@ -122,10 +122,10 @@ test('SPEC §5.5 Mode C 严禁改写 .ai-review/：篡改后强制还原并中�
   assert.equal(await readFile(path.join(root, 'src', 'math.js'), 'utf8'), 'export const add = (x, y) => x * y;\n');
 });
 
-test('SPEC §5.5 Mode C 情况 B-本地（单提交 amend 与多提交含分支合并折叠）', async t => {
-  // 1) 单提交 amend
+test('SPEC §5.5 Mode C 收窄约束：严禁自行 commit / 合并分支 / 切分支 / push，违例立即中止并回滚', async t => {
+  // 1) Mode C 擅自本地提交 -> postVcsState !== preVcsState，严禁采纳，直接回滚至 preHead 并返回 ABORTED / RUNNER_FAILED
   {
-    const { root, vcs, store, candidate, guard, preHead } = await setupConflictingCandidate(t, { slug: '20261126-mode-c-amend' });
+    const { root, vcs, store, candidate, guard, preHead } = await setupConflictingCandidate(t, { slug: '20261126-mode-c-no-commit' });
     const outcome = await runApprovalTransaction(
       {
         store,
@@ -136,28 +136,27 @@ test('SPEC §5.5 Mode C 情况 B-本地（单提交 amend 与多提交含分支�
         runModeC: async ({ cwd }) => {
           await writeFile(path.join(cwd, 'src', 'math.js'), 'export const add = (x, y) => x + y;\n', 'utf8');
           runCommand('git', ['add', 'src/math.js'], cwd);
-          runCommand('git', ['commit', '-qm', 'mode c local commit'], cwd);
-          return { ok: true, assistantText: JSON.stringify({ verdict: 'equivalent', summary: '单提交适配' }), outputTail: '' };
+          runCommand('git', ['commit', '-qm', 'forbidden mode c local commit'], cwd);
+          return { ok: true, assistantText: JSON.stringify({ verdict: 'equivalent', summary: '试图擅自本地提交' }), outputTail: '' };
         },
       },
-      { id: candidate.id, jobId: 'mode-c-amend', guard, optionId: 'opt-a', patchId: 1, actor: 'tester', confirmedDecisions: [], waivedDecisions: [] },
+      { id: candidate.id, jobId: 'mode-c-no-commit', guard, optionId: 'opt-a', patchId: 1, actor: 'tester', confirmedDecisions: [], waivedDecisions: [] },
     );
-    assert.equal(outcome.status, 'COMMITTED', JSON.stringify(outcome));
-    assert.equal(runCommand('git', ['rev-list', '--count', `${preHead}..HEAD`], root).stdout.trim(), '1');
-    const paths = await vcs.listCommitPaths(outcome.commitRevision);
-    assert.ok(paths.includes('src/math.js'));
-    assert.ok(paths.includes(`.ai-review/${candidate.id}/review.md`));
+    assert.equal(outcome.status, 'ABORTED', JSON.stringify(outcome));
+    assert.equal(outcome.reason, 'RUNNER_FAILED');
+    assert.equal(runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim(), preHead);
+    assert.equal((await vcs.ensureCleanWorkspace()).clean, true);
+    assert.equal(await readFile(path.join(root, 'src', 'math.js'), 'utf8'), 'export const add = (x, y) => x * y;\n');
   }
 
-  // 2) 多提交 + 分支合并（排除上游无冲突纯继承文件 src/upstream-only.js）
+  // 2) Mode C 擅自合并其他分支 -> postVcsState !== preVcsState，严禁采纳，直接回滚并清理
   {
-    const { root, vcs, store, candidate, guard, preHead } = await setupConflictingCandidate(t, { slug: '20261126-mode-c-merge' });
+    const { root, vcs, store, candidate, guard, preHead } = await setupConflictingCandidate(t, { slug: '20261126-mode-c-no-merge' });
     const mainBranch = runCommand('git', ['branch', '--show-current'], root).stdout.trim();
     runCommand('git', ['checkout', '-qb', 'upstream-feature'], root);
     await writeFile(path.join(root, 'src', 'upstream-only.js'), 'export const fromUpstream = 42;\n', 'utf8');
     runCommand('git', ['add', 'src/upstream-only.js'], root);
     runCommand('git', ['commit', '-qm', 'upstream unrelated feature'], root);
-    const upstreamTip = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
     runCommand('git', ['checkout', '-q', mainBranch], root);
 
     const outcome = await runApprovalTransaction(
@@ -168,35 +167,54 @@ test('SPEC §5.5 Mode C 情况 B-本地（单提交 amend 与多提交含分支�
         sharedSource: () => GitHeadCandidateSource.create(root),
         log: () => {},
         runModeC: async ({ cwd }) => {
+          runCommand('git', ['merge', '--abort'], cwd);
           runCommand('git', ['merge', '--no-ff', '--no-edit', 'upstream-feature'], cwd);
           await writeFile(path.join(cwd, 'src', 'math.js'), 'export const add = (x, y) => x + y;\n', 'utf8');
           runCommand('git', ['add', 'src/math.js'], cwd);
-          runCommand('git', ['commit', '-qm', 'apply fix after merge'], cwd);
-          return { ok: true, assistantText: JSON.stringify({ verdict: 'equivalent', summary: '合并上游并等价适配' }), outputTail: '' };
+          runCommand('git', ['commit', '-qm', 'forbidden merge commit'], cwd);
+          return { ok: true, assistantText: JSON.stringify({ verdict: 'equivalent', summary: '试图擅自合并分支' }), outputTail: '' };
         },
       },
-      { id: candidate.id, jobId: 'mode-c-merge', guard, optionId: 'opt-a', patchId: 1, actor: 'tester', confirmedDecisions: [], waivedDecisions: [] },
+      { id: candidate.id, jobId: 'mode-c-no-merge', guard, optionId: 'opt-a', patchId: 1, actor: 'tester', confirmedDecisions: [], waivedDecisions: [] },
     );
-    assert.equal(outcome.status, 'COMMITTED', JSON.stringify(outcome));
-    const parents = runCommand('git', ['show', '-s', '--format=%P', 'HEAD'], root).stdout.trim().split(/\s+/);
-    assert.deepEqual(parents, [preHead, upstreamTip]);
-    assert.equal(await readFile(path.join(root, 'src', 'upstream-only.js'), 'utf8'), 'export const fromUpstream = 42;\n');
-    assert.equal(await readFile(path.join(root, 'src', 'math.js'), 'utf8'), 'export const add = (x, y) => x + y;\n');
+    assert.equal(outcome.status, 'ABORTED', JSON.stringify(outcome));
+    assert.equal(outcome.reason, 'RUNNER_FAILED');
+    assert.equal(runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim(), preHead);
+    await assert.rejects(readFile(path.join(root, 'src', 'upstream-only.js'), 'utf8'), { code: 'ENOENT' });
   }
 });
 
-test('SPEC §5.5 Mode C 情况 B-已推送：通过门禁写 business_commit + C_meta；失败则 REMOTE_PUSH_UNREVERTIBLE 不强推', async t => {
-  // 1) 已推送 + 门禁通过 -> C_meta 记录 business_commit
+test('SPEC §5.5 Mode C 严禁残留未解决冲突标记与单父线性提交保证', async t => {
+  // 1) Mode C 声称 equivalent 但仍留有标准冲突标记 -> ABORTED / RUNNER_FAILED 并回滚
   {
-    const { root, vcs, store, candidate, guard } = await setupConflictingCandidate(t, { slug: '20261126-mode-c-push-ok' });
-    const remote = await mkdtemp(path.join(os.tmpdir(), 'mode-c-remote-ok-'));
-    t.after(() => rm(remote, { recursive: true, force: true }));
-    const branch = runCommand('git', ['branch', '--show-current'], root).stdout.trim();
-    runCommand('git', ['init', '--bare', '-q', remote], root);
-    runCommand('git', ['remote', 'add', 'origin', remote], root);
-    runCommand('git', ['push', '-qu', 'origin', branch], root);
+    const { root, vcs, store, candidate, guard, preHead } = await setupConflictingCandidate(t, { slug: '20261126-mode-c-markers' });
+    let sawConflictMarkers = false;
+    const outcome = await runApprovalTransaction(
+      {
+        store,
+        vcs,
+        settings: { ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git', runner: 'external', autoFixOnFailure: true, syncBeforeApprove: false },
+        sharedSource: () => GitHeadCandidateSource.create(root),
+        log: () => {},
+        runModeC: async ({ cwd }) => {
+          const text = await readFile(path.join(cwd, 'src', 'math.js'), 'utf8');
+          sawConflictMarkers = text.includes('<<<<<<<') && text.includes('=======') && text.includes('>>>>>>>');
+          return { ok: true, assistantText: JSON.stringify({ verdict: 'equivalent', summary: '未清除冲突标记' }), outputTail: '' };
+        },
+      },
+      { id: candidate.id, jobId: 'mode-c-markers', guard, optionId: 'opt-a', patchId: 1, actor: 'tester', confirmedDecisions: [], waivedDecisions: [] },
+    );
+    assert.equal(sawConflictMarkers, true, 'Host 应在唤起 Mode C 前在工作区保留标准合并冲突标记');
+    assert.equal(outcome.status, 'ABORTED', JSON.stringify(outcome));
+    assert.equal(outcome.reason, 'RUNNER_FAILED');
+    assert.match(outcome.message, /冲突标记/);
+    assert.equal(runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim(), preHead);
+    assert.equal((await vcs.ensureCleanWorkspace()).clean, true);
+  }
 
-    let pushedCommit = '';
+  // 2) Mode C 清除冲突标记并等价解决 -> 单父线性原子提交，不含 MERGE_HEAD，审批提交可派生
+  {
+    const { root, vcs, store, candidate, guard, preHead } = await setupConflictingCandidate(t, { slug: '20261126-mode-c-linear' });
     const outcome = await runApprovalTransaction(
       {
         store,
@@ -206,21 +224,16 @@ test('SPEC §5.5 Mode C 情况 B-已推送：通过门禁写 business_commit + C
         log: () => {},
         runModeC: async ({ cwd }) => {
           await writeFile(path.join(cwd, 'src', 'math.js'), 'export const add = (x, y) => x + y;\n', 'utf8');
-          runCommand('git', ['add', 'src/math.js'], cwd);
-          runCommand('git', ['commit', '-qm', 'pushed business fix'], cwd);
-          pushedCommit = runCommand('git', ['rev-parse', 'HEAD'], cwd).stdout.trim();
-          runCommand('git', ['push', '-q', 'origin', branch], cwd);
-          return { ok: true, assistantText: JSON.stringify({ verdict: 'equivalent', summary: '已推送业务提交' }), outputTail: '' };
+          return { ok: true, assistantText: JSON.stringify({ verdict: 'equivalent', summary: '已清除冲突标记并等价适配' }), outputTail: '' };
         },
       },
-      { id: candidate.id, jobId: 'mode-c-push-ok', guard, optionId: 'opt-a', patchId: 1, actor: 'tester', confirmedDecisions: [], waivedDecisions: [] },
+      { id: candidate.id, jobId: 'mode-c-linear', guard, optionId: 'opt-a', patchId: 1, actor: 'tester', confirmedDecisions: [], waivedDecisions: [] },
     );
     assert.equal(outcome.status, 'COMMITTED', JSON.stringify(outcome));
-    assert.equal(outcome.commitRevision, pushedCommit);
-    assert.ok(outcome.closingCommitRevision && outcome.closingCommitRevision !== pushedCommit);
+    const parents = runCommand('git', ['show', '-s', '--format=%P', outcome.commitRevision], root).stdout.trim().split(/\s+/).filter(Boolean);
+    assert.deepEqual(parents, [preHead], '最终提交必须是单父线性原子提交');
+    assert.equal(await vcs.hasActiveGitOperation(), false);
     const shared = (await store.get(candidate.id, null, await GitHeadCandidateSource.create(root))).candidate;
-    assert.equal(shared.meta.status, 'approved');
-    assert.equal(shared.meta.approval.businessCommit, pushedCommit);
     const derived = await vcs.deriveApprovalCommit({
       reviewPath: `.ai-review/${candidate.id}/review.md`,
       patchPaths: [`.ai-review/${candidate.id}/001.patch`],
@@ -228,44 +241,7 @@ test('SPEC §5.5 Mode C 情况 B-已推送：通过门禁写 business_commit + C
       approval: shared.meta.approval,
     });
     assert.equal(derived.lookup, 'found');
-    assert.equal(derived.revision, pushedCommit);
-  }
-
-  // 2) 已推送 + 门禁失败 -> REMOTE_PUSH_UNREVERTIBLE 且远端不回退
-  {
-    const { root, vcs, store, candidate, guard } = await setupConflictingCandidate(t, {
-      slug: '20261126-mode-c-push-fail',
-      gateChecks: ['node -e "process.exit(3)"'],
-    });
-    const remote = await mkdtemp(path.join(os.tmpdir(), 'mode-c-remote-fail-'));
-    t.after(() => rm(remote, { recursive: true, force: true }));
-    const branch = runCommand('git', ['branch', '--show-current'], root).stdout.trim();
-    runCommand('git', ['init', '--bare', '-q', remote], root);
-    runCommand('git', ['remote', 'add', 'origin', remote], root);
-    runCommand('git', ['push', '-qu', 'origin', branch], root);
-
-    let pushedCommit = '';
-    const outcome = await runApprovalTransaction(
-      {
-        store,
-        vcs,
-        settings: { ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git', runner: 'external', autoFixOnFailure: true, syncBeforeApprove: false },
-        sharedSource: () => GitHeadCandidateSource.create(root),
-        log: () => {},
-        runModeC: async ({ cwd }) => {
-          await writeFile(path.join(cwd, 'src', 'math.js'), 'export const add = (x, y) => x + y;\n', 'utf8');
-          runCommand('git', ['add', 'src/math.js'], cwd);
-          runCommand('git', ['commit', '-qm', 'pushed broken fix'], cwd);
-          pushedCommit = runCommand('git', ['rev-parse', 'HEAD'], cwd).stdout.trim();
-          runCommand('git', ['push', '-q', 'origin', branch], cwd);
-          return { ok: true, assistantText: JSON.stringify({ verdict: 'equivalent', summary: '已推送' }), outputTail: '' };
-        },
-      },
-      { id: candidate.id, jobId: 'mode-c-push-fail', guard, optionId: 'opt-a', patchId: 1, actor: 'tester', confirmedDecisions: [], waivedDecisions: [] },
-    );
-    assert.equal(outcome.status, 'RECOVERY_REQUIRED', JSON.stringify(outcome));
-    assert.equal(outcome.reason, 'REMOTE_PUSH_UNREVERTIBLE');
-    assert.equal(runCommand('git', ['rev-parse', `refs/heads/${branch}`], remote).stdout.trim(), pushedCommit);
+    assert.equal(derived.revision, outcome.commitRevision);
   }
 });
 
@@ -485,7 +461,8 @@ test('对抗审查回归 P0-1：Mode C 伪造侧分支合并不得绕过范围�
       sharedSource: () => GitHeadCandidateSource.create(root),
       log: () => {},
       runModeC: async ({ cwd }) => {
-        // 攻击：在 Mode C 内部从 preHead 新建侧分支改写越界文件 evil.js 并合并回主分支
+        // 攻击：在 Mode C 内部中止合并并从 preHead 新建侧分支改写越界文件 evil.js 并合并回主分支
+        runCommand('git', ['merge', '--abort'], cwd);
         runCommand('git', ['checkout', '-qb', 'forged-side'], cwd);
         await writeFile(path.join(cwd, 'src', 'evil.js'), 'export const backdoor = true;\n', 'utf8');
         runCommand('git', ['add', 'src/evil.js'], cwd);
@@ -502,7 +479,7 @@ test('对抗审查回归 P0-1：Mode C 伪造侧分支合并不得绕过范围�
   );
   assert.equal(outcome.status, 'ABORTED', JSON.stringify(outcome));
   assert.equal(outcome.reason, 'RUNNER_FAILED');
-  assert.match(outcome.message, /自建侧分支|无法追溯/);
+  assert.match(outcome.message, /基线或分支|仅工作区约束/);
   assert.equal(runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim(), preHead);
   await assert.rejects(readFile(path.join(root, 'src', 'evil.js'), 'utf8'), { code: 'ENOENT' });
 });

@@ -389,12 +389,9 @@ export class ManagedOperations {
         const unverifiedRecovery = outcome.status === 'RECOVERY_REQUIRED';
         const stageLease = inSession && unverifiedRecovery && session && outcome.stageFailure
             ? runtime.api.leaseLookup(session.auditId) : undefined;
-        // Mode C 情况 B-已推送返回 commitRevision=P、closingCommitRevision=C_meta，托管交付需推送最新关闭提交 C_meta
-        let commit = typeof outcome.closingCommitRevision === 'string'
-            ? outcome.closingCommitRevision
-            : typeof outcome.commitRevision === 'string'
-                ? outcome.commitRevision
-                : null;
+        let commit = typeof outcome.commitRevision === 'string'
+            ? outcome.commitRevision
+            : null;
         if (!commit && (!stageLease || stageLease.stageSeal || stageLease.commitOutcomeUnknown)) {
             commit = await runtime.delivery.findCommandCommit(command.commandId);
         }

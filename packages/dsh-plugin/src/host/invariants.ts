@@ -112,9 +112,6 @@ function validateApprovalSnapshot(
   if (!approval.baseRevision.trim()) {
     errors.push(`${field}.base_revision 不能为空`);
   }
-  if (approval.businessCommit !== undefined && !approval.businessCommit.trim()) {
-    errors.push(`${field}.business_commit 若提供则不能为空`);
-  }
 
   const patch = meta.patches.find((p) => p.id === approval.patchId);
   if (!patch) {
