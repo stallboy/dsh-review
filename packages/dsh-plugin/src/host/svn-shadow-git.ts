@@ -115,6 +115,14 @@ export type SvnShadowMergeResult =
   | { status: 'process_tree_not_stopped'; detail: string }
   | { status: 'unavailable'; detail: string };
 
+/** 影子 Git 内部子进程退出后未能确认整个后代进程树停止时抛出，用于跨层 fail-closed 并保留现场。 */
+class ShadowProcessTreeNotStoppedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ShadowProcessTreeNotStoppedError';
+  }
+}
+
 function canonicalPath(p: string): string {
   const normalized = path.resolve(p).replaceAll('\\', '/').replace(/\/+$/, '');
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
@@ -327,7 +335,7 @@ async function runShadowGit(
   repoGitDir: string,
   svnRoot: string,
   args: string[],
-  options?: { signal?: AbortSignal; env?: Record<string, string>; cwd?: string; input?: string; killTreeOnExit?: boolean },
+  options?: { signal?: AbortSignal; env?: Record<string, string>; cwd?: string; input?: string },
 ) {
   return runProcess(
     'git',
@@ -346,8 +354,8 @@ async function runShadowGit(
       timeoutMs: VCS_TIMEOUT_MS,
       maxBytes: MAX_OUTPUT,
       env: shadowGitEnv(repoGitDir, svnRoot, options?.env),
+      killTreeOnExit: true,
       ...(options?.input !== undefined ? { input: options.input } : {}),
-      ...(options?.killTreeOnExit ? { killTreeOnExit: true } : {}),
       ...(options?.signal ? { signal: options.signal } : {}),
     },
   );
@@ -390,12 +398,23 @@ async function initFreshShadowRepo(
 ): Promise<void> {
   await rm(shadowDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }).catch(() => undefined);
   await mkdir(repoGitDir, { recursive: true });
+  const env = {
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: path.join(repoGitDir, 'dsh-no-global-config'),
+    LC_ALL: 'C',
+  };
   const init = await runProcess('git', ['init', '--bare', '-q', repoGitDir], {
     cwd: shadowDir,
     timeoutMs: VCS_TIMEOUT_MS,
-    env: { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(repoGitDir, 'dsh-no-global-config'), LC_ALL: 'C' },
+    env,
+    killTreeOnExit: true,
     ...(signal ? { signal } : {}),
   });
+  if (init.processTreeStopped === false) {
+    throw new ShadowProcessTreeNotStoppedError(
+      `初始化外部影子 Git 退出后无法确认进程树完全停止，已保留现场：${describeProcess(init)}`,
+    );
+  }
   if (init.code !== 0) {
     throw new Error(`初始化外部影子 Git 失败：${describeProcess(init)}`);
   }
@@ -406,11 +425,21 @@ async function initFreshShadowRepo(
     ['core.filemode', process.platform === 'win32' ? 'false' : 'true'],
     ['commit.gpgsign', 'false'],
   ] as const) {
-    await runProcess('git', [`--git-dir=${repoGitDir}`, 'config', key, val], {
+    const cfg = await runProcess('git', [`--git-dir=${repoGitDir}`, 'config', key, val], {
       cwd: shadowDir,
       timeoutMs: VCS_TIMEOUT_MS,
+      env,
+      killTreeOnExit: true,
       ...(signal ? { signal } : {}),
     });
+    if (cfg.processTreeStopped === false) {
+      throw new ShadowProcessTreeNotStoppedError(
+        `配置外部影子 Git（${key}）退出后无法确认进程树完全停止，已保留现场：${describeProcess(cfg)}`,
+      );
+    }
+    if (cfg.code !== 0) {
+      throw new Error(`配置外部影子 Git（${key}）失败：${describeProcess(cfg)}`);
+    }
   }
   await writeFile(path.join(repoGitDir, 'info', 'exclude'), excludeContent, 'utf8');
 }
@@ -472,13 +501,20 @@ export async function checkShadowVolumeGuardrails(
   svnRoot: string,
   config: ShadowGitConfig,
   signal?: AbortSignal,
-): Promise<{ ok: true; totalFiles: number; totalBytes: number } | { ok: false; detail: string }> {
+): Promise<{ ok: true; totalFiles: number; totalBytes: number } | { ok: false; detail: string; processTreeNotStopped?: boolean }> {
   const listed = await runShadowGit(
     repoGitDir,
     svnRoot,
     ['ls-files', '--cached', '--others', '--exclude-standard', '-z'],
     { ...(signal ? { signal } : {}) },
   );
+  if (listed.processTreeStopped === false) {
+    return {
+      ok: false,
+      processTreeNotStopped: true,
+      detail: `枚举影子 Git 纳入范围文件退出后无法确认进程树完全停止，已保留现场：${describeProcess(listed)}`,
+    };
+  }
   if (listed.code !== 0 || listed.truncated || listed.timedOut || listed.aborted) {
     return { ok: false, detail: `无法枚举影子 Git 纳入范围文件：${describeProcess(listed)}` };
   }
@@ -678,7 +714,7 @@ export async function checkPatchInsideShadowScope(
   config: ShadowGitConfig,
   approvedPatchPaths: readonly string[],
   signal?: AbortSignal,
-): Promise<{ ok: true } | { ok: false; detail: string }> {
+): Promise<{ ok: true } | { ok: false; detail: string; processTreeNotStopped?: boolean }> {
   const whitelistCheck = checkShadowWhitelist(config, approvedPatchPaths);
   if (!whitelistCheck.ok) return whitelistCheck;
 
@@ -692,6 +728,13 @@ export async function checkPatchInsideShadowScope(
       ...(signal ? { signal } : {}),
     },
   );
+  if (ignoreCheck.processTreeStopped === false) {
+    return {
+      ok: false,
+      processTreeNotStopped: true,
+      detail: `核验 shadow_git 排除规则退出后无法确认进程树完全停止，已保留现场：${describeProcess(ignoreCheck)}`,
+    };
+  }
   if (ignoreCheck.timedOut || ignoreCheck.aborted || ignoreCheck.truncated) {
     return { ok: false, detail: `核验 shadow_git 排除规则中断或超限：${describeProcess(ignoreCheck)}` };
   }
@@ -725,7 +768,10 @@ async function ensureMainBranchSynced(params: {
   config: ShadowGitConfig;
   currentSvnRev: string;
   signal?: AbortSignal;
-}): Promise<{ ok: true; head: string } | { ok: false; kind: 'invalid_candidate' | 'unavailable'; detail: string }> {
+}): Promise<
+  | { ok: true; head: string }
+  | { ok: false; kind: 'invalid_candidate' | 'unavailable' | 'process_tree_not_stopped'; detail: string }
+> {
   const { repoGitDir, metaPath, svnRoot, meta, config, currentSvnRev, signal } = params;
 
   // 清除前序异常中断可能遗留的 MERGE_HEAD，防止后续 commit 生成损坏的双父合并提交。
@@ -734,19 +780,30 @@ async function ensureMainBranchSynced(params: {
   // 每次同步前均执行体积护栏预检，覆盖首次建库、白名单放宽及后续版本新增大文件。
   const guardrail = await checkShadowVolumeGuardrails(repoGitDir, svnRoot, config, signal);
   if (!guardrail.ok) {
-    return { ok: false, kind: 'invalid_candidate', detail: guardrail.detail };
+    return guardrail.processTreeNotStopped
+      ? { ok: false, kind: 'process_tree_not_stopped', detail: guardrail.detail }
+      : { ok: false, kind: 'invalid_candidate', detail: guardrail.detail };
   }
 
   const sym = await runShadowGit(repoGitDir, svnRoot, ['symbolic-ref', 'HEAD', 'refs/heads/main'], { ...(signal ? { signal } : {}) });
+  if (sym.processTreeStopped === false) {
+    return { ok: false, kind: 'process_tree_not_stopped', detail: `恢复影子 Git 主分支引用退出后无法确认进程树完全停止，已保留现场：${describeProcess(sym)}` };
+  }
   if (sym.code !== 0) {
     return { ok: false, kind: 'unavailable', detail: `恢复影子 Git 主分支引用失败：${describeProcess(sym)}` };
   }
   if (meta.lastGitHead) {
     const upd = await runShadowGit(repoGitDir, svnRoot, ['update-ref', 'refs/heads/main', meta.lastGitHead], { ...(signal ? { signal } : {}) });
+    if (upd.processTreeStopped === false) {
+      return { ok: false, kind: 'process_tree_not_stopped', detail: `对齐影子 Git 主分支提交退出后无法确认进程树完全停止，已保留现场：${describeProcess(upd)}` };
+    }
     if (upd.code !== 0) {
       return { ok: false, kind: 'unavailable', detail: `对齐影子 Git 主分支提交失败：${describeProcess(upd)}` };
     }
     const rt = await runShadowGit(repoGitDir, svnRoot, ['read-tree', meta.lastGitHead], { ...(signal ? { signal } : {}) });
+    if (rt.processTreeStopped === false) {
+      return { ok: false, kind: 'process_tree_not_stopped', detail: `加载影子 Git 主分支索引退出后无法确认进程树完全停止，已保留现场：${describeProcess(rt)}` };
+    }
     if (rt.code !== 0) {
       return { ok: false, kind: 'unavailable', detail: `加载影子 Git 主分支索引失败：${describeProcess(rt)}` };
     }
@@ -755,6 +812,9 @@ async function ensureMainBranchSynced(params: {
   }
 
   const add = await runShadowGit(repoGitDir, svnRoot, ['add', '-A'], { ...(signal ? { signal } : {}) });
+  if (add.processTreeStopped === false) {
+    return { ok: false, kind: 'process_tree_not_stopped', detail: `同步影子 Git 索引退出后无法确认进程树完全停止，已保留现场：${describeProcess(add)}` };
+  }
   if (add.code !== 0) {
     return { ok: false, kind: 'unavailable', detail: `同步影子 Git 索引失败：${describeProcess(add)}` };
   }
@@ -764,6 +824,12 @@ async function ensureMainBranchSynced(params: {
   let needCommit = !hasHead;
   if (hasHead) {
     const diff = await runShadowGit(repoGitDir, svnRoot, ['diff', '--cached', '--quiet'], { ...(signal ? { signal } : {}) });
+    if (diff.processTreeStopped === false) {
+      return { ok: false, kind: 'process_tree_not_stopped', detail: `核对影子 Git 暂存区差异退出后无法确认进程树完全停止，已保留现场：${describeProcess(diff)}` };
+    }
+    if (diff.code !== 0 && diff.code !== 1) {
+      return { ok: false, kind: 'unavailable', detail: `核对影子 Git 暂存区差异失败：${describeProcess(diff)}` };
+    }
     needCommit = diff.code === 1;
   }
 
@@ -774,10 +840,16 @@ async function ensureMainBranchSynced(params: {
       ['commit', '-q', '--no-verify', '--allow-empty', '-m', `svn sync r${currentSvnRev}`],
       { ...(signal ? { signal } : {}) },
     );
+    if (commit.processTreeStopped === false) {
+      return { ok: false, kind: 'process_tree_not_stopped', detail: `写入影子 Git 快照提交退出后无法确认进程树完全停止，已保留现场：${describeProcess(commit)}` };
+    }
     if (commit.code !== 0) {
       return { ok: false, kind: 'unavailable', detail: `写入影子 Git 快照提交失败：${describeProcess(commit)}` };
     }
     const revRes = await runShadowGit(repoGitDir, svnRoot, ['rev-parse', 'HEAD'], { ...(signal ? { signal } : {}) });
+    if (revRes.processTreeStopped === false) {
+      return { ok: false, kind: 'process_tree_not_stopped', detail: `读取影子 Git HEAD 退出后无法确认进程树完全停止，已保留现场：${describeProcess(revRes)}` };
+    }
     if (revRes.code !== 0 || !revRes.stdout.trim()) {
       return { ok: false, kind: 'unavailable', detail: `读取影子 Git HEAD 失败：${describeProcess(revRes)}` };
     }
@@ -802,9 +874,18 @@ export async function ensureSvnShadowBaseline(params: {
   shadowGitRoot?: string;
   config?: ShadowGitConfig;
   signal?: AbortSignal;
-}): Promise<{ ok: true; gitCommit: string } | { ok: false; detail: string }> {
+}): Promise<{ ok: true; gitCommit: string } | { ok: false; detail: string; processTreeNotStopped?: boolean }> {
   const { svnRoot, currentSvnRev, shadowGitRoot, signal } = params;
-  const binding = await readSvnApprovalBinding(svnRoot, signal).catch(() => null);
+  let binding: Awaited<ReturnType<typeof readSvnApprovalBinding>>;
+  try {
+    binding = await readSvnApprovalBinding(svnRoot, signal);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('进程树未确认停止')) {
+      return { ok: false, processTreeNotStopped: true, detail: message };
+    }
+    return { ok: false, detail: '无法读取 SVN 工作副本绑定信息' };
+  }
   if (!binding) return { ok: false, detail: '无法读取 SVN 工作副本绑定信息' };
   const config = params.config ?? (await loadReviewers(svnRoot).then((r) => r.shadowGit).catch(() => defaultShadowGitConfig()));
   try {
@@ -818,9 +899,16 @@ export async function ensureSvnShadowBaseline(params: {
       currentSvnRev,
       ...(signal ? { signal } : {}),
     });
-    if (!synced.ok) return { ok: false, detail: synced.detail };
+    if (!synced.ok) {
+      return synced.kind === 'process_tree_not_stopped'
+        ? { ok: false, processTreeNotStopped: true, detail: synced.detail }
+        : { ok: false, detail: synced.detail };
+    }
     return { ok: true, gitCommit: synced.head };
   } catch (error) {
+    if (error instanceof ShadowProcessTreeNotStoppedError) {
+      return { ok: false, processTreeNotStopped: true, detail: error.message };
+    }
     return { ok: false, detail: error instanceof Error ? error.message : String(error) };
   }
 }
@@ -834,8 +922,14 @@ async function hashBufferToGitBlob(repoGitDir: string, content: Buffer, signal?:
       cwd: scratch,
       timeoutMs: VCS_TIMEOUT_MS,
       env: { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(repoGitDir, 'dsh-no-global-config'), LC_ALL: 'C' },
+      killTreeOnExit: true,
       ...(signal ? { signal } : {}),
     });
+    if (res.processTreeStopped === false) {
+      throw new ShadowProcessTreeNotStoppedError(
+        `写入影子 Git blob 退出后无法确认进程树完全停止，已保留现场：${describeProcess(res)}`,
+      );
+    }
     const oid = res.stdout.trim();
     if (res.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(oid)) {
       throw new Error(`写入影子 Git blob 失败：${describeProcess(res)}`);
@@ -866,8 +960,13 @@ async function buildTreeFromEntries(
       const upd = await runProcess(
         'git',
         ['update-index', '--add', '--cacheinfo', `${entry.mode},${entry.blob},${entry.path}`],
-        { cwd: scratch, timeoutMs: VCS_TIMEOUT_MS, env, ...(signal ? { signal } : {}) },
+        { cwd: scratch, timeoutMs: VCS_TIMEOUT_MS, env, killTreeOnExit: true, ...(signal ? { signal } : {}) },
       );
+      if (upd.processTreeStopped === false) {
+        throw new ShadowProcessTreeNotStoppedError(
+          `构建合成树索引（${entry.path}）退出后无法确认进程树完全停止，已保留现场：${describeProcess(upd)}`,
+        );
+      }
       if (upd.code !== 0) {
         throw new Error(`构建合成树索引失败（${entry.path}）：${describeProcess(upd)}`);
       }
@@ -876,8 +975,14 @@ async function buildTreeFromEntries(
       cwd: scratch,
       timeoutMs: VCS_TIMEOUT_MS,
       env,
+      killTreeOnExit: true,
       ...(signal ? { signal } : {}),
     });
+    if (treeRes.processTreeStopped === false) {
+      throw new ShadowProcessTreeNotStoppedError(
+        `写出合成树退出后无法确认进程树完全停止，已保留现场：${describeProcess(treeRes)}`,
+      );
+    }
     const oid = treeRes.stdout.trim();
     if (treeRes.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(oid)) {
       throw new Error(`写出合成树失败：${describeProcess(treeRes)}`);
@@ -901,7 +1006,7 @@ async function buildSyntheticBaseAndCurrent(params: {
   signal?: AbortSignal;
 }): Promise<
   | { ok: true; baseCommit: string; currentCommit: string }
-  | { ok: false; kind: 'invalid_candidate' | 'sync_failed' | 'unavailable'; detail: string }
+  | { ok: false; kind: 'invalid_candidate' | 'sync_failed' | 'unavailable' | 'process_tree_not_stopped'; detail: string }
 > {
   const { repoGitDir, svnRoot, baseRevision, currentSvnRev, approvedPatchPaths, signal } = params;
   const normalizedPaths = [...new Set(approvedPatchPaths.map(toRepoRelative).filter(Boolean))];
@@ -910,6 +1015,9 @@ async function buildSyntheticBaseAndCurrent(params: {
   }
 
   const urlRes = await svn(svnRoot, ['info', '--show-item', 'url', '--', '.']);
+  if (urlRes.processTreeStopped === false) {
+    return { ok: false, kind: 'process_tree_not_stopped', detail: `读取 SVN 工作副本 URL 退出后无法确认进程树完全停止，已保留现场：${describeProcess(urlRes)}` };
+  }
   if (urlRes.code !== 0 || !urlRes.stdout.trim()) {
     return { ok: false, kind: 'sync_failed', detail: `无法读取 SVN 工作副本 URL：${describeProcess(urlRes)}` };
   }
@@ -917,6 +1025,9 @@ async function buildSyntheticBaseAndCurrent(params: {
 
   // 验证远端 baseRevision 可达
   const revCheck = await svn(svnRoot, ['info', '-r', baseRevision, '--', `${baseUrl}@${baseRevision}`]);
+  if (revCheck.processTreeStopped === false) {
+    return { ok: false, kind: 'process_tree_not_stopped', detail: `访问 SVN 远端历史版本 r${baseRevision} 退出后无法确认进程树完全停止，已保留现场：${describeProcess(revCheck)}` };
+  }
   if (revCheck.code !== 0) {
     return { ok: false, kind: 'sync_failed', detail: `无法访问 SVN 远端历史版本 r${baseRevision}：${describeProcess(revCheck)}` };
   }
@@ -924,74 +1035,96 @@ async function buildSyntheticBaseAndCurrent(params: {
   const baseEntries: Array<{ path: string; mode: '100644' | '100755'; blob: string }> = [];
   const currentEntries: Array<{ path: string; mode: '100644' | '100755'; blob: string }> = [];
 
-  for (const rel of normalizedPaths) {
-    const fileUrl = `${baseUrl}/${rel.split('/').map(encodeURIComponent).join('/')}@${baseRevision}`;
-    const cat = await runProcessBuffer(
-      'svn',
-      ['--non-interactive', 'cat', '--ignore-keywords', '-r', baseRevision, '--', fileUrl],
-      { cwd: svnRoot, timeoutMs: VCS_TIMEOUT_MS, maxBytes: MAX_OUTPUT, ...(signal ? { signal } : {}) },
+  try {
+    for (const rel of normalizedPaths) {
+      const fileUrl = `${baseUrl}/${rel.split('/').map(encodeURIComponent).join('/')}@${baseRevision}`;
+      const cat = await runProcessBuffer(
+        'svn',
+        ['--non-interactive', 'cat', '--ignore-keywords', '-r', baseRevision, '--', fileUrl],
+        { cwd: svnRoot, timeoutMs: VCS_TIMEOUT_MS, maxBytes: MAX_OUTPUT, killTreeOnExit: true, ...(signal ? { signal } : {}) },
+      );
+      if (cat.processTreeStopped === false) {
+        return { ok: false, kind: 'process_tree_not_stopped', detail: `拉取 SVN r${baseRevision} 历史文件 ${rel} 退出后无法确认进程树完全停止，已保留现场` };
+      }
+      if (cat.timedOut || cat.aborted || cat.overflowed) {
+        return { ok: false, kind: 'sync_failed', detail: `拉取 SVN r${baseRevision} 历史文件 ${rel} 超时或超限` };
+      }
+      if (cat.code === 0) {
+        const specialProp = await svn(svnRoot, ['propget', 'svn:special', '-r', baseRevision, '--', fileUrl]);
+        if (specialProp.processTreeStopped === false) {
+          return { ok: false, kind: 'process_tree_not_stopped', detail: `读取 SVN 历史文件 ${rel} 特殊属性退出后无法确认进程树完全停止，已保留现场：${describeProcess(specialProp)}` };
+        }
+        if (specialProp.code === 0 && specialProp.stdout.trim().length > 0) {
+          return { ok: false, kind: 'invalid_candidate', detail: `SVN 历史文件 ${rel} 含 svn:special 特殊链接属性，禁止合并` };
+        }
+        // Windows 固定 100644 与本地工作副本一致，避免产生 100755 -> 100644 虚假模式漂移。
+        let mode: '100644' | '100755' = '100644';
+        if (process.platform !== 'win32') {
+          const execProp = await svn(svnRoot, ['propget', 'svn:executable', '-r', baseRevision, '--', fileUrl]);
+          if (execProp.processTreeStopped === false) {
+            return { ok: false, kind: 'process_tree_not_stopped', detail: `读取 SVN 历史文件 ${rel} 可执行属性退出后无法确认进程树完全停止，已保留现场：${describeProcess(execProp)}` };
+          }
+          if (execProp.code === 0 && execProp.stdout.trim().length > 0) mode = '100755';
+        }
+        const blob = await hashBufferToGitBlob(repoGitDir, cat.stdout, signal);
+        baseEntries.push({ path: rel, mode, blob });
+      } else if (!/W160013|E160013|W155010|E155010|E200009|was not found|does not exist|not found/i.test(cat.stderr)) {
+        return { ok: false, kind: 'sync_failed', detail: `拉取 SVN r${baseRevision} 历史文件 ${rel} 失败：${cat.stderr.trim()}` };
+      }
+
+      const abs = path.join(svnRoot, rel);
+      const st = await lstat(abs).catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? null : 'error'));
+      if (st === 'error') {
+        return { ok: false, kind: 'unavailable', detail: `无法读取当前工作副本路径状态：${rel}` };
+      }
+      if (st !== null) {
+        if (st.isSymbolicLink() || !st.isFile()) {
+          return { ok: false, kind: 'invalid_candidate', detail: `当前工作副本路径不是普通文件（拒绝符号链接/目录）：${rel}` };
+        }
+        const curBytes = await readFile(abs);
+        const blob = await hashBufferToGitBlob(repoGitDir, curBytes, signal);
+        const mode: '100644' | '100755' = process.platform !== 'win32' && (st.mode & 0o111) !== 0 ? '100755' : '100644';
+        currentEntries.push({ path: rel, mode, blob });
+      }
+    }
+
+    const baseTree = await buildTreeFromEntries(repoGitDir, baseEntries, signal);
+    const currentTree = await buildTreeFromEntries(repoGitDir, currentEntries, signal);
+    const env = shadowGitEnv(repoGitDir, svnRoot);
+
+    const baseCommitRes = await runProcess(
+      'git',
+      [`--git-dir=${repoGitDir}`, 'commit-tree', baseTree, '-m', `synthetic svn base r${baseRevision}`],
+      { cwd: svnRoot, timeoutMs: VCS_TIMEOUT_MS, env, killTreeOnExit: true, ...(signal ? { signal } : {}) },
     );
-    if (cat.timedOut || cat.aborted || cat.overflowed) {
-      return { ok: false, kind: 'sync_failed', detail: `拉取 SVN r${baseRevision} 历史文件 ${rel} 超时或超限` };
+    if (baseCommitRes.processTreeStopped === false) {
+      return { ok: false, kind: 'process_tree_not_stopped', detail: `构造合成 Base 提交退出后无法确认进程树完全停止，已保留现场：${describeProcess(baseCommitRes)}` };
     }
-    if (cat.code === 0) {
-      const specialProp = await svn(svnRoot, ['propget', 'svn:special', '-r', baseRevision, '--', fileUrl]);
-      if (specialProp.code === 0 && specialProp.stdout.trim().length > 0) {
-        return { ok: false, kind: 'invalid_candidate', detail: `SVN 历史文件 ${rel} 含 svn:special 特殊链接属性，禁止合并` };
-      }
-      // Windows 固定 100644 与本地工作副本一致，避免产生 100755 -> 100644 虚假模式漂移。
-      let mode: '100644' | '100755' = '100644';
-      if (process.platform !== 'win32') {
-        const execProp = await svn(svnRoot, ['propget', 'svn:executable', '-r', baseRevision, '--', fileUrl]);
-        if (execProp.code === 0 && execProp.stdout.trim().length > 0) mode = '100755';
-      }
-      const blob = await hashBufferToGitBlob(repoGitDir, cat.stdout, signal);
-      baseEntries.push({ path: rel, mode, blob });
-    } else if (!/W160013|E160013|W155010|E155010|E200009|was not found|does not exist|not found/i.test(cat.stderr)) {
-      return { ok: false, kind: 'sync_failed', detail: `拉取 SVN r${baseRevision} 历史文件 ${rel} 失败：${cat.stderr.trim()}` };
+    const baseCommit = baseCommitRes.stdout.trim();
+    if (baseCommitRes.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(baseCommit)) {
+      return { ok: false, kind: 'unavailable', detail: `构造合成 Base 提交失败：${describeProcess(baseCommitRes)}` };
     }
 
-    const abs = path.join(svnRoot, rel);
-    const st = await lstat(abs).catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? null : 'error'));
-    if (st === 'error') {
-      return { ok: false, kind: 'unavailable', detail: `无法读取当前工作副本路径状态：${rel}` };
+    const curCommitRes = await runProcess(
+      'git',
+      [`--git-dir=${repoGitDir}`, 'commit-tree', currentTree, '-p', baseCommit, '-m', `synthetic svn current r${currentSvnRev}`],
+      { cwd: svnRoot, timeoutMs: VCS_TIMEOUT_MS, env, killTreeOnExit: true, ...(signal ? { signal } : {}) },
+    );
+    if (curCommitRes.processTreeStopped === false) {
+      return { ok: false, kind: 'process_tree_not_stopped', detail: `构造合成 Current 提交退出后无法确认进程树完全停止，已保留现场：${describeProcess(curCommitRes)}` };
     }
-    if (st !== null) {
-      if (st.isSymbolicLink() || !st.isFile()) {
-        return { ok: false, kind: 'invalid_candidate', detail: `当前工作副本路径不是普通文件（拒绝符号链接/目录）：${rel}` };
-      }
-      const curBytes = await readFile(abs);
-      const blob = await hashBufferToGitBlob(repoGitDir, curBytes, signal);
-      const mode: '100644' | '100755' = process.platform !== 'win32' && (st.mode & 0o111) !== 0 ? '100755' : '100644';
-      currentEntries.push({ path: rel, mode, blob });
+    const currentCommit = curCommitRes.stdout.trim();
+    if (curCommitRes.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(currentCommit)) {
+      return { ok: false, kind: 'unavailable', detail: `构造合成 Current 提交失败：${describeProcess(curCommitRes)}` };
     }
+
+    return { ok: true, baseCommit, currentCommit };
+  } catch (error) {
+    if (error instanceof ShadowProcessTreeNotStoppedError) {
+      return { ok: false, kind: 'process_tree_not_stopped', detail: error.message };
+    }
+    return { ok: false, kind: 'unavailable', detail: error instanceof Error ? error.message : String(error) };
   }
-
-  const baseTree = await buildTreeFromEntries(repoGitDir, baseEntries, signal);
-  const currentTree = await buildTreeFromEntries(repoGitDir, currentEntries, signal);
-  const env = shadowGitEnv(repoGitDir, svnRoot);
-
-  const baseCommitRes = await runProcess(
-    'git',
-    [`--git-dir=${repoGitDir}`, 'commit-tree', baseTree, '-m', `synthetic svn base r${baseRevision}`],
-    { cwd: svnRoot, timeoutMs: VCS_TIMEOUT_MS, env, ...(signal ? { signal } : {}) },
-  );
-  const baseCommit = baseCommitRes.stdout.trim();
-  if (baseCommitRes.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(baseCommit)) {
-    return { ok: false, kind: 'unavailable', detail: `构造合成 Base 提交失败：${describeProcess(baseCommitRes)}` };
-  }
-
-  const curCommitRes = await runProcess(
-    'git',
-    [`--git-dir=${repoGitDir}`, 'commit-tree', currentTree, '-p', baseCommit, '-m', `synthetic svn current r${currentSvnRev}`],
-    { cwd: svnRoot, timeoutMs: VCS_TIMEOUT_MS, env, ...(signal ? { signal } : {}) },
-  );
-  const currentCommit = curCommitRes.stdout.trim();
-  if (curCommitRes.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(currentCommit)) {
-    return { ok: false, kind: 'unavailable', detail: `构造合成 Current 提交失败：${describeProcess(curCommitRes)}` };
-  }
-
-  return { ok: true, baseCommit, currentCommit };
 }
 
 function createShadowHandle(params: {
@@ -1009,19 +1142,35 @@ function createShadowHandle(params: {
 
   const getHead = async (): Promise<string | null> => {
     const res = await runShadowGit(repoGitDir, svnRoot, ['rev-parse', 'HEAD']);
+    if (res.processTreeStopped === false) return null;
     return res.code === 0 && res.stdout.trim() ? res.stdout.trim() : null;
   };
 
   const clearMergeState = async (): Promise<void> => {
     await clearShadowMergeFiles(repoGitDir);
     const sym = await runShadowGit(repoGitDir, svnRoot, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+    if (sym.processTreeStopped === false) {
+      throw new ShadowProcessTreeNotStoppedError(
+        `恢复影子 Git HEAD 符号引用退出后无法确认进程树完全停止，已保留现场：${describeProcess(sym)}`,
+      );
+    }
     if (sym.code !== 0) {
       throw new Error(`恢复影子 Git HEAD 符号引用失败：${describeProcess(sym)}`);
     }
     if (meta.lastGitHead) {
       const upd = await runShadowGit(repoGitDir, svnRoot, ['update-ref', 'refs/heads/main', meta.lastGitHead]);
+      if (upd.processTreeStopped === false) {
+        throw new ShadowProcessTreeNotStoppedError(
+          `恢复影子 Git 主分支引用退出后无法确认进程树完全停止，已保留现场：${describeProcess(upd)}`,
+        );
+      }
       if (upd.code !== 0) throw new Error(`恢复影子 Git 主分支引用失败：${describeProcess(upd)}`);
       const rt = await runShadowGit(repoGitDir, svnRoot, ['read-tree', meta.lastGitHead]);
+      if (rt.processTreeStopped === false) {
+        throw new ShadowProcessTreeNotStoppedError(
+          `恢复影子 Git 索引退出后无法确认进程树完全停止，已保留现场：${describeProcess(rt)}`,
+        );
+      }
       if (rt.code !== 0) throw new Error(`恢复影子 Git 索引失败：${describeProcess(rt)}`);
     } else {
       await rm(path.join(repoGitDir, 'index'), { force: true });
@@ -1031,7 +1180,12 @@ function createShadowHandle(params: {
   const restoreOwned = async (): Promise<void> => {
     // 1. 清理外部影子 Git 合并态（不使用 git clean，避免触碰工作区并发草稿）
     if (existsSync(path.join(repoGitDir, 'MERGE_HEAD'))) {
-      await runShadowGit(repoGitDir, svnRoot, ['merge', '--abort']).catch(() => undefined);
+      const aborted = await runShadowGit(repoGitDir, svnRoot, ['merge', '--abort']);
+      if (aborted.processTreeStopped === false) {
+        throw new ShadowProcessTreeNotStoppedError(
+          `中止外部影子 Git 合并退出后无法确认进程树完全停止，已保留现场：${describeProcess(aborted)}`,
+        );
+      }
     }
     await clearMergeState();
 
@@ -1059,6 +1213,11 @@ function createShadowHandle(params: {
     for (const rel of revertTargets) {
       const peg = rel.includes('@') ? `${rel}@` : rel;
       const reverted = await svn(svnRoot, ['revert', '--depth', 'empty', '--', peg]);
+      if (reverted.processTreeStopped === false) {
+        throw new ShadowProcessTreeNotStoppedError(
+          `SVN 按归属还原 ${rel} 退出后无法确认进程树完全停止，已保留现场：${describeProcess(reverted)}`,
+        );
+      }
       if (
         reverted.code !== 0
         && !/W155007|W155010|E155007|E155010|is not a working copy|was not found|Skipped/i.test(reverted.stderr)
@@ -1077,7 +1236,7 @@ function createShadowHandle(params: {
   };
 
   const advanceAfterCommit = async (newSvnRev: string): Promise<void> => {
-    await ensureMainBranchSynced({
+    const synced = await ensureMainBranchSynced({
       repoGitDir,
       metaPath,
       svnRoot,
@@ -1085,6 +1244,12 @@ function createShadowHandle(params: {
       config,
       currentSvnRev: newSvnRev,
     });
+    if (!synced.ok) {
+      if (synced.kind === 'process_tree_not_stopped') {
+        throw new ShadowProcessTreeNotStoppedError(synced.detail);
+      }
+      throw new Error(synced.detail);
+    }
   };
 
   return {
@@ -1138,7 +1303,16 @@ export async function mergeSvnPatchWithShadowGit(params: {
     return { status: 'source_mismatch', detail: `补丁基准 r${baseRev} 高于当前 SVN 工作副本基线 r${curRev}` };
   }
 
-  const binding = await readSvnApprovalBinding(svnRoot, signal).catch(() => null);
+  let binding: Awaited<ReturnType<typeof readSvnApprovalBinding>>;
+  try {
+    binding = await readSvnApprovalBinding(svnRoot, signal);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('进程树未确认停止')) {
+      return { status: 'process_tree_not_stopped', detail: message };
+    }
+    return { status: 'sync_failed', detail: '无法读取当前 SVN 工作副本的仓库 UUID 与相对 URL' };
+  }
   if (!binding) {
     return { status: 'sync_failed', detail: '无法读取当前 SVN 工作副本的仓库 UUID 与相对 URL' };
   }
@@ -1166,19 +1340,26 @@ export async function mergeSvnPatchWithShadowGit(params: {
       ...(signal ? { signal } : {}),
     });
   } catch (error) {
+    if (error instanceof ShadowProcessTreeNotStoppedError) {
+      return { status: 'process_tree_not_stopped', detail: error.message };
+    }
     return { status: 'unavailable', detail: error instanceof Error ? error.message : String(error) };
   }
 
   const scopeCheck = await checkPatchInsideShadowScope(repo.repoGitDir, svnRoot, config, approvedPatchPaths, signal);
   if (!scopeCheck.ok) {
-    return { status: 'invalid_candidate', detail: scopeCheck.detail };
+    return scopeCheck.processTreeNotStopped
+      ? { status: 'process_tree_not_stopped', detail: scopeCheck.detail }
+      : { status: 'invalid_candidate', detail: scopeCheck.detail };
   }
 
   // 首次建库、配置变更或按需重建前强制执行体积护栏预检
   if (repo.meta.lastGitHead === null || repo.configChanged) {
     const guardrail = await checkShadowVolumeGuardrails(repo.repoGitDir, svnRoot, config, signal);
     if (!guardrail.ok) {
-      return { status: 'invalid_candidate', detail: guardrail.detail };
+      return guardrail.processTreeNotStopped
+        ? { status: 'process_tree_not_stopped', detail: guardrail.detail }
+        : { status: 'invalid_candidate', detail: guardrail.detail };
     }
   }
 
@@ -1190,6 +1371,9 @@ export async function mergeSvnPatchWithShadowGit(params: {
   const mappedBase = repo.meta.revMap[baseRev];
   if (mappedBase) {
     const exists = await runShadowGit(repo.repoGitDir, svnRoot, ['cat-file', '-e', `${mappedBase}^{commit}`], { ...(signal ? { signal } : {}) });
+    if (exists.processTreeStopped === false) {
+      return { status: 'process_tree_not_stopped', detail: `核验影子 Git 基线提交退出后无法确认进程树完全停止，已保留现场：${describeProcess(exists)}` };
+    }
     if (exists.code === 0) {
       const synced = await ensureMainBranchSynced({
         repoGitDir: repo.repoGitDir,
@@ -1201,11 +1385,17 @@ export async function mergeSvnPatchWithShadowGit(params: {
         ...(signal ? { signal } : {}),
       });
       if (!synced.ok) {
+        if (synced.kind === 'process_tree_not_stopped') {
+          return { status: 'process_tree_not_stopped', detail: synced.detail };
+        }
         return synced.kind === 'invalid_candidate'
           ? { status: 'invalid_candidate', detail: synced.detail }
           : { status: 'unavailable', detail: synced.detail };
       }
       const isAnc = await runShadowGit(repo.repoGitDir, svnRoot, ['merge-base', '--is-ancestor', mappedBase, synced.head], { ...(signal ? { signal } : {}) });
+      if (isAnc.processTreeStopped === false) {
+        return { status: 'process_tree_not_stopped', detail: `核验影子 Git 祖先链退出后无法确认进程树完全停止，已保留现场：${describeProcess(isAnc)}` };
+      }
       if (isAnc.code === 0) {
         baseCommit = mappedBase;
         targetHeadCommit = synced.head;
@@ -1226,6 +1416,7 @@ export async function mergeSvnPatchWithShadowGit(params: {
       ...(signal ? { signal } : {}),
     });
     if (!synthetic.ok) {
+      if (synthetic.kind === 'process_tree_not_stopped') return { status: 'process_tree_not_stopped', detail: synthetic.detail };
       if (synthetic.kind === 'invalid_candidate') return { status: 'invalid_candidate', detail: synthetic.detail };
       return synthetic.kind === 'sync_failed'
         ? { status: 'sync_failed', detail: synthetic.detail }
@@ -1271,15 +1462,21 @@ export async function mergeSvnPatchWithShadowGit(params: {
     const runTemp = (args: string[]) => runProcess(
       'git',
       ['--no-optional-locks', '-c', 'core.quotepath=false', '-c', 'color.ui=false', ...args],
-      { cwd: scratch, timeoutMs: VCS_TIMEOUT_MS, maxBytes: MAX_OUTPUT, env: tempEnv, ...(signal ? { signal } : {}) },
+      { cwd: scratch, timeoutMs: VCS_TIMEOUT_MS, maxBytes: MAX_OUTPUT, env: tempEnv, killTreeOnExit: true, ...(signal ? { signal } : {}) },
     );
 
     const readTree = await runTemp(['read-tree', baseCommit]);
+    if (readTree.processTreeStopped === false) {
+      return { status: 'process_tree_not_stopped', detail: `加载影子 Base 到临时索引退出后无法确认进程树完全停止，已保留现场：${describeProcess(readTree)}` };
+    }
     if (readTree.code !== 0) {
       return { status: 'unavailable', detail: `加载影子 Base 到临时索引失败：${describeProcess(readTree)}` };
     }
     const strip = detectPatchStrip(patchText);
     const applied = await runTemp(['-c', 'apply.whitespace=nowarn', 'apply', '--cached', strip, '--binary', '--', tempPatchFile]);
+    if (applied.processTreeStopped === false) {
+      return { status: 'process_tree_not_stopped', detail: `影子 Base 临时索引应用补丁退出后无法确认进程树完全停止，已保留现场：${describeProcess(applied)}` };
+    }
     if (applied.aborted || applied.timedOut) {
       return { status: 'unavailable', detail: `影子 Base 临时索引应用补丁超时或中断：${describeProcess(applied)}` };
     }
@@ -1290,11 +1487,17 @@ export async function mergeSvnPatchWithShadowGit(params: {
       };
     }
     const treeRes = await runTemp(['write-tree']);
+    if (treeRes.processTreeStopped === false) {
+      return { status: 'process_tree_not_stopped', detail: `写出影子补丁树退出后无法确认进程树完全停止，已保留现场：${describeProcess(treeRes)}` };
+    }
     const treeOid = treeRes.stdout.trim();
     if (treeRes.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(treeOid)) {
       return { status: 'unavailable', detail: `写出影子补丁树失败：${describeProcess(treeRes)}` };
     }
     const diffTree = await runTemp(['diff-tree', '-r', '--name-only', '-z', baseCommit, treeOid]);
+    if (diffTree.processTreeStopped === false) {
+      return { status: 'process_tree_not_stopped', detail: `核对影子补丁树差异退出后无法确认进程树完全停止，已保留现场：${describeProcess(diffTree)}` };
+    }
     const allowedSet = new Set(normalizedApproved);
     const pkChanged = diffTree.stdout.split('\0').map((s) => toRepoRelative(s)).filter(Boolean);
     if (diffTree.code !== 0 || pkChanged.length === 0 || pkChanged.some((p) => !allowedSet.has(p) || isAiReviewPath(p))) {
@@ -1304,6 +1507,9 @@ export async function mergeSvnPatchWithShadowGit(params: {
       };
     }
     const commitRes = await runTemp(['commit-tree', treeOid, '-p', baseCommit, '-m', 'dsh-review svn shadow temp patch']);
+    if (commitRes.processTreeStopped === false) {
+      return { status: 'process_tree_not_stopped', detail: `构造影子补丁提交 P_k 退出后无法确认进程树完全停止，已保留现场：${describeProcess(commitRes)}` };
+    }
     pkOid = commitRes.stdout.trim();
     if (commitRes.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(pkOid)) {
       return { status: 'unavailable', detail: `构造影子补丁提交 P_k 失败：${describeProcess(commitRes)}` };
@@ -1316,10 +1522,16 @@ export async function mergeSvnPatchWithShadowGit(params: {
   await clearShadowMergeFiles(repo.repoGitDir).catch(() => undefined);
   if (usingSynthetic) {
     const updHead = await runShadowGit(repo.repoGitDir, svnRoot, ['update-ref', '--no-deref', 'HEAD', targetHeadCommit], { ...(signal ? { signal } : {}) });
+    if (updHead.processTreeStopped === false) {
+      return { status: 'process_tree_not_stopped', detail: `切换影子 Git 合成基线 HEAD 退出后无法确认进程树完全停止，已保留现场：${describeProcess(updHead)}` };
+    }
     if (updHead.code !== 0) {
       return { status: 'unavailable', detail: `切换影子 Git 合成基线 HEAD 失败：${describeProcess(updHead)}` };
     }
     const rtCur = await runShadowGit(repo.repoGitDir, svnRoot, ['read-tree', targetHeadCommit], { ...(signal ? { signal } : {}) });
+    if (rtCur.processTreeStopped === false) {
+      return { status: 'process_tree_not_stopped', detail: `加载影子 Git 合成基线索引退出后无法确认进程树完全停止，已保留现场：${describeProcess(rtCur)}` };
+    }
     if (rtCur.code !== 0) {
       return { status: 'unavailable', detail: `加载影子 Git 合成基线索引失败：${describeProcess(rtCur)}` };
     }
@@ -1329,7 +1541,7 @@ export async function mergeSvnPatchWithShadowGit(params: {
     repo.repoGitDir,
     svnRoot,
     ['-c', 'rerere.enabled=false', 'merge', '--no-commit', '--no-ff', pkOid],
-    { killTreeOnExit: true, ...(signal ? { signal } : {}) },
+    { ...(signal ? { signal } : {}) },
   );
   if (mergeRes.processTreeStopped === false) {
     return { status: 'process_tree_not_stopped', detail: 'SVN 影子 Git 三方合并退出后未能确认进程树完全停止，已保留现场' };
@@ -1347,26 +1559,43 @@ export async function mergeSvnPatchWithShadowGit(params: {
     dirsExistedBefore,
   });
 
+  const tryRestoreOwned = async (): Promise<string | null> => {
+    try {
+      await handle.restoreOwned();
+      return null;
+    } catch (error) {
+      if (error instanceof ShadowProcessTreeNotStoppedError) return error.message;
+      return null;
+    }
+  };
+
   if (mergeRes.aborted || mergeRes.timedOut) {
-    await handle.restoreOwned().catch(() => undefined);
+    const restoreUnstopped = await tryRestoreOwned();
+    if (restoreUnstopped) return { status: 'process_tree_not_stopped', detail: restoreUnstopped };
     return { status: 'unavailable', detail: `SVN 影子 Git 三方合并中断或超时：${describeProcess(mergeRes)}` };
   }
 
   const allowedSet = new Set(normalizedApproved);
   if (mergeRes.code === 0) {
     const diffRes = await runShadowGit(repo.repoGitDir, svnRoot, ['diff', '--cached', '--name-only', '-z'], { ...(signal ? { signal } : {}) });
+    if (diffRes.processTreeStopped === false) {
+      return { status: 'process_tree_not_stopped', detail: `读取影子 Git 合并结果差异退出后无法确认进程树完全停止，已保留现场：${describeProcess(diffRes)}` };
+    }
     if (diffRes.code !== 0 || diffRes.truncated) {
-      await handle.restoreOwned().catch(() => undefined);
+      const restoreUnstopped = await tryRestoreOwned();
+      if (restoreUnstopped) return { status: 'process_tree_not_stopped', detail: restoreUnstopped };
       return { status: 'unavailable', detail: `无法读取影子 Git 合并结果差异：${describeProcess(diffRes)}` };
     }
     const changedPaths = diffRes.stdout.split('\0').map((s) => toRepoRelative(s)).filter(Boolean);
     if (changedPaths.length === 0) {
-      await handle.restoreOwned().catch(() => undefined);
+      const restoreUnstopped = await tryRestoreOwned();
+      if (restoreUnstopped) return { status: 'process_tree_not_stopped', detail: restoreUnstopped };
       return { status: 'conflict', conflictPaths: [], detail: '三方合并结果为空（补丁改动可能已在当前 SVN 基线生效）', handle };
     }
     const outOfScope = changedPaths.filter((p) => !allowedSet.has(p) || isAiReviewPath(p));
     if (outOfScope.length > 0) {
-      await handle.restoreOwned().catch(() => undefined);
+      const restoreUnstopped = await tryRestoreOwned();
+      if (restoreUnstopped) return { status: 'process_tree_not_stopped', detail: restoreUnstopped };
       return { status: 'unavailable', detail: `SVN 影子 Git 合并产生范围外改动：${outOfScope.join(', ')}` };
     }
     for (const rel of changedPaths) {
@@ -1377,11 +1606,21 @@ export async function mergeSvnPatchWithShadowGit(params: {
         return { status: 'conflict', conflictPaths: [rel], detail: `合并结果残留冲突标记：${rel}`, handle };
       }
     }
-    await handle.clearMergeState();
+    try {
+      await handle.clearMergeState();
+    } catch (error) {
+      if (error instanceof ShadowProcessTreeNotStoppedError) {
+        return { status: 'process_tree_not_stopped', detail: error.message };
+      }
+      throw error;
+    }
     return { status: 'merged', changedPaths, handle };
   }
 
   const unmergedRes = await runShadowGit(repo.repoGitDir, svnRoot, ['ls-files', '-u', '-z'], { ...(signal ? { signal } : {}) });
+  if (unmergedRes.processTreeStopped === false) {
+    return { status: 'process_tree_not_stopped', detail: `读取影子 Git 冲突列表退出后无法确认进程树完全停止，已保留现场：${describeProcess(unmergedRes)}` };
+  }
   const conflictPaths = [...new Set(
     unmergedRes.stdout
       .split('\0')
@@ -1399,7 +1638,8 @@ export async function mergeSvnPatchWithShadowGit(params: {
       handle,
     };
   }
-  await handle.restoreOwned().catch(() => undefined);
+  const restoreUnstopped = await tryRestoreOwned();
+  if (restoreUnstopped) return { status: 'process_tree_not_stopped', detail: restoreUnstopped };
   return {
     status: 'unavailable',
     detail: `SVN 影子 Git 三方合并失败：${tailLines(describeProcess(mergeRes), 80)}`,
@@ -1425,8 +1665,12 @@ export async function checkSvnPatchViaShadowGit(params: {
       cwd: scratch,
       timeoutMs: VCS_TIMEOUT_MS,
       env: { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: noConfig, LC_ALL: 'C' },
+      killTreeOnExit: true,
       ...(signal ? { signal } : {}),
     });
+    if (init.processTreeStopped === false) {
+      return { ok: false, conflict: false, message: `初始化隔离补丁预检环境退出后无法确认进程树完全停止：${describeProcess(init)}` };
+    }
     if (init.code !== 0) {
       return { ok: false, conflict: false, message: `无法初始化隔离补丁预检环境：${describeProcess(init)}` };
     }
@@ -1455,9 +1699,13 @@ export async function checkSvnPatchViaShadowGit(params: {
           GIT_ATTR_NOSYSTEM: '1',
           LC_ALL: 'C',
         },
+        killTreeOnExit: true,
         ...(signal ? { signal } : {}),
       },
     );
+    if (res.processTreeStopped === false) {
+      return { ok: false, conflict: false, message: `隔离补丁只读预检退出后无法确认进程树完全停止：${describeProcess(res)}` };
+    }
     if (res.code === 0) {
       return { ok: true, conflict: false, message: '补丁已通过隔离只读二进制/重命名应用预检' };
     }
