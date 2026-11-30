@@ -163,9 +163,33 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
       const { candidate, option, patchEntry, rawBytes, patchText, approvedPatchPaths } = snapshot;
       let svnShadowConfig: ShadowGitConfig | undefined;
       if (vcs.type === 'svn') {
-        // AC-APPROVE-MERGE-01：首次修改业务工作区前执行纯配置范围核验，防止严格应用跳过白名单/排除拦截且不提前建影子库。
-        const reviewersConfig = await loadReviewers(vcs.root, snapshot.source).catch(() => null);
-        svnShadowConfig = reviewersConfig?.shadowGit ?? defaultShadowGitConfig();
+        // AC-APPROVE-MERGE-01：首次修改业务工作区前执行纯配置范围核验，防止严格应用跳过白名单/排除拦截且不提前建影子库；
+        // 若 reviewers.yml 存在但 YAML 损坏或 shadow_git 配置非法，必须 fail-closed 阻断而非回落默认配置。
+        let reviewersConfig: Awaited<ReturnType<typeof loadReviewers>>;
+        try {
+          reviewersConfig = await loadReviewers(vcs.root, snapshot.source);
+        } catch (error) {
+          const detail = `无法读取 .ai-review/reviewers.yml 以核验 shadow_git 范围：${error instanceof Error ? error.message : String(error)}`;
+          emitStage('apply', 'failed', detail);
+          emitStage('agent_assist', 'skipped');
+          return finalizeOutcome(abort('INVALID_CANDIDATE', detail));
+        }
+        if (reviewersConfig.exists) {
+          const shadowConfigErrors = reviewersConfig.errors.filter((err) => (
+            err.includes('shadow_git')
+            || err.includes('YAML 解析失败')
+            || err.includes('顶层必须是对象')
+          ));
+          if (shadowConfigErrors.length > 0) {
+            const detail = `.ai-review/reviewers.yml 的 shadow_git 配置无效，无法核验补丁范围：${shadowConfigErrors.join('；')}`;
+            emitStage('apply', 'failed', detail);
+            emitStage('agent_assist', 'skipped');
+            return finalizeOutcome(abort('INVALID_CANDIDATE', detail));
+          }
+          svnShadowConfig = reviewersConfig.shadowGit;
+        } else {
+          svnShadowConfig = defaultShadowGitConfig();
+        }
         const scopeCheck = checkShadowWhitelist(svnShadowConfig, approvedPatchPaths);
         if (!scopeCheck.ok) {
           emitStage('apply', 'failed', scopeCheck.detail);
@@ -646,6 +670,9 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
         maxRetries: MAX_COMMIT_RETRIES,
       });
       if (landed.retry) {
+        // 上一轮撞车已证实未落地并安全还原，关闭写入窗口避免下一轮 Step 1–6 中断时继承旧 attemptSnapshot / commitProbe。
+        await recoveryStore?.finishWriteWindow(vcs.root);
+        writeWindowOpened = false;
         emitStage('commit', 'running', '提交撞车，准备重试');
         continue;
       }

@@ -512,3 +512,83 @@ test('Batch 4 (R07): 旧格式 recovery.json（不含 attemptSnapshot / commitPr
   assert.equal(cleared.status, 200, JSON.stringify(cleared));
   assert.equal(cleared.body.cleared, true);
 });
+
+test('Batch 4 (R07-P1): 提交撞车安全还原后重试须关闭旧写入窗口，第 2 次在 Step 6 SYNC_STATE_UNKNOWN 不继承旧 commitProbe', async t => {
+  const root = await createGitFixture();
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-b4-r07-retry-'));
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  const base = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
+  const candidate = await commitCandidate(root, '20261130-r07-retry', {
+    review: { findingId: 'r07-retry', baseRevision: JSON.stringify(base), bodyLines: ['# 需人工判断项', '', '- 无'] },
+  });
+  const preHead = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
+
+  const vcs = new GitAdapter(root);
+  const store = new ReviewStore(root);
+  const detail = await store.get(candidate.id, preHead, await GitHeadCandidateSource.create(root));
+  const guard = {
+    expectedRevision: detail.candidate.meta.recordRevision,
+    expectedOwner: detail.candidate.meta.owner,
+    expectedUpdatedAt: detail.candidate.meta.updatedAt,
+  };
+
+  const recoveryPath = path.join(stateDir, 'retry-recovery.json');
+  const recoveryStore = new RepoRecoveryStore(recoveryPath);
+
+  let syncCalls = 0;
+  let commitCalls = 0;
+  let recoveryJsonOnSecondSync = '';
+  const retryVcs = Object.assign(Object.create(Object.getPrototypeOf(vcs)), vcs, {
+    syncAndGetLatestBase: async () => {
+      syncCalls += 1;
+      if (syncCalls === 1) {
+        return { failed: false, uncertain: false, message: 'ok' };
+      }
+      recoveryJsonOnSecondSync = await readFile(recoveryPath, 'utf8');
+      return { failed: true, uncertain: true, message: 'simulated sync uncertain on retry #2' };
+    },
+    atomicCommit: async () => {
+      commitCalls += 1;
+      return {
+        success: false,
+        commitRevision: null,
+        outOfDate: true,
+        errorOutput: 'simulated out-of-date race on attempt #1',
+      };
+    },
+  });
+
+  const outcome = await runApprovalTransaction(
+    {
+      store,
+      vcs: retryVcs,
+      settings: { ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git', syncBeforeApprove: true },
+      jobId: 'job-r07-retry-clean-window',
+      log: () => {},
+      recoveryStore,
+      sharedSource: () => GitHeadCandidateSource.create(root),
+      runGates: async () => [{ command: 'node --version', exitCode: 0, durationMs: 5, passed: true, processTreeStopped: true }],
+    },
+    { id: candidate.id, guard, optionId: 'opt-a', patchId: 1, confirmedDecisions: [], waivedDecisions: [], actor: 'tester' },
+  );
+
+  assert.equal(commitCalls, 1);
+  assert.equal(syncCalls, 2);
+  assert.equal(outcome.status, 'RECOVERY_REQUIRED', JSON.stringify(outcome));
+  assert.equal(outcome.reason, 'SYNC_STATE_UNKNOWN');
+
+  // 第 2 次进入 Step 6 sync 前，第 1 次尝试的 active_write 窗口必须已经关闭
+  const beforeSecondSync = JSON.parse(recoveryJsonOnSecondSync);
+  assert.deepEqual(beforeSecondSync.records, [], '重试进入下一轮 Step 1–6 前必须清空上一轮已还原的 active_write 记录');
+
+  // 最终落盘的 SYNC_STATE_UNKNOWN 恢复记录不得残留/继承第 1 次尝试的 attemptSnapshot 或 commitProbe
+  const blocker = recoveryStore.blockerFor(root);
+  assert.ok(blocker);
+  assert.equal(blocker.reason, 'SYNC_STATE_UNKNOWN');
+  assert.equal(blocker.attemptSnapshot, undefined, '第 2 次 Step 6 失败不得继承第 1 次尝试的 attemptSnapshot');
+  assert.equal(blocker.commitProbe, undefined, '第 2 次 Step 6 失败不得继承第 1 次尝试的 commitProbe');
+});

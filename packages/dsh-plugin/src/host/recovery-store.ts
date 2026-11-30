@@ -33,6 +33,7 @@ export interface RecoveryCommitProbe {
   expectedReviewPath?: string;
   expectedReviewBlob?: string;
   expectedBusinessEntries?: Array<{ path: string; blobHash: string; mode?: string }>;
+  expectedExtraEntries?: Array<{ path: string; blobHash: string; mode?: string }>;
   expectedDeletions?: string[];
   recordedAt: string;
 }

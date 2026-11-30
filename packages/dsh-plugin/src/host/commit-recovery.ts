@@ -16,6 +16,7 @@ export interface CommitProbeExpectation {
   expectedReviewPath?: string;
   expectedReviewBlob?: string;
   expectedBusinessEntries?: Array<{ path: string; blobHash: string; mode?: string }>;
+  expectedExtraEntries?: Array<{ path: string; blobHash: string; mode?: string }>;
   expectedDeletions?: string[];
 }
 
@@ -102,6 +103,9 @@ export async function commitWithThreeBranchRecovery(
     ...(probeExpectation?.expectedReviewBlob ? { expectedReviewBlob: probeExpectation.expectedReviewBlob } : {}),
     ...(probeExpectation?.expectedBusinessEntries
       ? { expectedBusinessEntries: probeExpectation.expectedBusinessEntries }
+      : {}),
+    ...(probeExpectation?.expectedExtraEntries
+      ? { expectedExtraEntries: probeExpectation.expectedExtraEntries }
       : {}),
     ...(probeExpectation?.expectedDeletions ? { expectedDeletions: probeExpectation.expectedDeletions } : {}),
     recordedAt: new Date().toISOString(),

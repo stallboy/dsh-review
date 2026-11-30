@@ -414,6 +414,7 @@ export async function runModeCAssist(params: {
       probeExpectation: {
         expectedReviewPath: relReviewPath,
         expectedReviewBlob,
+        expectedExtraEntries: [{ path: relNewPatchPath, blobHash: expectedPatchBlob }],
       },
       ...(deps.recoveryStore ? {
         recoveryStore: deps.recoveryStore,

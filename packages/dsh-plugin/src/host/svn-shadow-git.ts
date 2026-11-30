@@ -530,12 +530,20 @@ function compileGitignoreGlob(pattern: string): RegExp {
         continue;
       }
       if (ch === '*' && pattern[i + 1] === '*') {
+        const atStart = i === 0 || pattern[i - 1] === '/';
         const after = pattern[i + 2];
-        if (after === '/') {
-          regex += '(?:.*/)?';
-          i += 2;
+        const atEnd = after === undefined || after === '/';
+        if (atStart && atEnd) {
+          if (after === '/') {
+            regex += '(?:.*/)?';
+            i += 2;
+          } else {
+            regex += '.*';
+            i += 1;
+          }
         } else {
-          regex += '.*';
+          // 非 / 边界的 ** 不跨目录，按单段通配处理以对齐 gitignore 语义。
+          regex += '[^/]*';
           i += 1;
         }
         continue;
@@ -551,9 +559,12 @@ function compileGitignoreGlob(pattern: string): RegExp {
       if (allowCharClass && ch === '[') {
         const close = pattern.indexOf(']', i + 1);
         if (close > i + 1) {
-          let cls = pattern.slice(i + 1, close);
-          if (cls.startsWith('!')) cls = `^${cls.slice(1)}`;
-          regex += `[${cls}]`;
+          const cls = pattern.slice(i + 1, close);
+          if (cls.startsWith('!') || cls.startsWith('^')) {
+            regex += `[^/${cls.slice(1)}]`;
+          } else {
+            regex += `(?!/)[${cls}]`;
+          }
           i = close;
           continue;
         }
