@@ -256,6 +256,8 @@ export class AuditStageSession {
   private readonly leads = new Map<string, LeadRecord>();
   private readonly verified = new Map<string, VerifiedLead>();
   private readonly verifiedExternal = new Map<string, VerifiedExternalReview>();
+  /** 记录本轮已尝试独立 verify 的 awaiting_verification 项（含失败/证据不足，防止定时审查死锁 scan）。 */
+  private readonly attemptedExternalVerifications = new Set<string>();
   private readonly proposalsBySubject = new Map<string, RegisteredProposal[]>();
   private scanCount = 0;
   private historyQueryCount = 0;
@@ -319,6 +321,7 @@ export class AuditStageSession {
       baseRevision: this.options.baseRevision,
       scope: this.options.scope || '.',
       vcsType: this.options.vcs.type,
+      trigger: this.options.trigger,
       deadlineAt: this.options.deadlineAt,
       reportPath,
       executionMode,
@@ -519,6 +522,28 @@ export class AuditStageSession {
     };
 
     if (stage === 'scan') {
+      // AC-CENTRAL-SCHEDULE-06 / SPEC §9.11：定时审查存在待跟进历史项时，须先查历史并对范围内 awaiting_verification 项派发独立 verify，再进入全仓 scan。
+      if (this.options.trigger === 'scheduled') {
+        const history = await this.getHistory();
+        const { open, dueDeferred, awaitingVerification } = history.summary.counts;
+        const hasFollowUpHistory = open > 0 || dueDeferred > 0 || awaitingVerification > 0;
+        if (hasFollowUpHistory && this.historyQueryCount === 0) {
+          throw new Error(
+            `定时审查范围存在待跟进历史项（开放 ${String(open)}、到期延期 ${String(dueDeferred)}、待核验外部完成 ${String(awaitingVerification)}），派发全仓 scan 前必须先调用 queryAuditHistory 查阅并覆盖历史待跟进项`,
+          );
+        }
+        if (history.awaitingVerification.length > 0) {
+          const pendingAwaiting = history.awaitingVerification
+            .map((item) => item.findingId)
+            .filter((fid) => !this.attemptedExternalVerifications.has(fid));
+          if (pendingAwaiting.length > 0) {
+            throw new Error(
+              `定时审查派发全仓 scan 前必须先对本轮范围内的待核验外部完成项（awaiting_verification）派发独立 verify：尚未核验 ${pendingAwaiting.join(', ')}`,
+            );
+          }
+        }
+      }
+
       const taskScope = asStrArray(task['taskScope'] ?? [this.options.scope || '.'], 'taskScope');
       for (const p of taskScope) {
         if (p !== '.' && (!validSourcePath(p) || !withinScope(this.options.scope, p))) {
@@ -639,6 +664,10 @@ export class AuditStageSession {
       });
 
       const outcome = await runWithHandoffCleanup(prompt, isAwaitingExternal ? VERIFY_EXTERNAL_SCHEMA : VERIFY_SCHEMA);
+      if (isAwaitingExternal && (outcome.ok || outcome.reason !== 'aborted')) {
+        // 即使执行器返回失败或证据不足也计入已尝试，避免单条外部核验故障死锁后续全仓 scan。
+        this.attemptedExternalVerifications.add(awaitingCandidate!.meta.findingId);
+      }
       if (!outcome.ok) {
         this.stageFailures += 1;
         return { ok: false, stage, taskId, reason: outcome.reason, diagnostic: outcome.diagnostic };
@@ -1178,6 +1207,18 @@ export class AuditStageSession {
           );
         }
 
+        if (this.options.trigger === 'scheduled') {
+          if (status !== 'unverified') {
+            throw new Error(
+              `定时审查中外部完成项 ${findingId} 的 reviewedFindings.status 非法：${String(status ?? '(空)')}（须为 resolved / confirmed / pending / unverified）`,
+            );
+          }
+          const rawReason = typeof rev['reason'] === 'string' ? oneLine(rev['reason']) : '';
+          if (!rawReason) {
+            throw new Error(`定时审查中外部完成项 ${findingId} 标记为 unverified 时必须附具体未核验理由（reason）`);
+          }
+        }
+
         const rawEv = rev['evidence'] ? (Array.isArray(rev['evidence']) ? rev['evidence'] : [rev['evidence']]) : [];
         const checked = await this.verifyEvidenceList(rawEv);
         reviewedExternal.push({
@@ -1186,6 +1227,26 @@ export class AuditStageSession {
           reason: oneLine(String(rev['reason'] ?? '外部完成项暂未完成独立核验')),
           evidence: checked.valid,
         });
+      }
+    }
+
+    // AC-CENTRAL-SCHEDULE-06 / SPEC §9.11：定时审查发布前须核验全部范围内 awaiting_verification 项与开放/到期 defer 项均已留痕交代。
+    if (this.options.trigger === 'scheduled') {
+      if (history.awaitingVerification.length > 0) {
+        const coveredIds = new Set(reviewedExternal.map((item) => item.findingId));
+        const missing = history.awaitingVerification
+          .map((item) => item.findingId)
+          .filter((fid) => !coveredIds.has(fid));
+        if (missing.length > 0) {
+          throw new Error(
+            `定时审查发布前必须在 reviewedFindings 中交代全部本轮范围内的待核验外部完成项（resolved / confirmed 须经独立 verify，或显式 unverified 附理由）：缺失 ${missing.join(', ')}`,
+          );
+        }
+      }
+      if ((history.summary.counts.open > 0 || history.summary.counts.dueDeferred > 0) && historyLines.length === 0) {
+        throw new Error(
+          `定时审查范围存在开放或到期延期历史项（开放 ${String(history.summary.counts.open)}、到期延期 ${String(history.summary.counts.dueDeferred)}），发布前必须在 history 中交代跟进结果或未覆盖理由`,
+        );
       }
     }
 

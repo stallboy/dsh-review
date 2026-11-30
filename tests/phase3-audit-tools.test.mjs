@@ -801,3 +801,324 @@ test('R01 回归 (I18 / SPEC §5.6): AuditStageSession 严格串行化并发 run
     AuditStopUnknown,
   );
 });
+
+test('R10 回归 (SPEC §9.11 / AC-CENTRAL-SCHEDULE-06): 定时审查显式区分 trigger，强制先查历史与独立 verify 外部完成项再全仓 scan，且不误伤手动审查', async (t) => {
+  const { root, base } = await seedRepo(t);
+  const vcs = createVcs('git', root);
+  const sha = sha256Hex(patchFixture());
+
+  // 1) 造 3 类历史记录：awaiting_verification 外部完成项、到期 defer 开放项、已 approved 项（不应要求主动复查）
+  const awaitId = await writeSharedIssue(root, 'sched-ext-awaiting', {
+    findingId: 'sched-ext-awaiting',
+    module: 'math',
+    title: 'math: 定时待核验外部完成项',
+    commitMessage: 'math: 定时待核验外部完成项',
+    baseRevision: JSON.stringify(base),
+    targetFiles: '["src/math.js"]',
+    status: 'awaiting_verification',
+    decisions: [
+      '',
+      '  - action: human_takeover',
+      '    actor: alice',
+      '    at: "2026-11-20T08:00:00Z"',
+      '    reason: "外部接手"',
+      '  - action: external_completed',
+      '    actor: alice',
+      '    at: "2026-11-21T08:00:00Z"',
+      '    reason: "已手动修复"',
+    ].join('\n'),
+  });
+  await writeSharedIssue(root, 'sched-due-defer', {
+    findingId: 'sched-due-defer',
+    module: 'math',
+    title: 'math: 定时到期延期项',
+    commitMessage: 'math: 定时到期延期项',
+    baseRevision: JSON.stringify(base),
+    targetFiles: '["src/math.js"]',
+    status: 'pending',
+    decisions: [
+      '',
+      '  - action: defer',
+      '    actor: bob',
+      '    at: "2026-11-10T08:00:00Z"',
+      '    reason: "下周复核"',
+      '    review_after: "2026-11-15"',
+    ].join('\n'),
+  });
+  await writeSharedIssue(root, 'sched-approved-closed', {
+    findingId: 'sched-approved-closed',
+    module: 'math',
+    title: 'math: 已程序修复关闭项',
+    commitMessage: 'math: 已程序修复关闭项',
+    baseRevision: JSON.stringify(base),
+    targetFiles: '["src/math.js"]',
+    status: 'approved',
+    repairAttempts: `\n  - id: 1\n    option_id: opt-a\n    patch_id: 1\n    base_revision: ${JSON.stringify(base)}\n    actor: tester\n    at: "2026-11-12T08:00:00Z"\n    apply_mode: program_strict\n    result: applied\n    restored: false\n    evidence: "ok"`,
+    approval: `\n  option_id: opt-a\n  patch_id: 1\n  record_revision: 1\n  repair_attempt_id: 1\n  base_revision: ${JSON.stringify(base)}\n  patch_sha256: "${sha}"\n  approved_by: tester\n  approved_at: "2026-11-12T08:00:00Z"\n  gate_checks: ["node --version"]\n  gate_results:\n    - command: "node --version"\n      exit_code: 0\n      duration_ms: 5\n  confirmed_decisions: []\n  waived_decisions: []`,
+  });
+
+  // 模拟外部修复已提交到业务代码
+  await writeFile(path.join(root, 'src', 'math.js'), 'export const add = (a, b) => a + b;\n', 'utf8');
+  runCommand('git', ['add', 'src/math.js'], root);
+  runCommand('git', ['commit', '-qm', 'external fix landed'], root);
+  const newBase = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
+  const source = await GitHeadCandidateSource.create(root);
+
+  const stageOrder = [];
+  const scheduledSession = new AuditStageSession({
+    auditId: '20261130-110000-sched',
+    root,
+    scope: 'src',
+    baseRevision: newBase,
+    trigger: 'scheduled',
+    owner: 'tester',
+    note: '',
+    deadlineAt: new Date(Date.now() + 3600_000).toISOString(),
+    vcs,
+    store: new ReviewStore(root),
+    source,
+    stageExecutors: [],
+    executor: async ({ stage }) => {
+      stageOrder.push(stage);
+      if (stage === 'verify') {
+        return {
+          ok: true,
+          executorUsed: 'dsh-subagent',
+          output: {
+            verdict: 'resolved',
+            reason: '当前基线 add 已改为 a + b',
+            evidence: [{ path: 'src/math.js', line: 1, excerpt: 'a + b', reason: '外部修复已落地' }],
+          },
+        };
+      }
+      return { ok: true, executorUsed: 'dsh-subagent', output: { leads: [], coverage: ['src'], limits: [] } };
+    },
+  });
+
+  // 1) buildOrchestratorPrompt 含 trigger: "scheduled" 与先历史后全仓指引
+  const prompt = await scheduledSession.buildOrchestratorPrompt('headless');
+  assert.match(prompt, /"trigger": "scheduled"/);
+  assert.match(prompt, /先于全仓 `scan`/);
+  assert.match(prompt, /"awaitingVerification": 1/);
+  assert.match(prompt, /"dueDeferred": 1/);
+
+  // 2) 未查历史直接 scan 被拒绝
+  await assert.rejects(
+    scheduledSession.runStage('scan', 'dsh-subagent', { taskScope: ['src'], scenarios: [], questions: [], constraints: [] }, new AbortController().signal),
+    /queryAuditHistory/,
+  );
+  assert.deepEqual(stageOrder, [], '未查历史前不得执行 scan 执行器');
+
+  // 3) 查完历史但未先对 awaiting_verification 项执行独立 verify 直接 scan 被拒绝
+  const histEnv = await scheduledSession.queryHistory();
+  assert.equal(histEnv.items.some((i) => i.findingId === 'sched-approved-closed'), false, '默认历史查询不得包含已 approved 问题');
+  assert.equal(histEnv.items.some((i) => i.findingId === 'sched-ext-awaiting'), true);
+  await assert.rejects(
+    scheduledSession.runStage('scan', 'dsh-subagent', { taskScope: ['src'], scenarios: [], questions: [], constraints: [] }, new AbortController().signal),
+    /awaiting_verification.*sched-ext-awaiting/,
+  );
+  assert.deepEqual(stageOrder, [], '未独立 verify 待核验外部完成项前不得执行 scan 执行器');
+
+  // 4) 先完成 awaiting_verification 的独立 verify，再 scan 成功
+  const verified = await scheduledSession.runStage(
+    'verify',
+    'dsh-subagent',
+    { subjectId: 'sched-ext-awaiting', scenario: 'check_external_fix', navigation: { path: 'src/math.js', line: 1 }, expectationIndexes: [] },
+    new AbortController().signal,
+  );
+  assert.equal(verified.ok, true);
+  assert.equal(verified.verdict, 'resolved');
+
+  const scanRes = await scheduledSession.runStage(
+    'scan',
+    'dsh-subagent',
+    { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
+    new AbortController().signal,
+  );
+  assert.equal(scanRes.ok, true);
+  assert.deepEqual(stageOrder, ['verify', 'scan'], '定时审查必须先 verify 外部完成项再执行全仓 scan');
+
+  // 5) publish 遗漏 reviewedFindings 或遗漏开放/到期 defer 的 history 交代时均被可重试拒绝
+  await assert.rejects(
+    scheduledSession.publish({ findings: [], coverage: ['src'], requirements: [], history: ['已复核 sched-due-defer'] }, new AbortController().signal),
+    /reviewedFindings.*sched-ext-awaiting/,
+  );
+  await assert.rejects(
+    scheduledSession.publish({
+      findings: [],
+      coverage: ['src'],
+      requirements: [],
+      history: [],
+      reviewedFindings: [{ findingId: 'sched-ext-awaiting', status: 'resolved', reason: '已独立核验修复' }],
+    }, new AbortController().signal),
+    /history/,
+  );
+
+  // 6) 补齐 reviewedFindings 与 history 后发布与收尾成功，外部完成项关闭为 resolved
+  const pubRes = await scheduledSession.publish({
+    findings: [],
+    coverage: ['src'],
+    requirements: [],
+    history: ['已独立核验 sched-ext-awaiting 并复核到期延期项 sched-due-defer'],
+    reviewedFindings: [{ findingId: 'sched-ext-awaiting', status: 'resolved', reason: '独立 verify 确认已修复' }],
+  }, new AbortController().signal);
+  assert.equal(pubRes.ok, true);
+
+  const finalized = await finalizeIssueAudit(
+    { store: new ReviewStore(root), vcs, candidateSource: source },
+    {
+      auditId: '20261130-110000-sched',
+      baseRevision: newBase,
+      targetPath: 'src',
+      trigger: 'scheduled',
+      beforeIds: new Set([awaitId]),
+      publishedIssueIds: [awaitId],
+      runError: null,
+    },
+  );
+  assert.equal(finalized.status, 'COMMITTED', JSON.stringify(finalized));
+  const afterReview = parseReviewMarkdown(await readFile(path.join(root, '.ai-review', awaitId, 'review.md'), 'utf8'));
+  assert.equal(afterReview.meta.status, 'resolved');
+
+  // 7) 回归不死锁：若某条 awaiting_verification 的独立 verify 执行器失败，仍计入已尝试不死锁 scan，且 publish 要求显式 unverified 附非空理由
+  const failVerifyId = await writeSharedIssue(root, 'sched-ext-fail-verify', {
+    findingId: 'sched-ext-fail-verify',
+    module: 'math',
+    title: 'math: 定时核验失败不死锁项',
+    commitMessage: 'math: 定时核验失败不死锁项',
+    baseRevision: JSON.stringify(newBase),
+    targetFiles: '["src/math.js"]',
+    status: 'awaiting_verification',
+  });
+  const source2 = await GitHeadCandidateSource.create(root);
+  const nonDeadlockSession = new AuditStageSession({
+    auditId: '20261130-110500-sched',
+    root,
+    scope: 'src',
+    baseRevision: newBase,
+    trigger: 'scheduled',
+    owner: 'tester',
+    note: '',
+    deadlineAt: new Date(Date.now() + 3600_000).toISOString(),
+    vcs,
+    store: new ReviewStore(root),
+    source: source2,
+    stageExecutors: [],
+    executor: async ({ stage }) => (stage === 'verify'
+      ? { ok: false, reason: 'failed', diagnostic: '模拟复核执行器短暂失败' }
+      : { ok: true, executorUsed: 'dsh-subagent', output: { leads: [], coverage: ['src'], limits: [] } }),
+  });
+  await nonDeadlockSession.queryHistory();
+  const failedVerify = await nonDeadlockSession.runStage(
+    'verify',
+    'dsh-subagent',
+    { subjectId: 'sched-ext-fail-verify', scenario: 'check_retry', navigation: { path: 'src/math.js', line: 1 }, expectationIndexes: [] },
+    new AbortController().signal,
+  );
+  assert.equal(failedVerify.ok, false);
+  const scanAfterFailedVerify = await nonDeadlockSession.runStage(
+    'scan',
+    'dsh-subagent',
+    { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
+    new AbortController().signal,
+  );
+  assert.equal(scanAfterFailedVerify.ok, true, 'verify 执行器失败后应计入已尝试，不得死锁 scan');
+  await assert.rejects(
+    nonDeadlockSession.publish({
+      findings: [],
+      coverage: ['src'],
+      requirements: [],
+      history: ['已复核到期延期项'],
+      reviewedFindings: [{ findingId: 'sched-ext-fail-verify', status: 'unverified', reason: '   ' }],
+    }, new AbortController().signal),
+    /未核验理由/,
+  );
+  const pubUnverified = await nonDeadlockSession.publish({
+    findings: [],
+    coverage: ['src'],
+    requirements: [],
+    history: ['已复核到期延期项，sched-ext-fail-verify 复核执行器失败'],
+    reviewedFindings: [{ findingId: 'sched-ext-fail-verify', status: 'unverified', reason: '独立 verify 执行器短暂失败，留待下轮复核' }],
+  }, new AbortController().signal);
+  assert.equal(pubUnverified.ok, true);
+  const finalizedUnverified = await finalizeIssueAudit(
+    { store: new ReviewStore(root), vcs, candidateSource: source2 },
+    {
+      auditId: '20261130-110500-sched',
+      baseRevision: newBase,
+      targetPath: 'src',
+      trigger: 'scheduled',
+      beforeIds: new Set([failVerifyId]),
+      publishedIssueIds: [failVerifyId],
+      runError: null,
+    },
+  );
+  assert.equal(finalizedUnverified.status, 'COMMITTED', JSON.stringify(finalizedUnverified));
+  const afterUnverified = parseReviewMarkdown(await readFile(path.join(root, '.ai-review', failVerifyId, 'review.md'), 'utf8'));
+  assert.equal(afterUnverified.meta.status, 'awaiting_verification', 'unverified 外部完成项须保持 awaiting_verification');
+
+  // 8) 手动审查（trigger: 'manual'）不受定时审查前置顺序门禁误伤：仍可直接 scan 后再 verify 外部完成项
+  const source3 = await GitHeadCandidateSource.create(root);
+  const manualOrder = [];
+  const manualSession = new AuditStageSession({
+    auditId: '20261130-111000-manual',
+    root,
+    scope: 'src',
+    baseRevision: newBase,
+    trigger: 'manual',
+    owner: 'tester',
+    note: '',
+    deadlineAt: new Date(Date.now() + 3600_000).toISOString(),
+    vcs,
+    store: new ReviewStore(root),
+    source: source3,
+    stageExecutors: [],
+    executor: async ({ stage }) => {
+      manualOrder.push(stage);
+      if (stage === 'scan') {
+        return { ok: true, executorUsed: 'dsh-subagent', output: { leads: [], coverage: ['src'], limits: [] } };
+      }
+      return {
+        ok: true,
+        executorUsed: 'dsh-subagent',
+        output: {
+          verdict: 'resolved',
+          reason: '手动审查后置复核确认已修复',
+          evidence: [{ path: 'src/math.js', line: 1, excerpt: 'a + b', reason: '已修复' }],
+        },
+      };
+    },
+  });
+  const manualPrompt = await manualSession.buildOrchestratorPrompt('headless');
+  assert.match(manualPrompt, /"trigger": "manual"/);
+  const manualScan = await manualSession.runStage('scan', 'dsh-subagent', { taskScope: ['src'], scenarios: [], questions: [], constraints: [] }, new AbortController().signal);
+  assert.equal(manualScan.ok, true);
+  await manualSession.queryHistory();
+  const manualVerify = await manualSession.runStage(
+    'verify',
+    'dsh-subagent',
+    { subjectId: 'sched-ext-fail-verify', scenario: 'manual_verify', navigation: { path: 'src/math.js', line: 1 }, expectationIndexes: [] },
+    new AbortController().signal,
+  );
+  assert.equal(manualVerify.ok, true);
+  assert.deepEqual(manualOrder, ['scan', 'verify']);
+
+  // 9) 定时审查在无待跟进历史项（范围 'lib' 无任何历史记录）时可直接正常进入 scan
+  const emptyScheduledSession = new AuditStageSession({
+    auditId: '20261130-111500-sched-empty',
+    root,
+    scope: 'lib',
+    baseRevision: newBase,
+    trigger: 'scheduled',
+    owner: 'tester',
+    note: '',
+    deadlineAt: new Date(Date.now() + 3600_000).toISOString(),
+    vcs,
+    store: new ReviewStore(root),
+    source: source3,
+    stageExecutors: [],
+    executor: async () => ({ ok: true, executorUsed: 'dsh-subagent', output: { leads: [], coverage: ['lib'], limits: [] } }),
+  });
+  const emptyScan = await emptyScheduledSession.runStage('scan', 'dsh-subagent', { taskScope: ['lib'], scenarios: [], questions: [], constraints: [] }, new AbortController().signal);
+  assert.equal(emptyScan.ok, true);
+});

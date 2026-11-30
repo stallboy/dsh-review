@@ -9,6 +9,7 @@ test('总调度与阶段提示词保留作为数据输入的模板语法且展�
         baseRevision: 'a'.repeat(40),
         scope: 'src',
         vcsType: 'git',
+        trigger: 'manual',
         deadlineAt: '2026-11-11T13:00:00Z',
         reportPath: '.ai-review/audits/20261111-120000-src/audit.md',
         executionMode: 'session',
@@ -19,9 +20,29 @@ test('总调度与阶段提示词保留作为数据输入的模板语法且展�
         extraRequirements: ['保留 {{taskJson}} 字面值'],
     });
     assert.ok(orchestrator.includes(JSON.stringify(note)));
+    assert.match(orchestrator, /"trigger": "manual"/);
     assert.match(orchestrator, /schema_version: 1/);
     assert.match(orchestrator, /dsh-subagent/);
     assert.doesNotMatch(orchestrator, /allowedGateCommands/);
+
+    const scheduledOrchestrator = await renderAuditTemplate('orchestrator', {
+        auditId: '20261111-120000-src',
+        baseRevision: 'a'.repeat(40),
+        scope: 'src',
+        vcsType: 'git',
+        trigger: 'scheduled',
+        deadlineAt: '2026-11-11T13:00:00Z',
+        reportPath: '.ai-review/audits/20261111-120000-src/audit.md',
+        executionMode: 'headless',
+        availableRunners: ['codex', 'dsh-subagent'],
+        ownerRouting: { defaultOwner: 'tester' },
+        history: { counts: { open: 1, awaitingVerification: 1, dueDeferred: 0, humanTakeover: 0, acceptedAsIs: 0, blockingRejections: 0 }, knownModules: ['math'], windowDays: 30 },
+        focus: ['正确性'],
+        extraRequirements: [],
+    });
+    assert.match(scheduledOrchestrator, /"trigger": "scheduled"/);
+    assert.match(scheduledOrchestrator, /先于全仓 `scan`/);
+    assert.match(scheduledOrchestrator, /严禁主动复查已程序修复关闭的/);
 
     const patchPrompt = await renderAuditTemplate('patch', {
         auditId: '20261111-120000-src',
