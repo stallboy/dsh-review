@@ -37,10 +37,18 @@ const POLL_BACKOFF_MS = [2, 5, 10, 25] as const;
 let cachedRuntimePromise: Promise<LoadedWin32Runtime> | undefined;
 
 function loadWin32Runtime(): Promise<LoadedWin32Runtime> {
-  return (cachedRuntimePromise ??= import('@deepseek-ai/dsh-win32-process').then((mod) => ({
-    mod,
-    api: mod.loadWin32ProcessBindings(),
-  })));
+  if (!cachedRuntimePromise) {
+    cachedRuntimePromise = import('@deepseek-ai/dsh-win32-process')
+      .then((mod) => ({
+        mod,
+        api: mod.loadWin32ProcessBindings(),
+      }))
+      .catch((error) => {
+        cachedRuntimePromise = undefined;
+        throw error;
+      });
+  }
+  return cachedRuntimePromise;
 }
 
 function buildWin32Env(options: Pick<ProcessOptions, 'env' | 'inheritEnv'>): Record<string, string> {
@@ -85,15 +93,16 @@ async function openNamedPipe(direction: 'in' | 'out'): Promise<NamedPipeEnd> {
       resolve();
     });
   });
-  let fd: number;
+  let fd: number | undefined;
   try {
     fd = openSync(pipePath, direction === 'in' ? fsConstants.O_RDONLY : fsConstants.O_WRONLY);
+    const socket = await connPromise;
+    return { fd, socket, closeServer: () => { try { server.close(); } catch {} } };
   } catch (error) {
-    server.close();
+    if (fd !== undefined) { try { closeSync(fd); } catch {} }
+    try { server.close(); } catch {}
     throw error;
   }
-  const socket = await connPromise;
-  return { fd, socket, closeServer: () => { try { server.close(); } catch {} } };
 }
 
 interface CoreJobHooks {
@@ -243,11 +252,9 @@ async function executeWin32Job(
   let child: SpawnedJobProcess | undefined;
   let terminated = false;
   const terminate = (): void => {
-    if (terminated) return;
+    if (terminated || !child) return;
     terminated = true;
-    if (child) {
-      try { mod.terminateJob(api, child.job, 143); } catch {}
-    }
+    try { mod.terminateJob(api, child.job, 143); } catch {}
     triggerWake();
   };
 
@@ -301,11 +308,11 @@ async function executeWin32Job(
   }
 
   const sleepWakeable = (ms: number): Promise<void> => new Promise((resolve) => {
+    // 轮询期间保持定时器 ref，防止独立 Node 进程在子进程仍运行时因无其他活动句柄而提前退出。
     const id = setTimeout(() => {
       wakePoll = undefined;
       resolve();
     }, ms);
-    id.unref?.();
     wakePoll = () => {
       clearTimeout(id);
       resolve();
@@ -340,14 +347,21 @@ async function executeWin32Job(
     processTreeStopped = mod.isJobEmpty(api, child.job);
   } catch (error) {
     runtimeError = error instanceof Error ? error.message : String(error);
-    try { mod.terminateJob(api, child.job, 143); } catch {}
+    if (child) {
+      try { mod.terminateJob(api, child.job, 143); } catch {}
+    }
     processTreeStopped = false;
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener('abort', onAbort);
     stdinPipe?.socket.destroy();
-    try { mod.closeHandleChecked(api, child.process, '审查进程'); } catch {}
-    try { mod.closeHandleChecked(api, child.job, '审查进程 Job'); } catch {}
+    // 先置空 child 再关闭原生 HANDLE，杜绝 drainGuard 阶段异步回调对已释放句柄调用 TerminateJobObject。
+    const activeChild = child;
+    child = undefined;
+    if (activeChild) {
+      try { mod.closeHandleChecked(api, activeChild.process, '审查进程'); } catch {}
+      try { mod.closeHandleChecked(api, activeChild.job, '审查进程 Job'); } catch {}
+    }
   }
 
   if (processTreeStopped) {
@@ -358,7 +372,6 @@ async function executeWin32Job(
         stderrPipe?.socket.destroy();
         resolve();
       }, 2_000);
-      id.unref?.();
       void Promise.all([outDone, errDone]).then(() => {
         clearTimeout(id);
         resolve();

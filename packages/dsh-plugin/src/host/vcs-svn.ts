@@ -116,7 +116,7 @@ function svnCommitStates(root: string, output: string): Map<string, { state: str
 async function svnApprovalSnapshot(root: string, paths: string[]) {
   const targets = paths.map((file) => (file.includes('@') ? `${file}@` : file));
   const status = await svn(root, ['status', '--xml', '--verbose', '--no-ignore', '--ignore-externals', '--depth', 'empty', '--', ...targets]);
-  if (status.code !== 0 || !/<\/status>\s*$/.test(status.stdout) || Buffer.byteLength(status.stdout) >= SVN_APPROVAL_PATCH_LIMIT) {
+  if (status.processTreeStopped === false || status.code !== 0 || !/<\/status>\s*$/.test(status.stdout) || Buffer.byteLength(status.stdout) >= SVN_APPROVAL_PATCH_LIMIT) {
     throw new Error(`无法核对 SVN 补丁范围：${describeProcess(status)}`);
   }
   const entries = new Map<string, Record<string, string>>();
@@ -145,7 +145,7 @@ async function svnApprovalSnapshot(root: string, paths: string[]) {
   const versioned = files.filter((file) => file.entry && !['unversioned', 'ignored', 'external'].includes(file.entry['item'] ?? ''));
   if (versioned.length === 0) return { files, diff: '' };
   const diff = await svn(root, ['diff', '--git', '--depth', 'empty', '--', ...versioned.map((file) => svnPeg(file.file))]);
-  if (diff.code !== 0 || Buffer.byteLength(diff.stdout) >= SVN_APPROVAL_PATCH_LIMIT) {
+  if (diff.processTreeStopped === false || diff.code !== 0 || Buffer.byteLength(diff.stdout) >= SVN_APPROVAL_PATCH_LIMIT) {
     throw new Error(`无法核对 SVN 补丁内容与属性：${describeProcess(diff)}`);
   }
   return { files, diff: diff.stdout };
@@ -470,7 +470,9 @@ export class SvnAdapter implements VcsAdapter {
         }
         for (const file of [...changed].sort((left, right) => right.file.split('/').length - left.file.split('/').length)) {
           const reverted = await svn(this.root, ['revert', '--depth', 'empty', '--', file.file.includes('@') ? `${file.file}@` : file.file]);
-          if (reverted.code !== 0) throw new Error(`无法撤销 ${file.file}：${describeProcess(reverted)}`);
+          if (reverted.processTreeStopped === false || reverted.code !== 0) {
+            throw new Error(`无法撤销 ${file.file}：${describeProcess(reverted)}`);
+          }
           if (before.files.find((entry) => entry.file === file.file)?.mode !== undefined || file.mode === undefined) continue;
           const absolute = path.join(this.root, file.file);
           if (file.directory) await rmdir(absolute);

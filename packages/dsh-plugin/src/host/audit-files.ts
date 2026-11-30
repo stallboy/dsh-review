@@ -45,6 +45,7 @@ export interface AuditFilesRequest {
     stageAssert?: {
         manifest: Record<string, string>;
     };
+    timeoutMs?: number;
 }
 
 export interface AuditFilesResult {
@@ -60,6 +61,10 @@ export interface AuditFilesResult {
 
 export async function auditFiles(root: string, request: AuditFilesRequest): Promise<AuditFilesResult> {
     const cwd = await realpath(root);
+    const requiresRollbackSafety = request.op === 'publishStage' || request.op === 'rollbackStage';
+    const failUnverified = (message: string): Error => (
+        requiresRollbackSafety ? new AuditFilesRollbackError(message) : new Error(message)
+    );
     return new Promise((resolve, reject) => {
         const child = spawn(process.execPath, [fileURLToPath(new URL('./audit-files-worker.js', import.meta.url))], {
             cwd, windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
@@ -70,7 +75,7 @@ export async function auditFiles(root: string, request: AuditFilesRequest): Prom
         const timer = setTimeout(() => {
             timedOut = true;
             child.kill('SIGKILL');
-        }, 30_000);
+        }, request.timeoutMs ?? 30_000);
         timer.unref();
         const settleResolve = (value: AuditFilesResult): void => {
             if (settled) return;
@@ -90,12 +95,17 @@ export async function auditFiles(root: string, request: AuditFilesRequest): Prom
             else if (message.rollbackFailed) settleReject(new AuditFilesRollbackError(message.error ?? '评审产物发布失败且无法确认清理'));
             else settleReject(new Error(message.error ?? '评审文件操作未返回结果'));
         });
-        child.once('error', settleReject);
+        child.once('error', (error) => {
+            settleReject(failUnverified(error.message));
+        });
         child.once('close', () => {
-            settleReject(new Error(timedOut ? '核验或写入评审产物超时' : '评审文件操作未完成'));
+            settleReject(failUnverified(timedOut ? '核验或写入评审产物超时' : '评审文件操作未完成'));
         });
         child.send({ ...request, root: cwd }, error => {
-            if (error) settleReject(error);
+            if (error) {
+                if (!child.killed) child.kill('SIGKILL');
+                settleReject(failUnverified(error.message));
+            }
         });
     });
 }

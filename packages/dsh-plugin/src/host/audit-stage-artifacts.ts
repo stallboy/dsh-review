@@ -74,6 +74,7 @@ export async function publishStageArtifacts(
   report: string,
   candidates: StageCandidate[],
   seal: (manifest: StageSeal) => Promise<void>,
+  options?: { workerTimeoutMs?: number },
 ): Promise<void> {
   const artifacts = new Map<string, string>([[reportPath, report]]);
   const replacements = new Map<string, string>();
@@ -116,6 +117,7 @@ export async function publishStageArtifacts(
       op: 'publishStage',
       paths: [],
       stagePublish: { files, evidenceDirs, existingPatches },
+      ...(options?.workerTimeoutMs !== undefined ? { timeoutMs: options.workerTimeoutMs } : {}),
     });
   } catch (error) {
     if (error instanceof AuditFilesRollbackError) {
@@ -136,6 +138,7 @@ export async function publishStageArtifacts(
           writtenFiles: published.writtenFiles ?? [],
           createdDirs: published.createdDirs ?? [],
         },
+        ...(options?.workerTimeoutMs !== undefined ? { timeoutMs: options.workerTimeoutMs } : {}),
       });
     } catch {
       throw new AuditStopUnknown('评审产物发布失败且无法确认清理');

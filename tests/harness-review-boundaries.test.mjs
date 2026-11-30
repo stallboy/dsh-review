@@ -4,6 +4,7 @@ import { chmod, link, mkdtemp, readFile, realpath, symlink, writeFile, mkdir, rm
 import os from 'node:os';
 import path from 'node:path';
 import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
+import { auditFiles, AuditFilesRollbackError } from '../packages/dsh-plugin/dist/host/audit-files.js';
 import { assertStageArtifacts, createArtifactDirectory, publishStageArtifacts } from '../packages/dsh-plugin/dist/host/audit-stage-artifacts.js';
 import { AuditStopUnknown } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
 import { GitAdapter, classifySvnApprovalPatch, git, svn } from '../packages/dsh-plugin/dist/host/vcs.js';
@@ -848,4 +849,75 @@ test('R03 回归 (I12): 正常发布新建问题、更新既有问题、携带�
     // 篡改其中任一文件后 assertStageArtifacts 拒绝
     await writeFile(path.join(existingDir, '002.patch'), 'tampered', 'utf8');
     await assert.rejects(assertStageArtifacts(root, capturedManifest, [existingId, newId]), /已发布的审查产物发生变化/);
+});
+
+test('P0-1 回归: 独立 Node 进程无额外保活句柄时，runProcess 与 runProcessBuffer 轮询等待期间不会提前退出', async () => {
+    const shellUrl = new URL('../packages/dsh-plugin/dist/host/shell.js', import.meta.url).href;
+    // 子进程先关闭 stdout/stderr 再延迟 150ms 退出，确保仅靠轮询定时器保活事件循环
+    const standalone = [
+        `import { runProcess, runProcessBuffer } from ${JSON.stringify(shellUrl)};`,
+        `const textRes = await runProcess(process.execPath, ['-e', 'process.stdout.end("TEXT_OK"); process.stderr.end(); setTimeout(() => process.exit(0), 150);'], { cwd: process.cwd(), killTreeOnExit: true });`,
+        `const bufRes = await runProcessBuffer(process.execPath, ['-e', 'process.stdout.end(Buffer.from([0x00, 0x42, 0xff])); process.stderr.end(); setTimeout(() => process.exit(0), 150);'], { cwd: process.cwd(), killTreeOnExit: true });`,
+        `process.stdout.write(JSON.stringify({`,
+        `  textCode: textRes.code, textOut: textRes.stdout, textStopped: textRes.processTreeStopped,`,
+        `  bufCode: bufRes.code, bufHex: bufRes.stdout.toString('hex'), bufStopped: bufRes.processTreeStopped,`,
+        `}));`,
+    ].join('\n');
+    const result = await runProcess(process.execPath, ['--input-type=module', '-e', standalone], {
+        cwd: process.cwd(),
+        timeoutMs: 15_000,
+        killTreeOnExit: true,
+    });
+    assert.equal(result.code, 0, JSON.stringify(result));
+    assert.equal(result.timedOut, false);
+    const parsed = JSON.parse(result.stdout);
+    assert.deepEqual(parsed, {
+        textCode: 0,
+        textOut: 'TEXT_OK',
+        textStopped: true,
+        bufCode: 0,
+        bufHex: '0042ff',
+        bufStopped: true,
+    });
+});
+
+test('P1-2 回归: publishStage / rollbackStage worker 超时或异常中断时 fail-closed 转为 AuditFilesRollbackError / AuditStopUnknown', async t => {
+    const root = await createGitFixture();
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+
+    await assert.rejects(
+        auditFiles(root, {
+            op: 'publishStage',
+            paths: [],
+            timeoutMs: 1,
+            stagePublish: {
+                files: [{ path: '.ai-review/audits/20261130-timeout/audit.md', content: '# timeout\n' }],
+                evidenceDirs: [],
+                existingPatches: [],
+            },
+        }),
+        (err) => err instanceof AuditFilesRollbackError,
+    );
+
+    await assert.rejects(
+        auditFiles(root, {
+            op: 'rollbackStage',
+            paths: [],
+            timeoutMs: 1,
+            stageRollback: { writtenFiles: [], createdDirs: [] },
+        }),
+        (err) => err instanceof AuditFilesRollbackError,
+    );
+
+    await assert.rejects(
+        publishStageArtifacts(
+            root,
+            '.ai-review/audits/20261130-timeout-stage/audit.md',
+            '# timeout\n',
+            [],
+            async () => {},
+            { workerTimeoutMs: 1 },
+        ),
+        (err) => err instanceof AuditStopUnknown,
+    );
 });

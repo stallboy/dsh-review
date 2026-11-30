@@ -233,6 +233,9 @@ export async function gitMergePatchFromBase(params: {
 
         if (mergeRes.code === 0) {
             const statusRes = await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+            if (statusRes.processTreeStopped === false) {
+                return { status: 'process_tree_not_stopped', detail: '合并后读取工作区状态退出后无法确认进程树完全停止，已保留现场' };
+            }
             if (statusRes.code !== 0 || statusRes.truncated) {
                 return { status: 'unavailable', detail: `合并后无法读取完整工作区状态：${describeProcess(statusRes)}` };
             }
@@ -258,6 +261,9 @@ export async function gitMergePatchFromBase(params: {
             }
             // 清理 MERGE_HEAD / MERGE_MSG / MERGE_MODE 使后续门禁与落地提交保持单父线性状态
             const markerPaths = await runGit(['rev-parse', '--git-path', 'MERGE_HEAD', '--git-path', 'MERGE_MSG', '--git-path', 'MERGE_MODE']);
+            if (markerPaths.processTreeStopped === false) {
+                return { status: 'process_tree_not_stopped', detail: '清理合并状态路径查询退出后无法确认进程树完全停止，已保留现场' };
+            }
             if (markerPaths.code === 0) {
                 for (const line of markerPaths.stdout.trimEnd().split(/\r?\n/)) {
                     const trimmed = line.trim();
@@ -268,6 +274,9 @@ export async function gitMergePatchFromBase(params: {
         }
 
         const unmergedRes = await runGit(['ls-files', '-u', '-z']);
+        if (unmergedRes.processTreeStopped === false) {
+            return { status: 'process_tree_not_stopped', detail: '读取冲突索引退出后无法确认进程树完全停止，已保留现场' };
+        }
         const conflictPaths = [...new Set(
             unmergedRes.stdout
                 .split('\0')
