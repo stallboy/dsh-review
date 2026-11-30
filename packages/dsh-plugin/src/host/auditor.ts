@@ -81,6 +81,38 @@ export interface HeadlessAuditDeps {
   refreshCandidateSource?: () => Promise<SharedCandidateSource | undefined>;
 }
 
+export type ProductionAuditStageChannel = Awaited<ReturnType<typeof openAuditStageChannel>>;
+
+/**
+ * 生产环境统一阶段回环通道装配（AC-SELF-TEST-01 / AC-HARNESS-READ）：
+ * 由 headless 总调度、手动审查阶段入口与节点审查流程自检共同调用，单一归属路由 runAuditStage / queryAuditHistory / publishAuditArtifacts，彻底消除私有通道分叉。
+ */
+export async function openProductionAuditStageChannel(
+  session: AuditStageSession,
+  options?: { beforeDispatch?: () => void | Promise<void> },
+): Promise<ProductionAuditStageChannel> {
+  return openAuditStageChannel(async (input, reqSignal) => {
+    await options?.beforeDispatch?.();
+    const op = input['operation'];
+    if (op === 'runAuditStage') {
+      return session.runStage(
+        input['stage'] as AuditStage,
+        (input['runner'] as AuditExecutor | undefined) ?? 'dsh-subagent',
+        input['task'],
+        reqSignal,
+      );
+    }
+    if (op === 'publishAuditArtifacts') {
+      return session.publish(input['publication'], reqSignal);
+    }
+    if (op === 'queryAuditHistory') {
+      const { operation: _op, ...queryFields } = input;
+      return session.queryHistory(parseAuditHistoryQueryParams(queryFields));
+    }
+    throw new Error(`未知阶段操作：${String(op ?? '')}`);
+  });
+}
+
 export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<AuditOutcome> {
   const { store, vcs, settings, lease, log } = deps;
   const root = store.repoRoot;
@@ -138,26 +170,8 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
     };
   }
 
-  // 打开本轮专属一次性回环阶段通道（结束立即撤销凭据）
-  const channel = await openAuditStageChannel(async (input, reqSignal) => {
-    const op = input['operation'];
-    if (op === 'runAuditStage') {
-      return session.runStage(
-        input['stage'] as AuditStage,
-        (input['runner'] as AuditExecutor | undefined) ?? 'dsh-subagent',
-        input['task'],
-        reqSignal,
-      );
-    }
-    if (op === 'publishAuditArtifacts') {
-      return session.publish(input['publication'], reqSignal);
-    }
-    if (op === 'queryAuditHistory') {
-      const { operation: _op, ...queryFields } = input;
-      return session.queryHistory(parseAuditHistoryQueryParams(queryFields));
-    }
-    throw new Error(`未知阶段操作：${String(op ?? '')}`);
-  });
+  // 打开本轮专属一次性生产回环阶段通道（结束立即撤销凭据）
+  const channel = await openProductionAuditStageChannel(session);
 
   const fullPrompt = [
     orchestratorPrompt,

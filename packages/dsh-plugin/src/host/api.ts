@@ -206,6 +206,7 @@ export class ReviewApi implements ApiHost {
     return runAuditSelfTest({
       stageExecutors: settings.stageExecutors,
       ...(settings.dshCommand ? { dshCommand: settings.dshCommand } : {}),
+      settings,
       ...(this.deps.auditStageExecutor ? { executor: this.deps.auditStageExecutor } : {}),
       signal,
       log: (line) => onProgress?.('self-test', line),
