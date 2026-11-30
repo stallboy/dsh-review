@@ -29,6 +29,7 @@ import { ApiError } from './types.js';
 export class FixSessionRegistry {
   private readonly filePath: string;
   private entries = new Map<string, FixSessionOccupancy>();
+  private inFlightCreations = new Map<string, string>();
   private unsubscribes = new Map<string, () => void>();
   private loaded = false;
 
@@ -74,7 +75,7 @@ export class FixSessionRegistry {
     return this.entries.values().next().value;
   }
 
-  async acquire(entry: FixSessionOccupancy): Promise<void> {
+  async acquire(entry: FixSessionOccupancy): Promise<string> {
     await this.load();
     if (this.entries.has(entry.root)) {
       const current = this.entries.get(entry.root)!;
@@ -84,16 +85,36 @@ export class FixSessionRegistry {
         `工作副本正被交互式提案会话占用（${current.candidateId} / session ${current.sessionId || '启动中'}），须先确认停止并收尾或清理后再操作`,
       );
     }
-    this.entries.set(entry.root, entry);
-    await this.persist();
+    const token = entry.occupancyToken || randomUUID();
+    const stored: FixSessionOccupancy = { ...entry, occupancyToken: token };
+    this.entries.set(stored.root, stored);
+    if (stored.state === 'creating') {
+      this.inFlightCreations.set(stored.root, token);
+    }
+    try {
+      await this.persist();
+    } catch (error) {
+      this.entries.delete(stored.root);
+      this.finishCreation(stored.root, token);
+      throw error;
+    }
+    return token;
   }
 
-  async updateSessionId(root: string, sessionId: string): Promise<void> {
+  finishCreation(root: string, token: string): void {
+    if (this.inFlightCreations.get(root) === token) {
+      this.inFlightCreations.delete(root);
+    }
+  }
+
+  async updateSessionId(root: string, token: string, sessionId: string): Promise<boolean> {
     const entry = this.entries.get(root);
-    if (!entry) return;
+    if (!entry) return false;
+    if (entry.occupancyToken && entry.occupancyToken !== token) return false;
     entry.sessionId = sessionId;
     entry.state = 'active';
     await this.persist();
+    return true;
   }
 
   attachTurnListener(root: string, unsubscribe: () => void): void {
@@ -102,8 +123,9 @@ export class FixSessionRegistry {
   }
 
   /**
-   * 仅当根会话已确认停止（宿主提供 stopSession 并返回 true，或由宿主维护窗口 withAuditSessionIdle 确认空闲）
-   * 且业务工作区经还原后确认干净时，才释放持久化占用。缺失停止核验能力时 fail-closed 保留占用。
+   * 仅当无本进程创建中会话、根会话已确认停止（宿主提供 stopSession 并返回 true，或由宿主维护窗口
+   * withAuditSessionIdle 确认空闲）且业务工作区经还原后确认干净时，才释放持久化占用。
+   * 创建中或缺失停止核验能力时 fail-closed 保留占用。
    */
   async releaseVerified(
     root: string,
@@ -114,19 +136,28 @@ export class FixSessionRegistry {
     await this.load();
     const entry = this.entries.get(root);
     if (!entry) return true;
-    entry.state = 'verifying';
-    await this.persist().catch(() => undefined);
+    // 本进程仍在执行 createFixSession（含尚未拿到 sessionId 与正在投递提示词）时严禁释放，防止新会话失去互斥保护。
+    if (this.inFlightCreations.has(root)) return false;
 
-    if (entry.sessionId && !options?.sessionIdleConfirmed) {
+    if (!options?.sessionIdleConfirmed) {
+      // 未经宿主维护窗口确认空闲时，缺失 stopSession 能力必须 fail-closed，空 sessionId 同样不得绕过核验。
       if (!stopSession) return false;
-      const stopped = await stopSession(entry.sessionId, AbortSignal.timeout(15_000), Promise.resolve(true)).catch(() => false);
-      if (!stopped) return false;
+      entry.state = 'verifying';
+      await this.persist().catch(() => undefined);
+      if (entry.sessionId) {
+        const stopped = await stopSession(entry.sessionId, AbortSignal.timeout(15_000), Promise.resolve(true)).catch(() => false);
+        if (!stopped) return false;
+      }
+    } else {
+      entry.state = 'verifying';
+      await this.persist().catch(() => undefined);
     }
 
     await runtime.vcs.revertBusinessWorkspace().catch(() => undefined);
     const clean = await runtime.vcs.ensureCleanWorkspace().catch(() => null);
     if (!clean?.clean) return false;
 
+    if (this.entries.get(root) !== entry || this.inFlightCreations.has(root)) return false;
     this.unsubscribes.get(root)?.();
     this.unsubscribes.delete(root);
     this.entries.delete(root);
@@ -134,8 +165,16 @@ export class FixSessionRegistry {
     return true;
   }
 
-  /** 仅在 createFixSession 尚未创建出任何会话且工作区未动时同步回滚占位。 */
-  async abortUncreated(root: string): Promise<void> {
+  /** 仅在 createFixSession 尚未创建出任何会话且工作区未动时，按 occupancyToken 精确回滚对应占位。 */
+  async abortUncreated(root: string, token: string): Promise<void> {
+    const entry = this.entries.get(root);
+    if (!entry) {
+      this.finishCreation(root, token);
+      return;
+    }
+    if (entry.occupancyToken && entry.occupancyToken !== token) return;
+    if (entry.sessionId) return;
+    this.finishCreation(root, token);
     this.unsubscribes.get(root)?.();
     this.unsubscribes.delete(root);
     this.entries.delete(root);
@@ -210,7 +249,7 @@ export async function handleCreateFixSession(
     const prompt = wrapAgentPrompt(systemPrompt, userPrompt);
     const title = `提案修订：${meta.title}（${option.id}）`;
 
-    await registry.acquire({
+    const occupancyToken = await registry.acquire({
       root: runtime.root,
       candidateId: candidate.id,
       optionId: option.id,
@@ -221,7 +260,7 @@ export async function handleCreateFixSession(
       state: 'creating',
     });
 
-    return { candidate, option, patch, prompt, title };
+    return { candidate, option, patch, prompt, title, occupancyToken };
   });
 
   const ownerSessionId = url.searchParams.get('sessionId') ?? undefined;
@@ -236,18 +275,25 @@ export async function handleCreateFixSession(
       ...(ownerSessionId ? { ownerSessionId } : {}),
       onCreated: async (sid) => {
         sessionId = sid;
-        await registry.updateSessionId(runtime.root, sid);
+        await registry.updateSessionId(runtime.root, prepared.occupancyToken, sid);
       },
     });
     sessionId = created.sessionId;
-    await registry.updateSessionId(runtime.root, sessionId);
+    await registry.updateSessionId(runtime.root, prepared.occupancyToken, sessionId);
   } catch (error) {
-    // 若创建失败，仅在确认工作区仍干净且未留下会话时释放占位；否则保留占用等待核验。
-    const clean = await runtime.vcs.ensureCleanWorkspace().catch(() => null);
-    if (clean?.clean && !sessionId) {
-      await registry.abortUncreated(runtime.root);
+    if (sessionId) {
+      // 异常前已创建出会话（如 prompt 投递失败）：确保持久化该 sessionId 并保留占用等待停止核验。
+      await registry.updateSessionId(runtime.root, prepared.occupancyToken, sessionId).catch(() => undefined);
+    } else {
+      // 仅在确认工作区仍干净且未留下会话时按 occupancyToken 精确回滚占位；否则保留占用等待核验。
+      const clean = await runtime.vcs.ensureCleanWorkspace().catch(() => null);
+      if (clean?.clean) {
+        await registry.abortUncreated(runtime.root, prepared.occupancyToken);
+      }
     }
     throw error;
+  } finally {
+    registry.finishCreation(runtime.root, prepared.occupancyToken);
   }
 
   // 宿主提供 withAuditSessionIdle 时仅以其维护窗口作为自动释放信号，避免 onAuditTurnEnd 抢先终止多轮活跃交互会话；

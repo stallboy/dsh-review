@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
+import { openAuditStageChannel } from '../packages/dsh-plugin/dist/host/audit-stage-channel.js';
 import { AuditStopUnknown } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
 import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
 import { parseReviewMarkdown } from '../packages/dsh-plugin/dist/host/frontmatter.js';
@@ -591,4 +592,212 @@ test('Phase 3 (AC-RUNNER-01 / AC-API-01): AuditStopUnknown 不清 stageProcessAc
   });
   assert.equal(localFix.status, 409);
   assert.match(localFix.body.error.message, /local/);
+});
+
+test('R01 回归 (I18 / SPEC §5.6): AuditStageSession 严格串行化并发 runStage 与 publish，并保持 queryHistory 只读并发可用', async (t) => {
+  const { root, base } = await seedRepo(t);
+  const vcs = createVcs('git', root);
+  const store = new ReviewStore(root);
+  const source = await GitHeadCandidateSource.create(root);
+
+  const states = [];
+  let releaseFirstScan;
+  let firstScanStarted;
+  const firstScanEntered = new Promise((resolve) => { firstScanStarted = resolve; });
+  let releaseVerify;
+  let verifyStarted;
+  const verifyEntered = new Promise((resolve) => { verifyStarted = resolve; });
+  let executorCalls = 0;
+
+  const session = new AuditStageSession({
+    auditId: '20261130-100000-r01',
+    root,
+    scope: '.',
+    baseRevision: base,
+    trigger: 'manual',
+    owner: 'tester',
+    note: '',
+    deadlineAt: new Date(Date.now() + 3600_000).toISOString(),
+    vcs,
+    store,
+    source,
+    stageExecutors: [],
+    onStageStateChange: async (active) => { states.push(active); },
+    executor: async ({ stage, cwd }) => {
+      executorCalls += 1;
+      if (stage === 'scan') {
+        await writeFile(path.join(cwd, 'src', 'math.js'), 'export const add = (a, b) => a * b;\n', 'utf8');
+        firstScanStarted();
+        await new Promise((resolve) => { releaseFirstScan = resolve; });
+        return {
+          ok: true,
+          executorUsed: 'dsh-subagent',
+          output: {
+            leads: [{ leadId: 'l-r01', entry: 'add', path: 'src/math.js', line: 1, precondition: 'call', expected: '+', impact: 'wrong' }],
+            coverage: ['src'],
+            limits: [],
+          },
+        };
+      }
+      await writeFile(path.join(cwd, 'src', 'math.js'), 'export const add = (a, b) => 42;\n', 'utf8');
+      verifyStarted();
+      await new Promise((resolve) => { releaseVerify = resolve; });
+      return {
+        ok: true,
+        executorUsed: 'dsh-subagent',
+        output: {
+          verdict: 'confirmed',
+          reason: '复核确认',
+          evidence: [{ path: 'src/math.js', line: 1, excerpt: 'export const add', reason: '源码行' }],
+        },
+      };
+    },
+  });
+
+  // 1) 并发调用两次 runStage：第二次立即被拒，不还原正在运行的第一次工作区，也不提前清除 stageProcessActive
+  const firstScanPromise = session.runStage('scan', 'dsh-subagent', { taskScope: ['src'], scenarios: [], questions: [], constraints: [] }, new AbortController().signal);
+  await firstScanEntered;
+  assert.deepEqual(states, [true]);
+
+  await assert.rejects(
+    session.runStage('scan', 'dsh-subagent', { taskScope: ['src'], scenarios: [], questions: [], constraints: [] }, new AbortController().signal),
+    /串行/,
+  );
+  assert.equal(executorCalls, 1, '被拒绝的并发 runStage 不得启动第二个执行器');
+  assert.deepEqual(states, [true], '被拒绝的并发 runStage 不得提前清除 stageProcessActive');
+  assert.equal(
+    await readFile(path.join(root, 'src', 'math.js'), 'utf8'),
+    'export const add = (a, b) => a * b;\n',
+    '被拒绝的并发 runStage 不得提前还原运行中的工作区',
+  );
+
+  // 只读 queryHistory 在阶段运行期间仍可并发调用
+  const histDuringStage = await session.queryHistory();
+  assert.equal(histDuringStage.total, 0);
+
+  releaseFirstScan();
+  const scanRes = await firstScanPromise;
+  assert.equal(scanRes.ok, true);
+  assert.deepEqual(states, [true, false]);
+  assert.equal(await readFile(path.join(root, 'src', 'math.js'), 'utf8'), 'export const add = (a, b) => a - b;\n');
+
+  // 2) 已有 scan 结果后，verify 运行期间并发调用 publish 必须被拦截；待 verify 完成还原后再 publish 成功
+  const verifyPromise = session.runStage('verify', 'dsh-subagent', { subjectId: 'l-r01', scenario: 'check', navigation: { path: 'src/math.js', line: 1 }, expectationIndexes: [] }, new AbortController().signal);
+  await verifyEntered;
+  assert.deepEqual(states, [true, false, true]);
+
+  await assert.rejects(
+    session.publish({ findings: [], coverage: ['src'], requirements: [], history: [] }, new AbortController().signal),
+    /串行/,
+  );
+  assert.deepEqual(states, [true, false, true], '被拒绝的并发 publish 不得改变 stageProcessActive');
+  assert.equal(
+    await readFile(path.join(root, 'src', 'math.js'), 'utf8'),
+    'export const add = (a, b) => 42;\n',
+    '被拒绝的并发 publish 不得提前还原 verify 阶段工作区',
+  );
+
+  releaseVerify();
+  const verifyRes = await verifyPromise;
+  assert.equal(verifyRes.ok, true);
+  assert.deepEqual(states, [true, false, true, false]);
+  assert.equal(await readFile(path.join(root, 'src', 'math.js'), 'utf8'), 'export const add = (a, b) => a - b;\n');
+
+  const pubRes = await session.publish({ findings: [], coverage: ['src'], requirements: [], history: [] }, new AbortController().signal);
+  assert.equal(pubRes.ok, true);
+
+  // 3) 经真实 openAuditStageChannel 并发 POST 两次 runAuditStage：HTTP 层同样严格串行拒绝并发请求
+  let releaseHttpScan;
+  let httpScanStarted;
+  const httpScanEntered = new Promise((resolve) => { httpScanStarted = resolve; });
+  let httpExecCalls = 0;
+  const httpSession = new AuditStageSession({
+    auditId: '20261130-100100-r01-http',
+    root,
+    scope: '.',
+    baseRevision: base,
+    trigger: 'manual',
+    owner: 'tester',
+    note: '',
+    deadlineAt: new Date(Date.now() + 3600_000).toISOString(),
+    vcs,
+    store,
+    source,
+    stageExecutors: [],
+    executor: async () => {
+      httpExecCalls += 1;
+      httpScanStarted();
+      await new Promise((resolve) => { releaseHttpScan = resolve; });
+      return { ok: true, executorUsed: 'dsh-subagent', output: { leads: [], coverage: ['src'], limits: [] } };
+    },
+  });
+  const channel = await openAuditStageChannel(async (input, reqSignal) => {
+    if (input.operation === 'runAuditStage') {
+      return httpSession.runStage(input.stage, input.runner ?? 'dsh-subagent', input.task, reqSignal);
+    }
+    throw new Error(`unsupported ${String(input.operation)}`);
+  });
+  t.after(() => channel.close());
+
+  const postStage = () => fetch(channel.url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${channel.token}`,
+    },
+    body: JSON.stringify({
+      operation: 'runAuditStage',
+      stage: 'scan',
+      runner: 'dsh-subagent',
+      task: { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
+    }),
+  });
+
+  const firstHttpReq = postStage();
+  await httpScanEntered;
+  const secondHttpRes = await postStage();
+  assert.equal(secondHttpRes.status, 409);
+  const secondBody = await secondHttpRes.json();
+  assert.match(secondBody.error, /串行/);
+  assert.equal(httpExecCalls, 1);
+
+  releaseHttpScan();
+  const firstHttpRes = await firstHttpReq;
+  assert.equal(firstHttpRes.status, 200);
+  const firstBody = await firstHttpRes.json();
+  assert.equal(firstBody.result.ok, true);
+
+  // 4) P1-1 回归：publish 期间触发 AuditStopUnknown 时记录粘滞 stopUnknownReason，后续 runStage 与 publish 持续被粘滞阻断
+  const pubStopSession = new AuditStageSession({
+    auditId: '20261130-100200-r01-pub-stop',
+    root,
+    scope: '.',
+    baseRevision: base,
+    trigger: 'manual',
+    owner: 'tester',
+    note: '',
+    deadlineAt: new Date(Date.now() + 3600_000).toISOString(),
+    vcs,
+    store,
+    source,
+    stageExecutors: [],
+    executor: async () => ({ ok: true, executorUsed: 'dsh-subagent', output: { leads: [], coverage: ['src'], limits: [] } }),
+    onSeal: async () => {
+      throw new AuditStopUnknown('模拟 publish 阶段遇到未知停止态');
+    },
+  });
+  await pubStopSession.runStage('scan', 'dsh-subagent', { taskScope: ['src'], scenarios: [], questions: [], constraints: [] }, new AbortController().signal);
+  await assert.rejects(
+    pubStopSession.publish({ findings: [], coverage: ['src'], requirements: [], history: [] }, new AbortController().signal),
+    AuditStopUnknown,
+  );
+  assert.match(pubStopSession.getStopUnknownReason() ?? '', /未知停止态/);
+  await assert.rejects(
+    pubStopSession.runStage('scan', 'dsh-subagent', { taskScope: ['src'], scenarios: [], questions: [], constraints: [] }, new AbortController().signal),
+    AuditStopUnknown,
+  );
+  await assert.rejects(
+    pubStopSession.publish({ findings: [], coverage: ['src'], requirements: [], history: [] }, new AbortController().signal),
+    AuditStopUnknown,
+  );
 });

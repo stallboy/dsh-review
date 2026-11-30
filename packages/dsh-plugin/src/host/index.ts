@@ -254,6 +254,8 @@ async function createDshSession(
   }
   const sessionId = typeof created?.sessionId === 'string' ? created.sessionId : '';
   if (!sessionId) throw new Error(`创建 DSH ${label}会话未返回 sessionId`);
+  // 拿到 sessionId 后立即回调登记，缩小会话已创建但占用/租约尚未记录 sessionId 的窗口。
+  await input.onCreated?.(sessionId);
   if (controller.rename) {
     try {
       await controller.rename({ sessionId, title: input.title });
@@ -262,7 +264,6 @@ async function createDshSession(
     }
   }
   const inherited: ReturnType<typeof inheritOwnerPolicy> = label === '审查' ? {} : inheritOwnerPolicy(host, input.ownerSessionId ?? '', sessionId);
-  await input.onCreated?.(sessionId);
   try {
     const prompted = await controller.prompt(
       {
