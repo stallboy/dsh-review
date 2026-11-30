@@ -569,3 +569,93 @@ test('Phase 2B: stampSvnApprovalSource 保留新增/二进制补丁来源绑定�
   assert.equal(existsSync(path.join(wc, '.git')), false, 'Mode C 提交后仍严禁存在内部 .git');
   assert.match(await readFile(path.join(wc, 'src', 'app.js'), 'utf8'), /line 3 merged-both/);
 });
+
+test('Phase 2B (R06): SVN 无上下文漂移严格应用路径在首次修改工作区前拦截 shadow_git 白名单外与排除文件', async (t) => {
+  const baseText = ['line 1', 'line 2', 'line 3', 'line 4'].join('\n') + '\n';
+  const { wc, shadowRoot, call, vcs, baseRev, binding } = await createLiveSvnFixture(t, {
+    'src/app.js': baseText,
+    'other/readme.txt': 'hello\n',
+    '.ai-review/reviewers.yml': 'default_owner: tester\nshadow_git:\n  include_paths: ["other"]\n',
+  });
+
+  // 制造一个在当前工作副本无上下文漂移（svn patch 严格应用本可直接成功）的补丁
+  const patchedText = baseText.replace('line 2', 'line 2 strict-patched');
+  await writeFile(path.join(wc, 'src', 'app.js'), patchedText);
+  const patchText = call('diff', '--', 'src/app.js');
+  call('revert', '-R', '--', 'src');
+
+  const id = await commitSvnCandidate(wc, call, {
+    slug: 'svn-strict-whitelist',
+    baseRev,
+    binding,
+    patchText,
+    targetFiles: ['src/app.js'],
+  });
+
+  const store = new ReviewStore(wc);
+  const approve = (jobId) => runApprovalTransaction(
+    {
+      store,
+      vcs,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        repoRoot: wc,
+        vcsType: 'svn',
+        shadowGitRoot: shadowRoot,
+        owner: 'tester',
+        runner: 'manual',
+        autoFixOnFailure: false,
+        syncBeforeApprove: false,
+      },
+      jobId,
+      log: () => {},
+      sharedSource: async () => new SvnBaseCandidateSource(wc),
+    },
+    {
+      id,
+      guard: { expectedRevision: 1, expectedOwner: 'tester', expectedUpdatedAt: TS },
+      optionId: 'opt-a',
+      patchId: 1,
+      confirmedDecisions: [],
+      waivedDecisions: [],
+      actor: 'tester',
+    },
+  );
+
+  // 1) shadow_git.include_paths: ["other"] 必须拦截触及 src/app.js 的严格应用，不触碰工作区且不建影子库
+  const blockedWhitelist = await approve('svn-strict-whitelist-blocked');
+  assert.equal(blockedWhitelist.status, 'ABORTED', JSON.stringify(blockedWhitelist));
+  assert.equal(blockedWhitelist.reason, 'INVALID_CANDIDATE');
+  assert.match(blockedWhitelist.message, /白名单之外/);
+  assert.match(blockedWhitelist.message, /src\/app\.js/);
+  assert.equal((await vcs.ensureCleanWorkspace()).clean, true, '被白名单拦截后 SVN 工作副本必须保持完全干净');
+  assert.equal(await readFile(path.join(wc, 'src', 'app.js'), 'utf8'), baseText);
+  assert.equal(existsSync(shadowRoot), false, '纯配置核验拦截不得提前创建外部影子 Git 目录');
+
+  // 2) shadow_git.exclude_paths 命中 src/app.js 时同样在严格应用前拦截且不建影子库
+  await writeFile(
+    path.join(wc, '.ai-review', 'reviewers.yml'),
+    'default_owner: tester\nshadow_git:\n  include_paths: ["src"]\n  exclude_paths: ["*.js"]\n',
+  );
+  call('commit', '-qm', 'exclude js');
+  call('update', '-q');
+  const blockedExclude = await approve('svn-strict-exclude-blocked');
+  assert.equal(blockedExclude.status, 'ABORTED', JSON.stringify(blockedExclude));
+  assert.equal(blockedExclude.reason, 'INVALID_CANDIDATE');
+  assert.match(blockedExclude.message, /排除规则/);
+  assert.match(blockedExclude.message, /src\/app\.js/);
+  assert.equal((await vcs.ensureCleanWorkspace()).clean, true, '被排除规则拦截后 SVN 工作副本必须保持完全干净');
+  assert.equal(existsSync(shadowRoot), false, '排除规则核验拦截不得提前创建外部影子 Git 目录');
+
+  // 3) shadow_git.include_paths: ["src"]（无排除命中）时，同补丁严格应用正常通过并提交
+  await writeFile(
+    path.join(wc, '.ai-review', 'reviewers.yml'),
+    'default_owner: tester\nshadow_git:\n  include_paths: ["src"]\n',
+  );
+  call('commit', '-qm', 'allow src');
+  call('update', '-q');
+  const allowed = await approve('svn-strict-whitelist-ok');
+  assert.equal(allowed.status, 'COMMITTED', JSON.stringify(allowed));
+  assert.equal(await readFile(path.join(wc, 'src', 'app.js'), 'utf8'), patchedText);
+  assert.equal(existsSync(shadowRoot), false, '严格应用成功不应触发无谓的影子 Git 首次建库扫描');
+});

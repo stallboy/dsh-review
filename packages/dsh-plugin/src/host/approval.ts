@@ -21,8 +21,9 @@ import {
 } from './approval-preconditions.js';
 import { isRepoRelativePath } from './invariants.js';
 import { isAiReviewPath } from './patch.js';
-import { defaultShadowGitConfig, loadReviewers } from './reviewers.js';
+import { defaultShadowGitConfig, loadReviewers, type ShadowGitConfig } from './reviewers.js';
 import {
+  checkShadowWhitelist,
   ensureSvnShadowBaseline,
   mergeSvnPatchWithShadowGit,
   resolveShadowGitDir,
@@ -160,6 +161,19 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
       }
 
       const { candidate, option, patchEntry, rawBytes, patchText, approvedPatchPaths } = snapshot;
+      let svnShadowConfig: ShadowGitConfig | undefined;
+      if (vcs.type === 'svn') {
+        // AC-APPROVE-MERGE-01：首次修改业务工作区前执行纯配置范围核验，防止严格应用跳过白名单/排除拦截且不提前建影子库。
+        const reviewersConfig = await loadReviewers(vcs.root, snapshot.source).catch(() => null);
+        svnShadowConfig = reviewersConfig?.shadowGit ?? defaultShadowGitConfig();
+        const scopeCheck = checkShadowWhitelist(svnShadowConfig, approvedPatchPaths);
+        if (!scopeCheck.ok) {
+          emitStage('apply', 'failed', scopeCheck.detail);
+          emitStage('agent_assist', 'skipped');
+          return finalizeOutcome(abort('INVALID_CANDIDATE', scopeCheck.detail));
+        }
+      }
+
       const preHead = currentBase;
       const preBranch = vcs.type === 'git' ? (await vcs.getCurrentBranch?.()) ?? null : null;
       if (vcs.type === 'git' && !preBranch) {
@@ -298,10 +312,9 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
             });
           }
         } else {
-          // SVN（SPEC §5.2.1）：经项目外纯元数据影子 Git 基于 Base 构造 P_k 并执行原生三方合并
+          // SVN（AC-APPROVE-MERGE-01）：经项目外纯元数据影子 Git 基于 Base 构造 P_k 并执行原生三方合并
           log('严格应用遇到上下文冲突，尝试经外部纯元数据影子 Git 基于 Base 执行三方合并');
-          const reviewersConfig = await loadReviewers(vcs.root, snapshot.source).catch(() => null);
-          const shadowConfig = reviewersConfig?.shadowGit ?? defaultShadowGitConfig();
+          const shadowConfig = svnShadowConfig ?? defaultShadowGitConfig();
           const shadowMerged = await mergeSvnPatchWithShadowGit({
             svnRoot: vcs.root,
             ...(settings.shadowGitRoot ? { shadowGitRoot: settings.shadowGitRoot } : {}),
@@ -629,6 +642,7 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
               svnRoot: vcs.root,
               currentSvnRev: landed.outcome.commitRevision,
               ...(settings.shadowGitRoot ? { shadowGitRoot: settings.shadowGitRoot } : {}),
+              ...(svnShadowConfig ? { config: svnShadowConfig } : {}),
             }).catch(() => undefined);
           }
         }
