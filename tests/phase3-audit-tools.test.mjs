@@ -766,4 +766,38 @@ test('R01 回归 (I18 / SPEC §5.6): AuditStageSession 严格串行化并发 run
   assert.equal(firstHttpRes.status, 200);
   const firstBody = await firstHttpRes.json();
   assert.equal(firstBody.result.ok, true);
+
+  // 4) P1-1 回归：publish 期间触发 AuditStopUnknown 时记录粘滞 stopUnknownReason，后续 runStage 与 publish 持续被粘滞阻断
+  const pubStopSession = new AuditStageSession({
+    auditId: '20261130-100200-r01-pub-stop',
+    root,
+    scope: '.',
+    baseRevision: base,
+    trigger: 'manual',
+    owner: 'tester',
+    note: '',
+    deadlineAt: new Date(Date.now() + 3600_000).toISOString(),
+    vcs,
+    store,
+    source,
+    stageExecutors: [],
+    executor: async () => ({ ok: true, executorUsed: 'dsh-subagent', output: { leads: [], coverage: ['src'], limits: [] } }),
+    onSeal: async () => {
+      throw new AuditStopUnknown('模拟 publish 阶段遇到未知停止态');
+    },
+  });
+  await pubStopSession.runStage('scan', 'dsh-subagent', { taskScope: ['src'], scenarios: [], questions: [], constraints: [] }, new AbortController().signal);
+  await assert.rejects(
+    pubStopSession.publish({ findings: [], coverage: ['src'], requirements: [], history: [] }, new AbortController().signal),
+    AuditStopUnknown,
+  );
+  assert.match(pubStopSession.getStopUnknownReason() ?? '', /未知停止态/);
+  await assert.rejects(
+    pubStopSession.runStage('scan', 'dsh-subagent', { taskScope: ['src'], scenarios: [], questions: [], constraints: [] }, new AbortController().signal),
+    AuditStopUnknown,
+  );
+  await assert.rejects(
+    pubStopSession.publish({ findings: [], coverage: ['src'], requirements: [], history: [] }, new AbortController().signal),
+    AuditStopUnknown,
+  );
 });

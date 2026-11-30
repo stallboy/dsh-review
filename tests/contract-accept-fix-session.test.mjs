@@ -616,6 +616,74 @@ test('R02 回归 (AC-API-01 / SPEC §5.4): onCreated 在 rename 前立即触发�
   assert.equal(api.fixSessionGuard.activeFor(root), undefined);
 });
 
+test('R02 P2-1 回归：重启后遗留 creating(空 sessionId) 缺 stopSession fail-closed、有 stopSession 可清理；旧格式无 occupancyToken 兼容', async () => {
+  const root = await createGitFixture();
+  const candidate = await candidateFixture(root, '20261130-fix-restart-persist', { comments: [{ id: 'c1' }] });
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'dcr-fix-restart-'));
+  const statePath = path.join(stateDir, 'runtime-state.json');
+  const fixSessionsPath = path.join(stateDir, 'fix-sessions.json');
+
+  // 1) 重启后磁盘遗留 state='creating' 且 sessionId=''
+  await writeFile(fixSessionsPath, JSON.stringify([{
+    root,
+    candidateId: candidate.id,
+    optionId: 'opt-a',
+    patchId: 1,
+    sessionId: '',
+    owner: 'tester',
+    createdAt: new Date().toISOString(),
+    state: 'creating',
+  }]), 'utf8');
+
+  // 缺失 stopAuditSession 能力时必须 fail-closed 返回 409 并保留占用
+  const { api: apiNoStop, base: baseNoStop } = await startApi(root, {}, { statePath });
+  assert.equal(apiNoStop.fixSessionGuard.activeFor(root)?.state, 'creating');
+  const failClosedRes = await post(baseNoStop, '/fix-session/release', { confirmStopped: true });
+  assert.equal(failClosedRes.status, 409, '重启遗留 creating(空 sessionId) 在缺失 stopAuditSession 时必须 fail-closed');
+  assert.ok(apiNoStop.fixSessionGuard.activeFor(root), '占用必须保持');
+
+  // 具备 stopAuditSession 能力且工作区干净时，允许经 confirmStopped=true 释放重启遗留的 creating 占位
+  const { api: apiWithStop, base: baseWithStop } = await startApi(root, {}, {
+    statePath,
+    stopAuditSession: async () => true,
+  });
+  const okCreatingRelease = await post(baseWithStop, '/fix-session/release', { confirmStopped: true });
+  assert.equal(okCreatingRelease.status, 200);
+  assert.equal(apiWithStop.fixSessionGuard.activeFor(root), undefined);
+
+  // 2) 旧格式 fix-sessions.json（无 occupancyToken、有 sessionId）加载后保持互斥并可正常核验释放
+  await writeFile(fixSessionsPath, JSON.stringify([{
+    root,
+    candidateId: candidate.id,
+    optionId: 'opt-a',
+    patchId: 1,
+    sessionId: 'legacy-sess-1',
+    owner: 'tester',
+    createdAt: new Date().toISOString(),
+    state: 'active',
+  }]), 'utf8');
+
+  const stopCalls = [];
+  const { api: apiLegacy, base: baseLegacy } = await startApi(root, {}, {
+    statePath,
+    createFixSession: async () => ({ sessionId: 'should-not-create' }),
+    stopAuditSession: async (sid) => {
+      stopCalls.push(sid);
+      return true;
+    },
+  });
+  assert.equal(apiLegacy.fixSessionGuard.activeFor(root)?.sessionId, 'legacy-sess-1');
+  assert.equal(apiLegacy.fixSessionGuard.activeFor(root)?.occupancyToken, undefined);
+
+  const blockedRes = await post(baseLegacy, '/fix-session', fixReq(candidate.id));
+  assert.equal(blockedRes.status, 409, '旧格式占用记录加载后必须继续阻塞并发写');
+
+  const legacyRelease = await post(baseLegacy, '/fix-session/release', { confirmStopped: true });
+  assert.equal(legacyRelease.status, 200);
+  assert.deepEqual(stopCalls, ['legacy-sess-1']);
+  assert.equal(apiLegacy.fixSessionGuard.activeFor(root), undefined);
+});
+
 test('§4.5：SVN authorStats 用 svn log --xml 聚合作者，且正文不渲染空邮箱', { skip: !hasSvn }, async () => {
   const base = await mkdtemp(path.join(os.tmpdir(), 'dcr-svn-stats-'));
   const repo = path.join(base, 'repo');

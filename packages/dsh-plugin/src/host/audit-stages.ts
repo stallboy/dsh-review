@@ -6,7 +6,7 @@
  * - I18：每个子阶段交接前强制还原所有非 .ai-review/ 业务改动、清空 .tmp/ 并核验工作区干净。
  */
 
-import { realpath, rm } from 'node:fs/promises';
+import { readdir, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { auditFiles } from './audit-files.js';
 import { AuditArchive, scopeCovers, type AuditTrigger } from './audit-archive.js';
@@ -460,6 +460,7 @@ export class AuditStageSession {
     ) => {
       let stopUnknown = false;
       let cleanupAttempted = false;
+      let skipCatchCleanup = false;
       await this.options.onStageStateChange?.(true);
       try {
         const outcome = await execute({
@@ -475,9 +476,22 @@ export class AuditStageSession {
           ...(this.options.onLog ? { onLog: this.options.onLog } : {}),
           beforeFallback: async () => {
             if (!(await compatibleAuditBase(this.options.vcs, this.options.baseRevision, this.options.svnUrl))) {
+              // 基线已漂移时须保留现场并中止降级，不得在 catch 中绕过校验强行还原。
+              skipCatchCleanup = true;
               throw new Error('外部执行器失败后审查基线已漂移，中止降级至 dsh-subagent');
             }
-            await this.cleanupAfterSubStage();
+            try {
+              await this.cleanupAfterSubStage();
+              if (stage === 'patch' && artifactDir) {
+                const entries = await readdir(artifactDir).catch(() => []);
+                for (const name of entries) {
+                  await rm(path.join(artifactDir, name), { recursive: true, force: true });
+                }
+              }
+            } catch (error) {
+              skipCatchCleanup = true;
+              throw error;
+            }
           },
         });
         cleanupAttempted = true;
@@ -493,7 +507,7 @@ export class AuditStageSession {
           this.stopUnknownReason = error.message;
           throw error;
         }
-        if (!cleanupAttempted) {
+        if (!cleanupAttempted && !skipCatchCleanup) {
           await this.cleanupAfterSubStage().catch(() => undefined);
         }
         throw error;
@@ -988,6 +1002,11 @@ export class AuditStageSession {
     this.activeWork = 'publish';
     try {
       return await this.publishExclusive(rawPublication, _signal);
+    } catch (error) {
+      if (error instanceof AuditStopUnknown) {
+        this.stopUnknownReason = error.message;
+      }
+      throw error;
     } finally {
       if (!this.stopUnknownReason) {
         this.activeWork = null;

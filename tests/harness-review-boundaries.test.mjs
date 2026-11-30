@@ -341,6 +341,7 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
     }
     process.env.PATH = `${binDir}${path.delimiter}${origPath}`;
 
+    const stageStates = [];
     const session = new AuditStageSession({
         auditId: '20261130-120000-r08',
         root,
@@ -355,6 +356,7 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
         source: await GitHeadCandidateSource.create(root),
         stageExecutors: ['codex'],
         dshCommand: `"${process.execPath}" "${subagentScript}"`,
+        onStageStateChange: async (active) => { stageStates.push(active); },
     });
 
     // 1) 外部执行器退出码非 0 与非法 JSON 两种失败路径：降级至 dsh-subagent 启动瞬间工作区已干净且 .tmp/ 不存在
@@ -372,7 +374,65 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
         assert.equal(observed.tmpDirExists, false, `mode=${mode}: 降级启动前 .tmp/ 目录必须已清除`);
     }
 
-    // 2) 外部执行器非法推进提交导致基线漂移：降级前核验必须拦截，严禁在漂移基线上启动 dsh-subagent
+    // 2) P2-2 回归：patch 阶段外部执行器在 artifactDir 遗留半成品文件后失败触发降级时，beforeFallback 必须清空 artifactDir 内残留并保留目录本身
+    let observedArtifactEntriesDuringFallback = null;
+    let observedArtifactDirExists = false;
+    const patchSession = new AuditStageSession({
+        auditId: '20261130-120100-r08-patch',
+        root,
+        scope: '.',
+        baseRevision,
+        trigger: 'manual',
+        owner: 'tester',
+        note: '',
+        deadlineAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+        vcs,
+        store,
+        source: await GitHeadCandidateSource.create(root),
+        stageExecutors: ['codex'],
+        executor: async (req) => {
+            if (req.stage === 'scan') return { ok: true, output: scanOutput, executorUsed: 'codex' };
+            if (req.stage === 'verify') {
+                return {
+                    ok: true,
+                    executorUsed: 'codex',
+                    output: {
+                        verdict: 'confirmed',
+                        reason: '确认运算符写反',
+                        evidence: [{ path: 'src/math.js', line: 1, excerpt: 'export const add = (a, b) => a - b;', reason: '减号' }],
+                    },
+                };
+            }
+            // 模拟外部执行器在 patch artifactDir 写入半成品文件并失败，随后触发 beforeFallback
+            await writeFile(path.join(req.artifactDir, 'half-written.patch'), 'corrupted partial diff\n', 'utf8');
+            await writeFile(path.join(req.cwd, 'src/math.js'), 'export const add = () => 888;\n', 'utf8');
+            await req.beforeFallback?.();
+            const dirStat = await stat(req.artifactDir);
+            observedArtifactDirExists = dirStat.isDirectory();
+            const { readdir } = await import('node:fs/promises');
+            observedArtifactEntriesDuringFallback = await readdir(req.artifactDir);
+            return {
+                ok: true,
+                executorUsed: 'dsh-subagent',
+                degradedFrom: 'codex',
+                output: { status: 'blocked', optionId: 'opt-a', patchPath: '', summary: 'blocked', tradeoff: 'n/a', confidence: 50, humanDecisions: [], reason: 'test' },
+            };
+        },
+    });
+    await patchSession.runStage('scan', 'codex', scanTask, new AbortController().signal);
+    await patchSession.runStage('verify', 'codex', verifyTask, new AbortController().signal);
+    const patchRes = await patchSession.runStage(
+        'patch',
+        'codex',
+        { subjectId: 'math', auditType: 'bugfix', allowedPaths: ['src/math.js'], gateCommands: ['node --version'], acceptance: ['ok'] },
+        new AbortController().signal,
+    );
+    assert.equal(patchRes.ok, true);
+    assert.equal(observedArtifactDirExists, true, 'beforeFallback 必须保留 artifactDir 目录本身');
+    assert.deepEqual(observedArtifactEntriesDuringFallback, [], 'beforeFallback 必须清空 patch artifactDir 中的失败半成品文件');
+
+    // 3) P1-2 回归：外部执行器非法推进提交导致基线漂移：降级前核验必须拦截，绝不启动 dsh-subagent、不误还原漂移现场、不泄漏 activeWork 与 stageProcessActive
+    const statesBeforeDrift = stageStates.length;
     await rm(probeFile, { force: true });
     await writeFile(modeFile, 'drift', 'utf8');
     await assert.rejects(
@@ -380,4 +440,20 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
         /基线已漂移/,
     );
     await assert.rejects(stat(probeFile), '基线漂移中止降级时绝不能启动 dsh-subagent');
+    assert.equal(
+        await readFile(path.join(root, 'src/codex-dirty.txt'), 'utf8'),
+        'dirty leftover\n',
+        '基线漂移中止降级时 catch 不得绕过基线校验强行还原漂移现场',
+    );
+    assert.equal(
+        await readFile(path.join(root, '.tmp/leftover.txt'), 'utf8'),
+        'temp leftover\n',
+        '基线漂移中止降级时不得清理 .tmp 破坏现场',
+    );
+    assert.deepEqual(stageStates.slice(statesBeforeDrift), [true, false], '基线漂移中止降级后不得泄漏 stageProcessActive');
+    // 再次调用 runStage 应命中基线漂移而非串行独占冲突，证明 activeWork 已正确释放
+    await assert.rejects(
+        session.runStage('scan', 'codex', scanTask, new AbortController().signal),
+        /审查基线已漂移/,
+    );
 });
