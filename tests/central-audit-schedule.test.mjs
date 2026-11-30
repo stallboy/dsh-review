@@ -51,8 +51,12 @@ async function scheduledProject(t, startTime = '02:00', initialTime = '2026-11-1
         headers: caller.headers, payload: { instanceId: caller.instanceId, ...(supportsNotes ? { supportsScheduledAuditNotes: true } : {}) } });
     const ack = async commandId => (await ackResponse(commandId)).json().command;
     const finish = async commandId => {
+        const detail = (await setup.app.inject({ url: `/api/v1/commands/${commandId}`, headers: setup.headers })).json().command;
+        const result = detail.operation === 'audit'
+            ? { outcome: { status: 'COMMITTED', commitRevision: 'audit-rev-1' }, delivery: { state: 'delivered', commitRevision: 'audit-rev-1' } }
+            : { outcome: { status: 'SUCCEEDED' }, delivery: { state: 'not_required' } };
         const reply = await setup.app.inject({ method: 'POST', url: '/node-api/v1/events', headers: node.headers, payload: { instanceId: node.instanceId,
-            events: [{ commandId, sequence: 1, type: 'result', result: { outcome: { status: 'SUCCEEDED' }, delivery: { state: 'not_required' } } }] } });
+            events: [{ commandId, sequence: 1, type: 'result', result }] } });
         assert.equal(reply.statusCode, 200, reply.body);
     };
     return { ...setup, node, project, workspace, register, path, put, poll, view, ack, ackResponse, finish, clock, configured: plan, planId: plan.planId,
@@ -154,7 +158,7 @@ for (const phase of ['dispatched', 'accepted']) {
         const accepted = await restarted.inject({ method: 'POST', url: `/node-api/v1/commands/${original.commandId}/ack`,
             headers: node.headers, payload: { instanceId: node.instanceId, supportsScheduledAuditNotes: true } });
         assert.equal(accepted.json().command.state, 'accepted');
-        const result = { outcome: { status: 'SUCCEEDED' }, delivery: { state: 'not_required' } };
+        const result = { outcome: { status: 'COMMITTED', commitRevision: 'audit-rev-1' }, delivery: { state: 'delivered', commitRevision: 'audit-rev-1' } };
         const receipt = await restarted.inject({ method: 'POST', url: '/node-api/v1/events', headers: node.headers,
             payload: { instanceId: node.instanceId, events: [{ commandId: original.commandId, sequence: 1, type: 'result', result }] } });
         assert.equal(receipt.statusCode, 200, receipt.body);
@@ -185,7 +189,7 @@ test('AC-CENTRAL-SCHEDULE-06：已完成的定时审查在服务重启后保持�
     const [focus] = await poll();
     assert.equal(focus.payload.note, '核对既有任务');
     assert.equal((await ackResponse(focus.commandId, node, true)).json().command.state, 'accepted');
-    const result = { outcome: { status: 'SUCCEEDED' }, delivery: { state: 'not_required' } };
+    const result = { outcome: { status: 'COMMITTED', commitRevision: 'audit-rev-1' }, delivery: { state: 'delivered', commitRevision: 'audit-rev-1' } };
     const receipt = await app.inject({ method: 'POST', url: '/node-api/v1/events', headers: node.headers,
         payload: { instanceId: node.instanceId, events: [{ commandId: focus.commandId, sequence: 1, type: 'result', result }] } });
     assert.equal(receipt.statusCode, 200, receipt.body);

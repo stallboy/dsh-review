@@ -9,6 +9,7 @@ import {
     SCHEDULED_AUDIT_ACTOR,
     textValue,
     validateCommand,
+    validateManagedResult,
     type Actor,
     type ApprovalStage,
     type ApprovalStageEntry,
@@ -346,11 +347,24 @@ export class Commands {
             throw new CentralError(422, 'bad_request', '日志批次无效');
         }
         validateStageProgress(event);
-        if (event.type === 'result' || event.result !== undefined) this.validateResult(event.result);
         const db = this.database;
         return db.transaction(() => {
             const command = this.get(commandId);
             this.authorize(nodeId, command);
+            if (event.type === 'result') {
+                if (event.result === undefined) throw new CentralError(422, 'bad_request', 'result 事件必须提供 result');
+                validateManagedResult(command.operation, event.result);
+            } else if (event.type === 'recovery_required') {
+                // 节点重启恢复握手会通过 recovery_required 事件携带 NODE_RESTARTED 诊断结果，但严禁借此夹带非 RECOVERY_REQUIRED 终态。
+                if (event.result !== undefined) {
+                    const validated = validateManagedResult(command.operation, event.result);
+                    if (validated.outcome.status !== 'RECOVERY_REQUIRED') {
+                        throw new CentralError(422, 'bad_request', 'recovery_required 事件携带的 result 状态必须为 RECOVERY_REQUIRED');
+                    }
+                }
+            } else if (event.result !== undefined) {
+                throw new CentralError(422, 'bad_request', `${String(event.type)} 事件不允许携带 result`);
+            }
             if (event.auditTimeoutStopping !== undefined && (event.auditTimeoutStopping !== true
                 || event.type !== 'progress' || event.result !== undefined || !Array.isArray(event.logs) || !event.logs.length
                 || command.operation !== 'audit' || command.scheduledAudit)) {
@@ -376,17 +390,6 @@ export class Commands {
             }
             return { commandId, acknowledged: next - 1 };
         });
-    }
-
-    private validateResult(value: unknown): ManagedResult {
-        const result = record(value, 'result');
-        const outcome = record(result.outcome, 'outcome');
-        textValue(outcome.status, 'outcome.status', 80);
-        const delivery = record(result.delivery, 'delivery');
-        if (!['not_required', 'pending', 'delivered', 'conflict', 'unknown'].includes(String(delivery.state))) {
-            throw new CentralError(422, 'bad_request', '交付状态无效');
-        }
-        return result as unknown as ManagedResult;
     }
 
     private applyEvent(commandId: string, event: NodeEvent): void {

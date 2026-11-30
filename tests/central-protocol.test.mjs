@@ -61,3 +61,80 @@ test('快照要求正序号与完整独立的项目版本', async () => {
     assert.throws(() => validateSnapshot({ ...snapshot, snapshotSequence: -1 }), /snapshotSequence/);
     assert.throws(() => validateSnapshot({ ...snapshot, queue: {} }), /queue/);
 });
+
+test('validateManagedResult 按 operation 绑定终态、交付义务与版本一致性并保留未知扩展字段', async () => {
+    const { validateManagedResult } = await protocol();
+
+    const approved = {
+        outcome: { status: 'COMMITTED', commitRevision: 'rev-1', futureExt: 'keep' },
+        delivery: { state: 'delivered', commitRevision: 'rev-1' },
+    };
+    assert.deepEqual(validateManagedResult('approve', approved), approved);
+    assert.deepEqual(
+        validateManagedResult('approve', {
+            outcome: { status: 'REPAIR_FAILED', reason: 'GATE_CHECK_FAILED', commitRevision: 'rev-fail' },
+            delivery: { state: 'delivered', commitRevision: 'rev-fail' },
+        }).outcome.status,
+        'REPAIR_FAILED',
+    );
+    assert.throws(() => validateManagedResult('approve', {
+        outcome: { status: 'REPAIR_FAILED', reason: 'GATE_CHECK_FAILED' },
+        delivery: { state: 'not_required' },
+    }), /commitRevision/);
+    assert.throws(() => validateManagedResult('approve', {
+        outcome: { status: 'COMMITTED', commitRevision: 'rev-1' },
+        delivery: { state: 'not_required' },
+    }), /not_required/);
+    assert.throws(() => validateManagedResult('approve', {
+        outcome: { status: 'ABORTED', reason: 'REBASE_CONFLICT' },
+        delivery: { state: 'not_required' },
+    }), /REBASE_CONFLICT/);
+
+    assert.equal(
+        validateManagedResult('audit', {
+            outcome: { status: 'VALIDATION_FAILED', commitRevision: 'rev-partial', errors: ['e1'] },
+            delivery: { state: 'delivered', commitRevision: 'rev-partial' },
+        }).outcome.status,
+        'VALIDATION_FAILED',
+    );
+    assert.throws(() => validateManagedResult('audit', {
+        outcome: { status: 'VALIDATION_FAILED', commitRevision: 'rev-partial' },
+        delivery: { state: 'not_required' },
+    }), /not_required/);
+    assert.throws(() => validateManagedResult('audit', {
+        outcome: { status: 'SUCCEEDED' },
+        delivery: { state: 'not_required' },
+    }), /SUCCEEDED/);
+
+    assert.throws(() => validateManagedResult('comments', {
+        outcome: { status: 'SUCCEEDED' },
+        delivery: { state: 'not_required' },
+    }), /SUCCEEDED/);
+    assert.equal(
+        validateManagedResult('comments', {
+            outcome: { status: 'COMMITTED', commitRevision: 'rev-c1' },
+            delivery: { state: 'pending', commitRevision: 'rev-c1' },
+        }).outcome.status,
+        'COMMITTED',
+    );
+
+    assert.equal(
+        validateManagedResult('sync', { outcome: { status: 'SUCCEEDED' }, delivery: { state: 'not_required' } }).outcome.status,
+        'SUCCEEDED',
+    );
+    assert.throws(() => validateManagedResult('sync', {
+        outcome: { status: 'COMMITTED', commitRevision: 'rev-s1' },
+        delivery: { state: 'delivered', commitRevision: 'rev-s1' },
+    }), /COMMITTED/);
+    assert.throws(() => validateManagedResult('audit-self-test', {
+        outcome: { status: 'SUCCEEDED' },
+        delivery: { state: 'delivered', commitRevision: 'rev-t1' },
+    }), /commitRevision/);
+    assert.equal(
+        validateManagedResult('recovery-clear', {
+            outcome: { status: 'RECOVERY_REQUIRED', reason: 'NODE_RESTARTED' },
+            delivery: { state: 'unknown' },
+        }).outcome.status,
+        'RECOVERY_REQUIRED',
+    );
+});

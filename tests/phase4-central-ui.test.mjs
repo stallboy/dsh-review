@@ -423,13 +423,19 @@ test('Phase 4.1: Idempotency-Key 头校验、安全 Cookie/CSRF、auditLease 透
     payload: { name: '普通计划', enabled: true, startTime: '08:00', timeZone: 'Asia/Shanghai', recurrence: { kind: 'daily' }, note: '' },
   });
   // 先完成 cmdId 以便释放节点占用
-  await ctx.app.inject({
+  const approveDone = await ctx.app.inject({
     method: 'POST', url: '/node-api/v1/events', headers: ctx.nodeHeaders,
     payload: {
       instanceId: ctx.instanceId,
-      events: [{ commandId: cmdId, sequence: 2, type: 'result', result: { outcome: { status: 'SUCCEEDED' }, delivery: { state: 'not_required' } } }],
+      events: [{
+        commandId: cmdId,
+        sequence: 2,
+        type: 'result',
+        result: { outcome: { status: 'COMMITTED', commitRevision: 'a'.repeat(40) }, delivery: { state: 'delivered', commitRevision: 'a'.repeat(40) } },
+      }],
     },
   });
+  assert.equal(approveDone.statusCode, 200, approveDone.body);
   ctx.setTime('2026-11-18T00:05:00Z');
   const pollNoNotes = await ctx.app.inject({
     method: 'POST', url: '/node-api/v1/commands/poll', headers: ctx.nodeHeaders,
