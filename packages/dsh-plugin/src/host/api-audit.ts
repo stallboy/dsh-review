@@ -21,14 +21,13 @@ import {
   type Runtime,
 } from './api-context.js';
 import { AuditArchive } from './audit-archive.js';
-import { parseAuditHistoryQueryParams, type AuditHistoryQueryParams } from './audit-history.js';
+import type { AuditHistoryQueryParams } from './audit-history.js';
 import { AUDIT_TIMEOUT_MS, type AuditLeaseRecord } from './audit-lifecycle.js';
 import type { AuditStage } from './audit-prompts.js';
 import { readSvnAuditUrl } from './audit-stage-artifacts.js';
-import { openAuditStageChannel } from './audit-stage-channel.js';
 import type { AuditExecutor } from './audit-stage-runner.js';
 import { AuditStageSession } from './audit-stages.js';
-import { previewAuditPrompt, resolveAuditTarget, runHeadlessPhasedAudit } from './auditor.js';
+import { openProductionAuditStageChannel, previewAuditPrompt, resolveAuditTarget, runHeadlessPhasedAudit } from './auditor.js';
 import { finalizeIssueAudit } from './issue-finalize.js';
 import { requireValidReviewers } from './reviewers.js';
 import {
@@ -285,26 +284,11 @@ async function openManualStageChannel(params: {
       ...(source ? { source } : {}),
     });
     const orchestratorPrompt = await stageSession.buildOrchestratorPrompt('manual');
-    const channel = await openAuditStageChannel(async (input, reqSignal) => {
-      const current = host.leaseLookup(auditId);
-      if (!current || current.state !== 'active') throw new Error('审查租约已失效，阶段入口已关闭');
-      const op = input['operation'];
-      if (op === 'runAuditStage') {
-        return stageSession.runStage(
-          input['stage'] as AuditStage,
-          (input['runner'] as AuditExecutor | undefined) ?? 'dsh-subagent',
-          input['task'],
-          reqSignal,
-        );
-      }
-      if (op === 'publishAuditArtifacts') {
-        return stageSession.publish(input['publication'], reqSignal);
-      }
-      if (op === 'queryAuditHistory') {
-        const { operation: _op, ...queryFields } = input;
-        return stageSession.queryHistory(parseAuditHistoryQueryParams(queryFields));
-      }
-      throw new Error(`未知阶段操作：${String(op ?? '')}`);
+    const channel = await openProductionAuditStageChannel(stageSession, {
+      beforeDispatch: () => {
+        const current = host.leaseLookup(auditId);
+        if (!current || current.state !== 'active') throw new Error('审查租约已失效，阶段入口已关闭');
+      },
     });
     channelClose = channel.close;
     host.auditCoordinator.registerManualChannel(auditId, channel.close);
