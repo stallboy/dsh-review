@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFile, realpath, writeFile, mkdir, rm, stat } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, realpath, writeFile, mkdir, rm, stat } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
 import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
@@ -261,4 +262,122 @@ test('I18 / D02：patch 阶段未复核拒绝、畸形 optionId 不占死 2 方�
     assert.equal(optB.registeredCount, 2);
 
     await assert.rejects(fixture.run('patch', patchTask), /已达上限/);
+});
+
+test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失败后，降级至 dsh-subagent 前必须先核验基线并还原业务改动与 .tmp/', async t => {
+    const root = await createGitFixture();
+    const binDir = await mkdtemp(path.join(os.tmpdir(), 'dcr-r08-bin-'));
+    const origPath = process.env.PATH ?? '';
+    t.after(async () => {
+        process.env.PATH = origPath;
+        await rm(binDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+        await rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    });
+
+    await mkdir(path.join(root, '.ai-review'), { recursive: true });
+    await writeFile(path.join(root, '.ai-review/reviewers.yml'), 'default_owner: tester\nrules: []\n', 'utf8');
+    runCommand('git', ['add', '.ai-review'], root);
+    runCommand('git', ['commit', '-qm', 'init reviewers'], root);
+
+    const originalMath = await readFile(path.join(root, 'src/math.js'), 'utf8');
+    const vcs = new GitAdapter(root);
+    const store = new ReviewStore(root);
+    const baseRevision = await vcs.getCurrentBase();
+
+    const probeFile = path.join(binDir, 'subagent-probe.json');
+    const modeFile = path.join(binDir, 'codex-mode.txt');
+    const codexScript = path.join(binDir, 'fake-codex.mjs');
+    const subagentScript = path.join(binDir, 'fake-subagent.mjs');
+
+    await writeFile(codexScript, [
+        'import { mkdirSync, readFileSync, writeFileSync } from "node:fs";',
+        'import { execFileSync } from "node:child_process";',
+        'import path from "node:path";',
+        'process.stdin.on("error", () => {});',
+        'process.stdin.resume();',
+        `const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();`,
+        'writeFileSync(path.join(process.cwd(), "src", "math.js"), "export const add = () => 777;\\n", "utf8");',
+        'writeFileSync(path.join(process.cwd(), "src", "codex-dirty.txt"), "dirty leftover\\n", "utf8");',
+        'mkdirSync(path.join(process.cwd(), ".tmp"), { recursive: true });',
+        'writeFileSync(path.join(process.cwd(), ".tmp", "leftover.txt"), "temp leftover\\n", "utf8");',
+        'if (mode === "drift") {',
+        '  execFileSync("git", ["add", "src/math.js"], { cwd: process.cwd() });',
+        '  execFileSync("git", ["commit", "-qm", "illegal commit by external runner"], { cwd: process.cwd() });',
+        '  process.exit(1);',
+        '}',
+        'if (mode === "invalid_json") {',
+        '  console.log("not-valid-json-output");',
+        '  process.exit(0);',
+        '}',
+        'console.error("simulated codex failure");',
+        'process.exit(1);',
+    ].join('\n'), 'utf8');
+
+    await writeFile(subagentScript, [
+        'import { existsSync, readFileSync, writeFileSync } from "node:fs";',
+        'import path from "node:path";',
+        'const snapshot = {',
+        '  mathContent: readFileSync(path.join(process.cwd(), "src", "math.js"), "utf8"),',
+        '  dirtyFileExists: existsSync(path.join(process.cwd(), "src", "codex-dirty.txt")),',
+        '  tmpDirExists: existsSync(path.join(process.cwd(), ".tmp")),',
+        '};',
+        `writeFileSync(${JSON.stringify(probeFile)}, JSON.stringify(snapshot), "utf8");`,
+        'process.stdin.resume();',
+        'process.stdin.on("end", () => {',
+        '  console.log(JSON.stringify({ structured_output: { leads: [], coverage: ["src"], limits: [] } }));',
+        '});',
+    ].join('\n'), 'utf8');
+
+    if (process.platform === 'win32') {
+        await writeFile(
+            path.join(binDir, 'codex.cmd'),
+            `@echo off\r\n"${process.execPath}" "${codexScript}" %*\r\n`,
+            'utf8',
+        );
+    } else {
+        const shPath = path.join(binDir, 'codex');
+        await writeFile(shPath, `#!/bin/sh\nexec "${process.execPath}" "${codexScript}" "$@"\n`, 'utf8');
+        await chmod(shPath, 0o755);
+    }
+    process.env.PATH = `${binDir}${path.delimiter}${origPath}`;
+
+    const session = new AuditStageSession({
+        auditId: '20261130-120000-r08',
+        root,
+        scope: '.',
+        baseRevision,
+        trigger: 'manual',
+        owner: 'tester',
+        note: '',
+        deadlineAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+        vcs,
+        store,
+        source: await GitHeadCandidateSource.create(root),
+        stageExecutors: ['codex'],
+        dshCommand: `"${process.execPath}" "${subagentScript}"`,
+    });
+
+    // 1) 外部执行器退出码非 0 与非法 JSON 两种失败路径：降级至 dsh-subagent 启动瞬间工作区已干净且 .tmp/ 不存在
+    for (const mode of ['exit_nonzero', 'invalid_json']) {
+        await rm(probeFile, { force: true });
+        await writeFile(modeFile, mode, 'utf8');
+        const res = await session.runStage('scan', 'codex', scanTask, new AbortController().signal);
+        assert.equal(res.ok, true, `mode=${mode}: ${JSON.stringify(res)}`);
+        assert.equal(res.executorUsed, 'dsh-subagent');
+        assert.equal(res.degradedFrom, 'codex');
+
+        const observed = JSON.parse(await readFile(probeFile, 'utf8'));
+        assert.equal(observed.mathContent, originalMath, `mode=${mode}: 降级启动前业务文件必须已还原`);
+        assert.equal(observed.dirtyFileExists, false, `mode=${mode}: 降级启动前未追踪业务文件必须已清除`);
+        assert.equal(observed.tmpDirExists, false, `mode=${mode}: 降级启动前 .tmp/ 目录必须已清除`);
+    }
+
+    // 2) 外部执行器非法推进提交导致基线漂移：降级前核验必须拦截，严禁在漂移基线上启动 dsh-subagent
+    await rm(probeFile, { force: true });
+    await writeFile(modeFile, 'drift', 'utf8');
+    await assert.rejects(
+        session.runStage('scan', 'codex', scanTask, new AbortController().signal),
+        /基线已漂移/,
+    );
+    await assert.rejects(stat(probeFile), '基线漂移中止降级时绝不能启动 dsh-subagent');
 });

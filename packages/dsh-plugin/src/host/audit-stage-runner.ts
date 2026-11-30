@@ -32,6 +32,8 @@ export interface StageRunRequest {
   signal: AbortSignal;
   dshCommand?: string;
   onLog?: (line: string) => void;
+  /** 外部执行器失败准备降级至 dsh-subagent 前的前置钩子，用于核验基线未漂移并还原脏工作区。 */
+  beforeFallback?: () => Promise<void>;
 }
 
 export interface StageRunOutcome {
@@ -238,8 +240,9 @@ export async function executeAuditCli(request: StageRunRequest): Promise<StageRu
     return primary;
   }
 
-  // 外部专业执行器不可用 / 鉴权失败 / 异常时，优雅降级至本 Harness 独立子代理。
+  // 外部专业执行器不可用 / 鉴权失败 / 异常时，先完成基线核验与工作区还原，再优雅降级至本 Harness 独立子代理。
   request.onLog?.(`[降级] 外部执行器 ${normalized} 不可用（${primary.diagnostic ?? primary.reason ?? 'unknown'}），降级使用本 Harness 独立子代理`);
+  await request.beforeFallback?.();
   const fallback = await runNativeHarnessSubagent({ ...request, runner: 'dsh-subagent' });
   return {
     ...fallback,

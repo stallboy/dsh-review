@@ -473,6 +473,12 @@ export class AuditStageSession {
           signal,
           ...(this.options.dshCommand ? { dshCommand: this.options.dshCommand } : {}),
           ...(this.options.onLog ? { onLog: this.options.onLog } : {}),
+          beforeFallback: async () => {
+            if (!(await compatibleAuditBase(this.options.vcs, this.options.baseRevision, this.options.svnUrl))) {
+              throw new Error('外部执行器失败后审查基线已漂移，中止降级至 dsh-subagent');
+            }
+            await this.cleanupAfterSubStage();
+          },
         });
         cleanupAttempted = true;
         await this.cleanupAfterSubStage();
