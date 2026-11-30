@@ -104,11 +104,15 @@ export async function gitMergePatchFromBase(params: {
             timeoutMs: VCS_TIMEOUT_MS,
             maxBytes: MAX_OUTPUT,
             env: { LC_ALL: 'C', ...(opts?.env ?? {}) },
+            killTreeOnExit: true,
             signal: opSignal,
         },
     );
 
     const ancestor = await runGit(['merge-base', '--is-ancestor', base, head]);
+    if (ancestor.processTreeStopped === false) {
+        return { status: 'process_tree_not_stopped', detail: '核验 Base 祖先链退出后无法确认进程树完全停止，已保留现场' };
+    }
     if (ancestor.aborted || ancestor.timedOut) {
         return { status: 'unavailable', detail: `核验 Base 祖先链中断或超时：${describeProcess(ancestor)}` };
     }
@@ -120,6 +124,9 @@ export async function gitMergePatchFromBase(params: {
     }
 
     const gitDirRes = await runGit(['rev-parse', '--git-dir']);
+    if (gitDirRes.processTreeStopped === false) {
+        return { status: 'process_tree_not_stopped', detail: '定位 Git 目录退出后无法确认进程树完全停止，已保留现场' };
+    }
     if (gitDirRes.code !== 0 || !gitDirRes.stdout.trim()) {
         return { status: 'unavailable', detail: `无法定位 Git 目录：${describeProcess(gitDirRes)}` };
     }
@@ -141,6 +148,9 @@ export async function gitMergePatchFromBase(params: {
         };
 
         const readTree = await runGit(['read-tree', base], { cwd: scratch, env: tempEnv });
+        if (readTree.processTreeStopped === false) {
+            return { status: 'process_tree_not_stopped', detail: '加载 Base 临时索引退出后无法确认进程树完全停止，已保留现场' };
+        }
         if (readTree.aborted || readTree.timedOut) {
             return { status: 'unavailable', detail: `加载 Base 临时索引中断或超时：${describeProcess(readTree)}` };
         }
@@ -151,6 +161,9 @@ export async function gitMergePatchFromBase(params: {
         const strip = detectPatchStrip(patchText);
         // 显式关闭空白自动改写与误报错，防止用户全局 apply.whitespace 篡改或拒收已审核补丁。
         const applied = await runGit(['-c', 'apply.whitespace=nowarn', 'apply', '--cached', strip, '--binary', '--', tempPatchFile], { cwd: scratch, env: tempEnv });
+        if (applied.processTreeStopped === false) {
+            return { status: 'process_tree_not_stopped', detail: '在 Base 临时索引应用补丁退出后无法确认进程树完全停止，已保留现场' };
+        }
         if (applied.aborted || applied.timedOut) {
             return { status: 'unavailable', detail: `在 Base 临时索引应用补丁中断或超时：${describeProcess(applied)}` };
         }
@@ -162,12 +175,18 @@ export async function gitMergePatchFromBase(params: {
         }
 
         const treeRes = await runGit(['write-tree'], { cwd: scratch, env: tempEnv });
+        if (treeRes.processTreeStopped === false) {
+            return { status: 'process_tree_not_stopped', detail: '写出临时补丁树退出后无法确认进程树完全停止，已保留现场' };
+        }
         const treeOid = treeRes.stdout.trim();
         if (treeRes.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(treeOid)) {
             return { status: 'unavailable', detail: `无法写出临时补丁树：${describeProcess(treeRes)}` };
         }
 
         const diffTree = await runGit(['diff-tree', '-r', '--name-only', '-z', base, treeOid], { cwd: scratch, env: tempEnv });
+        if (diffTree.processTreeStopped === false) {
+            return { status: 'process_tree_not_stopped', detail: '核对临时补丁树差异退出后无法确认进程树完全停止，已保留现场' };
+        }
         if (diffTree.code !== 0) {
             return { status: 'unavailable', detail: `无法核对临时补丁树差异：${describeProcess(diffTree)}` };
         }
@@ -184,6 +203,9 @@ export async function gitMergePatchFromBase(params: {
             cwd: scratch,
             env: tempEnv,
         });
+        if (commitRes.processTreeStopped === false) {
+            return { status: 'process_tree_not_stopped', detail: '构造临时补丁提交退出后无法确认进程树完全停止，已保留现场' };
+        }
         const pkOid = commitRes.stdout.trim();
         if (commitRes.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(pkOid)) {
             return { status: 'unavailable', detail: `无法构造临时补丁提交 P_k：${describeProcess(commitRes)}` };
@@ -211,6 +233,9 @@ export async function gitMergePatchFromBase(params: {
 
         if (mergeRes.code === 0) {
             const statusRes = await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+            if (statusRes.processTreeStopped === false) {
+                return { status: 'process_tree_not_stopped', detail: '合并后读取工作区状态退出后无法确认进程树完全停止，已保留现场' };
+            }
             if (statusRes.code !== 0 || statusRes.truncated) {
                 return { status: 'unavailable', detail: `合并后无法读取完整工作区状态：${describeProcess(statusRes)}` };
             }
@@ -236,6 +261,9 @@ export async function gitMergePatchFromBase(params: {
             }
             // 清理 MERGE_HEAD / MERGE_MSG / MERGE_MODE 使后续门禁与落地提交保持单父线性状态
             const markerPaths = await runGit(['rev-parse', '--git-path', 'MERGE_HEAD', '--git-path', 'MERGE_MSG', '--git-path', 'MERGE_MODE']);
+            if (markerPaths.processTreeStopped === false) {
+                return { status: 'process_tree_not_stopped', detail: '清理合并状态路径查询退出后无法确认进程树完全停止，已保留现场' };
+            }
             if (markerPaths.code === 0) {
                 for (const line of markerPaths.stdout.trimEnd().split(/\r?\n/)) {
                     const trimmed = line.trim();
@@ -246,6 +274,9 @@ export async function gitMergePatchFromBase(params: {
         }
 
         const unmergedRes = await runGit(['ls-files', '-u', '-z']);
+        if (unmergedRes.processTreeStopped === false) {
+            return { status: 'process_tree_not_stopped', detail: '读取冲突索引退出后无法确认进程树完全停止，已保留现场' };
+        }
         const conflictPaths = [...new Set(
             unmergedRes.stdout
                 .split('\0')
@@ -345,7 +376,7 @@ export async function mergeApprovedText(
             return { status: 'conflict', detail: '已验证快照与补丁路径不一致' };
         }
         const git = (args: string[]) => runProcess('git', args, {
-            cwd: repo, timeoutMs: VCS_TIMEOUT_MS, maxBytes: MAX_OUTPUT, inheritEnv: false,
+            cwd: repo, timeoutMs: VCS_TIMEOUT_MS, maxBytes: MAX_OUTPUT, inheritEnv: false, killTreeOnExit: true,
             env: {
                 PATH: process.env['PATH'] ?? '',
                 ...(process.env['SystemRoot'] ? { SystemRoot: process.env['SystemRoot'] } : {}),
@@ -355,7 +386,8 @@ export async function mergeApprovedText(
             signal: operationSignal,
         });
         const usable = (result: Awaited<ReturnType<typeof git>>) => result.code !== null && !result.timedOut && !result.aborted
-            && !result.error && !result.signal && Buffer.byteLength(result.stdout) < MAX_OUTPUT && Buffer.byteLength(result.stderr) < MAX_OUTPUT;
+            && !result.error && !result.signal && result.processTreeStopped !== false
+            && Buffer.byteLength(result.stdout) < MAX_OUTPUT && Buffer.byteLength(result.stderr) < MAX_OUTPUT;
         const init = await git(['init', '-q', '--template=' + template]);
         if (!usable(init) || init.code !== 0) return { status: 'unavailable', detail: '无法初始化隔离 Git 合并环境' };
         for (const file of files) {

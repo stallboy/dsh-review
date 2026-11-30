@@ -1,6 +1,6 @@
-import { gitBlobHash, type VcsAdapter } from './vcs.js';
-import { lstat, mkdir, readdir, readFile, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
+import type { VcsAdapter } from './vcs.js';
 import path from 'node:path';
+import { auditFiles, AuditFilesRollbackError, type StagePublishFile } from './audit-files.js';
 import { isRepoRelativePath, MONTH_PATTERN, SLUG_PATTERN } from './invariants.js';
 import { parseReviewMarkdown } from './frontmatter.js';
 import { runProcess } from './shell.js';
@@ -41,7 +41,8 @@ export async function compatibleAuditBase(vcs: VcsAdapter, base: string, svnUrl?
 }
 
 async function auditVcs(command: 'git' | 'svn', root: string, args: string[], signal: AbortSignal, maximum: number): Promise<string> {
-  const result = await runProcess(command, args, { cwd: root, signal, timeoutMs: 90_000, maxBytes: maximum });
+  const result = await runProcess(command, args, { cwd: root, signal, timeoutMs: 90_000, maxBytes: maximum, killTreeOnExit: true });
+  if (result.processTreeStopped === false) throw new AuditStopUnknown(`${command} 阶段进程树未确认停止`);
   if (result.timedOut || result.aborted) throw new AuditStopUnknown(`${command} 阶段取消或超时`);
   if (result.code !== 0 || Buffer.byteLength(result.stdout) >= maximum) {
     throw new Error(`阶段版本控制操作失败：${command} ${command === 'svn' ? (args[1] ?? '') : (args[4] ?? '')}`);
@@ -61,34 +62,10 @@ export function oneLine(text: string): string {
 
 export type StageSeal = Record<string, string>;
 
-const hash = gitBlobHash;
-
-async function artifactPath(realRoot: string, relative: string, create: boolean, created: string[] = []): Promise<string> {
-  const parts = relative.split('/');
-  if (parts.shift() !== '.ai-review' || parts.some((part) => !part || /[\\:\r\n\0]/.test(part) || ['.', '..'].includes(part))) {
-    throw new Error('审查产物路径非法');
-  }
-  const file = parts.pop();
-  let dir = realRoot;
-  for (const part of ['.ai-review', ...parts]) {
-    dir = path.join(dir, part);
-    let info = await lstat(dir).catch((error) => {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      return null;
-    });
-    if (!info && create) {
-      await mkdir(dir);
-      created.push(dir);
-      info = await lstat(dir);
-    }
-    if (!info?.isDirectory() || info.isSymbolicLink()) throw new Error('审查产物目录不可用');
-  }
-  return path.join(dir, file!);
-}
-
 export async function createArtifactDirectory(root: string, relative: string): Promise<string> {
-  const realRoot = await realpath(root);
-  return path.dirname(await artifactPath(realRoot, `${relative}/.directory`, true));
+  const result = await auditFiles(root, { op: 'mkdir', paths: [relative] });
+  if (!result.directory) throw new Error('审查产物目录创建失败');
+  return result.directory;
 }
 
 export async function publishStageArtifacts(
@@ -97,9 +74,13 @@ export async function publishStageArtifacts(
   report: string,
   candidates: StageCandidate[],
   seal: (manifest: StageSeal) => Promise<void>,
+  options?: { workerTimeoutMs?: number },
 ): Promise<void> {
   const artifacts = new Map<string, string>([[reportPath, report]]);
   const replacements = new Map<string, string>();
+  const evidenceDirs = [`${path.posix.dirname(reportPath)}/evidence`];
+  const existingPatches: string[] = [];
+
   for (const item of candidates) {
     const [month, slug] = item.id.split('/');
     if (!month || !slug || !MONTH_PATTERN.test(month) || !SLUG_PATTERN.test(slug)) {
@@ -116,65 +97,50 @@ export async function publishStageArtifacts(
     } else if (item.patch) {
       artifacts.set(`${dir}/001.patch`, item.patch);
     }
-  }
-  const realRoot = await realpath(root);
-  const writtenFiles: Array<{ file: string; relative: string }> = [];
-  const dirs: string[] = [];
-  try {
-    for (const [relative, content] of artifacts) {
-      const file = await artifactPath(realRoot, relative, true, dirs);
-      const previous = replacements.get(relative);
-      if (previous !== undefined) {
-        if ((await readFile(file, 'utf8')) !== previous) throw new Error('问题记录已变化，不能覆盖发布');
-        await writeFile(file, content, 'utf8');
-      } else {
-        await writeFile(file, content, { encoding: 'utf8', flag: 'wx' });
-      }
-      writtenFiles.push({ file, relative });
-    }
-    const manifest = Object.fromEntries([...artifacts].map(([name, content]) => [name, hash(content)]));
-
-    const collectEvidence = async (relative: string): Promise<void> => {
-      const local = path.join(realRoot, relative);
-      for (const entry of await readdir(local, { withFileTypes: true })) {
-        const name = `${relative}/${entry.name}`;
-        if (entry.isSymbolicLink()) throw new Error('审查证据不允许符号链接');
-        if (entry.isDirectory()) await collectEvidence(name);
-        else if (entry.isFile()) manifest[name] = hash(await readFile(await artifactPath(realRoot, name, false)));
-        else throw new Error('审查证据不是普通文件');
-      }
-    };
-    const auditEvidence = `${path.posix.dirname(reportPath)}/evidence`;
-    if (await lstat(path.join(realRoot, auditEvidence)).catch(() => null)) {
-      await collectEvidence(auditEvidence);
-    }
-    for (const item of candidates) {
-      const issueEvidence = `.ai-review/${item.id}/evidence`;
-      if (await lstat(path.join(realRoot, issueEvidence)).catch(() => null)) {
-        await collectEvidence(issueEvidence);
-      }
-      if (!item.expectedReview) continue;
+    evidenceDirs.push(`${dir}/evidence`);
+    if (item.expectedReview) {
       const before = parseReviewMarkdown(item.expectedReview).meta;
       for (const patch of before.patches) {
-        const name = `.ai-review/${item.id}/${patch.patch}`;
-        const actual = await readFile(await artifactPath(realRoot, name, false));
-        manifest[name] = hash(actual);
+        existingPatches.push(`${dir}/${patch.patch}`);
       }
     }
+  }
+
+  const files: StagePublishFile[] = [...artifacts].map(([filePath, content]) => {
+    const previous = replacements.get(filePath);
+    return previous !== undefined ? { path: filePath, content, expectedText: previous } : { path: filePath, content };
+  });
+
+  let published: Awaited<ReturnType<typeof auditFiles>>;
+  try {
+    published = await auditFiles(root, {
+      op: 'publishStage',
+      paths: [],
+      stagePublish: { files, evidenceDirs, existingPatches },
+      ...(options?.workerTimeoutMs !== undefined ? { timeoutMs: options.workerTimeoutMs } : {}),
+    });
+  } catch (error) {
+    if (error instanceof AuditFilesRollbackError) {
+      throw new AuditStopUnknown(error.message);
+    }
+    throw error;
+  }
+
+  const manifest = published.manifest ?? {};
+  try {
     await seal(manifest);
   } catch (error) {
-    // 回滚直接使用写入时记录的 (file, relative) 映射，杜绝符号链接或盘符大小写导致误 unlink 既有 review.md。
-    const cleanup = await Promise.allSettled(writtenFiles.map(async ({ file, relative }) => {
-      const previous = replacements.get(relative);
-      if (previous !== undefined) {
-        if ((await readFile(file, 'utf8')) !== artifacts.get(relative)) throw new Error('清理前问题记录再次变化');
-        await writeFile(file, previous, 'utf8');
-      } else {
-        await unlink(file);
-      }
-    }));
-    for (const dir of dirs.reverse()) await rmdir(dir).catch(() => undefined);
-    if (cleanup.some((result) => result.status === 'rejected')) {
+    try {
+      await auditFiles(root, {
+        op: 'rollbackStage',
+        paths: [],
+        stageRollback: {
+          writtenFiles: published.writtenFiles ?? [],
+          createdDirs: published.createdDirs ?? [],
+        },
+        ...(options?.workerTimeoutMs !== undefined ? { timeoutMs: options.workerTimeoutMs } : {}),
+      });
+    } catch {
       throw new AuditStopUnknown('评审产物发布失败且无法确认清理');
     }
     throw error;
@@ -182,7 +148,6 @@ export async function publishStageArtifacts(
 }
 
 export async function assertStageArtifacts(root: string, manifest: StageSeal, issueIds: string[]): Promise<void> {
-  const realRoot = await realpath(root);
   const declared = Object.keys(manifest)
     .filter((file) => /^\.ai-review\/\d{4}-\d{2}\/[a-z0-9][a-z0-9._-]*\/review\.md$/.test(file))
     .map((file) => file.slice(11, -10))
@@ -190,24 +155,9 @@ export async function assertStageArtifacts(root: string, manifest: StageSeal, is
   if (declared.join('\0') !== [...issueIds].sort().join('\0')) {
     throw new Error('收尾问题清单与本轮发布的清单不符');
   }
-  const files = Object.keys(manifest);
-  for (const [relative, expected] of Object.entries(manifest)) {
-    const file = await artifactPath(realRoot, relative, false);
-    const parent = path.posix.dirname(relative);
-    const expectedNames = files
-      .filter((entry) => path.posix.dirname(entry) === parent)
-      .map((entry) => path.posix.basename(entry))
-      .sort();
-    const actualNames = (await readdir(path.dirname(file), { withFileTypes: true }))
-      .filter((entry) => entry.isFile())
-      .map((entry) => entry.name)
-      .sort();
-    if (actualNames.join('\0') !== expectedNames.join('\0')) {
-      throw new Error(`本轮产物目录包含清单外文件：${parent}`);
-    }
-    const info = await lstat(file);
-    if (!info.isFile() || info.isSymbolicLink() || hash(await readFile(file)) !== expected) {
-      throw new Error(`已发布的审查产物发生变化：${relative}`);
-    }
-  }
+  await auditFiles(root, {
+    op: 'assertStage',
+    paths: [],
+    stageAssert: { manifest },
+  });
 }

@@ -49,6 +49,7 @@ export function classifySvnApprovalPatch(
     || result.aborted
     || result.signal
     || result.error
+    || result.processTreeStopped === false
     || Buffer.byteLength(result.stdout) >= maxBytes
     || Buffer.byteLength(result.stderr) >= maxBytes
   ) {
@@ -115,7 +116,7 @@ function svnCommitStates(root: string, output: string): Map<string, { state: str
 async function svnApprovalSnapshot(root: string, paths: string[]) {
   const targets = paths.map((file) => (file.includes('@') ? `${file}@` : file));
   const status = await svn(root, ['status', '--xml', '--verbose', '--no-ignore', '--ignore-externals', '--depth', 'empty', '--', ...targets]);
-  if (status.code !== 0 || !/<\/status>\s*$/.test(status.stdout) || Buffer.byteLength(status.stdout) >= SVN_APPROVAL_PATCH_LIMIT) {
+  if (status.processTreeStopped === false || status.code !== 0 || !/<\/status>\s*$/.test(status.stdout) || Buffer.byteLength(status.stdout) >= SVN_APPROVAL_PATCH_LIMIT) {
     throw new Error(`无法核对 SVN 补丁范围：${describeProcess(status)}`);
   }
   const entries = new Map<string, Record<string, string>>();
@@ -144,7 +145,7 @@ async function svnApprovalSnapshot(root: string, paths: string[]) {
   const versioned = files.filter((file) => file.entry && !['unversioned', 'ignored', 'external'].includes(file.entry['item'] ?? ''));
   if (versioned.length === 0) return { files, diff: '' };
   const diff = await svn(root, ['diff', '--git', '--depth', 'empty', '--', ...versioned.map((file) => svnPeg(file.file))]);
-  if (diff.code !== 0 || Buffer.byteLength(diff.stdout) >= SVN_APPROVAL_PATCH_LIMIT) {
+  if (diff.processTreeStopped === false || diff.code !== 0 || Buffer.byteLength(diff.stdout) >= SVN_APPROVAL_PATCH_LIMIT) {
     throw new Error(`无法核对 SVN 补丁内容与属性：${describeProcess(diff)}`);
   }
   return { files, diff: diff.stdout };
@@ -154,9 +155,9 @@ async function svnContentHash(root: string, revision: string, target: string, si
   const result = await runProcessBuffer(
     'svn',
     ['--non-interactive', 'cat', '--ignore-keywords', '-r', revision, '--', `${target}@${revision}`],
-    { cwd: root, timeoutMs: VCS_TIMEOUT_MS, maxBytes: Math.max(8 * 1024 * 1024, size + 65_536) },
+    { cwd: root, timeoutMs: VCS_TIMEOUT_MS, maxBytes: Math.max(8 * 1024 * 1024, size + 65_536), killTreeOnExit: true },
   );
-  if (result.timedOut || result.aborted || result.overflowed || result.code !== 0) return null;
+  if (result.timedOut || result.aborted || result.overflowed || result.processTreeStopped === false || result.code !== 0) return null;
   if (result.stdout.length !== size) return null;
   return gitBlobHash(result.stdout);
 }
@@ -287,9 +288,9 @@ export class SvnAdapter implements VcsAdapter {
     const local = await runProcessBuffer(
       'svn',
       ['--non-interactive', 'cat', '--ignore-keywords', '-r', rev, '--', `${target}@${rev}`],
-      { cwd: this.root, timeoutMs: VCS_TIMEOUT_MS, maxBytes: SVN_APPROVAL_PATCH_LIMIT },
+      { cwd: this.root, timeoutMs: VCS_TIMEOUT_MS, maxBytes: SVN_APPROVAL_PATCH_LIMIT, killTreeOnExit: true },
     );
-    if (local.code === 0 && !local.overflowed && !local.timedOut && !local.aborted) {
+    if (local.code === 0 && !local.overflowed && !local.timedOut && !local.aborted && local.processTreeStopped !== false) {
       return gitBlobHash(local.stdout);
     }
     const info = await svn(this.root, ['info', '--show-item', 'url', '--', '.']);
@@ -298,9 +299,9 @@ export class SvnAdapter implements VcsAdapter {
     const remote = await runProcessBuffer(
       'svn',
       ['--non-interactive', 'cat', '--ignore-keywords', '-r', rev, '--', `${url}@${rev}`],
-      { cwd: this.root, timeoutMs: VCS_TIMEOUT_MS, maxBytes: SVN_APPROVAL_PATCH_LIMIT },
+      { cwd: this.root, timeoutMs: VCS_TIMEOUT_MS, maxBytes: SVN_APPROVAL_PATCH_LIMIT, killTreeOnExit: true },
     );
-    if (remote.code !== 0 || remote.overflowed || remote.timedOut || remote.aborted) return null;
+    if (remote.code !== 0 || remote.overflowed || remote.timedOut || remote.aborted || remote.processTreeStopped === false) return null;
     return gitBlobHash(remote.stdout);
   }
 
@@ -387,8 +388,8 @@ export class SvnAdapter implements VcsAdapter {
   async syncAndGetLatestBase(): Promise<SyncResult> {
     const before = await this.getCurrentBase();
     const update = await svn(this.root, ['update']);
-    if (update.timedOut || update.aborted) {
-      return { base: null, synced: false, uncertain: true, message: `svn update 超时或中断，基线状态不明：${describeProcess(update)}` };
+    if (update.timedOut || update.aborted || update.processTreeStopped === false) {
+      return { base: null, synced: false, uncertain: true, message: `svn update 超时、中断或进程树未确认停止，基线状态不明：${describeProcess(update)}` };
     }
     if (update.code !== 0) {
       return { base: before, synced: false, failed: true, message: `同步失败：svn update 失败：${describeProcess(update)}` };
@@ -417,9 +418,18 @@ export class SvnAdapter implements VcsAdapter {
       timeoutMs: VCS_TIMEOUT_MS,
       maxBytes: SVN_APPROVAL_PATCH_LIMIT,
       env: { LC_ALL: '', LC_MESSAGES: 'C', LANGUAGE: 'C' },
+      killTreeOnExit: true,
       ...(signal ? { signal } : {}),
     };
     const check = await runProcess('svn', ['--non-interactive', 'patch', '--dry-run', '--', patchPath], options);
+    if (check.processTreeStopped === false) {
+      return {
+        ok: false,
+        conflict: false,
+        workspace: 'unknown',
+        message: `svn patch --dry-run 退出后无法确认进程树完全停止，已保留现场：${tailLines(describeProcess(check), 80)}`,
+      };
+    }
     const checked = classifySvnApprovalPatch(check);
     if (checked !== 'complete') {
       const diagnostics = `${check.stdout}\n${check.stderr}`;
@@ -460,7 +470,9 @@ export class SvnAdapter implements VcsAdapter {
         }
         for (const file of [...changed].sort((left, right) => right.file.split('/').length - left.file.split('/').length)) {
           const reverted = await svn(this.root, ['revert', '--depth', 'empty', '--', file.file.includes('@') ? `${file.file}@` : file.file]);
-          if (reverted.code !== 0) throw new Error(`无法撤销 ${file.file}：${describeProcess(reverted)}`);
+          if (reverted.processTreeStopped === false || reverted.code !== 0) {
+            throw new Error(`无法撤销 ${file.file}：${describeProcess(reverted)}`);
+          }
           if (before.files.find((entry) => entry.file === file.file)?.mode !== undefined || file.mode === undefined) continue;
           const absolute = path.join(this.root, file.file);
           if (file.directory) await rmdir(absolute);
@@ -494,6 +506,7 @@ export class SvnAdapter implements VcsAdapter {
       timeoutMs: VCS_TIMEOUT_MS,
       maxBytes: SVN_APPROVAL_PATCH_LIMIT,
       env: { LC_ALL: '', LC_MESSAGES: 'C', LANGUAGE: 'C' },
+      killTreeOnExit: true,
     });
     const state = classifySvnApprovalPatch(check);
     return { ok: state === 'complete', conflict: state === 'conflict', message: tailLines(describeProcess(check), 80) };
@@ -644,6 +657,15 @@ export class SvnAdapter implements VcsAdapter {
     for (const deletion of deletions) {
       if (beforeStates.get(deletion)?.state === 'deleted') continue;
       const result = await svn(this.root, ['delete', '--force', '--', svnPeg(deletion)]);
+      if (result.processTreeStopped === false) {
+        return {
+          success: false,
+          commitRevision: null,
+          outOfDate: false,
+          verificationFailed: true,
+          errorOutput: `svn delete 退出后无法确认进程树完全停止，已保留现场：${describeProcess(result)}`,
+        };
+      }
       if (result.code !== 0) {
         const status = await svn(this.root, ['status', '--xml', '--depth', 'empty', '--', svnPeg(deletion)]);
         if (status.code !== 0 || !/item="deleted"/.test(status.stdout)) {
@@ -654,6 +676,15 @@ export class SvnAdapter implements VcsAdapter {
     for (const target of paths) {
       if (!existsSync(path.join(this.root, target))) continue;
       const added = await svn(this.root, ['add', '--force', '--parents', '--', svnPeg(target)]);
+      if (added.processTreeStopped === false) {
+        return {
+          success: false,
+          commitRevision: null,
+          outOfDate: false,
+          verificationFailed: true,
+          errorOutput: `svn add 退出后无法确认进程树完全停止，已保留现场：${describeProcess(added)}`,
+        };
+      }
       if (added.code !== 0) return failure(`无法准备提交路径 ${target}：${describeProcess(added)}`);
     }
     const status = await svn(this.root, ['status', '--xml', '--verbose', '--ignore-externals', '--', ...allowed.map(svnPeg)]);
@@ -757,6 +788,9 @@ export class SvnAdapter implements VcsAdapter {
     if (rootUrl.code !== 0 || prefix.code !== 0) return failure('无法证明 SVN 提交仓库范围');
     commitStarted = true;
     const commit = await svn(this.root, ['commit', '--depth', 'empty', '-m', input.message, '--', ...[...commitPaths].map(svnPeg)]);
+    if (commit.processTreeStopped === false) {
+      return failure(`svn commit 退出后无法确认进程树完全停止，已保留现场：${describeProcess(commit)}`, null, true);
+    }
     if (commit.code !== 0) {
       const output = describeProcess(commit);
       const outOfDate = /out of date|E160028|E155011|remains in conflict/i.test(output);
@@ -780,7 +814,7 @@ export class SvnAdapter implements VcsAdapter {
       const relative = svnRepoPathToRelative(prefix.stdout, svnXmlText(match[2] ?? ''));
       if (relative) actual.set(relative, svnXmlAttribute(match[1] ?? '', 'action'));
     }
-    if (log.code !== 0 || actual.size !== commitPaths.size || [...commitPaths].some((target) => !actual.has(target))) {
+    if (log.processTreeStopped === false || log.code !== 0 || actual.size !== commitPaths.size || [...commitPaths].some((target) => !actual.has(target))) {
       return failure('SVN 实际提交路径与已核对集合不一致，必须人工恢复', revision, true);
     }
     for (const [target, entry] of verified) {
@@ -797,7 +831,7 @@ export class SvnAdapter implements VcsAdapter {
       const url = `${rootUrl.stdout.trim()}/${target.split('/').map(encodeURIComponent).join('/')}`;
       const result = await svn(this.root, ['proplist', '--xml', '--verbose', '-r', revision, '--depth', 'empty', '--', `${url}@${revision}`]);
       const actualProps = svnProperties(result.stdout);
-      if (result.code !== 0 || props.size !== actualProps.size || [...props].some(([name, value]) => actualProps.get(name) !== value)) {
+      if (result.processTreeStopped === false || result.code !== 0 || props.size !== actualProps.size || [...props].some(([name, value]) => actualProps.get(name) !== value)) {
         return failure(`SVN 实际提交属性与核对属性不一致：${target}`, revision, true);
       }
     }

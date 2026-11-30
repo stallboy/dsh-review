@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path, { delimiter, join } from 'node:path';
 import process from 'node:process';
-import { fileURLToPath } from 'node:url';
+import { runWin32JobBuffer, runWin32JobProcess } from './win32-job-host.js';
 
 export interface ProcessResult {
   code: number | null;
@@ -42,7 +42,7 @@ export interface ProcessOptions {
   maxBytes?: number;
   /** 为 false 时仅向 onLine 流式推送，不累积 stdout 字符串，避免长事件流触发上限截断。 */
   captureStdout?: boolean;
-  /** 门禁和执行器可能留下后台进程，按需清理以免 VCS 短命令承担 taskkill 的开销。 */
+  /** 为 true 时在 Windows 上经 Job Object、在 POSIX 上经独立进程组保证退出后整棵后代进程树停止并汇报 processTreeStopped。 */
   killTreeOnExit?: boolean;
   /** 取消会触发进程树清理，命令在清理尝试结束后返回。 */
   signal?: AbortSignal;
@@ -118,13 +118,26 @@ function isRegularFile(candidate: string): boolean {
   }
 }
 
+function lookupWin32Env(env: Record<string, string | undefined> | undefined, name: string): string | undefined {
+  if (!env) return process.env[name];
+  const target = name.toUpperCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === target && value !== undefined) return value;
+  }
+  return undefined;
+}
+
 /** Windows 共享可执行文件解析：拒绝同名目录，同时支持带路径分隔符/绝对路径按 PATHEXT 补全后缀。 */
-export function resolveWindowsExecutable(command: string, cwd: string): string | null {
+export function resolveWindowsExecutable(
+  command: string,
+  cwd: string,
+  env?: Record<string, string | undefined>,
+): string | null {
   const hasSep = command.includes('/') || command.includes('\\');
   const hasExt = path.extname(command).length > 0;
   const exts = hasExt
     ? ['']
-    : (process.env['PATHEXT'] ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+    : (lookupWin32Env(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
 
   if (hasSep) {
     const base = path.isAbsolute(command) ? command : path.resolve(cwd, command);
@@ -138,7 +151,7 @@ export function resolveWindowsExecutable(command: string, cwd: string): string |
     return null;
   }
 
-  for (const dir of [cwd, ...(process.env['PATH'] ?? '').split(delimiter)]) {
+  for (const dir of [cwd, ...(lookupWin32Env(env, 'PATH') ?? '').split(delimiter)]) {
     if (!dir) continue;
     for (const ext of exts) {
       const candidate = join(dir, `${command}${ext}`);
@@ -160,24 +173,32 @@ function resolveSpawnTarget(exe: string, args: string[], cwd: string): { command
 }
 
 export function runProcess(exe: string, args: string[], options: ProcessOptions): Promise<ProcessResult> {
+  if (process.platform === 'win32' && options.killTreeOnExit === true) {
+    return runWin32JobProcess(exe, args, options);
+  }
   return new Promise((resolve) => {
     if (options.signal?.aborted) {
-      resolve({ code: null, signal: null, timedOut: false, aborted: true, stdout: '', stderr: '' });
+      resolve({
+        code: null,
+        signal: null,
+        timedOut: false,
+        aborted: true,
+        stdout: '',
+        stderr: '',
+        ...(options.killTreeOnExit ? { processTreeStopped: true } : {}),
+      });
       return;
     }
+    const target = resolveSpawnTarget(exe, args, options.cwd);
     let child;
-    const job = process.platform === 'win32' && options.killTreeOnExit === true;
-    const target = job ? null : resolveSpawnTarget(exe, args, options.cwd);
-    let jobResult = '';
     try {
-      child = spawn(job ? process.execPath : target!.command, job ? [fileURLToPath(new URL('./win32-job-runner.js', import.meta.url)),
-        JSON.stringify({ command: exe, args, cwd: options.cwd })] : target!.args, {
+      child = spawn(target.command, target.args, {
         cwd: options.cwd,
         windowsHide: true,
-        // 独立的 POSIX 进程组可在取消时一次停止所有后代进程。
+        // 独立的 POSIX 进程组可在退出或取消时一次停止所有后代进程。
         detached: process.platform !== 'win32',
         env: options.inheritEnv === false ? options.env ?? {} : { ...process.env, ...options.env },
-        stdio: job ? ['pipe', 'pipe', 'pipe', 'ipc'] : ['pipe', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (error) {
       resolve({
@@ -204,15 +225,7 @@ export function runProcess(exe: string, args: string[], options: ProcessOptions)
     let stdinError: string | undefined;
     let termination: Promise<boolean> | undefined;
     let settled = false;
-    const terminate = () => (termination ??= (async () => {
-      if (!job) return killTree(child.pid);
-      if (child.connected) child.send?.({ stop: true }, () => {});
-      const deadline = Date.now() + 12_000;
-      while (!jobResult && Date.now() < deadline && child.exitCode === null) await delay(25);
-      if (!jobResult) await killTree(child.pid);
-      try { return (JSON.parse(jobResult) as { stopped?: boolean }).stopped === true; } catch { return false; }
-    })());
-    if (job) child.on('message', value => { jobResult = JSON.stringify(value); });
+    const terminate = () => (termination ??= killTree(child.pid));
     const exchange = typeof options.input === 'object' ? options.input : undefined;
     let replied = false;
 
@@ -299,13 +312,18 @@ export function runProcess(exe: string, args: string[], options: ProcessOptions)
       void cleanup.then((processTreeStopped) => {
         if (pendingStdout) options.onLine?.(pendingStdout, 'stdout');
         if (pendingStderr) options.onLine?.(pendingStderr, 'stderr');
-        let runnerError: string | undefined;
-        if (job) {
-          try { runnerError = (JSON.parse(jobResult) as { error?: string }).error; }
-          catch { runnerError = 'Windows 进程 Job 未返回可核验的停止结果'; }
-        }
-        resolve({ code, signal, timedOut, aborted, stdout, stderr, ...(truncated ? { truncated: true } : {}), ...((error ?? runnerError) ? { error: error ?? runnerError } : {}),
-          ...(stdinError ? { stdinError } : {}), ...(timedOut || aborted || options.killTreeOnExit ? { processTreeStopped } : {}) });
+        resolve({
+          code,
+          signal,
+          timedOut,
+          aborted,
+          stdout,
+          stderr,
+          ...(truncated ? { truncated: true } : {}),
+          ...(error ? { error } : {}),
+          ...(stdinError ? { stdinError } : {}),
+          ...(timedOut || aborted || options.killTreeOnExit ? { processTreeStopped } : {}),
+        });
       });
     };
 
@@ -319,15 +337,26 @@ export function runProcess(exe: string, args: string[], options: ProcessOptions)
   });
 }
 
-/** 二进制精确字节受控子进程：统一进程组清理、超时、有界 stderr 与超限早停。 */
+/** 二进制精确字节受控子进程：统一进程组 / Windows Job Object 清理、超时、有界 stderr 与超限早停。 */
 export function runProcessBuffer(
   exe: string,
   args: string[],
   options: Omit<ProcessOptions, 'onLine' | 'captureStdout' | 'input'>,
 ): Promise<ProcessBufferResult> {
+  if (process.platform === 'win32' && options.killTreeOnExit === true) {
+    return runWin32JobBuffer(exe, args, options);
+  }
   return new Promise((resolve) => {
     if (options.signal?.aborted) {
-      resolve({ code: null, signal: null, timedOut: false, aborted: true, stdout: Buffer.alloc(0), stderr: '' });
+      resolve({
+        code: null,
+        signal: null,
+        timedOut: false,
+        aborted: true,
+        stdout: Buffer.alloc(0),
+        stderr: '',
+        ...(options.killTreeOnExit ? { processTreeStopped: true } : {}),
+      });
       return;
     }
     const target = resolveSpawnTarget(exe, args, options.cwd);
@@ -416,7 +445,7 @@ export function runProcessBuffer(
           stderr: Buffer.concat(stderrChunks).toString('utf8'),
           ...(overflowed ? { overflowed: true } : {}),
           ...(error ? { error } : {}),
-          ...(timedOut || aborted || options.killTreeOnExit ? { processTreeStopped } : {}),
+          ...(timedOut || aborted || overflowed || options.killTreeOnExit ? { processTreeStopped } : {}),
         });
       });
     };

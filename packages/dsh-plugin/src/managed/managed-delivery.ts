@@ -10,7 +10,7 @@ export class ManagedDelivery {
 
     private run(args: string[]) {
         return runProcess(this.options.type, this.options.type === 'svn' ? ['--non-interactive', ...args] : args,
-            { cwd: this.options.root, timeoutMs: 180000, maxBytes: 8 * 1024 * 1024 });
+            { cwd: this.options.root, timeoutMs: 180000, maxBytes: 8 * 1024 * 1024, killTreeOnExit: true });
     }
 
     async findCommandCommit(commandId: string): Promise<string | null> {
@@ -18,15 +18,15 @@ export class ManagedDelivery {
         const marker = `Dsh-Command: ${commandId}`;
         if (this.options.type === 'git') {
             const log = await this.run(['log', '--fixed-strings', '--grep', marker, '--format=%H']);
-            if (log.code !== 0) return null;
+            if (log.code !== 0 || log.processTreeStopped === false) return null;
             for (const commit of log.stdout.trim().split(/\r?\n/).filter(Boolean)) {
                 const message = await this.run(['show', '-s', '--format=%B', commit]);
-                if (message.code === 0 && message.stdout.split(/\r?\n/).includes(marker)) return commit;
+                if (message.code === 0 && message.processTreeStopped !== false && message.stdout.split(/\r?\n/).includes(marker)) return commit;
             }
             return null;
         }
         const log = await this.run(['log', '-r', 'HEAD:1', '--xml', '--search', marker, '--limit', '10', '.']);
-        if (log.code !== 0) return null;
+        if (log.code !== 0 || log.processTreeStopped === false) return null;
         for (const entry of log.stdout.matchAll(/<logentry\s+revision="(\d+)"[^>]*>([\s\S]*?)<\/logentry>/g)) {
             const message = /<msg>([\s\S]*?)<\/msg>/.exec(entry[2]!)?.[1];
             if (message?.split(/\r?\n/).includes(marker)) return entry[1]!;
@@ -38,6 +38,9 @@ export class ManagedDelivery {
         if (this.options.type === 'svn') {
             if (!/^\d+$/.test(commitRevision)) throw new Error('SVN 提交版本无效');
             const result = await this.run(['log', '--xml', '-r', commitRevision, '.']);
+            if (result.processTreeStopped === false) {
+                return { state: 'unknown', commitRevision, reason: 'SVN 交付核验进程树未确认停止，请核验提交结果' };
+            }
             return { state: result.code === 0 && result.stdout.includes(`revision="${commitRevision}"`) ? 'delivered' : 'unknown', commitRevision };
         }
         if (!/^[a-f\d]{40,64}$/.test(commitRevision)) throw new Error('Git 提交标识无效');
@@ -45,28 +48,59 @@ export class ManagedDelivery {
         const ref = `refs/heads/${target}`;
         const valid = await this.run(['check-ref-format', ref]);
         const branch = await this.run(['branch', '--show-current']);
+        if (valid.processTreeStopped === false || branch.processTreeStopped === false) {
+            return { state: 'unknown', commitRevision, reason: 'Git 分支核验进程树未确认停止，请核验工作副本状态' };
+        }
         if (valid.code !== 0 || branch.code !== 0 || branch.stdout.trim() !== target) return { state: 'conflict', commitRevision, reason: '工作副本目标分支不匹配' };
         const configuredRemote = await this.run(['config', '--get', `branch.${target}.remote`]);
+        if (configuredRemote.processTreeStopped === false) {
+            return { state: 'unknown', commitRevision, reason: 'Git 远端配置读取进程树未确认停止，请核验原提交' };
+        }
         const candidateRemote = configuredRemote.code === 0 ? configuredRemote.stdout.trim() : '';
         const remoteName = candidateRemote && /^[a-zA-Z0-9._/-]+$/.test(candidateRemote) && !candidateRemote.startsWith('-')
             ? candidateRemote
             : 'origin';
+        let stopUnknown = false;
         const fetchRemote = async (): Promise<string | null> => {
             const fetched = await this.run(['fetch', '--no-tags', remoteName, ref]);
+            if (fetched.processTreeStopped === false) { stopUnknown = true; return null; }
             if (fetched.code !== 0) return null;
             const remote = await this.run(['rev-parse', 'FETCH_HEAD']);
+            if (remote.processTreeStopped === false) { stopUnknown = true; return null; }
             return remote.code === 0 ? remote.stdout.trim() : null;
         };
-        const contains = async (ancestor: string, descendant: string) => (await this.run(['merge-base', '--is-ancestor', ancestor, descendant])).code === 0;
+        const contains = async (ancestor: string, descendant: string): Promise<boolean> => {
+            const res = await this.run(['merge-base', '--is-ancestor', ancestor, descendant]);
+            if (res.processTreeStopped === false) { stopUnknown = true; return false; }
+            return res.code === 0;
+        };
         const before = await fetchRemote();
+        if (stopUnknown) return { state: 'unknown', commitRevision, reason: '推送前远端核验进程树未确认停止，请核验原提交' };
         if (!before) return { state: 'pending', commitRevision, reason: '无法读取远端目标分支，原提交已保留' };
-        if (await contains(commitRevision, before)) return { state: 'delivered', commitRevision };
-        if (!await contains(before, commitRevision)) return { state: 'conflict', commitRevision, reason: '远端已分叉，需要人工处理' };
+        const alreadyDelivered = await contains(commitRevision, before);
+        if (stopUnknown) return { state: 'unknown', commitRevision, reason: '推送前祖先核验进程树未确认停止，请核验原提交' };
+        if (alreadyDelivered) return { state: 'delivered', commitRevision };
+        const fastForwardable = await contains(before, commitRevision);
+        if (stopUnknown) return { state: 'unknown', commitRevision, reason: '推送前分叉核验进程树未确认停止，请核验原提交' };
+        if (!fastForwardable) return { state: 'conflict', commitRevision, reason: '远端已分叉，需要人工处理' };
         const pushed = await this.run(['push', remoteName, `${commitRevision}:${ref}`]);
+        if (pushed.processTreeStopped === false) {
+            return { state: 'unknown', commitRevision, reason: 'Git 推送进程树未确认停止，请核验远端结果' };
+        }
         const after = await fetchRemote();
-        if (!after) return { state: 'unknown', commitRevision, reason: '推送后无法证明远端结果，请核验原提交' };
-        if (await contains(commitRevision, after)) return { state: 'delivered', commitRevision };
-        return { state: await contains(after, commitRevision) ? 'pending' : 'conflict', commitRevision,
+        if (stopUnknown || !after) {
+            return {
+                state: 'unknown',
+                commitRevision,
+                reason: stopUnknown ? '推送后远端核验进程树未确认停止，请核验原提交' : '推送后无法证明远端结果，请核验原提交',
+            };
+        }
+        const deliveredAfter = await contains(commitRevision, after);
+        if (stopUnknown) return { state: 'unknown', commitRevision, reason: '推送后提交确认进程树未确认停止，请核验原提交' };
+        if (deliveredAfter) return { state: 'delivered', commitRevision };
+        const stillFastForwardable = await contains(after, commitRevision);
+        if (stopUnknown) return { state: 'unknown', commitRevision, reason: '推送后分叉核验进程树未确认停止，请核验原提交' };
+        return { state: stillFastForwardable ? 'pending' : 'conflict', commitRevision,
             reason: pushed.stderr.trim().slice(-2000) || '远端尚未包含原提交' };
     }
 }

@@ -200,12 +200,12 @@ export class ManagedOperations {
             if (config.vcsType) {
                 type = config.vcsType;
                 if (type === 'git') {
-                    const probe = await runProcess('git', ['rev-parse', '--show-toplevel'], { cwd: root, timeoutMs: 10000 });
+                    const probe = await runProcess('git', ['rev-parse', '--show-toplevel'], { cwd: root, timeoutMs: 10000, killTreeOnExit: true });
                     if (probe.code !== 0 || await realpath(probe.stdout.trim()) !== root) {
                         throw new WorkspaceConfigurationError('Git workspace 必须是仓库根目录');
                     }
                 } else {
-                    const wcRoot = await runProcess('svn', ['info', '--show-item', 'wc-root', '.'], { cwd: root, timeoutMs: 30000 });
+                    const wcRoot = await runProcess('svn', ['info', '--show-item', 'wc-root', '.'], { cwd: root, timeoutMs: 30000, killTreeOnExit: true });
                     if (wcRoot.code !== 0 || await realpath(wcRoot.stdout.trim()) !== root) {
                         throw new WorkspaceConfigurationError('SVN workspace 必须是工作副本根目录');
                     }
@@ -216,10 +216,10 @@ export class ManagedOperations {
                 }
                 type = inspected.vcsType;
                 if (type === 'git') {
-                    const probe = await runProcess('git', ['rev-parse', '--show-toplevel'], { cwd: root, timeoutMs: 10000 });
+                    const probe = await runProcess('git', ['rev-parse', '--show-toplevel'], { cwd: root, timeoutMs: 10000, killTreeOnExit: true });
                     if (probe.code !== 0 || await realpath(probe.stdout.trim()) !== root) throw new WorkspaceConfigurationError('workspace 必须是仓库根目录');
                 } else {
-                    const wcRoot = await runProcess('svn', ['info', '--show-item', 'wc-root', '.'], { cwd: root, timeoutMs: 30000 });
+                    const wcRoot = await runProcess('svn', ['info', '--show-item', 'wc-root', '.'], { cwd: root, timeoutMs: 30000, killTreeOnExit: true });
                     if (wcRoot.code !== 0 || await realpath(wcRoot.stdout.trim()) !== root) throw new WorkspaceConfigurationError('SVN workspace 必须是工作副本根目录');
                 }
             }
@@ -231,7 +231,7 @@ export class ManagedOperations {
             const targetResult = await runProcess(
                 type,
                 type === 'git' ? ['branch', '--show-current'] : ['info', '--show-item', 'relative-url', '.'],
-                { cwd: root, timeoutMs: 30000 },
+                { cwd: root, timeoutMs: 30000, killTreeOnExit: true },
             );
             const target = targetResult.stdout.trim();
             if (targetResult.code !== 0 || !target || (config.target && config.target !== target)) {
@@ -304,9 +304,9 @@ export class ManagedOperations {
         const result = await runProcess(
             runtime.registration.vcsType,
             runtime.registration.vcsType === 'git' ? ['branch', '--show-current'] : ['info', '--show-item', 'relative-url', '.'],
-            { cwd: runtime.root, timeoutMs: 30000 },
+            { cwd: runtime.root, timeoutMs: 30000, killTreeOnExit: true },
         );
-        if (result.code !== 0 || result.stdout.trim() !== runtime.registration.target) {
+        if (result.code !== 0 || result.processTreeStopped === false || result.stdout.trim() !== runtime.registration.target) {
             throw new WorkspaceTargetError(runtime.registration.target, result.code === 0 ? result.stdout.trim() : undefined);
         }
     }

@@ -15,7 +15,7 @@ async function git(root: string, args: string[]): Promise<ProcessResult> {
   return runProcess(
     'git',
     ['--no-optional-locks', '-c', 'core.quotepath=false', '-c', 'color.ui=false', ...args],
-    { cwd: root, timeoutMs: VCS_TIMEOUT_MS, maxBytes: MAX_BYTES },
+    { cwd: root, timeoutMs: VCS_TIMEOUT_MS, maxBytes: MAX_BYTES, killTreeOnExit: true },
   );
 }
 
@@ -25,7 +25,9 @@ async function gitShowBytes(root: string, spec: string): Promise<Buffer | null> 
     cwd: root,
     timeoutMs: VCS_TIMEOUT_MS,
     maxBytes: MAX_BYTES,
+    killTreeOnExit: true,
   });
+  if (result.processTreeStopped === false) throw new Error(`读取共享字节进程树未确认停止：${spec}`);
   if (result.timedOut) throw new Error(`读取共享字节超时：${spec}`);
   if (result.overflowed) throw new Error(`共享文件超出大小上限：${spec}`);
   if (result.error) throw new Error(result.error);
@@ -38,7 +40,11 @@ async function gitShowBytes(root: string, spec: string): Promise<Buffer | null> 
 }
 
 async function svn(root: string, args: string[]): Promise<ProcessResult> {
-  return runProcess('svn', ['--non-interactive', ...args], { cwd: root, timeoutMs: VCS_TIMEOUT_MS, maxBytes: MAX_BYTES });
+  return runProcess(
+    'svn',
+    ['--non-interactive', ...args],
+    { cwd: root, timeoutMs: VCS_TIMEOUT_MS, maxBytes: MAX_BYTES, killTreeOnExit: true },
+  );
 }
 
 async function svnCatBytes(root: string, revision: string, url: string): Promise<Buffer | null> {
@@ -46,7 +52,9 @@ async function svnCatBytes(root: string, revision: string, url: string): Promise
     cwd: root,
     timeoutMs: VCS_TIMEOUT_MS,
     maxBytes: MAX_BYTES,
+    killTreeOnExit: true,
   });
+  if (result.processTreeStopped === false) throw new Error(`读取 SVN 共享字节进程树未确认停止：${url}`);
   if (result.timedOut) throw new Error(`读取 SVN 共享字节超时：${url}`);
   if (result.overflowed) throw new Error(`SVN 共享文件超出大小上限：${url}`);
   if (result.error) throw new Error(result.error);

@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { chmod, mkdtemp, readFile, realpath, writeFile, mkdir, rm, stat } from 'node:fs/promises';
+import { chmod, link, mkdtemp, readFile, realpath, symlink, writeFile, mkdir, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
-import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { auditFiles, AuditFilesRollbackError } from '../packages/dsh-plugin/dist/host/audit-files.js';
+import { assertStageArtifacts, createArtifactDirectory, publishStageArtifacts } from '../packages/dsh-plugin/dist/host/audit-stage-artifacts.js';
+import { AuditStopUnknown } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
+import { GitAdapter, classifySvnApprovalPatch, git, svn } from '../packages/dsh-plugin/dist/host/vcs.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { runProcess } from '../packages/dsh-plugin/dist/host/shell.js';
+import { commandExists, runProcess, runProcessBuffer } from '../packages/dsh-plugin/dist/host/shell.js';
+import { ManagedDelivery } from '../packages/dsh-plugin/dist/managed/managed-delivery.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
+import { reviewFixture } from './fixtures/contract.mjs';
+import { pathToFileURL } from 'node:url';
 
 const scanTask = { taskScope: ['src'], scenarios: [], questions: [], constraints: [] };
 const verifyTask = { subjectId: 'math', scenario: 'reachable_behavior', navigation: { path: 'src/math.js', line: 1 }, expectationIndexes: [] };
@@ -455,5 +461,463 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
     await assert.rejects(
         session.runStage('scan', 'codex', scanTask, new AbortController().signal),
         /审查基线已漂移/,
+    );
+});
+
+for (const mode of ['normal', 'timeout', 'cancel']) test(`R04 回归 (AC-RUNNER-01): runProcessBuffer 清理残留后代进程并保留精确二进制 stdout：${mode}`, async () => {
+    const controller = new AbortController();
+    const headerHex = '00ff80fe0d0a';
+    const tailHex = '000102ff';
+    // POSIX 下 detached:true 会调用 setsid() 脱离父进程组，Windows 下需 detached:true 越过父进程退出验证 Job Object 清理
+    const program = [
+        `const { spawn } = require('node:child_process');`,
+        `const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', detached: process.platform === 'win32' });`,
+        `const payload = Buffer.concat([Buffer.from('${headerHex}', 'hex'), Buffer.from(String(child.pid) + '\\n', 'ascii'), Buffer.from('${tailHex}', 'hex')]);`,
+        `process.stdout.write(payload);`,
+        `child.unref();`,
+        mode === 'normal' ? '' : 'setInterval(()=>{},1000);',
+    ].join('');
+    let timer;
+    if (mode === 'cancel') timer = setTimeout(() => controller.abort(), 1200);
+    try {
+        const result = await runProcessBuffer(process.execPath, ['-e', program], {
+            cwd: process.cwd(),
+            killTreeOnExit: true,
+            timeoutMs: mode === 'timeout' ? 1200 : 10_000,
+            signal: controller.signal,
+        });
+        assert.equal(result.processTreeStopped, true, JSON.stringify({ ...result, stdoutLen: result.stdout.length }));
+        assert.equal(result.timedOut, mode === 'timeout');
+        assert.equal(result.aborted, mode === 'cancel');
+        assert.equal(Buffer.isBuffer(result.stdout), true);
+        const header = Buffer.from(headerHex, 'hex');
+        const tail = Buffer.from(tailHex, 'hex');
+        assert.equal(result.stdout.subarray(0, header.length).equals(header), true, '二进制前缀字节必须逐字节保真');
+        const nlIdx = result.stdout.indexOf(0x0a, header.length);
+        assert.ok(nlIdx > header.length, '必须完整收到二进制载荷中的 PID 行');
+        const pid = Number(result.stdout.subarray(header.length, nlIdx).toString('ascii'));
+        assert.ok(pid > 0, `提取的后代 PID 无效: ${pid}`);
+        if (mode === 'normal') {
+            assert.equal(result.code, 0);
+            assert.equal(result.stdout.subarray(nlIdx + 1).equals(tail), true, '二进制尾部字节必须逐字节保真且无额外输出');
+        }
+        assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+    } finally {
+        clearTimeout(timer);
+    }
+});
+
+test('R04 回归 (AC-RUNNER-01): 核心 VCS 入口 git() / svn() 与 ManagedDelivery.deliver 启用进程树停止保障且保持非零退出码语义', async t => {
+    const root = await createGitFixture();
+    const remote = await mkdtemp(path.join(os.tmpdir(), 'dcr-r04-remote-'));
+    t.after(async () => {
+        await rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+        await rm(remote, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    });
+
+    // 1) 真实 git() 返回 processTreeStopped === true，且正常非零退出码（git diff --quiet 返回 1）语义不受影响
+    const headRes = await git(root, ['rev-parse', 'HEAD']);
+    assert.equal(headRes.code, 0, JSON.stringify(headRes));
+    assert.equal(headRes.processTreeStopped, true);
+
+    await writeFile(path.join(root, 'src/math.js'), 'export const add = (a, b) => a + b;\n', 'utf8');
+    const diffQuiet = await git(root, ['diff', '--quiet']);
+    assert.equal(diffQuiet.code, 1, 'git diff --quiet 存在改动时必须保持退出码 1');
+    assert.equal(diffQuiet.processTreeStopped, true);
+    runCommand('git', ['add', '-A'], root);
+    runCommand('git', ['commit', '-qm', 'fix add'], root);
+    const commit = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
+
+    // 2) 真实 svn() 同样返回 processTreeStopped === true
+    if (commandExists('svn') && commandExists('svnadmin')) {
+        const svnBase = await mkdtemp(path.join(os.tmpdir(), 'dcr-r04-svn-'));
+        t.after(() => rm(svnBase, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+        const svnRepo = path.join(svnBase, 'repo');
+        const svnWc = path.join(svnBase, 'wc');
+        runCommand('svnadmin', ['create', svnRepo], svnBase);
+        runCommand('svn', ['checkout', pathToFileURL(svnRepo).href, svnWc], svnBase);
+        const infoRes = await svn(svnWc, ['info', '--show-item', 'revision']);
+        assert.equal(infoRes.code, 0, JSON.stringify(infoRes));
+        assert.equal(infoRes.processTreeStopped, true);
+    }
+
+    // 3) classifySvnApprovalPatch 在 processTreeStopped === false 时 fail-closed 为 unknown
+    assert.equal(
+        classifySvnApprovalPatch({ code: 0, signal: null, timedOut: false, aborted: false, stdout: 'U src/math.js\n', stderr: '', processTreeStopped: false }),
+        'unknown',
+    );
+
+    // 4) ManagedDelivery.deliver 在推送钩子派生残留后台子进程时，交付结束后确认该子进程已被进程树清理
+    runCommand('git', ['init', '--bare', '-q', remote], root);
+    runCommand('git', ['remote', 'add', 'origin', remote], root);
+    const target = runCommand('git', ['branch', '--show-current'], root).stdout.trim();
+    runCommand('git', ['push', '-qu', 'origin', `${commit}~1:refs/heads/${target}`], root);
+
+    const pidFile = path.join(remote, 'stray-pid.txt');
+    const hookScript = path.join(remote, 'spawn-stray.mjs');
+    await writeFile(hookScript, [
+        'import { spawn } from "node:child_process";',
+        'import { writeFileSync } from "node:fs";',
+        'const stray = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore", detached: process.platform === "win32" });',
+        `writeFileSync(${JSON.stringify(pidFile)}, String(stray.pid), "utf8");`,
+        'stray.unref();',
+    ].join('\n'), 'utf8');
+    const hooksDir = path.join(root, '.git', 'hooks');
+    await mkdir(hooksDir, { recursive: true });
+    const prePushHook = path.join(hooksDir, 'pre-push');
+    await writeFile(
+        prePushHook,
+        `#!/bin/sh\n"${process.execPath.replaceAll('\\', '/')}" "${hookScript.replaceAll('\\', '/')}"\n`,
+        'utf8',
+    );
+    await chmod(prePushHook, 0o755);
+
+    const delivery = new ManagedDelivery({ root, type: 'git', target });
+    const delivered = await delivery.deliver(commit);
+    assert.equal(delivered.state, 'delivered', JSON.stringify(delivered));
+    const strayPid = Number((await readFile(pidFile, 'utf8')).trim());
+    assert.ok(strayPid > 0, 'pre-push 钩子必须实际派生了后台子进程');
+    assert.throws(() => process.kill(strayPid, 0), { code: 'ESRCH' }, 'ManagedDelivery.deliver 完成后必须已终止并等待全部后代进程退出');
+});
+
+function buildMinimalReview(id, title, overrides = {}) {
+    const slug = id.split('/')[1] ?? id;
+    return reviewFixture(slug, { title, ...overrides });
+}
+
+test('R03 回归 (I12 / AC-SECURITY-01): 既有 review.md 或父目录指向仓外符号链接/硬链接时拒绝写入且仓外目标完好无损', async t => {
+    const root = await createGitFixture();
+    const outside = await mkdtemp(path.join(os.tmpdir(), 'dcr-r03-outside-'));
+    t.after(async () => {
+        await rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+        await rm(outside, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    });
+
+    const sentinel = buildMinimalReview('2026-11/escape-issue', '仓外原始内容');
+    const outsideReview = path.join(outside, 'review.md');
+    await writeFile(outsideReview, sentinel, 'utf8');
+
+    // 1) 父目录被替换为指向仓外目录的符号链接 / junction
+    await mkdir(path.join(root, '.ai-review/2026-11'), { recursive: true });
+    const dirLink = path.join(root, '.ai-review/2026-11/escape-issue');
+    await symlink(outside, dirLink, process.platform === 'win32' ? 'junction' : 'dir');
+
+    const reportPath = '.ai-review/audits/20261130-r03-sym/audit.md';
+    await assert.rejects(
+        publishStageArtifacts(
+            root,
+            reportPath,
+            '# audit\n',
+            [{
+                id: '2026-11/escape-issue',
+                title: '覆盖尝试',
+                patch: '',
+                review: buildMinimalReview('2026-11/escape-issue', '被篡改', { recordRevision: 2 }),
+                expectedReview: sentinel,
+            }],
+            async () => {},
+        ),
+        /禁止路径重定向/,
+    );
+    assert.equal(await readFile(outsideReview, 'utf8'), sentinel, '父目录符号链接逃逸被拒绝后仓外文件必须完好无损');
+    await assert.rejects(stat(path.join(root, reportPath)), '发布中途失败后先写入的报告必须已回滚删除');
+
+    // 2) 叶子 review.md 为指向仓外的硬链接（nlink > 1）或文件符号链接（视操作系统权限）
+    const outsideLeaf = path.join(outside, 'leaf-secret.md');
+    await writeFile(outsideLeaf, sentinel, 'utf8');
+    const hardlinkDir = path.join(root, '.ai-review/2026-11/hardlink-issue');
+    await mkdir(hardlinkDir, { recursive: true });
+    let hardlinked = false;
+    try {
+        await link(outsideLeaf, path.join(hardlinkDir, 'review.md'));
+        hardlinked = true;
+    } catch (err) {
+        if (err?.code !== 'EXDEV') throw err;
+    }
+    if (hardlinked) {
+        await assert.rejects(
+            publishStageArtifacts(
+                root,
+                '.ai-review/audits/20261130-r03-hl/audit.md',
+                '# audit\n',
+                [{
+                    id: '2026-11/hardlink-issue',
+                    title: '硬链接覆盖',
+                    patch: '',
+                    review: buildMinimalReview('2026-11/hardlink-issue', '被篡改', { recordRevision: 2 }),
+                    expectedReview: sentinel,
+                }],
+                async () => {},
+            ),
+            /禁止路径重定向/,
+        );
+        assert.equal(await readFile(outsideLeaf, 'utf8'), sentinel, '硬链接叶子文件被拒绝后仓外目标必须完好无损');
+    }
+
+    const leafSymDir = path.join(root, '.ai-review/2026-11/leaf-sym');
+    await mkdir(leafSymDir, { recursive: true });
+    let fileSymlinkCreated = false;
+    try {
+        await symlink(outsideLeaf, path.join(leafSymDir, 'review.md'), 'file');
+        fileSymlinkCreated = true;
+    } catch (err) {
+        if (!(process.platform === 'win32' && err?.code === 'EPERM')) throw err;
+    }
+    if (fileSymlinkCreated) {
+        await assert.rejects(
+            publishStageArtifacts(
+                root,
+                '.ai-review/audits/20261130-r03-leafsym/audit.md',
+                '# audit\n',
+                [{
+                    id: '2026-11/leaf-sym',
+                    title: '叶子符号链接覆盖',
+                    patch: '',
+                    review: buildMinimalReview('2026-11/leaf-sym', '被篡改', { recordRevision: 2 }),
+                    expectedReview: sentinel,
+                }],
+                async () => {},
+            ),
+            /禁止路径重定向/,
+        );
+        assert.equal(await readFile(outsideLeaf, 'utf8'), sentinel, '叶子符号链接被拒绝后仓外目标必须完好无损');
+    }
+
+    // 3) createArtifactDirectory 拒绝通过符号链接祖先创建目录
+    const auditsLinkRoot = await createGitFixture();
+    t.after(() => rm(auditsLinkRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+    await mkdir(path.join(auditsLinkRoot, '.ai-review'), { recursive: true });
+    await symlink(outside, path.join(auditsLinkRoot, '.ai-review/audits'), process.platform === 'win32' ? 'junction' : 'dir');
+    await assert.rejects(
+        createArtifactDirectory(auditsLinkRoot, '.ai-review/audits/20261130-x/stage-1'),
+        /禁止路径重定向/,
+    );
+});
+
+test('R03 回归 (I12 / SPEC §8.2): seal 抛错触发受控回滚，回滚前被外部篡改时抛 AuditStopUnknown 保留现场不盲覆', async t => {
+    const root = await createGitFixture();
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+
+    const existingId = '2026-11/existing-issue';
+    const existingDir = path.join(root, '.ai-review', existingId);
+    await mkdir(existingDir, { recursive: true });
+    const originalReview = buildMinimalReview(existingId, '既有问题原文', { patch: '001.patch', recordRevision: 1 });
+    const updatedReview = buildMinimalReview(existingId, '既有问题更新版', { patch: '002.patch', recordRevision: 2 });
+    await writeFile(path.join(existingDir, 'review.md'), originalReview, 'utf8');
+    await writeFile(path.join(existingDir, '001.patch'), 'diff --git a/src/math.js b/src/math.js\n', 'utf8');
+
+    const newId = '2026-11/brand-new-issue';
+    const reportPath = '.ai-review/audits/20261130-r03-rb/audit.md';
+
+    // 1) 干净回滚：seal() 抛错后新建补丁/新建问题目录/报告被删除，既有 review.md 精确还原且历史 001.patch 保留
+    await assert.rejects(
+        publishStageArtifacts(
+            root,
+            reportPath,
+            '# rollback test\n',
+            [
+                {
+                    id: existingId,
+                    title: '既有问题更新版',
+                    patch: '',
+                    patches: { '002.patch': 'diff --git a/src/math.js b/src/math.js\n+v2\n' },
+                    review: updatedReview,
+                    expectedReview: originalReview,
+                },
+                {
+                    id: newId,
+                    title: '全新问题',
+                    patch: 'diff --git a/src/math.js b/src/math.js\n+new\n',
+                    review: buildMinimalReview(newId, '全新问题'),
+                },
+            ],
+            async () => { throw new Error('模拟封存失败'); },
+        ),
+        /模拟封存失败/,
+    );
+    assert.equal(await readFile(path.join(existingDir, 'review.md'), 'utf8'), originalReview, '既有 review.md 必须精确还原');
+    assert.equal(await readFile(path.join(existingDir, '001.patch'), 'utf8'), 'diff --git a/src/math.js b/src/math.js\n');
+    await assert.rejects(stat(path.join(existingDir, '002.patch')), '新建补丁必须被安全删除');
+    await assert.rejects(stat(path.join(root, '.ai-review', newId)), '新建问题目录必须被清理');
+    await assert.rejects(stat(path.join(root, reportPath)), '新建审查报告必须被安全删除');
+
+    // 2) 回滚前外部篡改：抛出 AuditStopUnknown 且保留现场不盲覆既有 review.md 与被篡改新文件
+    const tamperedReview = '# TAMPERED REVIEW\n';
+    const tamperedNewPatch = '# TAMPERED NEW PATCH\n';
+    await assert.rejects(
+        publishStageArtifacts(
+            root,
+            reportPath,
+            '# rollback tamper test\n',
+            [
+                {
+                    id: existingId,
+                    title: '既有问题更新版',
+                    patch: '',
+                    patches: { '002.patch': 'diff --git a/src/math.js b/src/math.js\n+v2\n' },
+                    review: updatedReview,
+                    expectedReview: originalReview,
+                },
+                {
+                    id: newId,
+                    title: '全新问题',
+                    patch: 'diff --git a/src/math.js b/src/math.js\n+new\n',
+                    review: buildMinimalReview(newId, '全新问题'),
+                },
+            ],
+            async () => {
+                await writeFile(path.join(existingDir, 'review.md'), tamperedReview, 'utf8');
+                await writeFile(path.join(root, '.ai-review', newId, '001.patch'), tamperedNewPatch, 'utf8');
+                throw new Error('模拟封存失败');
+            },
+        ),
+        (err) => err instanceof AuditStopUnknown,
+    );
+    assert.equal(await readFile(path.join(existingDir, 'review.md'), 'utf8'), tamperedReview, '外部篡改的 review.md 绝不能被盲覆');
+    assert.equal(
+        await readFile(path.join(root, '.ai-review', newId, '001.patch'), 'utf8'),
+        tamperedNewPatch,
+        '外部篡改的新建补丁必须保留现场不得盲删',
+    );
+});
+
+test('R03 回归 (I12): 正常发布新建问题、更新既有问题、携带嵌套 evidence/ 二进制附件与 CRLF 补丁保真并通过 assertStageArtifacts', async t => {
+    const root = await createGitFixture();
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+
+    const existingId = '2026-11/keep-ok';
+    const newId = '2026-11/fresh-ok';
+    const reportPath = '.ai-review/audits/20261130-r03-ok/audit.md';
+
+    // 预置既有问题 + CRLF 历史补丁 + 嵌套 evidence/（含二进制）
+    const existingDir = path.join(root, '.ai-review', existingId);
+    await mkdir(path.join(existingDir, 'evidence/sub'), { recursive: true });
+    await mkdir(path.join(root, '.ai-review/audits/20261130-r03-ok/evidence'), { recursive: true });
+    const origReview = buildMinimalReview(existingId, '既有正常问题', { patch: '001.patch', recordRevision: 1 });
+    const nextReview = buildMinimalReview(existingId, '既有正常问题-已更新', { patch: '002.patch', recordRevision: 2 });
+    const crlfPatch1 = 'diff --git a/src/math.js b/src/math.js\r\n--- a/src/math.js\r\n+++ b/src/math.js\r\n';
+    const crlfPatch2 = 'diff --git a/src/math.js b/src/math.js\r\n+line2\r\n';
+    const binEvidence = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0x0d, 0x0a]);
+    await writeFile(path.join(existingDir, 'review.md'), origReview, 'utf8');
+    await writeFile(path.join(existingDir, '001.patch'), crlfPatch1, 'utf8');
+    await writeFile(path.join(existingDir, 'evidence/sub/trace.txt'), 'trace-ok\n', 'utf8');
+    await writeFile(path.join(root, '.ai-review/audits/20261130-r03-ok/evidence/shot.bin'), binEvidence);
+
+    const stageDir = await createArtifactDirectory(root, '.ai-review/audits/20261130-r03-ok/stage-1');
+    assert.equal((await stat(stageDir)).isDirectory(), true);
+
+    let capturedManifest = null;
+    await publishStageArtifacts(
+        root,
+        reportPath,
+        '# ok audit\n',
+        [
+            {
+                id: existingId,
+                title: '既有正常问题-已更新',
+                patch: '',
+                patches: { '002.patch': crlfPatch2 },
+                review: nextReview,
+                expectedReview: origReview,
+            },
+            {
+                id: newId,
+                title: '全新正常问题',
+                patch: crlfPatch1,
+                review: buildMinimalReview(newId, '全新正常问题'),
+            },
+        ],
+        async (manifest) => { capturedManifest = manifest; },
+    );
+
+    assert.ok(capturedManifest);
+    assert.ok(capturedManifest[reportPath]);
+    assert.ok(capturedManifest[`.ai-review/${existingId}/review.md`]);
+    assert.ok(capturedManifest[`.ai-review/${existingId}/001.patch`]);
+    assert.ok(capturedManifest[`.ai-review/${existingId}/002.patch`]);
+    assert.ok(capturedManifest[`.ai-review/${existingId}/evidence/sub/trace.txt`]);
+    assert.ok(capturedManifest['.ai-review/audits/20261130-r03-ok/evidence/shot.bin']);
+    assert.ok(capturedManifest[`.ai-review/${newId}/review.md`]);
+    assert.ok(capturedManifest[`.ai-review/${newId}/001.patch`]);
+
+    // 确认 CRLF 补丁原字节未被规范化
+    assert.equal((await readFile(path.join(existingDir, '002.patch'))).equals(Buffer.from(crlfPatch2, 'utf8')), true);
+
+    // 完整受控句柄 assertStageArtifacts 校验通过（含 stage-1 与 evidence 子目录共存）
+    await assertStageArtifacts(root, capturedManifest, [existingId, newId]);
+
+    // 篡改其中任一文件后 assertStageArtifacts 拒绝
+    await writeFile(path.join(existingDir, '002.patch'), 'tampered', 'utf8');
+    await assert.rejects(assertStageArtifacts(root, capturedManifest, [existingId, newId]), /已发布的审查产物发生变化/);
+});
+
+test('P0-1 回归: 独立 Node 进程无额外保活句柄时，runProcess 与 runProcessBuffer 轮询等待期间不会提前退出', async () => {
+    const shellUrl = new URL('../packages/dsh-plugin/dist/host/shell.js', import.meta.url).href;
+    // 子进程先关闭 stdout/stderr 再延迟 150ms 退出，确保仅靠轮询定时器保活事件循环
+    const standalone = [
+        `import { runProcess, runProcessBuffer } from ${JSON.stringify(shellUrl)};`,
+        `const textRes = await runProcess(process.execPath, ['-e', 'process.stdout.end("TEXT_OK"); process.stderr.end(); setTimeout(() => process.exit(0), 150);'], { cwd: process.cwd(), killTreeOnExit: true });`,
+        `const bufRes = await runProcessBuffer(process.execPath, ['-e', 'process.stdout.end(Buffer.from([0x00, 0x42, 0xff])); process.stderr.end(); setTimeout(() => process.exit(0), 150);'], { cwd: process.cwd(), killTreeOnExit: true });`,
+        `process.stdout.write(JSON.stringify({`,
+        `  textCode: textRes.code, textOut: textRes.stdout, textStopped: textRes.processTreeStopped,`,
+        `  bufCode: bufRes.code, bufHex: bufRes.stdout.toString('hex'), bufStopped: bufRes.processTreeStopped,`,
+        `}));`,
+    ].join('\n');
+    const result = await runProcess(process.execPath, ['--input-type=module', '-e', standalone], {
+        cwd: process.cwd(),
+        timeoutMs: 15_000,
+        killTreeOnExit: true,
+    });
+    assert.equal(result.code, 0, JSON.stringify(result));
+    assert.equal(result.timedOut, false);
+    const parsed = JSON.parse(result.stdout);
+    assert.deepEqual(parsed, {
+        textCode: 0,
+        textOut: 'TEXT_OK',
+        textStopped: true,
+        bufCode: 0,
+        bufHex: '0042ff',
+        bufStopped: true,
+    });
+});
+
+test('P1-2 回归: publishStage / rollbackStage worker 超时或异常中断时 fail-closed 转为 AuditFilesRollbackError / AuditStopUnknown', async t => {
+    const root = await createGitFixture();
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+
+    await assert.rejects(
+        auditFiles(root, {
+            op: 'publishStage',
+            paths: [],
+            timeoutMs: 1,
+            stagePublish: {
+                files: [{ path: '.ai-review/audits/20261130-timeout/audit.md', content: '# timeout\n' }],
+                evidenceDirs: [],
+                existingPatches: [],
+            },
+        }),
+        (err) => err instanceof AuditFilesRollbackError,
+    );
+
+    await assert.rejects(
+        auditFiles(root, {
+            op: 'rollbackStage',
+            paths: [],
+            timeoutMs: 1,
+            stageRollback: { writtenFiles: [], createdDirs: [] },
+        }),
+        (err) => err instanceof AuditFilesRollbackError,
+    );
+
+    await assert.rejects(
+        publishStageArtifacts(
+            root,
+            '.ai-review/audits/20261130-timeout-stage/audit.md',
+            '# timeout\n',
+            [],
+            async () => {},
+            { workerTimeoutMs: 1 },
+        ),
+        (err) => err instanceof AuditStopUnknown,
     );
 });

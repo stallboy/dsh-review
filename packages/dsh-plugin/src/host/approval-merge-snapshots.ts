@@ -34,8 +34,10 @@ async function command(exe: string, args: string[], cwd: string, signal?: AbortS
         cwd,
         timeoutMs: COMMAND_TIMEOUT_MS,
         maxBytes: MAX_INPUT_BYTES,
+        killTreeOnExit: true,
         ...(signal ? { signal } : {}),
     });
+    if (result.processTreeStopped === false) throw new Error(`命令进程树未确认停止：${exe}`);
     if (result.overflowed) throw new Error(`命令输出超出大小上限：${exe}`);
     if (result.timedOut) throw new Error(`命令执行超时：${exe}`);
     if (result.aborted) throw new Error(`命令已取消：${exe}`);
