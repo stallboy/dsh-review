@@ -336,3 +336,139 @@ test('AC-CENTRAL-08：结果校验绑定 operation 与 event.type，拒绝跨协
     assert.equal((await sendSelfTest({ outcome: { status: 'SUCCEEDED' }, delivery: { state: 'delivered', commitRevision: 'abc' } })).statusCode, 422);
     assert.equal((await sendSelfTest({ outcome: { status: 'SUCCEEDED' }, delivery: { state: 'not_required' } })).statusCode, 200);
 });
+
+test('AC-UI-01：已完成任务的 stage/stages 终态投影不被迟到进度回写，仍确认序号并保留日志', async t => {
+    const { app, headers } = await setupCentral(t);
+    const node = await registerNode(app);
+    const project = await bindProject(app, headers, node);
+    const url = `/api/v1/projects/${project.projectId}/commands`;
+    const created = await app.inject({ method: 'POST', url, headers, payload: approvePayload('r11-completed-stage') });
+    assert.equal(created.statusCode, 202, created.body);
+    const commandId = created.json().command.commandId;
+    const completedStages = [
+        { stage: 'workspace_check', status: 'completed' },
+        { stage: 'sync', status: 'skipped' },
+        { stage: 'apply', status: 'completed' },
+        { stage: 'agent_assist', status: 'skipped' },
+        { stage: 'gate_checks', status: 'completed' },
+        { stage: 'commit', status: 'completed' },
+        { stage: 'deliver', status: 'completed' },
+    ];
+    const postEvent = event => app.inject({
+        method: 'POST', url: '/node-api/v1/events', headers: node.headers,
+        payload: { instanceId: node.instanceId, events: [{ commandId, ...event }] },
+    });
+
+    const terminal = await postEvent({
+        sequence: 1,
+        type: 'result',
+        stage: 'deliver',
+        stages: completedStages,
+        result: {
+            outcome: { status: 'COMMITTED', commitRevision: 'rev-r11' },
+            delivery: { state: 'delivered', commitRevision: 'rev-r11' },
+        },
+    });
+    assert.equal(terminal.statusCode, 200, terminal.body);
+    assert.equal(terminal.json().acks[commandId], 1);
+
+    const lateProgress = await postEvent({
+        sequence: 2,
+        type: 'progress',
+        stage: 'gate_checks',
+        stages: [{ stage: 'gate_checks', status: 'running' }],
+        logs: ['迟到的门禁阶段日志'],
+    });
+    assert.equal(lateProgress.statusCode, 200, lateProgress.body);
+    assert.equal(lateProgress.json().acks[commandId], 2);
+
+    const detail = (await app.inject({ url: `/api/v1/commands/${commandId}`, headers })).json().command;
+    assert.equal(detail.state, 'completed');
+    assert.equal(detail.stage, 'deliver');
+    assert.deepEqual(detail.stages, completedStages);
+
+    const logs = (await app.inject({ url: `/api/v1/tasks/${commandId}/logs`, headers })).json();
+    assert.deepEqual(logs.log, ['迟到的门禁阶段日志']);
+});
+
+test('AC-UI-01：recovery_required 下拒绝普通迟到进度回退阶段，仅允许 deliver 阶段更新与合法恢复结果推进', async t => {
+    const { app, headers } = await setupCentral(t);
+    const node = await registerNode(app);
+    const project = await bindProject(app, headers, node);
+    const url = `/api/v1/projects/${project.projectId}/commands`;
+    const created = await app.inject({ method: 'POST', url, headers, payload: approvePayload('r11-recovery-stage') });
+    const commandId = created.json().command.commandId;
+    const failedDeliverStages = [
+        { stage: 'workspace_check', status: 'completed' },
+        { stage: 'apply', status: 'completed' },
+        { stage: 'gate_checks', status: 'completed' },
+        { stage: 'commit', status: 'completed' },
+        { stage: 'deliver', status: 'failed', detail: '推送超时' },
+    ];
+    const retryingDeliverStages = [
+        ...failedDeliverStages.slice(0, 4),
+        { stage: 'deliver', status: 'running' },
+    ];
+    const finalDeliverStages = [
+        ...failedDeliverStages.slice(0, 4),
+        { stage: 'deliver', status: 'completed' },
+    ];
+    const postEvent = event => app.inject({
+        method: 'POST', url: '/node-api/v1/events', headers: node.headers,
+        payload: { instanceId: node.instanceId, events: [{ commandId, ...event }] },
+    });
+
+    assert.equal((await postEvent({
+        sequence: 1,
+        type: 'result',
+        stage: 'deliver',
+        stages: failedDeliverStages,
+        result: {
+            outcome: { status: 'COMMITTED', commitRevision: 'rev-rec' },
+            delivery: { state: 'pending', commitRevision: 'rev-rec', reason: '推送超时' },
+        },
+    })).statusCode, 200);
+
+    const lateGate = await postEvent({
+        sequence: 2,
+        type: 'progress',
+        stage: 'gate_checks',
+        stages: [{ stage: 'gate_checks', status: 'running' }],
+        logs: ['迟到进度'],
+    });
+    assert.equal(lateGate.statusCode, 200, lateGate.body);
+    assert.equal(lateGate.json().acks[commandId], 2);
+    const afterLate = (await app.inject({ url: `/api/v1/commands/${commandId}`, headers })).json().command;
+    assert.equal(afterLate.state, 'recovery_required');
+    assert.equal(afterLate.stage, 'deliver');
+    assert.deepEqual(afterLate.stages, failedDeliverStages);
+
+    const deliverRetry = await postEvent({
+        sequence: 3,
+        type: 'progress',
+        stage: 'deliver',
+        stages: retryingDeliverStages,
+        logs: ['重试远端交付'],
+    });
+    assert.equal(deliverRetry.statusCode, 200, deliverRetry.body);
+    const afterRetry = (await app.inject({ url: `/api/v1/commands/${commandId}`, headers })).json().command;
+    assert.equal(afterRetry.state, 'recovery_required');
+    assert.equal(afterRetry.stage, 'deliver');
+    assert.deepEqual(afterRetry.stages, retryingDeliverStages);
+
+    const recovered = await postEvent({
+        sequence: 4,
+        type: 'result',
+        stage: 'deliver',
+        stages: finalDeliverStages,
+        result: {
+            outcome: { status: 'COMMITTED', commitRevision: 'rev-rec' },
+            delivery: { state: 'delivered', commitRevision: 'rev-rec' },
+        },
+    });
+    assert.equal(recovered.statusCode, 200, recovered.body);
+    const done = (await app.inject({ url: `/api/v1/commands/${commandId}`, headers })).json().command;
+    assert.equal(done.state, 'completed');
+    assert.equal(done.stage, 'deliver');
+    assert.deepEqual(done.stages, finalDeliverStages);
+});

@@ -402,12 +402,14 @@ export class Commands {
             db.sql.prepare('UPDATE commands SET logs_total=? WHERE command_id=?').run(total, commandId);
             db.sql.prepare('DELETE FROM logs WHERE command_id=? AND offset<?').run(commandId, Math.max(0, total - 4000));
         }
-        if (event.stage !== undefined || event.stages !== undefined) {
+        // SPEC §9.6：终态任务的阶段投影、结果与状态不可被迟到进度回写；日志与事件序号确认已在上方与调用方保留。
+        if (command.state === 'completed') return;
+        const updateStage = () => {
+            if (event.stage === undefined && event.stages === undefined) return;
             db.sql
                 .prepare('UPDATE commands SET stage=COALESCE(?,stage),stages=COALESCE(?,stages),updated_at=? WHERE command_id=?')
                 .run(event.stage ?? null, event.stages ? JSON.stringify(event.stages) : null, db.now(), commandId);
-        }
-        if (command.state === 'completed') return;
+        };
         if (event.result) {
             const before = command.result?.outcome.commitRevision;
             if (before && event.result.outcome.commitRevision !== before) throw new CentralError(409, 'commit_mismatch', '不能用另一提交替换原执行结果');
@@ -419,6 +421,7 @@ export class Commands {
             if (proven && command.result!.delivery.state !== 'not_required' && event.result.delivery.state === 'not_required') {
                 throw new CentralError(409, 'delivery_mismatch', '已提交内容的远端交付义务不能被清除');
             }
+            updateStage();
             const unresolved = event.result.outcome.status === 'RECOVERY_REQUIRED' || ['pending', 'conflict', 'unknown'].includes(event.result.delivery.state);
             db.sql
                 .prepare('UPDATE commands SET state=?,result=?,updated_at=?,recovery_requested=0 WHERE command_id=?')
@@ -439,8 +442,15 @@ export class Commands {
                 }
             }
         } else {
+            if (command.state === 'recovery_required') {
+                // 恢复态下普通迟到进度不得回退已落盘的阶段投影，仅远端交付重试（deliver 阶段）允许推进阶段显示。
+                const isDeliverStageUpdate = event.stage === 'deliver'
+                    || (event.stage === undefined && Boolean(event.stages?.some(entry => entry.stage === 'deliver')));
+                if (isDeliverStageUpdate) updateStage();
+                return;
+            }
+            updateStage();
             const state = event.type === 'recovery_required' ? 'recovery_required' : event.type === 'accepted' ? 'accepted' : 'executing';
-            if (command.state === 'recovery_required') return;
             db.sql.prepare('UPDATE commands SET state=?,updated_at=? WHERE command_id=?').run(state, db.now(), commandId);
         }
     }
