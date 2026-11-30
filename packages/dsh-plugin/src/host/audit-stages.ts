@@ -263,6 +263,7 @@ export class AuditStageSession {
   private taskSeq = 0;
   private published = false;
   private stopUnknownReason: string | null = null;
+  private activeWork: string | null = null;
   private historyCache: AuditHistorySnapshot | undefined;
   private reviewersCache: ReviewersConfig | undefined;
 
@@ -409,6 +410,26 @@ export class AuditStageSession {
       throw new AuditStopUnknown(this.stopUnknownReason);
     }
     if (this.published) throw new Error('本轮审查已发布，不能继续派发阶段任务');
+    // 须在首个 await 前同步抢占独占权，防止并发阶段或发布交错还原共享工作区或提前清除 stageProcessActive。
+    if (this.activeWork) {
+      throw new Error(`本轮审查正在执行 ${this.activeWork}，同一审查会话必须严格串行执行阶段与发布`);
+    }
+    this.activeWork = `stage:${stage}`;
+    try {
+      return await this.runStageExclusive(stage, requestedRunner, rawTask, signal);
+    } finally {
+      if (!this.stopUnknownReason) {
+        this.activeWork = null;
+      }
+    }
+  }
+
+  private async runStageExclusive(
+    stage: AuditStage,
+    requestedRunner: AuditExecutor,
+    rawTask: unknown,
+    signal: AbortSignal,
+  ): Promise<unknown> {
     if (!(await compatibleAuditBase(this.options.vcs, this.options.baseRevision, this.options.svnUrl))) {
       throw new Error('审查基线已漂移，拒绝继续执行阶段任务');
     }
@@ -438,6 +459,7 @@ export class AuditStageSession {
       artifactDir?: string,
     ) => {
       let stopUnknown = false;
+      let cleanupAttempted = false;
       await this.options.onStageStateChange?.(true);
       try {
         const outcome = await execute({
@@ -452,6 +474,7 @@ export class AuditStageSession {
           ...(this.options.dshCommand ? { dshCommand: this.options.dshCommand } : {}),
           ...(this.options.onLog ? { onLog: this.options.onLog } : {}),
         });
+        cleanupAttempted = true;
         await this.cleanupAfterSubStage();
         if (whitelistDegradedFrom && !outcome.degradedFrom) {
           return { ...outcome, degradedFrom: whitelistDegradedFrom };
@@ -464,7 +487,9 @@ export class AuditStageSession {
           this.stopUnknownReason = error.message;
           throw error;
         }
-        await this.cleanupAfterSubStage().catch(() => undefined);
+        if (!cleanupAttempted) {
+          await this.cleanupAfterSubStage().catch(() => undefined);
+        }
         throw error;
       } finally {
         if (!stopUnknown && !this.stopUnknownReason) {
@@ -948,10 +973,23 @@ export class AuditStageSession {
       throw new AuditStopUnknown(this.stopUnknownReason);
     }
     if (this.published) throw new Error('本轮审查已发布，不能重复发布');
+    if (this.activeWork) {
+      throw new Error(`本轮审查正在执行 ${this.activeWork}，同一审查会话必须严格串行执行阶段与发布`);
+    }
     if (this.scanCount === 0 && this.verifiedExternal.size === 0) {
       throw new Error('发布前至少需要完成一次初审（scan）');
     }
+    this.activeWork = 'publish';
+    try {
+      return await this.publishExclusive(rawPublication, _signal);
+    } finally {
+      if (!this.stopUnknownReason) {
+        this.activeWork = null;
+      }
+    }
+  }
 
+  private async publishExclusive(rawPublication: unknown, _signal: AbortSignal): Promise<unknown> {
     const pub = asObj(rawPublication, 'publication');
     const rawFindings = Array.isArray(pub['findings']) ? pub['findings'] : [];
     const coverageLines = asStrArray(pub['coverage'] ?? [], 'coverage');
