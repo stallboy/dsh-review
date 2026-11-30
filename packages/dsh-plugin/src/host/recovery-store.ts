@@ -12,6 +12,31 @@ import type { VcsAdapter } from './vcs-types.js';
 
 export type RecoveryKind = 'approve' | 'commit' | 'sync' | 'audit';
 
+export interface RecoveryAttemptSnapshot {
+  optionId: string;
+  patchId: number;
+  patchSha256: string;
+  baseRevision: string;
+  preHead: string;
+  preBranch?: string | null;
+  preSvnUrl?: string | null;
+  preSvnMaxWcRev?: string | null;
+  preSvnRemoteProbe?: { head: string | null; file: string | null } | null;
+  preAiReviewDigest: string;
+  approvedPatchPaths: string[];
+}
+
+export interface RecoveryCommitProbe {
+  probePaths: string[];
+  probeBefore: string | null;
+  remoteBefore?: { head: string | null; file: string | null } | null;
+  expectedReviewPath?: string;
+  expectedReviewBlob?: string;
+  expectedBusinessEntries?: Array<{ path: string; blobHash: string; mode?: string }>;
+  expectedDeletions?: string[];
+  recordedAt: string;
+}
+
 export interface RepoRecoveryRecord {
   repoRoot: string;
   state: 'active_write' | 'recovery_required';
@@ -20,6 +45,8 @@ export interface RepoRecoveryRecord {
   detail: string;
   jobId?: string;
   candidateId?: string;
+  attemptSnapshot?: RecoveryAttemptSnapshot;
+  commitProbe?: RecoveryCommitProbe;
   updatedAt: string;
 }
 
@@ -110,7 +137,14 @@ export class RepoRecoveryStore {
 
   async beginWriteWindow(
     repoRoot: string,
-    info: { kind: RecoveryKind; reason: string; detail: string; jobId?: string; candidateId?: string },
+    info: {
+      kind: RecoveryKind;
+      reason: string;
+      detail: string;
+      jobId?: string;
+      candidateId?: string;
+      attemptSnapshot?: RecoveryAttemptSnapshot;
+    },
   ): Promise<void> {
     const key = canonicalRepoKey(repoRoot);
     const existing = this.records.get(key);
@@ -125,6 +159,20 @@ export class RepoRecoveryStore {
       detail: info.detail,
       ...(info.jobId ? { jobId: info.jobId } : {}),
       ...(info.candidateId ? { candidateId: info.candidateId } : {}),
+      ...(info.attemptSnapshot ? { attemptSnapshot: info.attemptSnapshot } : {}),
+      updatedAt: new Date().toISOString(),
+    });
+    await this.save();
+  }
+
+  /** 在活跃写入窗口内追加提交前探针证据，保留既有 attemptSnapshot 与 active_write 状态。 */
+  async updateWriteWindowProbe(repoRoot: string, commitProbe: RecoveryCommitProbe): Promise<void> {
+    const key = canonicalRepoKey(repoRoot);
+    const existing = this.records.get(key);
+    if (!existing || existing.state !== 'active_write') return;
+    this.records.set(key, {
+      ...existing,
+      commitProbe,
       updatedAt: new Date().toISOString(),
     });
     await this.save();
@@ -132,9 +180,23 @@ export class RepoRecoveryStore {
 
   async markRecoveryRequired(
     repoRoot: string,
-    info: { kind: RecoveryKind; reason: string; detail: string; jobId?: string; candidateId?: string },
+    info: {
+      kind: RecoveryKind;
+      reason: string;
+      detail: string;
+      jobId?: string;
+      candidateId?: string;
+      attemptSnapshot?: RecoveryAttemptSnapshot;
+      commitProbe?: RecoveryCommitProbe;
+    },
   ): Promise<RepoRecoveryRecord> {
     const key = canonicalRepoKey(repoRoot);
+    const existing = this.records.get(key);
+    // 同一次尝试或未绑定 jobId 的写入窗口升级为恢复态时，保留已持久化的上下文与提交探针。
+    const canInherit = existing !== undefined
+      && (!existing.jobId || !info.jobId || existing.jobId === info.jobId);
+    const attemptSnapshot = info.attemptSnapshot ?? (canInherit ? existing?.attemptSnapshot : undefined);
+    const commitProbe = info.commitProbe ?? (canInherit ? existing?.commitProbe : undefined);
     const record: RepoRecoveryRecord = {
       repoRoot: path.resolve(repoRoot),
       state: 'recovery_required',
@@ -143,6 +205,8 @@ export class RepoRecoveryStore {
       detail: info.detail,
       ...(info.jobId ? { jobId: info.jobId } : {}),
       ...(info.candidateId ? { candidateId: info.candidateId } : {}),
+      ...(attemptSnapshot ? { attemptSnapshot } : {}),
+      ...(commitProbe ? { commitProbe } : {}),
       updatedAt: new Date().toISOString(),
     };
     this.records.set(key, record);

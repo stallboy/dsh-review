@@ -181,16 +181,34 @@ export async function runApprovalTransaction(deps: ApprovalDeps, input: ApproveI
       }
       const preSvnUrl = vcs.type === 'svn' ? (await vcs.getSvnUrl?.()) ?? null : null;
       const preSvnRemoteProbe = vcs.type === 'svn' ? (await vcs.getRemoteCommitProbe?.('.').catch(() => null)) ?? null : null;
+      const preSvnReviewRemoteProbe = vcs.type === 'svn'
+        ? (await vcs.getRemoteCommitProbe?.(`.ai-review/${candidate.id}/review.md`).catch(() => null)) ?? null
+        : null;
       const preSvnMaxWcRev = vcs.type === 'svn' ? (await vcs.getSvnMaxWorkingRevision?.().catch(() => null)) ?? null : null;
       const preAiReviewDigest = await digestAiReviewDir(vcs.root);
 
-      // 进入业务写入窗口前持久化登记，确保进程异常退出重启后自动转入 RECOVERY_REQUIRED
+      // 进入业务写入窗口前持久化登记尝试上下文与工作副本快照，确保进程硬中断重启后自动转入 RECOVERY_REQUIRED 并保留核对证据
       await recoveryStore?.beginWriteWindow(vcs.root, {
         kind: 'approve',
         reason: 'APPROVAL_WRITE_IN_PROGRESS',
         detail: `正在应用并提交 ${candidate.id}（${option.id} / #${String(patchEntry.id)}）`,
         jobId,
         candidateId: candidate.id,
+        attemptSnapshot: {
+          optionId: option.id,
+          patchId: patchEntry.id,
+          patchSha256: patchEntry.sha256,
+          baseRevision: patchEntry.baseRevision,
+          preHead,
+          preBranch,
+          preSvnUrl,
+          preSvnMaxWcRev: preSvnMaxWcRev !== null ? String(preSvnMaxWcRev) : null,
+          preSvnRemoteProbe: vcs.type === 'svn'
+            ? { head: preSvnRemoteProbe, file: preSvnReviewRemoteProbe }
+            : null,
+          preAiReviewDigest,
+          approvedPatchPaths: [...approvedPatchPaths],
+        },
       });
       writeWindowOpened = true;
 
