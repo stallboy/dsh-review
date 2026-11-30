@@ -4,11 +4,13 @@ import { chmod, mkdtemp, readFile, realpath, writeFile, mkdir, rm, stat } from '
 import os from 'node:os';
 import path from 'node:path';
 import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
-import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { GitAdapter, classifySvnApprovalPatch, git, svn } from '../packages/dsh-plugin/dist/host/vcs.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { runProcess } from '../packages/dsh-plugin/dist/host/shell.js';
+import { commandExists, runProcess, runProcessBuffer } from '../packages/dsh-plugin/dist/host/shell.js';
+import { ManagedDelivery } from '../packages/dsh-plugin/dist/managed/managed-delivery.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
+import { pathToFileURL } from 'node:url';
 
 const scanTask = { taskScope: ['src'], scenarios: [], questions: [], constraints: [] };
 const verifyTask = { subjectId: 'math', scenario: 'reachable_behavior', navigation: { path: 'src/math.js', line: 1 }, expectationIndexes: [] };
@@ -456,4 +458,120 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
         session.runStage('scan', 'codex', scanTask, new AbortController().signal),
         /审查基线已漂移/,
     );
+});
+
+for (const mode of ['normal', 'timeout', 'cancel']) test(`R04 回归 (AC-RUNNER-01): runProcessBuffer 清理残留后代进程并保留精确二进制 stdout：${mode}`, async () => {
+    const controller = new AbortController();
+    const headerHex = '00ff80fe0d0a';
+    const tailHex = '000102ff';
+    // POSIX 下 detached:true 会调用 setsid() 脱离父进程组，Windows 下需 detached:true 越过父进程退出验证 Job Object 清理
+    const program = [
+        `const { spawn } = require('node:child_process');`,
+        `const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', detached: process.platform === 'win32' });`,
+        `const payload = Buffer.concat([Buffer.from('${headerHex}', 'hex'), Buffer.from(String(child.pid) + '\\n', 'ascii'), Buffer.from('${tailHex}', 'hex')]);`,
+        `process.stdout.write(payload);`,
+        `child.unref();`,
+        mode === 'normal' ? '' : 'setInterval(()=>{},1000);',
+    ].join('');
+    let timer;
+    if (mode === 'cancel') timer = setTimeout(() => controller.abort(), 1200);
+    try {
+        const result = await runProcessBuffer(process.execPath, ['-e', program], {
+            cwd: process.cwd(),
+            killTreeOnExit: true,
+            timeoutMs: mode === 'timeout' ? 1200 : 10_000,
+            signal: controller.signal,
+        });
+        assert.equal(result.processTreeStopped, true, JSON.stringify({ ...result, stdoutLen: result.stdout.length }));
+        assert.equal(result.timedOut, mode === 'timeout');
+        assert.equal(result.aborted, mode === 'cancel');
+        assert.equal(Buffer.isBuffer(result.stdout), true);
+        const header = Buffer.from(headerHex, 'hex');
+        const tail = Buffer.from(tailHex, 'hex');
+        assert.equal(result.stdout.subarray(0, header.length).equals(header), true, '二进制前缀字节必须逐字节保真');
+        const nlIdx = result.stdout.indexOf(0x0a, header.length);
+        assert.ok(nlIdx > header.length, '必须完整收到二进制载荷中的 PID 行');
+        const pid = Number(result.stdout.subarray(header.length, nlIdx).toString('ascii'));
+        assert.ok(pid > 0, `提取的后代 PID 无效: ${pid}`);
+        if (mode === 'normal') {
+            assert.equal(result.code, 0);
+            assert.equal(result.stdout.subarray(nlIdx + 1).equals(tail), true, '二进制尾部字节必须逐字节保真且无额外输出');
+        }
+        assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+    } finally {
+        clearTimeout(timer);
+    }
+});
+
+test('R04 回归 (AC-RUNNER-01): 核心 VCS 入口 git() / svn() 与 ManagedDelivery.deliver 启用进程树停止保障且保持非零退出码语义', async t => {
+    const root = await createGitFixture();
+    const remote = await mkdtemp(path.join(os.tmpdir(), 'dcr-r04-remote-'));
+    t.after(async () => {
+        await rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+        await rm(remote, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    });
+
+    // 1) 真实 git() 返回 processTreeStopped === true，且正常非零退出码（git diff --quiet 返回 1）语义不受影响
+    const headRes = await git(root, ['rev-parse', 'HEAD']);
+    assert.equal(headRes.code, 0, JSON.stringify(headRes));
+    assert.equal(headRes.processTreeStopped, true);
+
+    await writeFile(path.join(root, 'src/math.js'), 'export const add = (a, b) => a + b;\n', 'utf8');
+    const diffQuiet = await git(root, ['diff', '--quiet']);
+    assert.equal(diffQuiet.code, 1, 'git diff --quiet 存在改动时必须保持退出码 1');
+    assert.equal(diffQuiet.processTreeStopped, true);
+    runCommand('git', ['add', '-A'], root);
+    runCommand('git', ['commit', '-qm', 'fix add'], root);
+    const commit = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
+
+    // 2) 真实 svn() 同样返回 processTreeStopped === true
+    if (commandExists('svn') && commandExists('svnadmin')) {
+        const svnBase = await mkdtemp(path.join(os.tmpdir(), 'dcr-r04-svn-'));
+        t.after(() => rm(svnBase, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+        const svnRepo = path.join(svnBase, 'repo');
+        const svnWc = path.join(svnBase, 'wc');
+        runCommand('svnadmin', ['create', svnRepo], svnBase);
+        runCommand('svn', ['checkout', pathToFileURL(svnRepo).href, svnWc], svnBase);
+        const infoRes = await svn(svnWc, ['info', '--show-item', 'revision']);
+        assert.equal(infoRes.code, 0, JSON.stringify(infoRes));
+        assert.equal(infoRes.processTreeStopped, true);
+    }
+
+    // 3) classifySvnApprovalPatch 在 processTreeStopped === false 时 fail-closed 为 unknown
+    assert.equal(
+        classifySvnApprovalPatch({ code: 0, signal: null, timedOut: false, aborted: false, stdout: 'U src/math.js\n', stderr: '', processTreeStopped: false }),
+        'unknown',
+    );
+
+    // 4) ManagedDelivery.deliver 在推送钩子派生残留后台子进程时，交付结束后确认该子进程已被进程树清理
+    runCommand('git', ['init', '--bare', '-q', remote], root);
+    runCommand('git', ['remote', 'add', 'origin', remote], root);
+    const target = runCommand('git', ['branch', '--show-current'], root).stdout.trim();
+    runCommand('git', ['push', '-qu', 'origin', `${commit}~1:refs/heads/${target}`], root);
+
+    const pidFile = path.join(remote, 'stray-pid.txt');
+    const hookScript = path.join(remote, 'spawn-stray.mjs');
+    await writeFile(hookScript, [
+        'import { spawn } from "node:child_process";',
+        'import { writeFileSync } from "node:fs";',
+        'const stray = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore", detached: process.platform === "win32" });',
+        `writeFileSync(${JSON.stringify(pidFile)}, String(stray.pid), "utf8");`,
+        'stray.unref();',
+    ].join('\n'), 'utf8');
+    const hooksDir = path.join(root, '.git', 'hooks');
+    await mkdir(hooksDir, { recursive: true });
+    const prePushHook = path.join(hooksDir, 'pre-push');
+    await writeFile(
+        prePushHook,
+        `#!/bin/sh\n"${process.execPath.replaceAll('\\', '/')}" "${hookScript.replaceAll('\\', '/')}"\n`,
+        'utf8',
+    );
+    await chmod(prePushHook, 0o755);
+
+    const delivery = new ManagedDelivery({ root, type: 'git', target });
+    const delivered = await delivery.deliver(commit);
+    assert.equal(delivered.state, 'delivered', JSON.stringify(delivered));
+    const strayPid = Number((await readFile(pidFile, 'utf8')).trim());
+    assert.ok(strayPid > 0, 'pre-push 钩子必须实际派生了后台子进程');
+    assert.throws(() => process.kill(strayPid, 0), { code: 'ESRCH' }, 'ManagedDelivery.deliver 完成后必须已终止并等待全部后代进程退出');
 });

@@ -299,12 +299,16 @@ export async function git(root: string, args: string[], timeoutMs = VCS_TIMEOUT_
   return runProcess(
     'git',
     ['--no-optional-locks', '-c', 'core.quotepath=false', '-c', 'color.ui=false', ...args],
-    { cwd: root, timeoutMs, maxBytes: 8 * 1024 * 1024 },
+    { cwd: root, timeoutMs, maxBytes: 8 * 1024 * 1024, killTreeOnExit: true },
   );
 }
 
 export async function svn(root: string, args: string[], timeoutMs = VCS_TIMEOUT_MS): Promise<ProcessResult> {
-  return runProcess('svn', ['--non-interactive', ...args], { cwd: root, timeoutMs, maxBytes: 8 * 1024 * 1024 });
+  return runProcess(
+    'svn',
+    ['--non-interactive', ...args],
+    { cwd: root, timeoutMs, maxBytes: 8 * 1024 * 1024, killTreeOnExit: true },
+  );
 }
 
 export function describeProcess(result: ProcessResult): string {

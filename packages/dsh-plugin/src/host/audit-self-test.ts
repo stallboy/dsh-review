@@ -60,8 +60,8 @@ const SELF_TEST_SCHEMA = {
 };
 
 async function runCheckedGit(args: string[], cwd: string): Promise<string> {
-  const res = await runProcess('git', args, { cwd, timeoutMs: 15_000 });
-  if (res.error || res.timedOut || res.aborted || res.code !== 0) {
+  const res = await runProcess('git', args, { cwd, timeoutMs: 15_000, killTreeOnExit: true });
+  if (res.error || res.timedOut || res.aborted || res.processTreeStopped === false || res.code !== 0) {
     throw new Error(`自检临时仓库 git ${args[0] ?? ''} 失败（退出码 ${String(res.code)}）：${(res.stderr || res.error || '').trim().slice(0, 200)}`);
   }
   return res.stdout;

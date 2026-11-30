@@ -41,7 +41,8 @@ export async function compatibleAuditBase(vcs: VcsAdapter, base: string, svnUrl?
 }
 
 async function auditVcs(command: 'git' | 'svn', root: string, args: string[], signal: AbortSignal, maximum: number): Promise<string> {
-  const result = await runProcess(command, args, { cwd: root, signal, timeoutMs: 90_000, maxBytes: maximum });
+  const result = await runProcess(command, args, { cwd: root, signal, timeoutMs: 90_000, maxBytes: maximum, killTreeOnExit: true });
+  if (result.processTreeStopped === false) throw new AuditStopUnknown(`${command} 阶段进程树未确认停止`);
   if (result.timedOut || result.aborted) throw new AuditStopUnknown(`${command} 阶段取消或超时`);
   if (result.code !== 0 || Buffer.byteLength(result.stdout) >= maximum) {
     throw new Error(`阶段版本控制操作失败：${command} ${command === 'svn' ? (args[1] ?? '') : (args[4] ?? '')}`);

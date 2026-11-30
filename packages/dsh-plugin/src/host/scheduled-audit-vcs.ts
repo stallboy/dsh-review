@@ -10,8 +10,8 @@ import { svnPatchReportsConflict, type VcsAdapter } from './vcs.js';
 
 export async function matchesAuditTarget(runtime: Runtime, target: string): Promise<boolean> {
     const result = await runProcess(runtime.vcsType, runtime.vcsType === 'git' ? ['branch', '--show-current'] :
-        ['--non-interactive', 'info', '--show-item', 'relative-url', '.'], { cwd: runtime.root, timeoutMs: 30000 });
-    return result.code === 0 && result.stdout.trim() === target;
+        ['--non-interactive', 'info', '--show-item', 'relative-url', '.'], { cwd: runtime.root, timeoutMs: 30000, killTreeOnExit: true });
+    return result.code === 0 && result.processTreeStopped !== false && result.stdout.trim() === target;
 }
 
 function uncertain(message: string): ApiError {
@@ -19,17 +19,17 @@ function uncertain(message: string): ApiError {
 }
 
 export async function assertScheduledCheckout(runtime: Runtime): Promise<void> {
-    const options = { cwd: runtime.root, timeoutMs: 30000 };
+    const options = { cwd: runtime.root, timeoutMs: 30000, killTreeOnExit: true };
     if (runtime.vcsType === 'git') {
         const sparse = await runProcess('git', ['config', '--bool', '--get', 'core.sparseCheckout'], options);
-        if (sparse.code === 1 || (sparse.code === 0 && sparse.stdout.trim() === 'false')) {
+        if (sparse.processTreeStopped !== false && (sparse.code === 1 || (sparse.code === 0 && sparse.stdout.trim() === 'false'))) {
             const maxBytes = 16 * 1024 * 1024;
             const index = await runProcess('git', ['ls-files', '-t', '-z'], { ...options, maxBytes });
-            if (index.code === 0 && Buffer.byteLength(index.stdout) < maxBytes && !/(?:^|\0)S /.test(index.stdout)) return;
+            if (index.code === 0 && index.processTreeStopped !== false && Buffer.byteLength(index.stdout) < maxBytes && !/(?:^|\0)S /.test(index.stdout)) return;
         }
     } else {
         const version = await runProcess('svnversion', ['-n', '.'], options);
-        if (version.code === 0 && /^\d+(?::\d+)?$/.test(version.stdout.trim())) return;
+        if (version.code === 0 && version.processTreeStopped !== false && /^\d+(?::\d+)?$/.test(version.stdout.trim())) return;
     }
     throw new ApiError(409, 'conflict', '无法确认工作副本为完整检出，已跳过定时全仓审查', { reason: 'SCHEDULE_WORKSPACE_INCOMPLETE' });
 }
@@ -44,19 +44,23 @@ export async function syncScheduledAudit(runtime: Runtime, target: string, befor
     let expected: string | null;
     let syncError: string | undefined;
     if (runtime.vcsType === 'git') {
-        const git = (args: string[]) => runProcess('git', args, { cwd: runtime.root, timeoutMs: 180000, signal });
+        const git = (args: string[]) => runProcess('git', args, { cwd: runtime.root, timeoutMs: 180000, signal, killTreeOnExit: true });
         const fetched = await git(['fetch', '--no-tags', 'origin', `refs/heads/${target}`]);
+        if (fetched.processTreeStopped === false) throw uncertain('同步 fetch 进程树未确认停止，需要核验现场');
         assertNotCancelled();
         if (fetched.code !== 0) throw new ApiError(409, 'conflict', '无法获取绑定分支的最新版本，已跳过定时审查');
         const remote = await git(['rev-parse', 'FETCH_HEAD']);
+        if (remote.processTreeStopped === false) throw uncertain('读取远端版本进程树未确认停止，需要核验现场');
         assertNotCancelled();
         if (remote.code !== 0) throw new ApiError(409, 'conflict', '无法读取绑定分支的远端版本，已跳过定时审查');
         expected = remote.stdout.trim();
         const ancestor = await git(['merge-base', '--is-ancestor', before, expected]);
+        if (ancestor.processTreeStopped === false) throw uncertain('祖先链核验进程树未确认停止，需要核验现场');
         assertNotCancelled();
         if (ancestor.code !== 0) throw new ApiError(409, 'conflict', '本地分支无法快进到绑定分支，已跳过定时审查');
         if (expected !== before) {
             const merged = await git(['merge', '--ff-only', '--', expected]);
+            if (merged.processTreeStopped === false) throw uncertain('快进合并进程树未确认停止，需要核验现场');
             if (merged.code !== 0) syncError = '快进绑定分支失败';
         }
     } else {
@@ -80,8 +84,8 @@ export async function scheduledReviewDataStatus(runtime: Runtime): Promise<{ cle
     const result = await runProcess(runtime.vcsType, runtime.vcsType === 'git'
         ? ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching', '--no-renames', '--', '.ai-review']
         : ['--non-interactive', 'status', '--xml', '--no-ignore', '--ignore-externals', '--', '.ai-review'],
-    { cwd: runtime.root, timeoutMs: 30000 });
-    if (result.code !== 0) throw uncertain('无法核验评审数据是否干净');
+    { cwd: runtime.root, timeoutMs: 30000, killTreeOnExit: true });
+    if (result.code !== 0 || result.processTreeStopped === false) throw uncertain('无法核验评审数据是否干净');
     if (runtime.vcsType === 'svn') return { clean: !/<entry\b/.test(result.stdout), paths: [] };
     return { clean: !result.stdout, paths: result.stdout.split('\0').filter(Boolean).slice(0, 5).map(entry => entry.slice(3)) };
 }
@@ -92,7 +96,10 @@ export async function scheduledReviewDataClean(runtime: Runtime): Promise<boolea
 
 async function svnScheduledPatch(vcs: VcsAdapter, patchPath: string, dryRun: boolean): Promise<ApplyPatchResult> {
     const result = await runProcess('svn', ['--non-interactive', 'patch', ...(dryRun ? ['--dry-run'] : []), '--',
-        path.relative(vcs.root, patchPath)], { cwd: vcs.root, timeoutMs: 180000, env: { LC_ALL: 'C' } });
+        path.relative(vcs.root, patchPath)], { cwd: vcs.root, timeoutMs: 180000, env: { LC_ALL: 'C' }, killTreeOnExit: true });
+    if (result.processTreeStopped === false) {
+        return { ok: false, conflict: false, message: 'svn patch 退出后无法确认进程树完全停止' };
+    }
     const conflict = svnPatchReportsConflict(result.stdout);
     return { ok: result.code === 0 && !conflict, conflict, message: (result.stderr || result.stdout).trim() };
 }
@@ -108,8 +115,8 @@ export async function scheduledGateState(vcs: VcsAdapter, targetFiles: readonly 
             ['diff', '--no-ext-diff', '--binary', '--cached', '--']]
         : [['--non-interactive', 'status', '--ignore-externals', '--', '.'], ['--non-interactive', 'diff', '--git', '--', '.']];
     const maxBytes = 16 * 1024 * 1024;
-    const outputs = await Promise.all(commands.map(args => runProcess(vcs.type, args, { cwd: vcs.root, timeoutMs: 30000, maxBytes })));
-    if (outputs.some(result => result.code !== 0 || Buffer.byteLength(result.stdout) >= maxBytes)) throw new Error('无法核验门禁业务工作区状态');
+    const outputs = await Promise.all(commands.map(args => runProcess(vcs.type, args, { cwd: vcs.root, timeoutMs: 30000, maxBytes, killTreeOnExit: true })));
+    if (outputs.some(result => result.code !== 0 || result.processTreeStopped === false || Buffer.byteLength(result.stdout) >= maxBytes)) throw new Error('无法核验门禁业务工作区状态');
     const contents = await Promise.all(targetFiles.map(async file => {
         const absolute = path.join(vcs.root, file);
         const info = await lstat(absolute).catch((error: NodeJS.ErrnoException) => {
@@ -127,21 +134,21 @@ export async function scheduledGateState(vcs: VcsAdapter, targetFiles: readonly 
 }
 
 export async function undoScheduledGatePatch(vcs: VcsAdapter, patchPath: string, targetFiles: readonly string[]): Promise<boolean> {
-    const options = { cwd: vcs.root, timeoutMs: 180000, env: { LC_ALL: 'C' } };
+    const options = { cwd: vcs.root, timeoutMs: 180000, env: { LC_ALL: 'C' }, killTreeOnExit: true };
     if (vcs.type === 'git') {
         const result = await runProcess('git', ['apply', '--reverse', '--binary', '--', patchPath], options);
-        return result.code === 0;
+        return result.code === 0 && result.processTreeStopped !== false;
     }
     const reverse = await runProcess('svn', ['--non-interactive', 'patch', '--reverse-diff', '--', path.relative(vcs.root, patchPath)], options);
-    if (reverse.code !== 0 || svnPatchReportsConflict(reverse.stdout)) return false;
+    if (reverse.code !== 0 || reverse.processTreeStopped === false || svnPatchReportsConflict(reverse.stdout)) return false;
     // 反向补丁恢复被删除的路径时，SVN 会把它记为 replaced，即使文件内容已恢复原样。
     for (const file of targetFiles) {
         const target = file.includes('@') ? `${file}@` : file;
         const status = await runProcess('svn', ['--non-interactive', 'status', '--xml', '--depth', 'empty', '--', target], options);
-        if (status.code !== 0) return false;
+        if (status.code !== 0 || status.processTreeStopped === false) return false;
         if (!/\bitem="replaced"/.test(status.stdout)) continue;
         const restored = await runProcess('svn', ['--non-interactive', 'revert', '--depth', 'empty', '--', target], options);
-        if (restored.code !== 0) return false;
+        if (restored.code !== 0 || restored.processTreeStopped === false) return false;
     }
     return true;
 }

@@ -125,6 +125,7 @@ export class GitAdapter implements VcsAdapter {
         cwd: this.root,
         timeoutMs: VCS_TIMEOUT_MS,
         env: { GIT_EDITOR: ':' },
+        killTreeOnExit: true,
       });
     }
     let hookFile = '';
@@ -149,6 +150,7 @@ export class GitAdapter implements VcsAdapter {
       cwd: this.root,
       timeoutMs: VCS_TIMEOUT_MS,
       env: { GIT_EDITOR: ':' },
+      killTreeOnExit: true,
     });
   }
 
@@ -172,9 +174,15 @@ export class GitAdapter implements VcsAdapter {
         ['commit-msg', [messageFile]],
       ] as const) {
         const hook = await this.runGitHook(hookName, [...hookArgs]);
+        if (hook.processTreeStopped === false) {
+          return failed(`Git 提交钩子（${hookName}）退出后无法确认进程树完全停止，已保留现场`, { verificationFailed: true });
+        }
         if (hook.code !== 0) return failed(describeProcess(hook));
       }
       const afterHooks = await git(this.root, ['write-tree']);
+      if (afterHooks.processTreeStopped === false) {
+        return failed('Git write-tree 退出后无法确认进程树完全停止，已保留现场', { verificationFailed: true });
+      }
       if (afterHooks.code !== 0 || afterHooks.stdout.trim() !== tree) return failed('Git 提交钩子改变了已核验的提交树');
       if (!(await this.matchesApprovalTarget(target))) return failed('Git 审批目标在提交钩子期间变化', { targetChanged: true });
       const signing = await git(this.root, ['config', '--bool', '--get', 'commit.gpgsign']);
@@ -188,6 +196,9 @@ export class GitAdapter implements VcsAdapter {
         '-F',
         messageFile,
       ]);
+      if (created.processTreeStopped === false) {
+        return failed('Git commit-tree 退出后无法确认进程树完全停止，已保留现场', { verificationFailed: true });
+      }
       const oid = created.stdout.trim();
       if (created.code !== 0 || !/^(?:[\da-f]{40}|[\da-f]{64})$/.test(oid)) return failed(describeProcess(created));
       let sent = false;
@@ -195,6 +206,7 @@ export class GitAdapter implements VcsAdapter {
       const updated = await runProcess('git', ['update-ref', '-m', `commit: ${message.split(/\r?\n/)[0] ?? ''}`, '--stdin'], {
         cwd: this.root,
         timeoutMs: VCS_TIMEOUT_MS,
+        killTreeOnExit: true,
         input: {
           initial: `start\noption no-deref\nupdate ${target.ref} ${oid} ${target.base}\nprepare\n`,
           reply: (line) => (line === 'prepare: ok'
@@ -206,17 +218,29 @@ export class GitAdapter implements VcsAdapter {
             : undefined),
         },
       });
+      if (updated.processTreeStopped === false) {
+        return failed('Git update-ref 退出后无法确认进程树完全停止，已保留现场', { verificationFailed: true });
+      }
       if (changed || (!sent && !(await this.matchesApprovalTarget(target)))) {
         return failed('Git 审批目标引用或基线在提交事务期间变化', { targetChanged: true });
       }
       if (updated.code !== 0 || !/^commit: ok$/m.test(updated.stdout.replaceAll('\r', ''))) {
         if (!sent) return failed(describeProcess(updated), { outOfDate: /cannot lock ref|index\.lock/i.test(updated.stderr) });
         const actual = await git(this.root, ['rev-parse', '--verify', target.ref]);
-        if (actual.code !== 0 || actual.stdout.trim() !== oid) {
+        if (actual.processTreeStopped === false || actual.code !== 0 || actual.stdout.trim() !== oid) {
           return failed(describeProcess(updated), { verificationFailed: true });
         }
       }
-      await this.runGitHook('post-commit').catch(() => undefined);
+      const postCommit = await this.runGitHook('post-commit').catch(() => undefined);
+      if (postCommit?.processTreeStopped === false) {
+        return {
+          success: false,
+          commitRevision: oid,
+          outOfDate: false,
+          verificationFailed: true,
+          errorOutput: 'Git post-commit 钩子退出后无法确认进程树完全停止，已保留现场',
+        };
+      }
       return { success: true, commitRevision: oid, outOfDate: false, errorOutput: '' };
     } finally {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined);
@@ -414,16 +438,16 @@ export class GitAdapter implements VcsAdapter {
         };
       }
       const fetch = await git(this.root, ['fetch', remoteName, targetBranch]);
-      if (fetch.timedOut || fetch.aborted) {
-        return { base: null, synced: false, uncertain: true, message: `同步中断或超时，基线状态不明：${describeProcess(fetch)}` };
+      if (fetch.timedOut || fetch.aborted || fetch.processTreeStopped === false) {
+        return { base: null, synced: false, uncertain: true, message: `同步中断、超时或进程树未确认停止，基线状态不明：${describeProcess(fetch)}` };
       }
       if (fetch.code !== 0) {
         return { base: before, synced: false, failed: true, message: `同步失败：${describeProcess(fetch)}` };
       }
       // 已显式 fetch <remote> <targetBranch> 至 FETCH_HEAD，直接 ff-only 合并以避免无 upstream tracking 报错
       const merge = await git(this.root, ['merge', '--ff-only', 'FETCH_HEAD']);
-      if (merge.timedOut || merge.aborted) {
-        return { base: null, synced: false, uncertain: true, message: `合并基线中断或超时，状态不明：${describeProcess(merge)}` };
+      if (merge.timedOut || merge.aborted || merge.processTreeStopped === false) {
+        return { base: null, synced: false, uncertain: true, message: `合并基线中断、超时或进程树未确认停止，状态不明：${describeProcess(merge)}` };
       }
       if (merge.code !== 0) {
         return { base: before, synced: false, failed: true, message: `同步失败：${describeProcess(merge)}` };
@@ -439,8 +463,8 @@ export class GitAdapter implements VcsAdapter {
       return { base: before, synced: false, message: '当前分支没有 upstream，跳过同步（使用当前 HEAD 作为基线）' };
     }
     const pull = await git(this.root, ['pull', '--ff-only']);
-    if (pull.timedOut || pull.aborted) {
-      return { base: null, synced: false, uncertain: true, message: `同步中断或超时，基线状态不明：${describeProcess(pull)}` };
+    if (pull.timedOut || pull.aborted || pull.processTreeStopped === false) {
+      return { base: null, synced: false, uncertain: true, message: `同步中断、超时或进程树未确认停止，基线状态不明：${describeProcess(pull)}` };
     }
     if (pull.code !== 0) {
       return { base: before, synced: false, failed: true, message: `同步失败：${describeProcess(pull)}` };
@@ -482,9 +506,18 @@ export class GitAdapter implements VcsAdapter {
       cwd: this.root,
       timeoutMs: VCS_TIMEOUT_MS,
       env: { LC_ALL: 'C' },
+      killTreeOnExit: true,
       ...(signal ? { signal } : {}),
     };
     const checked = await runProcess('git', ['apply', '--check', '--binary', '--', patchPath], options);
+    if (checked.processTreeStopped === false) {
+      return {
+        ok: false,
+        conflict: false,
+        workspace: 'unknown',
+        message: `git apply --check 退出后无法确认进程树完全停止，已保留现场：${tailLines(describeProcess(checked), 80)}`,
+      };
+    }
     if (checked.code !== 0) {
       return {
         ok: false,
@@ -498,6 +531,14 @@ export class GitAdapter implements VcsAdapter {
       };
     }
     const applied = await runProcess('git', ['apply', '--binary', '--', patchPath], options);
+    if (applied.processTreeStopped === false) {
+      return {
+        ok: false,
+        conflict: false,
+        workspace: 'unknown',
+        message: `git apply 退出后无法确认进程树完全停止，已保留现场：${tailLines(describeProcess(applied), 80)}`,
+      };
+    }
     return applied.code === 0
       ? { ok: true, conflict: false, workspace: 'applied', message: '补丁已应用到工作区' }
       : { ok: false, conflict: false, workspace: 'unknown', message: tailLines(describeProcess(applied), 80) };
@@ -698,6 +739,15 @@ export class GitAdapter implements VcsAdapter {
       return { success: false, commitRevision: null, outOfDate: false, errorOutput };
     };
     const add = await git(this.root, ['add', '-A', '--', ...allowed]);
+    if (add.processTreeStopped === false) {
+      return {
+        success: false,
+        commitRevision: null,
+        outOfDate: false,
+        verificationFailed: true,
+        errorOutput: `git add 退出后无法确认进程树完全停止，已保留现场：${describeProcess(add)}`,
+      };
+    }
     if (add.code !== 0) {
       return { success: false, commitRevision: null, outOfDate: false, errorOutput: describeProcess(add) };
     }
@@ -800,6 +850,15 @@ export class GitAdapter implements VcsAdapter {
       return result.success ? result : { ...result, restorePreparation };
     }
     const commit = await git(this.root, ['commit', '-m', input.message]);
+    if (commit.processTreeStopped === false) {
+      return {
+        success: false,
+        commitRevision: null,
+        outOfDate: false,
+        verificationFailed: true,
+        errorOutput: `git commit 退出后无法确认进程树完全停止，已保留现场：${describeProcess(commit)}`,
+      };
+    }
     if (commit.code !== 0) {
       const output = describeProcess(commit);
       return {
@@ -811,6 +870,15 @@ export class GitAdapter implements VcsAdapter {
       };
     }
     const head = await git(this.root, ['rev-parse', 'HEAD']);
+    if (head.processTreeStopped === false) {
+      return {
+        success: false,
+        commitRevision: null,
+        outOfDate: false,
+        verificationFailed: true,
+        errorOutput: `git rev-parse HEAD 退出后无法确认进程树完全停止，已保留现场：${describeProcess(head)}`,
+      };
+    }
     return { success: true, commitRevision: head.code === 0 ? head.stdout.trim() : null, outOfDate: false, errorOutput: '' };
   }
 }
