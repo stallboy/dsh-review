@@ -495,6 +495,127 @@ test('§5.4（回归）：同一仓库并发 /fix-session 只允许一个修复�
   assert.equal(third.status, 202);
 });
 
+test('R02 回归 (AC-API-01 / SPEC §5.4): /fix-session 创建中严禁被 /fix-session/release 清掉占用，完成后保持互斥直至经 stopAuditSession 核验释放', async () => {
+  const root = await createGitFixture();
+  const candidate = await candidateFixture(root, '20261130-fix-creating-race', { comments: [{ id: 'c1' }] });
+  let releaseCreate;
+  let createEnteredResolve;
+  const createEntered = new Promise((resolve) => { createEnteredResolve = resolve; });
+  const stoppedSessions = [];
+
+  const { api, base } = await startApi(root, {}, {
+    createFixSession: async (input) => {
+      createEnteredResolve();
+      await new Promise((resolve) => { releaseCreate = resolve; });
+      await input.onCreated?.('sess-created-late');
+      return { sessionId: 'sess-created-late' };
+    },
+    stopAuditSession: async (sid) => {
+      stoppedSessions.push(sid);
+      return true;
+    },
+  });
+
+  const createPromise = post(base, '/fix-session', fixReq(candidate.id));
+  await createEntered;
+
+  // 创建挂起、尚未拿到 sessionId 期间调用 /fix-session/release：必须 409 且保留 creating 占用
+  const activeBefore = api.fixSessionGuard.activeFor(root);
+  assert.equal(activeBefore?.state, 'creating');
+  assert.equal(activeBefore?.sessionId, '');
+  assert.ok(activeBefore?.occupancyToken);
+
+  const releaseDuringCreate = await post(base, '/fix-session/release', { confirmStopped: true });
+  assert.equal(releaseDuringCreate.status, 409, '创建中调用 /fix-session/release 必须返回 409');
+  assert.equal(stoppedSessions.length, 0);
+  assert.equal(api.fixSessionGuard.activeFor(root)?.occupancyToken, activeBefore.occupancyToken);
+
+  // 放行创建：sessionId 必须写入原占用，且后续并发 /fix-session 与写操作仍被 409 拦截
+  releaseCreate();
+  const createRes = await createPromise;
+  assert.equal(createRes.status, 202);
+  assert.equal((await createRes.json()).sessionId, 'sess-created-late');
+  assert.equal(api.fixSessionGuard.activeFor(root)?.sessionId, 'sess-created-late');
+  assert.equal(api.fixSessionGuard.activeFor(root)?.state, 'active');
+
+  const blockedFix = await post(base, '/fix-session', fixReq(candidate.id));
+  assert.equal(blockedFix.status, 409);
+  const blockedSync = await post(base, '/sync', {});
+  assert.equal(blockedSync.status, 409);
+
+  // 创建完成后携带该 sessionId 经 stopAuditSession 核验才能释放
+  const releaseAfter = await post(base, '/fix-session/release', { confirmStopped: true });
+  assert.equal(releaseAfter.status, 200);
+  assert.deepEqual(stoppedSessions, ['sess-created-late']);
+  assert.equal(api.fixSessionGuard.activeFor(root), undefined);
+});
+
+test('R02 回归 (AC-API-01 / SPEC §5.4): onCreated 在 rename 前立即触发；prompt 投递失败时保留已登记 sid 的占用并须经 stopAuditSession 核验释放', async () => {
+  const root = await createGitFixture();
+  const candidate = await candidateFixture(root, '20261130-fix-prompt-fail', { comments: [{ id: 'c1' }] });
+  const callOrder = [];
+  let allowStop = false;
+  const stopCalls = [];
+
+  const host = {
+    logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
+    get(name) {
+      if (name === 'sessionController') {
+        return {
+          create: async () => {
+            callOrder.push('create');
+            return { sessionId: 'sess-prompt-fail' };
+          },
+          rename: async () => {
+            callOrder.push('rename');
+          },
+          prompt: async () => {
+            callOrder.push('prompt');
+            throw new Error('prompt delivery failed');
+          },
+        };
+      }
+      return undefined;
+    },
+  };
+
+  const { api, base } = await startApi(root, {}, {
+    createFixSession: (input) => createDshFixSession(host, {
+      ...input,
+      onCreated: async (sid) => {
+        callOrder.push(`onCreated:${sid}`);
+        await input.onCreated?.(sid);
+      },
+    }),
+    stopAuditSession: async (sid) => {
+      stopCalls.push(sid);
+      return allowStop;
+    },
+  });
+
+  const failedRes = await post(base, '/fix-session', fixReq(candidate.id));
+  assert.equal(failedRes.status, 500);
+  assert.deepEqual(
+    callOrder,
+    ['create', 'onCreated:sess-prompt-fail', 'rename', 'prompt'],
+    'onCreated 必须在 controller.create 成功后、controller.rename 之前立刻触发',
+  );
+  assert.equal(api.fixSessionGuard.activeFor(root)?.sessionId, 'sess-prompt-fail');
+
+  // stopAuditSession 返回 false 时必须保留占用
+  const deniedRelease = await post(base, '/fix-session/release', { confirmStopped: true });
+  assert.equal(deniedRelease.status, 409);
+  assert.deepEqual(stopCalls, ['sess-prompt-fail']);
+  assert.equal(api.fixSessionGuard.activeFor(root)?.sessionId, 'sess-prompt-fail');
+
+  // stopAuditSession 返回 true 后才释放占用
+  allowStop = true;
+  const okRelease = await post(base, '/fix-session/release', { confirmStopped: true });
+  assert.equal(okRelease.status, 200);
+  assert.deepEqual(stopCalls, ['sess-prompt-fail', 'sess-prompt-fail']);
+  assert.equal(api.fixSessionGuard.activeFor(root), undefined);
+});
+
 test('§4.5：SVN authorStats 用 svn log --xml 聚合作者，且正文不渲染空邮箱', { skip: !hasSvn }, async () => {
   const base = await mkdtemp(path.join(os.tmpdir(), 'dcr-svn-stats-'));
   const repo = path.join(base, 'repo');

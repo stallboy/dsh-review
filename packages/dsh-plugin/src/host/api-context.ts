@@ -313,6 +313,8 @@ export interface FixSessionOccupancy {
   owner: string;
   createdAt: string;
   state: 'creating' | 'active' | 'verifying';
+  /** 本次占用的唯一令牌，用于将进行中创建与回滚/更新精确绑定到同一占用实例；旧持久化记录可缺省。 */
+  occupancyToken?: string;
 }
 
 export interface ApiHost {
