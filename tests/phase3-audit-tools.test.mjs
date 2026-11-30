@@ -1121,4 +1121,142 @@ test('R10 回归 (SPEC §9.11 / AC-CENTRAL-SCHEDULE-06): 定时审查显式区�
   });
   const emptyScan = await emptyScheduledSession.runStage('scan', 'dsh-subagent', { taskScope: ['lib'], scenarios: [], questions: [], constraints: [] }, new AbortController().signal);
   assert.equal(emptyScan.ok, true);
+
+  // 10) P1-1 回归：awaiting_verification 的 verify 抛出普通异常或返回 insufficient_evidence 均不死锁后续 scan 与 publish（unverified + 非空 reason）
+  const throwVerifySession = new AuditStageSession({
+    auditId: '20261130-112000-sched-throw',
+    root,
+    scope: 'src',
+    baseRevision: newBase,
+    trigger: 'scheduled',
+    owner: 'tester',
+    note: '',
+    deadlineAt: new Date(Date.now() + 3600_000).toISOString(),
+    vcs,
+    store: new ReviewStore(root),
+    source: source3,
+    stageExecutors: [],
+    executor: async ({ stage }) => {
+      if (stage === 'verify') {
+        throw new Error('模拟独立复核执行器崩溃');
+      }
+      return { ok: true, executorUsed: 'dsh-subagent', output: { leads: [], coverage: ['src'], limits: [] } };
+    },
+  });
+  await throwVerifySession.queryHistory();
+  await assert.rejects(
+    throwVerifySession.runStage(
+      'verify',
+      'dsh-subagent',
+      { subjectId: 'sched-ext-fail-verify', scenario: 'check_throw', navigation: { path: 'src/math.js', line: 1 }, expectationIndexes: [] },
+      new AbortController().signal,
+    ),
+    /模拟独立复核执行器崩溃/,
+  );
+  assert.equal(throwVerifySession.hasStageFailure(), true);
+  const scanAfterThrow = await throwVerifySession.runStage(
+    'scan',
+    'dsh-subagent',
+    { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
+    new AbortController().signal,
+  );
+  assert.equal(scanAfterThrow.ok, true, 'verify 抛普通异常后应计入已尝试，不得死锁 scan');
+  const pubAfterThrow = await throwVerifySession.publish({
+    findings: [],
+    coverage: ['src'],
+    requirements: [],
+    history: ['已复核到期延期项，sched-ext-fail-verify 复核执行器异常退出'],
+    reviewedFindings: [{ findingId: 'sched-ext-fail-verify', status: 'unverified', reason: '复核执行器异常崩溃，留待下轮核验' }],
+  }, new AbortController().signal);
+  assert.equal(pubAfterThrow.ok, true);
+  // 清理未提交的暂存产物以便后续会话读取共享快照
+  runCommand('git', ['checkout', '--', '.ai-review'], root);
+  await rm(path.join(root, '.ai-review', 'audits', '20261130-112000-sched-throw'), { recursive: true, force: true });
+
+  const insuffVerifySession = new AuditStageSession({
+    auditId: '20261130-112500-sched-insuff',
+    root,
+    scope: 'src',
+    baseRevision: newBase,
+    trigger: 'scheduled',
+    owner: 'tester',
+    note: '',
+    deadlineAt: new Date(Date.now() + 3600_000).toISOString(),
+    vcs,
+    store: new ReviewStore(root),
+    source: source3,
+    stageExecutors: [],
+    executor: async ({ stage }) => (stage === 'verify'
+      ? { ok: true, executorUsed: 'dsh-subagent', output: { verdict: 'insufficient_evidence', reason: '无法定位外部改动上下文', evidence: [] } }
+      : { ok: true, executorUsed: 'dsh-subagent', output: { leads: [], coverage: ['src'], limits: [] } }),
+  });
+  await insuffVerifySession.queryHistory();
+  const insuffRes = await insuffVerifySession.runStage(
+    'verify',
+    'dsh-subagent',
+    { subjectId: 'sched-ext-fail-verify', scenario: 'check_insuff', navigation: { path: 'src/math.js', line: 1 }, expectationIndexes: [] },
+    new AbortController().signal,
+  );
+  assert.equal(insuffRes.ok, true);
+  assert.equal(insuffRes.verdict, 'unverified');
+  const scanAfterInsuff = await insuffVerifySession.runStage(
+    'scan',
+    'dsh-subagent',
+    { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
+    new AbortController().signal,
+  );
+  assert.equal(scanAfterInsuff.ok, true, 'verify 返回 insufficient_evidence 后不得死锁 scan');
+  const pubAfterInsuff = await insuffVerifySession.publish({
+    findings: [],
+    coverage: ['src'],
+    requirements: [],
+    history: ['已复核到期延期项，sched-ext-fail-verify 证据不足'],
+    reviewedFindings: [{ findingId: 'sched-ext-fail-verify', status: 'unverified', reason: '独立复核返回 insufficient_evidence，需人工补充上下文' }],
+  }, new AbortController().signal);
+  assert.equal(pubAfterInsuff.ok, true);
+  runCommand('git', ['checkout', '--', '.ai-review'], root);
+  await rm(path.join(root, '.ai-review', 'audits', '20261130-112500-sched-insuff'), { recursive: true, force: true });
+
+  // 11) P1-1 回归：awaiting_verification 的 verify 抛出 AuditStopUnknown 时保持粘滞阻断，scan 与 publish 均持续抛出 AuditStopUnknown
+  const stopUnknownSession = new AuditStageSession({
+    auditId: '20261130-113000-sched-stop-unknown',
+    root,
+    scope: 'src',
+    baseRevision: newBase,
+    trigger: 'scheduled',
+    owner: 'tester',
+    note: '',
+    deadlineAt: new Date(Date.now() + 3600_000).toISOString(),
+    vcs,
+    store: new ReviewStore(root),
+    source: source3,
+    stageExecutors: [],
+    executor: async () => {
+      throw new AuditStopUnknown('模拟定时复核后代进程树未确认停止');
+    },
+  });
+  await stopUnknownSession.queryHistory();
+  await assert.rejects(
+    stopUnknownSession.runStage(
+      'verify',
+      'dsh-subagent',
+      { subjectId: 'sched-ext-fail-verify', scenario: 'check_stop_unknown', navigation: { path: 'src/math.js', line: 1 }, expectationIndexes: [] },
+      new AbortController().signal,
+    ),
+    AuditStopUnknown,
+  );
+  await assert.rejects(
+    stopUnknownSession.runStage('scan', 'dsh-subagent', { taskScope: ['src'], scenarios: [], questions: [], constraints: [] }, new AbortController().signal),
+    AuditStopUnknown,
+  );
+  await assert.rejects(
+    stopUnknownSession.publish({
+      findings: [],
+      coverage: ['src'],
+      requirements: [],
+      history: ['不应通过'],
+      reviewedFindings: [{ findingId: 'sched-ext-fail-verify', status: 'unverified', reason: '不应通过' }],
+    }, new AbortController().signal),
+    AuditStopUnknown,
+  );
 });

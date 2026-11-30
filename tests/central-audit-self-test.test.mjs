@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { openAuditStageChannel } from '../packages/dsh-plugin/dist/host/audit-stage-channel.js';
+import { AuditStopUnknown } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
 import { runAuditSelfTest } from '../packages/dsh-plugin/dist/host/audit-self-test.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedNode } from '../packages/dsh-plugin/dist/managed/managed-node.js';
@@ -356,4 +357,60 @@ test('R09 回归 (SPEC §9.12 / AC-SELF-TEST-01): 自检经生产总调度与 op
     assert.equal(badEvidence.checks.largeFileTailRead, false);
     assert.equal(badEvidence.checks.schemaV1PublishReadback, false);
     assert.equal(badEvidence.checks.tempDirCleaned, true);
+
+    // 4) P2-1 回归：stageExecutors 含同义别名 ['claude', 'claude-code'] 时去重仅探测一次 claude
+    const dedupCalls = [];
+    const dedupResult = await runAuditSelfTest({
+        stageExecutors: ['claude', 'claude-code'],
+        signal: new AbortController().signal,
+        log() {},
+        executor: async ({ stage, runner, cwd }) => {
+            dedupCalls.push(`${stage}:${runner}`);
+            const lines = (await readFile(path.join(cwd, 'large-sample.txt'), 'utf8')).trimEnd().split('\n');
+            const tailLine = lines.length;
+            const tailToken = lines.at(-1);
+            if (stage === 'scan') {
+                return {
+                    ok: true,
+                    executorUsed: runner,
+                    output: {
+                        leads: [{ leadId: 'selftest-tail', entry: 'large-sample.txt', path: 'large-sample.txt', line: tailLine, precondition: 'tail', expected: tailToken, impact: tailToken }],
+                        coverage: ['large-sample.txt'],
+                        limits: [],
+                    },
+                };
+            }
+            await writeFile(path.join(cwd, '.ai-review', 'self-test-probe.txt'), `${tailToken}\n`, 'utf8');
+            return {
+                ok: true,
+                executorUsed: runner,
+                output: {
+                    verdict: 'confirmed',
+                    reason: '确认读到末行令牌',
+                    evidence: [{ path: 'large-sample.txt', line: tailLine, excerpt: tailToken, reason: '末行令牌' }],
+                },
+            };
+        },
+    });
+    assert.equal(dedupResult.status, 'SUCCEEDED', JSON.stringify(dedupResult));
+    assert.deepEqual(dedupCalls, ['scan:claude', 'scan:dsh-subagent', 'verify:dsh-subagent']);
+
+    // 5) P2-2 回归：外部执行器探测遇到 AuditStopUnknown（子进程树未确认停止）时立即中止自检，不再继续启动后续执行器
+    const stopUnknownCalls = [];
+    const stopUnknownResult = await runAuditSelfTest({
+        stageExecutors: ['codex', 'claude'],
+        signal: new AbortController().signal,
+        log() {},
+        executor: async ({ runner }) => {
+            stopUnknownCalls.push(runner);
+            if (runner === 'codex') {
+                throw new AuditStopUnknown('模拟 codex 探测子进程树未停止');
+            }
+            throw new Error('不应继续调用后续执行器');
+        },
+    });
+    assert.equal(stopUnknownResult.status, 'ABORTED', JSON.stringify(stopUnknownResult));
+    assert.equal(stopUnknownResult.step, 'coordinator');
+    assert.match(stopUnknownResult.message, /后代进程树/);
+    assert.deepEqual(stopUnknownCalls, ['codex'], '遇 AuditStopUnknown 后不得在同临时目录继续探测 claude 或 dsh-subagent');
 });

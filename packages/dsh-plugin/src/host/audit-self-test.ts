@@ -70,7 +70,10 @@ interface ChannelCallResult {
 }
 
 async function runCheckedGit(args: string[], cwd: string): Promise<string> {
-  const res = await runProcess('git', args, { cwd, timeoutMs: 15_000 });
+  const res = await runProcess('git', args, { cwd, timeoutMs: 15_000, killTreeOnExit: true });
+  if (res.processTreeStopped === false) {
+    throw new Error(`自检临时仓库 git ${args[0] ?? ''} 退出后无法确认后代进程树已停止`);
+  }
   if (res.error || res.timedOut || res.aborted || res.code !== 0) {
     throw new Error(`自检临时仓库 git ${args[0] ?? ''} 失败（退出码 ${String(res.code)}）：${(res.stderr || res.error || '').trim().slice(0, 200)}`);
   }
@@ -224,10 +227,14 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
       ],
     });
 
-    // 1. 按 stageExecutors 依次经生产 AuditStageSession 与生产回环通道探测外部专业执行器（失败不阻断）
-    const externalNames = stageExecutors
-      .map(normalizeExecutorName)
-      .filter((n): n is 'codex' | 'claude' => n === 'codex' || n === 'claude');
+    // 1. 按 stageExecutors 去重后依次经生产 AuditStageSession 与生产回环通道探测外部专业执行器（常规失败不阻断，但进程树未确认停止立即中止）
+    const externalNames = [
+      ...new Set(
+        stageExecutors
+          .map(normalizeExecutorName)
+          .filter((n): n is 'codex' | 'claude' => n === 'codex' || n === 'claude'),
+      ),
+    ];
     if (externalNames.length > 0) {
       const probeSession = new AuditStageSession({
         auditId: `${SELF_TEST_AUDIT_ID}-probe`,
@@ -286,6 +293,22 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
           } catch (error) {
             if (combinedSignal.aborted) throw error;
             detail = error instanceof Error ? error.message : String(error);
+          }
+          const probeStopUnknown = probeSession.getStopUnknownReason();
+          if (probeStopUnknown) {
+            if (report) {
+              report.tested = true;
+              report.passed = false;
+              report.status = 'unavailable';
+              report.detail = probeStopUnknown;
+            }
+            return {
+              status: 'ABORTED',
+              step: 'coordinator',
+              message: `外部执行器 ${ext} 探测退出后未能确认后代进程树已完全停止：${probeStopUnknown}`,
+              executors: executorReports,
+              checks,
+            };
           }
           if (report) {
             report.tested = true;

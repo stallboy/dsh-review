@@ -663,7 +663,20 @@ export class AuditStageSession {
         expectedBehavior,
       });
 
-      const outcome = await runWithHandoffCleanup(prompt, isAwaitingExternal ? VERIFY_EXTERNAL_SCHEMA : VERIFY_SCHEMA);
+      let outcome;
+      try {
+        outcome = await runWithHandoffCleanup(prompt, isAwaitingExternal ? VERIFY_EXTERNAL_SCHEMA : VERIFY_SCHEMA);
+      } catch (error) {
+        if (error instanceof AuditStopUnknown) {
+          throw error;
+        }
+        if (isAwaitingExternal && !signal.aborted) {
+          // 外部完成项独立复核遇到普通异常也计入已尝试，防止定时审查死锁后续全仓 scan（若基线漂移后续 scan 仍会拦截）。
+          this.attemptedExternalVerifications.add(awaitingCandidate!.meta.findingId);
+          this.stageFailures += 1;
+        }
+        throw error;
+      }
       if (isAwaitingExternal && (outcome.ok || outcome.reason !== 'aborted')) {
         // 即使执行器返回失败或证据不足也计入已尝试，避免单条外部核验故障死锁后续全仓 scan。
         this.attemptedExternalVerifications.add(awaitingCandidate!.meta.findingId);
