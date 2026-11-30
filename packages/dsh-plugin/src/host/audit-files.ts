@@ -3,14 +3,48 @@ import { realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import type { ExpectedCommitEntry } from './vcs.js';
 
+export interface StagePublishFile {
+    path: string;
+    content: string;
+    /** 提供时以受控句柄校验当前内容完全一致后覆盖；省略时独占新建并拒绝既有文件或符号链接。 */
+    expectedText?: string;
+}
+
+export interface StageWrittenFile {
+    path: string;
+    expectedHash: string;
+    previousText?: string;
+}
+
+/** 发布失败后的受控回滚无法确认现场清理干净时抛出，调用方必须转入 AuditStopUnknown 保留现场。 */
+export class AuditFilesRollbackError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'AuditFilesRollbackError';
+    }
+}
+
 export interface AuditFilesRequest {
-    op: 'read' | 'list' | 'write' | 'snapshot' | 'remove';
+    op: 'read' | 'list' | 'write' | 'snapshot' | 'remove' | 'mkdir' | 'publishStage' | 'rollbackStage' | 'assertStage';
     paths: string[];
     text?: string;
     expectedText?: string | null;
     createOnly?: boolean;
+    createExclusive?: boolean;
     entries?: ExpectedCommitEntry[];
     removeEmptyParent?: boolean;
+    stagePublish?: {
+        files: StagePublishFile[];
+        evidenceDirs: string[];
+        existingPatches: string[];
+    };
+    stageRollback?: {
+        writtenFiles: StageWrittenFile[];
+        createdDirs: string[];
+    };
+    stageAssert?: {
+        manifest: Record<string, string>;
+    };
 }
 
 export interface AuditFilesResult {
@@ -18,6 +52,10 @@ export interface AuditFilesResult {
     names?: string[];
     entries?: ExpectedCommitEntry[];
     missing?: string[];
+    directory?: string;
+    manifest?: Record<string, string>;
+    writtenFiles?: StageWrittenFile[];
+    createdDirs?: string[];
 }
 
 export async function auditFiles(root: string, request: AuditFilesRequest): Promise<AuditFilesResult> {
@@ -28,23 +66,36 @@ export async function auditFiles(root: string, request: AuditFilesRequest): Prom
             stdio: ['ignore', 'ignore', 'ignore', 'ipc'], serialization: 'advanced',
         });
         let timedOut = false;
+        let settled = false;
         const timer = setTimeout(() => {
             timedOut = true;
             child.kill('SIGKILL');
         }, 30_000);
         timer.unref();
-        child.once('message', (message: { result?: AuditFilesResult; error?: string }) => {
-            if (timedOut) return;
-            if (message.result) resolve(message.result);
-            else reject(new Error(message.error ?? '评审文件操作未返回结果'));
-        });
-        child.once('error', reject);
-        child.once('close', () => {
+        const settleResolve = (value: AuditFilesResult): void => {
+            if (settled) return;
+            settled = true;
             clearTimeout(timer);
-            reject(new Error(timedOut ? '核验或写入评审产物超时' : '评审文件操作未完成'));
+            resolve(value);
+        };
+        const settleReject = (error: Error): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(error);
+        };
+        child.once('message', (message: { result?: AuditFilesResult; error?: string; rollbackFailed?: boolean }) => {
+            if (timedOut) return;
+            if (message.result) settleResolve(message.result);
+            else if (message.rollbackFailed) settleReject(new AuditFilesRollbackError(message.error ?? '评审产物发布失败且无法确认清理'));
+            else settleReject(new Error(message.error ?? '评审文件操作未返回结果'));
+        });
+        child.once('error', settleReject);
+        child.once('close', () => {
+            settleReject(new Error(timedOut ? '核验或写入评审产物超时' : '评审文件操作未完成'));
         });
         child.send({ ...request, root: cwd }, error => {
-            if (error) reject(error);
+            if (error) settleReject(error);
         });
     });
 }

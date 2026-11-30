@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { chmod, mkdtemp, readFile, realpath, writeFile, mkdir, rm, stat } from 'node:fs/promises';
+import { chmod, link, mkdtemp, readFile, realpath, symlink, writeFile, mkdir, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
+import { assertStageArtifacts, createArtifactDirectory, publishStageArtifacts } from '../packages/dsh-plugin/dist/host/audit-stage-artifacts.js';
+import { AuditStopUnknown } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
 import { GitAdapter, classifySvnApprovalPatch, git, svn } from '../packages/dsh-plugin/dist/host/vcs.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
 import { commandExists, runProcess, runProcessBuffer } from '../packages/dsh-plugin/dist/host/shell.js';
 import { ManagedDelivery } from '../packages/dsh-plugin/dist/managed/managed-delivery.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
+import { reviewFixture } from './fixtures/contract.mjs';
 import { pathToFileURL } from 'node:url';
 
 const scanTask = { taskScope: ['src'], scenarios: [], questions: [], constraints: [] };
@@ -574,4 +577,275 @@ test('R04 回归 (AC-RUNNER-01): 核心 VCS 入口 git() / svn() 与 ManagedDeli
     const strayPid = Number((await readFile(pidFile, 'utf8')).trim());
     assert.ok(strayPid > 0, 'pre-push 钩子必须实际派生了后台子进程');
     assert.throws(() => process.kill(strayPid, 0), { code: 'ESRCH' }, 'ManagedDelivery.deliver 完成后必须已终止并等待全部后代进程退出');
+});
+
+function buildMinimalReview(id, title, overrides = {}) {
+    const slug = id.split('/')[1] ?? id;
+    return reviewFixture(slug, { title, ...overrides });
+}
+
+test('R03 回归 (I12 / AC-SECURITY-01): 既有 review.md 或父目录指向仓外符号链接/硬链接时拒绝写入且仓外目标完好无损', async t => {
+    const root = await createGitFixture();
+    const outside = await mkdtemp(path.join(os.tmpdir(), 'dcr-r03-outside-'));
+    t.after(async () => {
+        await rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+        await rm(outside, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    });
+
+    const sentinel = buildMinimalReview('2026-11/escape-issue', '仓外原始内容');
+    const outsideReview = path.join(outside, 'review.md');
+    await writeFile(outsideReview, sentinel, 'utf8');
+
+    // 1) 父目录被替换为指向仓外目录的符号链接 / junction
+    await mkdir(path.join(root, '.ai-review/2026-11'), { recursive: true });
+    const dirLink = path.join(root, '.ai-review/2026-11/escape-issue');
+    await symlink(outside, dirLink, process.platform === 'win32' ? 'junction' : 'dir');
+
+    const reportPath = '.ai-review/audits/20261130-r03-sym/audit.md';
+    await assert.rejects(
+        publishStageArtifacts(
+            root,
+            reportPath,
+            '# audit\n',
+            [{
+                id: '2026-11/escape-issue',
+                title: '覆盖尝试',
+                patch: '',
+                review: buildMinimalReview('2026-11/escape-issue', '被篡改', { recordRevision: 2 }),
+                expectedReview: sentinel,
+            }],
+            async () => {},
+        ),
+        /禁止路径重定向/,
+    );
+    assert.equal(await readFile(outsideReview, 'utf8'), sentinel, '父目录符号链接逃逸被拒绝后仓外文件必须完好无损');
+    await assert.rejects(stat(path.join(root, reportPath)), '发布中途失败后先写入的报告必须已回滚删除');
+
+    // 2) 叶子 review.md 为指向仓外的硬链接（nlink > 1）或文件符号链接（视操作系统权限）
+    const outsideLeaf = path.join(outside, 'leaf-secret.md');
+    await writeFile(outsideLeaf, sentinel, 'utf8');
+    const hardlinkDir = path.join(root, '.ai-review/2026-11/hardlink-issue');
+    await mkdir(hardlinkDir, { recursive: true });
+    let hardlinked = false;
+    try {
+        await link(outsideLeaf, path.join(hardlinkDir, 'review.md'));
+        hardlinked = true;
+    } catch (err) {
+        if (err?.code !== 'EXDEV') throw err;
+    }
+    if (hardlinked) {
+        await assert.rejects(
+            publishStageArtifacts(
+                root,
+                '.ai-review/audits/20261130-r03-hl/audit.md',
+                '# audit\n',
+                [{
+                    id: '2026-11/hardlink-issue',
+                    title: '硬链接覆盖',
+                    patch: '',
+                    review: buildMinimalReview('2026-11/hardlink-issue', '被篡改', { recordRevision: 2 }),
+                    expectedReview: sentinel,
+                }],
+                async () => {},
+            ),
+            /禁止路径重定向/,
+        );
+        assert.equal(await readFile(outsideLeaf, 'utf8'), sentinel, '硬链接叶子文件被拒绝后仓外目标必须完好无损');
+    }
+
+    const leafSymDir = path.join(root, '.ai-review/2026-11/leaf-sym');
+    await mkdir(leafSymDir, { recursive: true });
+    let fileSymlinkCreated = false;
+    try {
+        await symlink(outsideLeaf, path.join(leafSymDir, 'review.md'), 'file');
+        fileSymlinkCreated = true;
+    } catch (err) {
+        if (!(process.platform === 'win32' && err?.code === 'EPERM')) throw err;
+    }
+    if (fileSymlinkCreated) {
+        await assert.rejects(
+            publishStageArtifacts(
+                root,
+                '.ai-review/audits/20261130-r03-leafsym/audit.md',
+                '# audit\n',
+                [{
+                    id: '2026-11/leaf-sym',
+                    title: '叶子符号链接覆盖',
+                    patch: '',
+                    review: buildMinimalReview('2026-11/leaf-sym', '被篡改', { recordRevision: 2 }),
+                    expectedReview: sentinel,
+                }],
+                async () => {},
+            ),
+            /禁止路径重定向/,
+        );
+        assert.equal(await readFile(outsideLeaf, 'utf8'), sentinel, '叶子符号链接被拒绝后仓外目标必须完好无损');
+    }
+
+    // 3) createArtifactDirectory 拒绝通过符号链接祖先创建目录
+    const auditsLinkRoot = await createGitFixture();
+    t.after(() => rm(auditsLinkRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+    await mkdir(path.join(auditsLinkRoot, '.ai-review'), { recursive: true });
+    await symlink(outside, path.join(auditsLinkRoot, '.ai-review/audits'), process.platform === 'win32' ? 'junction' : 'dir');
+    await assert.rejects(
+        createArtifactDirectory(auditsLinkRoot, '.ai-review/audits/20261130-x/stage-1'),
+        /禁止路径重定向/,
+    );
+});
+
+test('R03 回归 (I12 / SPEC §8.2): seal 抛错触发受控回滚，回滚前被外部篡改时抛 AuditStopUnknown 保留现场不盲覆', async t => {
+    const root = await createGitFixture();
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+
+    const existingId = '2026-11/existing-issue';
+    const existingDir = path.join(root, '.ai-review', existingId);
+    await mkdir(existingDir, { recursive: true });
+    const originalReview = buildMinimalReview(existingId, '既有问题原文', { patch: '001.patch', recordRevision: 1 });
+    const updatedReview = buildMinimalReview(existingId, '既有问题更新版', { patch: '002.patch', recordRevision: 2 });
+    await writeFile(path.join(existingDir, 'review.md'), originalReview, 'utf8');
+    await writeFile(path.join(existingDir, '001.patch'), 'diff --git a/src/math.js b/src/math.js\n', 'utf8');
+
+    const newId = '2026-11/brand-new-issue';
+    const reportPath = '.ai-review/audits/20261130-r03-rb/audit.md';
+
+    // 1) 干净回滚：seal() 抛错后新建补丁/新建问题目录/报告被删除，既有 review.md 精确还原且历史 001.patch 保留
+    await assert.rejects(
+        publishStageArtifacts(
+            root,
+            reportPath,
+            '# rollback test\n',
+            [
+                {
+                    id: existingId,
+                    title: '既有问题更新版',
+                    patch: '',
+                    patches: { '002.patch': 'diff --git a/src/math.js b/src/math.js\n+v2\n' },
+                    review: updatedReview,
+                    expectedReview: originalReview,
+                },
+                {
+                    id: newId,
+                    title: '全新问题',
+                    patch: 'diff --git a/src/math.js b/src/math.js\n+new\n',
+                    review: buildMinimalReview(newId, '全新问题'),
+                },
+            ],
+            async () => { throw new Error('模拟封存失败'); },
+        ),
+        /模拟封存失败/,
+    );
+    assert.equal(await readFile(path.join(existingDir, 'review.md'), 'utf8'), originalReview, '既有 review.md 必须精确还原');
+    assert.equal(await readFile(path.join(existingDir, '001.patch'), 'utf8'), 'diff --git a/src/math.js b/src/math.js\n');
+    await assert.rejects(stat(path.join(existingDir, '002.patch')), '新建补丁必须被安全删除');
+    await assert.rejects(stat(path.join(root, '.ai-review', newId)), '新建问题目录必须被清理');
+    await assert.rejects(stat(path.join(root, reportPath)), '新建审查报告必须被安全删除');
+
+    // 2) 回滚前外部篡改：抛出 AuditStopUnknown 且保留现场不盲覆既有 review.md 与被篡改新文件
+    const tamperedReview = '# TAMPERED REVIEW\n';
+    const tamperedNewPatch = '# TAMPERED NEW PATCH\n';
+    await assert.rejects(
+        publishStageArtifacts(
+            root,
+            reportPath,
+            '# rollback tamper test\n',
+            [
+                {
+                    id: existingId,
+                    title: '既有问题更新版',
+                    patch: '',
+                    patches: { '002.patch': 'diff --git a/src/math.js b/src/math.js\n+v2\n' },
+                    review: updatedReview,
+                    expectedReview: originalReview,
+                },
+                {
+                    id: newId,
+                    title: '全新问题',
+                    patch: 'diff --git a/src/math.js b/src/math.js\n+new\n',
+                    review: buildMinimalReview(newId, '全新问题'),
+                },
+            ],
+            async () => {
+                await writeFile(path.join(existingDir, 'review.md'), tamperedReview, 'utf8');
+                await writeFile(path.join(root, '.ai-review', newId, '001.patch'), tamperedNewPatch, 'utf8');
+                throw new Error('模拟封存失败');
+            },
+        ),
+        (err) => err instanceof AuditStopUnknown,
+    );
+    assert.equal(await readFile(path.join(existingDir, 'review.md'), 'utf8'), tamperedReview, '外部篡改的 review.md 绝不能被盲覆');
+    assert.equal(
+        await readFile(path.join(root, '.ai-review', newId, '001.patch'), 'utf8'),
+        tamperedNewPatch,
+        '外部篡改的新建补丁必须保留现场不得盲删',
+    );
+});
+
+test('R03 回归 (I12): 正常发布新建问题、更新既有问题、携带嵌套 evidence/ 二进制附件与 CRLF 补丁保真并通过 assertStageArtifacts', async t => {
+    const root = await createGitFixture();
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+
+    const existingId = '2026-11/keep-ok';
+    const newId = '2026-11/fresh-ok';
+    const reportPath = '.ai-review/audits/20261130-r03-ok/audit.md';
+
+    // 预置既有问题 + CRLF 历史补丁 + 嵌套 evidence/（含二进制）
+    const existingDir = path.join(root, '.ai-review', existingId);
+    await mkdir(path.join(existingDir, 'evidence/sub'), { recursive: true });
+    await mkdir(path.join(root, '.ai-review/audits/20261130-r03-ok/evidence'), { recursive: true });
+    const origReview = buildMinimalReview(existingId, '既有正常问题', { patch: '001.patch', recordRevision: 1 });
+    const nextReview = buildMinimalReview(existingId, '既有正常问题-已更新', { patch: '002.patch', recordRevision: 2 });
+    const crlfPatch1 = 'diff --git a/src/math.js b/src/math.js\r\n--- a/src/math.js\r\n+++ b/src/math.js\r\n';
+    const crlfPatch2 = 'diff --git a/src/math.js b/src/math.js\r\n+line2\r\n';
+    const binEvidence = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0x0d, 0x0a]);
+    await writeFile(path.join(existingDir, 'review.md'), origReview, 'utf8');
+    await writeFile(path.join(existingDir, '001.patch'), crlfPatch1, 'utf8');
+    await writeFile(path.join(existingDir, 'evidence/sub/trace.txt'), 'trace-ok\n', 'utf8');
+    await writeFile(path.join(root, '.ai-review/audits/20261130-r03-ok/evidence/shot.bin'), binEvidence);
+
+    const stageDir = await createArtifactDirectory(root, '.ai-review/audits/20261130-r03-ok/stage-1');
+    assert.equal((await stat(stageDir)).isDirectory(), true);
+
+    let capturedManifest = null;
+    await publishStageArtifacts(
+        root,
+        reportPath,
+        '# ok audit\n',
+        [
+            {
+                id: existingId,
+                title: '既有正常问题-已更新',
+                patch: '',
+                patches: { '002.patch': crlfPatch2 },
+                review: nextReview,
+                expectedReview: origReview,
+            },
+            {
+                id: newId,
+                title: '全新正常问题',
+                patch: crlfPatch1,
+                review: buildMinimalReview(newId, '全新正常问题'),
+            },
+        ],
+        async (manifest) => { capturedManifest = manifest; },
+    );
+
+    assert.ok(capturedManifest);
+    assert.ok(capturedManifest[reportPath]);
+    assert.ok(capturedManifest[`.ai-review/${existingId}/review.md`]);
+    assert.ok(capturedManifest[`.ai-review/${existingId}/001.patch`]);
+    assert.ok(capturedManifest[`.ai-review/${existingId}/002.patch`]);
+    assert.ok(capturedManifest[`.ai-review/${existingId}/evidence/sub/trace.txt`]);
+    assert.ok(capturedManifest['.ai-review/audits/20261130-r03-ok/evidence/shot.bin']);
+    assert.ok(capturedManifest[`.ai-review/${newId}/review.md`]);
+    assert.ok(capturedManifest[`.ai-review/${newId}/001.patch`]);
+
+    // 确认 CRLF 补丁原字节未被规范化
+    assert.equal((await readFile(path.join(existingDir, '002.patch'))).equals(Buffer.from(crlfPatch2, 'utf8')), true);
+
+    // 完整受控句柄 assertStageArtifacts 校验通过（含 stage-1 与 evidence 子目录共存）
+    await assertStageArtifacts(root, capturedManifest, [existingId, newId]);
+
+    // 篡改其中任一文件后 assertStageArtifacts 拒绝
+    await writeFile(path.join(existingDir, '002.patch'), 'tampered', 'utf8');
+    await assert.rejects(assertStageArtifacts(root, capturedManifest, [existingId, newId]), /已发布的审查产物发生变化/);
 });
