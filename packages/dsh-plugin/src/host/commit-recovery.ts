@@ -4,13 +4,21 @@
  * 结果不明或还原不完整时落盘持久化 RECOVERY_REQUIRED 阻塞后续写入。
  */
 
-import type { RecoveryKind, RepoRecoveryStore } from './recovery-store.js';
+import type { RecoveryCommitProbe, RecoveryKind, RepoRecoveryStore } from './recovery-store.js';
 import type { CommitInput, CommitResult, VcsAdapter } from './vcs-types.js';
 
 export type ThreeBranchCommitOutcome =
   | { status: 'committed'; commitRevision: string; recoveredFromProbe?: boolean }
   | { status: 'failed_restored'; outOfDate: boolean; targetChanged: boolean; errorOutput: string }
   | { status: 'recovery_required'; reason: 'COMMIT_OUTCOME_UNKNOWN' | 'RESTORE_INCOMPLETE'; detail: string };
+
+export interface CommitProbeExpectation {
+  expectedReviewPath?: string;
+  expectedReviewBlob?: string;
+  expectedBusinessEntries?: Array<{ path: string; blobHash: string; mode?: string }>;
+  expectedExtraEntries?: Array<{ path: string; blobHash: string; mode?: string }>;
+  expectedDeletions?: string[];
+}
 
 export interface ThreeBranchCommitParams {
   vcs: VcsAdapter;
@@ -24,6 +32,8 @@ export interface ThreeBranchCommitParams {
   restoreOnProvenNotCommitted: () => Promise<void>;
   /** 可选：还原完成后校验工作区/文件恢复是否完整，返回非空错误说明时升级为 RESTORE_INCOMPLETE。 */
   verifyRestored?: () => Promise<string | null>;
+  /** 可选：预期提交的 review.md 与业务内容摘要（不含源码全文），在提交前随探针初值落盘。 */
+  probeExpectation?: CommitProbeExpectation;
   recoveryStore?: RepoRecoveryStore;
   recoveryContext?: {
     repoRoot: string;
@@ -57,9 +67,12 @@ export async function commitWithThreeBranchRecovery(
     verifyOnProbeChange,
     restoreOnProvenNotCommitted,
     verifyRestored,
+    probeExpectation,
     recoveryStore,
     recoveryContext,
   } = params;
+
+  let recordedProbe: RecoveryCommitProbe | undefined;
 
   const markRecovery = async (
     reason: 'COMMIT_OUTCOME_UNKNOWN' | 'RESTORE_INCOMPLETE',
@@ -72,6 +85,7 @@ export async function commitWithThreeBranchRecovery(
         detail,
         ...(recoveryContext.jobId ? { jobId: recoveryContext.jobId } : {}),
         ...(recoveryContext.candidateId ? { candidateId: recoveryContext.candidateId } : {}),
+        ...(recordedProbe ? { commitProbe: recordedProbe } : {}),
       });
     }
     return { status: 'recovery_required', reason, detail };
@@ -81,6 +95,24 @@ export async function commitWithThreeBranchRecovery(
     vcs.getCommitProbe(probePaths).catch(() => null),
     readRemoteProbe(vcs, probePaths),
   ]);
+  recordedProbe = {
+    probePaths: [...probePaths],
+    probeBefore,
+    ...(remoteBefore !== null ? { remoteBefore } : {}),
+    ...(probeExpectation?.expectedReviewPath ? { expectedReviewPath: probeExpectation.expectedReviewPath } : {}),
+    ...(probeExpectation?.expectedReviewBlob ? { expectedReviewBlob: probeExpectation.expectedReviewBlob } : {}),
+    ...(probeExpectation?.expectedBusinessEntries
+      ? { expectedBusinessEntries: probeExpectation.expectedBusinessEntries }
+      : {}),
+    ...(probeExpectation?.expectedExtraEntries
+      ? { expectedExtraEntries: probeExpectation.expectedExtraEntries }
+      : {}),
+    ...(probeExpectation?.expectedDeletions ? { expectedDeletions: probeExpectation.expectedDeletions } : {}),
+    recordedAt: new Date().toISOString(),
+  };
+  if (recoveryStore && recoveryContext) {
+    await recoveryStore.updateWriteWindowProbe(recoveryContext.repoRoot, recordedProbe);
+  }
   let commit: CommitResult;
   let commitThrew = false;
   try {

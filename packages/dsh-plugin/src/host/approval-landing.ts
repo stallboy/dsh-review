@@ -79,6 +79,10 @@ export async function landRepairFailureCommit(params: {
     restoreOnProvenNotCommitted: async () => {
       await auditFiles(vcs.root, { op: 'write', paths: [relReviewPath], text: reviewBackup });
     },
+    probeExpectation: {
+      expectedReviewPath: relReviewPath,
+      expectedReviewBlob,
+    },
     ...(deps.recoveryStore ? {
       recoveryStore: deps.recoveryStore,
       recoveryContext: { repoRoot: vcs.root, kind: 'approve', jobId, candidateId: candidate.id },
@@ -273,6 +277,16 @@ export async function landApprovalCommit(params: {
         preAiReviewDigest,
       });
       return check.ok ? null : check.detail;
+    },
+    probeExpectation: {
+      expectedReviewPath: relReviewPath,
+      expectedReviewBlob,
+      expectedBusinessEntries: preGateBusiness.entries.map((entry) => ({
+        path: entry.path,
+        blobHash: entry.blobHash,
+        ...(entry.mode ? { mode: entry.mode } : {}),
+      })),
+      expectedDeletions: [...preGateBusiness.missing],
     },
     ...(deps.recoveryStore ? {
       recoveryStore: deps.recoveryStore,

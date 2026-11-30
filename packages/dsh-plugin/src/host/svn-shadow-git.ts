@@ -511,14 +511,129 @@ export async function checkShadowVolumeGuardrails(
   return { ok: true, totalFiles: files.length, totalBytes };
 }
 
-/** 校验待批补丁路径是否全部落在 shadow_git 白名单与非排除范围内（--no-index 且 fail-closed）。 */
-export async function checkPatchInsideShadowScope(
-  repoGitDir: string,
-  svnRoot: string,
+interface CompiledExcludeRule {
+  negated: boolean;
+  dirOnly: boolean;
+  anchored: boolean;
+  regex: RegExp;
+}
+
+function compileGitignoreGlob(pattern: string): RegExp {
+  const build = (allowCharClass: boolean): RegExp => {
+    let regex = '^';
+    for (let i = 0; i < pattern.length; i += 1) {
+      const ch = pattern[i] ?? '';
+      if (ch === '\\' && i + 1 < pattern.length) {
+        const next = pattern[i + 1] ?? '';
+        regex += next.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        i += 1;
+        continue;
+      }
+      if (ch === '*' && pattern[i + 1] === '*') {
+        const atStart = i === 0 || pattern[i - 1] === '/';
+        const after = pattern[i + 2];
+        const atEnd = after === undefined || after === '/';
+        if (atStart && atEnd) {
+          if (after === '/') {
+            regex += '(?:.*/)?';
+            i += 2;
+          } else {
+            regex += '.*';
+            i += 1;
+          }
+        } else {
+          // 非 / 边界的 ** 不跨目录，按单段通配处理以对齐 gitignore 语义。
+          regex += '[^/]*';
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === '*') {
+        regex += '[^/]*';
+        continue;
+      }
+      if (ch === '?') {
+        regex += '[^/]';
+        continue;
+      }
+      if (allowCharClass && ch === '[') {
+        const close = pattern.indexOf(']', i + 1);
+        if (close > i + 1) {
+          const cls = pattern.slice(i + 1, close);
+          if (cls.startsWith('!') || cls.startsWith('^')) {
+            regex += `[^/${cls.slice(1)}]`;
+          } else {
+            regex += `(?!/)[${cls}]`;
+          }
+          i = close;
+          continue;
+        }
+      }
+      regex += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+    regex += '$';
+    return new RegExp(regex);
+  };
+  try {
+    return build(true);
+  } catch {
+    return build(false);
+  }
+}
+
+function parseExcludeRules(excludePaths: readonly string[]): CompiledExcludeRule[] {
+  const rules: CompiledExcludeRule[] = [];
+  for (const raw of excludePaths) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    let body = trimmed;
+    let negated = false;
+    if (body.startsWith('!')) {
+      negated = true;
+      body = body.slice(1);
+    } else if (body.startsWith('\\#') || body.startsWith('\\!')) {
+      body = body.slice(1);
+    }
+    if (!body) continue;
+    const dirOnly = body.endsWith('/');
+    if (dirOnly) body = body.replace(/\/+$/, '');
+    if (!body) continue;
+    const anchored = body.startsWith('/') || body.includes('/');
+    if (body.startsWith('/')) body = body.slice(1);
+    if (!body) continue;
+    rules.push({ negated, dirOnly, anchored, regex: compileGitignoreGlob(body) });
+  }
+  return rules;
+}
+
+function isPathExcludedByRules(relPath: string, rules: readonly CompiledExcludeRule[]): boolean {
+  const parts = relPath.split('/');
+  const evaluate = (targetPath: string, basename: string, isDir: boolean): boolean => {
+    let ignored = false;
+    for (const rule of rules) {
+      if (rule.dirOnly && !isDir) continue;
+      const matched = rule.anchored ? rule.regex.test(targetPath) : rule.regex.test(basename);
+      if (matched) ignored = !rule.negated;
+    }
+    return ignored;
+  };
+  // 按 gitignore 语义自浅入深核验祖先目录：任一祖先目录被排除时，其下文件不可被单独反选。
+  for (let i = 1; i < parts.length; i += 1) {
+    const dirPath = parts.slice(0, i).join('/');
+    const dirName = parts[i - 1] ?? '';
+    if (evaluate(dirPath, dirName, true)) return true;
+  }
+  return evaluate(relPath, parts[parts.length - 1] ?? relPath, false);
+}
+
+/**
+ * 纯配置路径范围核验（AC-APPROVE-MERGE-01）：不创建外部影子 Git 目录、不扫描工作区。
+ * 用于 SVN 批准首次修改业务工作区前及三方合并前统一拦截白名单外或命中 exclude_paths 的补丁。
+ */
+export function checkShadowWhitelist(
   config: ShadowGitConfig,
   approvedPatchPaths: readonly string[],
-  signal?: AbortSignal,
-): Promise<{ ok: true } | { ok: false; detail: string }> {
+): { ok: true } | { ok: false; detail: string } {
   if (config.includePaths.length > 0) {
     const normalizedIncludes = config.includePaths
       .map(normalizeWhitelistPath)
@@ -537,6 +652,35 @@ export async function checkPatchInsideShadowScope(
       };
     }
   }
+
+  if (config.excludePaths.length > 0) {
+    const rules = parseExcludeRules(config.excludePaths);
+    if (rules.length > 0) {
+      const excluded = approvedPatchPaths
+        .map((raw) => toRepoRelative(raw))
+        .filter((p) => Boolean(p) && isPathExcludedByRules(p, rules));
+      if (excluded.length > 0) {
+        return {
+          ok: false,
+          detail: `待批补丁触及被 shadow_git 排除规则忽略的文件：${excluded.join(', ')}`,
+        };
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
+/** 校验待批补丁路径是否全部落在 shadow_git 白名单与非排除范围内（--no-index 且 fail-closed）。 */
+export async function checkPatchInsideShadowScope(
+  repoGitDir: string,
+  svnRoot: string,
+  config: ShadowGitConfig,
+  approvedPatchPaths: readonly string[],
+  signal?: AbortSignal,
+): Promise<{ ok: true } | { ok: false; detail: string }> {
+  const whitelistCheck = checkShadowWhitelist(config, approvedPatchPaths);
+  if (!whitelistCheck.ok) return whitelistCheck;
 
   // 必须使用 --no-index，防止历史已跟踪文件被新增 exclude_paths 排除后误放行；任何异常退出均 fail-closed。
   const ignoreCheck = await runShadowGit(

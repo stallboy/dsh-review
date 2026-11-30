@@ -411,6 +411,11 @@ export async function runModeCAssist(params: {
         await auditFiles(vcs.root, { op: 'write', paths: [relReviewPath], text: reviewBackup });
         await rm(newPatchAbs, { force: true });
       },
+      probeExpectation: {
+        expectedReviewPath: relReviewPath,
+        expectedReviewBlob,
+        expectedExtraEntries: [{ path: relNewPatchPath, blobHash: expectedPatchBlob }],
+      },
       ...(deps.recoveryStore ? {
         recoveryStore: deps.recoveryStore,
         recoveryContext: { repoRoot: vcs.root, kind: 'approve', jobId, candidateId: candidate.id },

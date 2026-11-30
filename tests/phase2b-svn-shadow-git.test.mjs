@@ -13,6 +13,7 @@ import { SvnBaseCandidateSource } from '../packages/dsh-plugin/dist/host/shared-
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
 import {
   buildShadowExcludeContent,
+  checkShadowWhitelist,
   ensureSvnShadowBaseline,
   resolveShadowGitDir,
   validateExternalShadowGitPath,
@@ -568,4 +569,212 @@ test('Phase 2B: stampSvnApprovalSource 保留新增/二进制补丁来源绑定�
   assert.equal(outcome.status, 'COMMITTED', JSON.stringify(outcome));
   assert.equal(existsSync(path.join(wc, '.git')), false, 'Mode C 提交后仍严禁存在内部 .git');
   assert.match(await readFile(path.join(wc, 'src', 'app.js'), 'utf8'), /line 3 merged-both/);
+});
+
+test('Phase 2B (R06): SVN 无上下文漂移严格应用路径在首次修改工作区前拦截 shadow_git 白名单外与排除文件', async (t) => {
+  const baseText = ['line 1', 'line 2', 'line 3', 'line 4'].join('\n') + '\n';
+  const { wc, shadowRoot, call, vcs, baseRev, binding } = await createLiveSvnFixture(t, {
+    'src/app.js': baseText,
+    'other/readme.txt': 'hello\n',
+    '.ai-review/reviewers.yml': 'default_owner: tester\nshadow_git:\n  include_paths: ["other"]\n',
+  });
+
+  // 制造一个在当前工作副本无上下文漂移（svn patch 严格应用本可直接成功）的补丁
+  const patchedText = baseText.replace('line 2', 'line 2 strict-patched');
+  await writeFile(path.join(wc, 'src', 'app.js'), patchedText);
+  const patchText = call('diff', '--', 'src/app.js');
+  call('revert', '-R', '--', 'src');
+
+  const id = await commitSvnCandidate(wc, call, {
+    slug: 'svn-strict-whitelist',
+    baseRev,
+    binding,
+    patchText,
+    targetFiles: ['src/app.js'],
+  });
+
+  const store = new ReviewStore(wc);
+  const approve = (jobId) => runApprovalTransaction(
+    {
+      store,
+      vcs,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        repoRoot: wc,
+        vcsType: 'svn',
+        shadowGitRoot: shadowRoot,
+        owner: 'tester',
+        runner: 'manual',
+        autoFixOnFailure: false,
+        syncBeforeApprove: false,
+      },
+      jobId,
+      log: () => {},
+      sharedSource: async () => new SvnBaseCandidateSource(wc),
+    },
+    {
+      id,
+      guard: { expectedRevision: 1, expectedOwner: 'tester', expectedUpdatedAt: TS },
+      optionId: 'opt-a',
+      patchId: 1,
+      confirmedDecisions: [],
+      waivedDecisions: [],
+      actor: 'tester',
+    },
+  );
+
+  // 1) shadow_git.include_paths: ["other"] 必须拦截触及 src/app.js 的严格应用，不触碰工作区且不建影子库
+  const blockedWhitelist = await approve('svn-strict-whitelist-blocked');
+  assert.equal(blockedWhitelist.status, 'ABORTED', JSON.stringify(blockedWhitelist));
+  assert.equal(blockedWhitelist.reason, 'INVALID_CANDIDATE');
+  assert.match(blockedWhitelist.message, /白名单之外/);
+  assert.match(blockedWhitelist.message, /src\/app\.js/);
+  assert.equal((await vcs.ensureCleanWorkspace()).clean, true, '被白名单拦截后 SVN 工作副本必须保持完全干净');
+  assert.equal(await readFile(path.join(wc, 'src', 'app.js'), 'utf8'), baseText);
+  assert.equal(existsSync(shadowRoot), false, '纯配置核验拦截不得提前创建外部影子 Git 目录');
+
+  // 2) shadow_git.exclude_paths 命中 src/app.js 时同样在严格应用前拦截且不建影子库
+  await writeFile(
+    path.join(wc, '.ai-review', 'reviewers.yml'),
+    'default_owner: tester\nshadow_git:\n  include_paths: ["src"]\n  exclude_paths: ["*.js"]\n',
+  );
+  call('commit', '-qm', 'exclude js');
+  call('update', '-q');
+  const blockedExclude = await approve('svn-strict-exclude-blocked');
+  assert.equal(blockedExclude.status, 'ABORTED', JSON.stringify(blockedExclude));
+  assert.equal(blockedExclude.reason, 'INVALID_CANDIDATE');
+  assert.match(blockedExclude.message, /排除规则/);
+  assert.match(blockedExclude.message, /src\/app\.js/);
+  assert.equal((await vcs.ensureCleanWorkspace()).clean, true, '被排除规则拦截后 SVN 工作副本必须保持完全干净');
+  assert.equal(existsSync(shadowRoot), false, '排除规则核验拦截不得提前创建外部影子 Git 目录');
+
+  // 3) shadow_git.include_paths: ["src"]（无排除命中）时，同补丁严格应用正常通过并提交
+  await writeFile(
+    path.join(wc, '.ai-review', 'reviewers.yml'),
+    'default_owner: tester\nshadow_git:\n  include_paths: ["src"]\n',
+  );
+  call('commit', '-qm', 'allow src');
+  call('update', '-q');
+  const allowed = await approve('svn-strict-whitelist-ok');
+  assert.equal(allowed.status, 'COMMITTED', JSON.stringify(allowed));
+  assert.equal(await readFile(path.join(wc, 'src', 'app.js'), 'utf8'), patchedText);
+  assert.equal(existsSync(shadowRoot), false, '严格应用成功不应触发无谓的影子 Git 首次建库扫描');
+});
+
+test('Phase 2B (R06-P1/P2): 非法 shadow_git 或损坏 reviewers.yml 严格应用前 fail-closed；无 reviewers.yml 正常放行；gitignore 边界收紧', async (t) => {
+  // 1) P2-1: 非 / 边界的 ** 仅匹配单段，字符类否定 [!...] 不匹配 /
+  const nonBoundaryStar = checkShadowWhitelist(
+    { includePaths: [], excludePaths: ['src/a**b.js'], maxFileBytes: 1, maxTotalFiles: 1, maxTotalBytes: 1 },
+    ['src/a/x/b.js'],
+  );
+  assert.equal(nonBoundaryStar.ok, true, '非 / 边界的 ** 不得跨目录匹配 /');
+  const singleSegStar = checkShadowWhitelist(
+    { includePaths: [], excludePaths: ['src/a**b.js'], maxFileBytes: 1, maxTotalFiles: 1, maxTotalBytes: 1 },
+    ['src/axb.js'],
+  );
+  assert.equal(singleSegStar.ok, false);
+
+  const negClassSlash = checkShadowWhitelist(
+    { includePaths: [], excludePaths: ['src/a[!x]b.js'], maxFileBytes: 1, maxTotalFiles: 1, maxTotalBytes: 1 },
+    ['src/a/b.js'],
+  );
+  assert.equal(negClassSlash.ok, true, '字符类否定 [!...] 不得匹配路径分隔符 /');
+  const negClassChar = checkShadowWhitelist(
+    { includePaths: [], excludePaths: ['src/a[!x]b.js'], maxFileBytes: 1, maxTotalFiles: 1, maxTotalBytes: 1 },
+    ['src/ayb.js'],
+  );
+  assert.equal(negClassChar.ok, false);
+
+  // 2) P1-1: 真机 SVN 下 shadow_git 配置非法或 YAML 损坏必须 fail-closed；无 reviewers.yml 正常批准
+  const baseText = ['line 1', 'line 2', 'line 3', 'line 4'].join('\n') + '\n';
+  const { wc, shadowRoot, call, vcs, baseRev, binding } = await createLiveSvnFixture(t, {
+    'src/app.js': baseText,
+    '.ai-review/reviewers.yml': 'default_owner: tester\nshadow_git:\n  include_paths: ["/src"]\n',
+  });
+
+  const patchedText = baseText.replace('line 2', 'line 2 fail-closed-check');
+  await writeFile(path.join(wc, 'src', 'app.js'), patchedText);
+  const patchText = call('diff', '--', 'src/app.js');
+  call('revert', '-R', '--', 'src');
+
+  const id = await commitSvnCandidate(wc, call, {
+    slug: 'svn-invalid-shadow-cfg',
+    baseRev,
+    binding,
+    patchText,
+    targetFiles: ['src/app.js'],
+  });
+
+  const store = new ReviewStore(wc);
+  const approve = (jobId) => runApprovalTransaction(
+    {
+      store,
+      vcs,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        repoRoot: wc,
+        vcsType: 'svn',
+        shadowGitRoot: shadowRoot,
+        owner: 'tester',
+        runner: 'manual',
+        autoFixOnFailure: false,
+        syncBeforeApprove: false,
+      },
+      jobId,
+      log: () => {},
+      sharedSource: async () => new SvnBaseCandidateSource(wc),
+    },
+    {
+      id,
+      guard: { expectedRevision: 1, expectedOwner: 'tester', expectedUpdatedAt: TS },
+      optionId: 'opt-a',
+      patchId: 1,
+      confirmedDecisions: [],
+      waivedDecisions: [],
+      actor: 'tester',
+    },
+  );
+
+  // 2a) 非法绝对路径 include_paths: ["/src"] -> ABORTED / INVALID_CANDIDATE 且不改工作区
+  const badAbs = await approve('svn-bad-abs');
+  assert.equal(badAbs.status, 'ABORTED', JSON.stringify(badAbs));
+  assert.equal(badAbs.reason, 'INVALID_CANDIDATE');
+  assert.match(badAbs.message, /shadow_git/);
+  assert.equal((await vcs.ensureCleanWorkspace()).clean, true);
+  assert.equal(await readFile(path.join(wc, 'src', 'app.js'), 'utf8'), baseText);
+  assert.equal(existsSync(shadowRoot), false);
+
+  // 2b) 非法越界路径 include_paths: ["../escape"] -> ABORTED / INVALID_CANDIDATE
+  await writeFile(
+    path.join(wc, '.ai-review', 'reviewers.yml'),
+    'default_owner: tester\nshadow_git:\n  include_paths: ["../escape"]\n',
+  );
+  call('commit', '-qm', 'invalid escape include_paths');
+  call('update', '-q');
+  const badEscape = await approve('svn-bad-escape');
+  assert.equal(badEscape.status, 'ABORTED', JSON.stringify(badEscape));
+  assert.equal(badEscape.reason, 'INVALID_CANDIDATE');
+  assert.match(badEscape.message, /shadow_git/);
+  assert.equal((await vcs.ensureCleanWorkspace()).clean, true);
+
+  // 2c) 损坏 YAML -> ABORTED / INVALID_CANDIDATE
+  await writeFile(
+    path.join(wc, '.ai-review', 'reviewers.yml'),
+    'default_owner: tester\nshadow_git: [unterminated\n',
+  );
+  call('commit', '-qm', 'corrupt reviewers yaml');
+  call('update', '-q');
+  const badYaml = await approve('svn-bad-yaml');
+  assert.equal(badYaml.status, 'ABORTED', JSON.stringify(badYaml));
+  assert.equal(badYaml.reason, 'INVALID_CANDIDATE');
+  assert.match(badYaml.message, /YAML 解析失败/);
+  assert.equal((await vcs.ensureCleanWorkspace()).clean, true);
+
+  // 2d) 删除 reviewers.yml（无配置仓库）-> 正常回落默认配置并完成严格应用提交
+  call('delete', '--', '.ai-review/reviewers.yml');
+  call('commit', '-qm', 'remove reviewers.yml');
+  call('update', '-q');
+  const noReviewers = await approve('svn-no-reviewers-ok');
+  assert.equal(noReviewers.status, 'COMMITTED', JSON.stringify(noReviewers));
+  assert.equal(await readFile(path.join(wc, 'src', 'app.js'), 'utf8'), patchedText);
 });

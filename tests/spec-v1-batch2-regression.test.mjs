@@ -313,3 +313,282 @@ test('Batch 2: deriveApprovalCommit 不采信侧分支未合并的伪造审批�
   });
   assert.equal(lookup.lookup, 'unknown');
 });
+
+test('Batch 4 (R07): 批准写入窗口与提交前探针持久化 attemptSnapshot 与 commitProbe，硬中断重启后完整保留', async t => {
+  const root = await createGitFixture();
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-b4-r07-'));
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  const base = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
+  const branch = runCommand('git', ['branch', '--show-current'], root).stdout.trim();
+  const candidate = await commitCandidate(root, '20261130-r07-probe', {
+    review: { findingId: 'r07-probe', baseRevision: JSON.stringify(base), bodyLines: ['# 需人工判断项', '', '- 无'] },
+  });
+  const preHead = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
+
+  const vcs = new GitAdapter(root);
+  const store = new ReviewStore(root);
+  const detail = await store.get(candidate.id, preHead, await GitHeadCandidateSource.create(root));
+  const expectedPatchSha = detail.candidate.meta.patches[0].sha256;
+  const guard = {
+    expectedRevision: detail.candidate.meta.recordRevision,
+    expectedOwner: detail.candidate.meta.owner,
+    expectedUpdatedAt: detail.candidate.meta.updatedAt,
+  };
+
+  const recoveryPath = path.join(stateDir, 'runtime-state-recovery.json');
+  const crashedSnapshotPath = path.join(stateDir, 'crashed-recovery.json');
+  const recoveryStore = new RepoRecoveryStore(recoveryPath);
+
+  // 包装 atomicCommit：在刚进入提交时拷贝磁盘上的 recovery.json 模拟 SIGKILL 硬中断，
+  // 随后返回探针不可读的异常验证运行时 markRecoveryRequired 同样保留两份证据。
+  let commitEntered = false;
+  const crashingVcs = Object.assign(Object.create(Object.getPrototypeOf(vcs)), vcs, {
+    getCommitProbe: async (paths) => (commitEntered ? null : vcs.getCommitProbe(paths)),
+    atomicCommit: async () => {
+      commitEntered = true;
+      const onDisk = await readFile(recoveryPath, 'utf8');
+      await writeFile(crashedSnapshotPath, onDisk, 'utf8');
+      throw new Error('simulated hard crash before commit completes');
+    },
+  });
+
+  const outcome = await runApprovalTransaction(
+    {
+      store,
+      vcs: crashingVcs,
+      settings: { ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git', syncBeforeApprove: false },
+      jobId: 'job-r07-crash',
+      log: () => {},
+      recoveryStore,
+      sharedSource: () => GitHeadCandidateSource.create(root),
+      runGates: async () => [{ command: 'node --version', exitCode: 0, durationMs: 5, passed: true, processTreeStopped: true }],
+    },
+    { id: candidate.id, guard, optionId: 'opt-a', patchId: 1, confirmedDecisions: [], waivedDecisions: [], actor: 'tester' },
+  );
+
+  assert.equal(commitEntered, true);
+  assert.equal(outcome.status, 'RECOVERY_REQUIRED', JSON.stringify(outcome));
+  assert.equal(outcome.reason, 'COMMIT_OUTCOME_UNKNOWN');
+
+  // 1) 核验硬中断瞬间磁盘文件仍为 active_write 且不含业务源码全文
+  const crashedRawText = await readFile(crashedSnapshotPath, 'utf8');
+  assert.equal(crashedRawText.includes('export const add'), false, '持久化恢复记录不得包含源码全文');
+  const crashedJson = JSON.parse(crashedRawText);
+  assert.equal(crashedJson.records.length, 1);
+  assert.equal(crashedJson.records[0].state, 'active_write');
+  assert.ok(crashedJson.records[0].attemptSnapshot);
+  assert.ok(crashedJson.records[0].commitProbe);
+
+  // 2) 模拟进程重启加载硬中断残留文件：自动升级为 recovery_required 并完整保留 attemptSnapshot 与 commitProbe
+  const restarted = new RepoRecoveryStore(crashedSnapshotPath);
+  await restarted.load();
+  const blocker = restarted.blockerFor(root);
+  assert.ok(blocker, '重启后 active_write 必须升级为 recovery_required');
+  assert.equal(blocker.state, 'recovery_required');
+  assert.equal(blocker.reason, 'COMMIT_OUTCOME_UNKNOWN');
+  assert.equal(blocker.jobId, 'job-r07-crash');
+  assert.equal(blocker.candidateId, candidate.id);
+
+  assert.ok(blocker.attemptSnapshot);
+  assert.equal(blocker.attemptSnapshot.optionId, 'opt-a');
+  assert.equal(blocker.attemptSnapshot.patchId, 1);
+  assert.equal(blocker.attemptSnapshot.patchSha256, expectedPatchSha);
+  assert.equal(blocker.attemptSnapshot.baseRevision, base);
+  assert.equal(blocker.attemptSnapshot.preHead, preHead);
+  assert.equal(blocker.attemptSnapshot.preBranch, branch);
+  assert.match(blocker.attemptSnapshot.preAiReviewDigest, /^[0-9a-f]{64}$/);
+  assert.deepEqual(blocker.attemptSnapshot.approvedPatchPaths, ['src/math.js']);
+
+  assert.ok(blocker.commitProbe);
+  assert.deepEqual(blocker.commitProbe.probePaths, [`.ai-review/${candidate.id}/review.md`, 'src/math.js']);
+  assert.equal(blocker.commitProbe.probeBefore, preHead);
+  assert.equal(blocker.commitProbe.expectedReviewPath, `.ai-review/${candidate.id}/review.md`);
+  assert.match(blocker.commitProbe.expectedReviewBlob ?? '', /^[0-9a-f]{40}$/);
+  assert.equal(blocker.commitProbe.expectedBusinessEntries?.length, 1);
+  assert.equal(blocker.commitProbe.expectedBusinessEntries?.[0]?.path, 'src/math.js');
+  assert.match(blocker.commitProbe.expectedBusinessEntries?.[0]?.blobHash ?? '', /^[0-9a-f]{40}$/);
+  assert.deepEqual(blocker.commitProbe.expectedDeletions, []);
+  assert.ok(blocker.commitProbe.recordedAt);
+
+  // 3) 运行时通过 markRecoveryRequired 升级后的记录同样保留完整 attemptSnapshot 与 commitProbe
+  const runtimeBlocker = recoveryStore.blockerFor(root);
+  assert.ok(runtimeBlocker?.attemptSnapshot);
+  assert.ok(runtimeBlocker?.commitProbe);
+  assert.equal(runtimeBlocker.attemptSnapshot.patchSha256, expectedPatchSha);
+  assert.equal(runtimeBlocker.commitProbe.expectedReviewBlob, blocker.commitProbe.expectedReviewBlob);
+
+  // 4) SVN 尝试快照字段（preSvnUrl / preSvnMaxWcRev / preSvnRemoteProbe）与 remoteBefore 同样在重启后完整保留
+  const svnRecoveryPath = path.join(stateDir, 'svn-recovery.json');
+  const svnStore = new RepoRecoveryStore(svnRecoveryPath);
+  const fakeSvnRoot = path.join(stateDir, 'fake-svn-wc');
+  await svnStore.beginWriteWindow(fakeSvnRoot, {
+    kind: 'approve',
+    reason: 'APPROVAL_WRITE_IN_PROGRESS',
+    detail: 'svn approve write window',
+    jobId: 'job-svn-r07',
+    candidateId: '2026-11/svn-item',
+    attemptSnapshot: {
+      optionId: 'opt-a',
+      patchId: 2,
+      patchSha256: 'a'.repeat(64),
+      baseRevision: '12',
+      preHead: '15',
+      preBranch: null,
+      preSvnUrl: 'file:///svn/repo/trunk',
+      preSvnMaxWcRev: '15',
+      preSvnRemoteProbe: { head: '15', file: '14' },
+      preAiReviewDigest: 'b'.repeat(64),
+      approvedPatchPaths: ['src/app.js'],
+    },
+  });
+  await svnStore.updateWriteWindowProbe(fakeSvnRoot, {
+    probePaths: ['.ai-review/2026-11/svn-item/review.md', 'src/app.js'],
+    probeBefore: '15',
+    remoteBefore: { head: '15', file: '14' },
+    expectedReviewPath: '.ai-review/2026-11/svn-item/review.md',
+    expectedReviewBlob: 'c'.repeat(40),
+    expectedBusinessEntries: [{ path: 'src/app.js', blobHash: 'd'.repeat(40), mode: '100644' }],
+    expectedDeletions: [],
+    recordedAt: '2026-11-30T10:00:00.000Z',
+  });
+  const svnRestarted = new RepoRecoveryStore(svnRecoveryPath);
+  await svnRestarted.load();
+  const svnBlocker = svnRestarted.blockerFor(fakeSvnRoot);
+  assert.ok(svnBlocker);
+  assert.equal(svnBlocker.attemptSnapshot?.preSvnUrl, 'file:///svn/repo/trunk');
+  assert.equal(svnBlocker.attemptSnapshot?.preSvnMaxWcRev, '15');
+  assert.deepEqual(svnBlocker.attemptSnapshot?.preSvnRemoteProbe, { head: '15', file: '14' });
+  assert.deepEqual(svnBlocker.commitProbe?.remoteBefore, { head: '15', file: '14' });
+});
+
+test('Batch 4 (R07): 旧格式 recovery.json（不含 attemptSnapshot / commitProbe）可向后兼容加载升级', async t => {
+  const root = await createGitFixture();
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-b4-legacy-recovery-'));
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  const statePath = path.join(stateDir, 'runtime-state.json');
+  const recoveryPath = path.join(stateDir, 'runtime-state-recovery.json');
+  await writeFile(
+    recoveryPath,
+    JSON.stringify({
+      version: 1,
+      records: [
+        {
+          repoRoot: root,
+          state: 'active_write',
+          kind: 'approve',
+          reason: 'APPROVAL_WRITE_IN_PROGRESS',
+          detail: 'legacy active write without snapshot fields',
+          candidateId: '2026-11/legacy',
+          updatedAt: '2026-11-29T00:00:00.000Z',
+        },
+      ],
+    }),
+    'utf8',
+  );
+
+  const api = new ReviewApi({
+    settings: { ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git', syncBeforeApprove: false },
+    saveSettings: async (v) => v,
+    statePath,
+  });
+  await api.init();
+
+  const health = await api.invoke({ method: 'GET', path: '/health' });
+  assert.equal(health.status, 200, JSON.stringify(health));
+  assert.equal(health.body.recoveryBlocker?.state, 'recovery_required');
+  assert.equal(health.body.recoveryBlocker?.reason, 'COMMIT_OUTCOME_UNKNOWN');
+  assert.equal(health.body.recoveryBlocker?.attemptSnapshot, undefined);
+  assert.equal(health.body.recoveryBlocker?.commitProbe, undefined);
+
+  const cleared = await api.invoke({ method: 'POST', path: '/recovery/clear', body: {} });
+  assert.equal(cleared.status, 200, JSON.stringify(cleared));
+  assert.equal(cleared.body.cleared, true);
+});
+
+test('Batch 4 (R07-P1): 提交撞车安全还原后重试须关闭旧写入窗口，第 2 次在 Step 6 SYNC_STATE_UNKNOWN 不继承旧 commitProbe', async t => {
+  const root = await createGitFixture();
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-b4-r07-retry-'));
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  const base = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
+  const candidate = await commitCandidate(root, '20261130-r07-retry', {
+    review: { findingId: 'r07-retry', baseRevision: JSON.stringify(base), bodyLines: ['# 需人工判断项', '', '- 无'] },
+  });
+  const preHead = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
+
+  const vcs = new GitAdapter(root);
+  const store = new ReviewStore(root);
+  const detail = await store.get(candidate.id, preHead, await GitHeadCandidateSource.create(root));
+  const guard = {
+    expectedRevision: detail.candidate.meta.recordRevision,
+    expectedOwner: detail.candidate.meta.owner,
+    expectedUpdatedAt: detail.candidate.meta.updatedAt,
+  };
+
+  const recoveryPath = path.join(stateDir, 'retry-recovery.json');
+  const recoveryStore = new RepoRecoveryStore(recoveryPath);
+
+  let syncCalls = 0;
+  let commitCalls = 0;
+  let recoveryJsonOnSecondSync = '';
+  const retryVcs = Object.assign(Object.create(Object.getPrototypeOf(vcs)), vcs, {
+    syncAndGetLatestBase: async () => {
+      syncCalls += 1;
+      if (syncCalls === 1) {
+        return { failed: false, uncertain: false, message: 'ok' };
+      }
+      recoveryJsonOnSecondSync = await readFile(recoveryPath, 'utf8');
+      return { failed: true, uncertain: true, message: 'simulated sync uncertain on retry #2' };
+    },
+    atomicCommit: async () => {
+      commitCalls += 1;
+      return {
+        success: false,
+        commitRevision: null,
+        outOfDate: true,
+        errorOutput: 'simulated out-of-date race on attempt #1',
+      };
+    },
+  });
+
+  const outcome = await runApprovalTransaction(
+    {
+      store,
+      vcs: retryVcs,
+      settings: { ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git', syncBeforeApprove: true },
+      jobId: 'job-r07-retry-clean-window',
+      log: () => {},
+      recoveryStore,
+      sharedSource: () => GitHeadCandidateSource.create(root),
+      runGates: async () => [{ command: 'node --version', exitCode: 0, durationMs: 5, passed: true, processTreeStopped: true }],
+    },
+    { id: candidate.id, guard, optionId: 'opt-a', patchId: 1, confirmedDecisions: [], waivedDecisions: [], actor: 'tester' },
+  );
+
+  assert.equal(commitCalls, 1);
+  assert.equal(syncCalls, 2);
+  assert.equal(outcome.status, 'RECOVERY_REQUIRED', JSON.stringify(outcome));
+  assert.equal(outcome.reason, 'SYNC_STATE_UNKNOWN');
+
+  // 第 2 次进入 Step 6 sync 前，第 1 次尝试的 active_write 窗口必须已经关闭
+  const beforeSecondSync = JSON.parse(recoveryJsonOnSecondSync);
+  assert.deepEqual(beforeSecondSync.records, [], '重试进入下一轮 Step 1–6 前必须清空上一轮已还原的 active_write 记录');
+
+  // 最终落盘的 SYNC_STATE_UNKNOWN 恢复记录不得残留/继承第 1 次尝试的 attemptSnapshot 或 commitProbe
+  const blocker = recoveryStore.blockerFor(root);
+  assert.ok(blocker);
+  assert.equal(blocker.reason, 'SYNC_STATE_UNKNOWN');
+  assert.equal(blocker.attemptSnapshot, undefined, '第 2 次 Step 6 失败不得继承第 1 次尝试的 attemptSnapshot');
+  assert.equal(blocker.commitProbe, undefined, '第 2 次 Step 6 失败不得继承第 1 次尝试的 commitProbe');
+});
