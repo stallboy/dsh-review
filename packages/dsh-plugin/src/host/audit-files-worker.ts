@@ -565,10 +565,19 @@ function run(request: AuditFilesRequest & { root: string }): AuditFilesResult {
     }
 }
 
+function releaseWorkingDirectory(root: string): void {
+    try {
+        process.chdir(root);
+    } catch {}
+}
+
 process.once('message', (request: AuditFilesRequest & { root: string }) => {
     try {
-        process.send?.({ result: run(request) });
+        const result = run(request);
+        releaseWorkingDirectory(request.root);
+        process.send?.({ result });
     } catch (error) {
+        releaseWorkingDirectory(request.root);
         process.send?.({
             error: error instanceof Error ? error.message : String(error),
             ...(error instanceof WorkerRollbackError ? { rollbackFailed: true } : {}),

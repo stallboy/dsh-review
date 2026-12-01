@@ -266,7 +266,10 @@ test('P2-14a 回归 (AC-CENTRAL-05): 按 QueryKind 白名单过滤缓存键参�
 
     // 2) HTTP 与 SQLite 端到端验证：无关参数复用同一缓存键、retired 受上限约束、快照/配置推进淘汰旧记录
     const { app, headers } = await setupCentral(t);
-    const node = await registerNode(app, 'node-p2-14a', 'ws-14a');
+    const node = await registerNode(app, 'node-p2-14a', 'ws-14a', {
+        auditSelfTest: true,
+        executionConfigHash: 'a'.repeat(64),
+    });
     const project = await bindProject(app, headers, node, '缓存测试项目');
 
     const publish = (sequence, vcsSnapshot, projectConfigRevision = 1) =>
@@ -453,12 +456,14 @@ test('P2-14a 回归 (AC-CENTRAL-05): 按 QueryKind 白名单过滤缓存键参�
                     label: node.workspaceId,
                     vcsType: 'git',
                     target: 'main',
+                    auditSelfTest: true,
                     executionConfigHash: 'b'.repeat(64),
                 },
             ],
         },
     });
     assert.equal(reregister.statusCode, 200, reregister.body);
+    assert.equal(app.database.getProject(project.projectId).projectConfigRevision, 2);
     assert.equal((await publish(4, 'snap-2', 2)).statusCode, 200);
     assert.equal(countQueries(), 0);
 });

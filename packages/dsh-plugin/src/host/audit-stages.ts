@@ -1298,7 +1298,12 @@ export class AuditStageSession {
         } finally {
             // I18：无论 patch 阶段正常返回或抛异常均清理临时目录 stage-<taskId>；仅 AuditStopUnknown 保留现场勿删。
             if (!preserveForStopUnknown && !this.stopUnknownReason) {
-                await rm(artifactAbs, { recursive: true, force: true }).catch(() => undefined);
+                await rm(artifactAbs, {
+                    recursive: true,
+                    force: true,
+                    maxRetries: 10,
+                    retryDelay: 50,
+                }).catch(() => undefined);
             }
         }
     }
