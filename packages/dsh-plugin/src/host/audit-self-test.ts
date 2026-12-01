@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { StageSeal } from './audit-stage-artifacts.js';
 import {
+    executeAuditCli,
     normalizeExecutorName,
     probeStageExecutors,
     type AuditExecutor,
@@ -193,6 +194,9 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
         : timeoutSignal;
     const effectiveDshCommand =
         input.dshCommand?.trim() || input.settings?.dshCommand?.trim() || '';
+    // 区分测试自定义 mock 执行器与生产默认执行器 executeAuditCli（AC-SELF-TEST-01）：
+    // 生产装配透传 executeAuditCli 时仍须按主代理流程启动并保持未安装外部 CLI 为 unavailable 跳过。
+    const hasCustomExecutor = Boolean(input.executor && input.executor !== executeAuditCli);
     const probe = probeStageExecutors(stageExecutors, effectiveDshCommand);
     const executorReports: AuditSelfTestOutcome['executors'] = probe.executors.map((e) => ({
         ...e,
@@ -281,7 +285,7 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
             try {
                 for (const ext of externalNames) {
                     const report = executorReports.find((r) => r.name === ext);
-                    if (report && report.status === 'unavailable' && !input.executor) {
+                    if (report && report.status === 'unavailable' && !hasCustomExecutor) {
                         report.tested = false;
                         report.passed = false;
                         log(`[自检] 跳过外部执行器 ${ext}：${report.reason ?? '未安装'}`);
@@ -435,7 +439,7 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
         };
         const dshBin = splitCommandLine(effectiveSettings.dshCommand.trim() || 'dsh')[0] || 'dsh';
         const useRealOrchestrator =
-            !input.executor &&
+            !hasCustomExecutor &&
             ((effectiveSettings.runner === 'external' &&
                 effectiveSettings.externalCommand.trim().length > 0) ||
                 (effectiveSettings.runner !== 'manual' && commandExists(dshBin)));
