@@ -6,6 +6,7 @@ import path from 'node:path';
 import { executeAuditCli } from './audit-stage-runner.js';
 import type { ApiDeps } from './api-context.js';
 import { registerAuditStageTools, type AuditToolRegistry } from './audit-stage-tools.js';
+import { debugLog } from './debug-log.js';
 import { canonicalRepoKey, sameRepoRoot } from './recovery-store.js';
 import { dshHome } from './settings.js';
 import { ApiError } from './types.js';
@@ -306,6 +307,18 @@ async function createDshSession(
 
 export function apply(ctx: HostContext): void {
     const logger = ctx.logger;
+    const pluginDir = path.join(dshHome(), 'dsh-code-review');
+    debugLog(
+        'host',
+        '插件启动 apply()',
+        {
+            platform: process.platform,
+            node: process.versions.node,
+            electron: process.versions.electron,
+            pluginDir,
+        },
+        pluginDir,
+    );
     let managed: ManagedHandle | null = null;
     let disposed = false;
     const shutdown = new AbortController();
@@ -371,6 +384,12 @@ export function apply(ctx: HostContext): void {
             );
         }
         await connection.init();
+        debugLog(
+            'host',
+            'ConnectionController.init() 完成',
+            { configured: connection.configured, disposed },
+            pluginDir,
+        );
         if (disposed) {
             await connection.stop();
             return;
@@ -378,7 +397,10 @@ export function apply(ctx: HostContext): void {
         if (connection.configured) return;
         managed = await loadManagedNode(
             resolveCredential,
-            (error) => logger?.warn(`dsh-code-review: 中央连接异常：${error.message}`),
+            (error) => {
+                debugLog('host', '静态托管中央连接异常', { error: error.message }, pluginDir);
+                logger?.warn(`dsh-code-review: 中央连接异常：${error.message}`);
+            },
             stageCapabilities,
         );
         if (disposed) {
@@ -386,10 +408,12 @@ export function apply(ctx: HostContext): void {
             return;
         }
         if (managed) {
+            debugLog('host', '静态托管节点已启动', undefined, pluginDir);
             logger?.info('dsh-code-review: 静态托管节点已启动');
         }
     })().catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
+        debugLog('host', '插件初始化失败', { error: message }, pluginDir);
         logger?.error(`dsh-code-review: 初始化失败：${message}`);
     });
 

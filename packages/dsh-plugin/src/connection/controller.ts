@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { PROTOCOL_VERSION } from '@dsh-review/protocol';
+import { debugLog } from '../host/debug-log.js';
 import {
     inspectVcsDirectory,
     normalizeNodeExecutionSettings,
@@ -138,6 +139,12 @@ export class ConnectionController {
         if (this.logs.at(-1) === entry) return;
         this.logs.push(entry);
         if (this.logs.length > 80) this.logs.shift();
+        debugLog(
+            'connection',
+            entry,
+            { phase: this.phase, mode: this.config?.mode },
+            this.options.directory,
+        );
     }
 
     private describe(
