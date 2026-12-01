@@ -62,12 +62,26 @@ async function ensureReviewers(root) {
 
 async function writeCandidate(root, slug, owner = 'tester') {
     const base = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
+    const observations = [
+        '',
+        '  - audit_id: 20261109-100000-lease',
+        `    base_revision: ${JSON.stringify(base)}`,
+        '    at: "2026-11-09T10:00:00Z"',
+        '    verdict: confirmed',
+        '    reason: "src/math.js 存在减法运算符错误"',
+        '    evidence:',
+        '      - path: src/math.js',
+        '        line: 1',
+        '        excerpt: "export const add = (a, b) => a - b;"',
+        '        reason: "add 函数错误使用减法"',
+    ].join('\n');
     await writeSchemaCandidate(root, slug, {
         review: {
             baseRevision: base,
             owner,
             createdAt: '2026-11-09T10:00:00+08:00',
             updatedAt: '2026-11-09T10:00:00+08:00',
+            observations,
         },
     });
 }

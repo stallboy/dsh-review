@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs';
 import { lstat, readlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { Runtime } from './api-context.js';
+import type { RepoRecoveryStore } from './recovery-store.js';
 import { runProcess } from './shell.js';
 import { ApiError } from './types.js';
 import type { ApplyPatchResult } from './types.js';
@@ -21,7 +22,19 @@ export async function matchesAuditTarget(runtime: Runtime, target: string): Prom
     );
 }
 
-function uncertain(message: string): ApiError {
+async function uncertain(
+    runtime: Runtime,
+    message: string,
+    recoveryStore?: RepoRecoveryStore,
+): Promise<ApiError> {
+    // AC-RECOVERY-01：定时审查同步或状态核验结果不明时，抛出 RECOVERY_REQUIRED 前必须持久化恢复阻塞。
+    await recoveryStore
+        ?.markRecoveryRequired(runtime.root, {
+            kind: 'sync',
+            reason: 'SYNC_STATE_UNKNOWN',
+            detail: message,
+        })
+        .catch(() => undefined);
     return new ApiError(409, 'conflict', message, {
         status: 'RECOVERY_REQUIRED',
         reason: 'SYNC_STATE_UNKNOWN',
@@ -73,6 +86,7 @@ export async function syncScheduledAudit(
     target: string,
     before: string,
     signal: AbortSignal,
+    recoveryStore?: RepoRecoveryStore,
 ): Promise<string> {
     const { vcs } = runtime;
     const assertNotCancelled = () => {
@@ -96,50 +110,76 @@ export async function syncScheduledAudit(
             });
         const fetched = await git(['fetch', '--no-tags', 'origin', `refs/heads/${target}`]);
         if (fetched.processTreeStopped === false)
-            throw uncertain('同步 fetch 进程树未确认停止，需要核验现场');
+            throw await uncertain(
+                runtime,
+                '同步 fetch 进程树未确认停止，需要核验现场',
+                recoveryStore,
+            );
         assertNotCancelled();
         if (fetched.code !== 0)
             throw new ApiError(409, 'conflict', '无法获取绑定分支的最新版本，已跳过定时审查');
         const remote = await git(['rev-parse', 'FETCH_HEAD']);
         if (remote.processTreeStopped === false)
-            throw uncertain('读取远端版本进程树未确认停止，需要核验现场');
+            throw await uncertain(
+                runtime,
+                '读取远端版本进程树未确认停止，需要核验现场',
+                recoveryStore,
+            );
         assertNotCancelled();
         if (remote.code !== 0)
             throw new ApiError(409, 'conflict', '无法读取绑定分支的远端版本，已跳过定时审查');
         expected = remote.stdout.trim();
         const ancestor = await git(['merge-base', '--is-ancestor', before, expected]);
         if (ancestor.processTreeStopped === false)
-            throw uncertain('祖先链核验进程树未确认停止，需要核验现场');
+            throw await uncertain(
+                runtime,
+                '祖先链核验进程树未确认停止，需要核验现场',
+                recoveryStore,
+            );
         assertNotCancelled();
         if (ancestor.code !== 0)
             throw new ApiError(409, 'conflict', '本地分支无法快进到绑定分支，已跳过定时审查');
         if (expected !== before) {
             const merged = await git(['merge', '--ff-only', '--', expected]);
             if (merged.processTreeStopped === false)
-                throw uncertain('快进合并进程树未确认停止，需要核验现场');
+                throw await uncertain(
+                    runtime,
+                    '快进合并进程树未确认停止，需要核验现场',
+                    recoveryStore,
+                );
             if (merged.code !== 0) syncError = '快进绑定分支失败';
         }
     } else {
         const updated = await vcs.syncAndGetLatestBase();
-        if (updated.uncertain || updated.failed) throw uncertain(updated.message);
+        if (updated.uncertain || updated.failed)
+            throw await uncertain(runtime, updated.message, recoveryStore);
         expected = updated.base;
     }
     const after = await vcs.getCurrentBase().catch(() => null);
     const clean = await vcs.ensureCleanWorkspace().catch(() => null);
     if (!after || !clean?.clean || !(await matchesAuditTarget(runtime, target)))
-        throw uncertain('同步后无法确认绑定工作副本安全，需要核验现场');
+        throw await uncertain(
+            runtime,
+            '同步后无法确认绑定工作副本安全，需要核验现场',
+            recoveryStore,
+        );
     if (syncError && after !== expected) {
-        if (after !== before) throw uncertain(syncError);
+        if (after !== before) throw await uncertain(runtime, syncError, recoveryStore);
         assertNotCancelled();
         throw new ApiError(409, 'conflict', syncError);
     }
     if (syncError || expected !== after)
-        throw uncertain(syncError ?? '同步后实际版本与绑定分支不一致');
+        throw await uncertain(
+            runtime,
+            syncError ?? '同步后实际版本与绑定分支不一致',
+            recoveryStore,
+        );
     return after;
 }
 
 export async function scheduledReviewDataStatus(
     runtime: Runtime,
+    recoveryStore?: RepoRecoveryStore,
 ): Promise<{ clean: boolean; paths: string[] }> {
     const result = await runProcess(
         runtime.vcsType,
@@ -166,7 +206,7 @@ export async function scheduledReviewDataStatus(
         { cwd: runtime.root, timeoutMs: 30000, killTreeOnExit: true },
     );
     if (result.code !== 0 || result.processTreeStopped === false)
-        throw uncertain('无法核验评审数据是否干净');
+        throw await uncertain(runtime, '无法核验评审数据是否干净', recoveryStore);
     if (runtime.vcsType === 'svn') return { clean: !/<entry\b/.test(result.stdout), paths: [] };
     return {
         clean: !result.stdout,
@@ -178,8 +218,11 @@ export async function scheduledReviewDataStatus(
     };
 }
 
-export async function scheduledReviewDataClean(runtime: Runtime): Promise<boolean> {
-    return (await scheduledReviewDataStatus(runtime)).clean;
+export async function scheduledReviewDataClean(
+    runtime: Runtime,
+    recoveryStore?: RepoRecoveryStore,
+): Promise<boolean> {
+    return (await scheduledReviewDataStatus(runtime, recoveryStore)).clean;
 }
 
 async function svnScheduledPatch(

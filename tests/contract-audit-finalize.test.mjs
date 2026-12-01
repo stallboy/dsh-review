@@ -1,7 +1,8 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdir, readFile, readdir, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, symlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
@@ -23,10 +24,11 @@ async function startApi(root, dependencies = {}) {
         runner: 'manual',
         syncBeforeApprove: false,
     };
+    const stateDir = await mkdtemp(path.join(os.tmpdir(), 'dcr-audit-finalize-state-'));
     const api = new ReviewApi({
         settings,
         saveSettings: async (next) => next,
-        statePath: path.join(root, '.tmp', 'runtime-state.json'),
+        statePath: path.join(stateDir, 'runtime-state.json'),
         ...dependencies,
     });
     await api.init();
@@ -42,12 +44,26 @@ async function startApi(root, dependencies = {}) {
 
 async function writeCandidate(root, slug, owner = 'tester') {
     const base = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
+    const observations = [
+        '',
+        '  - audit_id: 20261109-100000-manual',
+        `    base_revision: ${JSON.stringify(base)}`,
+        '    at: "2026-11-09T10:00:00Z"',
+        '    verdict: confirmed',
+        '    reason: "src/math.js 存在减法运算符错误"',
+        '    evidence:',
+        '      - path: src/math.js',
+        '        line: 1',
+        '        excerpt: "export const add = (a, b) => a - b;"',
+        '        reason: "add 函数错误使用减法"',
+    ].join('\n');
     await writeSchemaCandidate(root, slug, {
         review: {
             baseRevision: base,
             owner,
             createdAt: '2026-11-09T10:00:00+08:00',
             updatedAt: '2026-11-09T10:00:00+08:00',
+            observations,
         },
     });
 }
@@ -221,7 +237,7 @@ test('提交钩子拒绝收尾时返回 ABORTED 并保留租约', async () => {
     assert.equal(job.result.status, 'ABORTED', JSON.stringify(job.result));
 });
 
-test('自动收尾提交结果不明时禁止重试，人工核验后可释放', async (t) => {
+test('AC-RECOVERY-01：自动收尾提交结果不明时阻断 /audit/finalize 与 /audit/release，先清理现场并 /recovery/clear 解锁后再释放租约', async (t) => {
     const root = await createGitFixture();
     await ensureReviewers(root);
     t.mock.method(GitAdapter.prototype, 'atomicCommit', async () => {
@@ -255,6 +271,31 @@ test('自动收尾提交结果不明时禁止重试，人工核验后可释放',
     assert.equal(queue.auditLease.commitOutcomeUnknown, true);
     assert.equal(queue.auditLease.state, 'releasable');
     assert.equal((await post('/audit/finalize', { auditId })).status, 409);
+    // RECOVERY_REQUIRED 期间阻断全部 /audit*（包括携带 confirmCommitChecked 的 /audit/release）并完整保留现场
+    assert.equal((await post('/audit/release', { auditId, confirmStopped: true })).status, 409);
+    assert.equal(
+        (
+            await post('/audit/release', {
+                auditId,
+                confirmStopped: true,
+                confirmCommitChecked: true,
+            })
+        ).status,
+        409,
+    );
+    assert.match(await readFile(path.join(root, reportPath), 'utf8'), /schema_version: 1/);
+
+    // .ai-review/ 仍含未提交改动时 /recovery/clear 必须拒绝解锁
+    assert.equal((await post('/recovery/clear', { confirmWorkspaceChecked: true })).status, 409);
+
+    // 人工排查并清理现场后通过 /recovery/clear 显式解锁（不受活动 auditLease 阻塞）
+    runCommand('git', ['clean', '-fd', '.ai-review'], root);
+    const cleared = await post('/recovery/clear', { confirmWorkspaceChecked: true });
+    const clearedBody = await cleared.json();
+    assert.equal(cleared.status, 200, JSON.stringify(clearedBody));
+    assert.equal(clearedBody.cleared, true);
+
+    // 解锁后释放 commitOutcomeUnknown 租约仍须显式确认 confirmCommitChecked: true
     assert.equal((await post('/audit/release', { auditId, confirmStopped: true })).status, 409);
     assert.equal(
         (
@@ -266,7 +307,6 @@ test('自动收尾提交结果不明时禁止重试，人工核验后可释放',
         ).status,
         200,
     );
-    assert.match(await readFile(path.join(root, reportPath), 'utf8'), /schema_version: 1/);
 });
 
 test('G20：未配置 reviewers.yml 启动手动审查返回 412；配置后重复 finalize 拒绝、release 需显式确认停止', async () => {

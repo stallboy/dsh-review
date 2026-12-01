@@ -266,8 +266,28 @@ test('AC-AUDIT-NO-APPLY：审查收尾绝不应用待审补丁或执行修复门
             body: JSON.stringify({ targetPath: '', note: '' }),
         })
     ).json();
-    await writeCandidate(root, '20261109-gatefail', {
-        gateChecks: ['node --version', 'node -e "process.exit(1)"'],
+    const baseRev = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
+    await writeSchemaCandidate(root, '20261109-gatefail', {
+        review: {
+            baseRevision: baseRev,
+            createdAt: '2026-11-09T10:00:00+08:00',
+            updatedAt: '2026-11-09T10:00:00+08:00',
+            tags: JSON.stringify(['net']),
+            gateChecks: JSON.stringify(['node --version', 'node -e "process.exit(1)"']),
+            observations: [
+                '',
+                `  - audit_id: ${manual.auditId}`,
+                `    base_revision: ${JSON.stringify(baseRev)}`,
+                '    at: "2026-11-09T10:00:00Z"',
+                '    verdict: confirmed',
+                '    reason: "src/math.js 存在减法运算符错误"',
+                '    evidence:',
+                '      - path: src/math.js',
+                '        line: 1',
+                '        excerpt: "export const add = (a, b) => a - b;"',
+                '        reason: "add 函数错误使用减法"',
+            ].join('\n'),
+        },
     });
     const start = await fetch(`${base}/audit/finalize`, {
         method: 'POST',

@@ -7,6 +7,7 @@ import { API_PREFIX, ReviewApi } from './api.js';
 import { executeAuditCli } from './audit-stage-runner.js';
 import type { ApiDeps } from './api-context.js';
 import { registerAuditStageTools, type AuditToolRegistry } from './audit-stage-tools.js';
+import { canonicalRepoKey, sameRepoRoot } from './recovery-store.js';
 import { dshHome, loadSettings, saveSettings } from './settings.js';
 import { ApiError, type AppSettings } from './types.js';
 import {
@@ -125,9 +126,7 @@ function errorBody(message: string): unknown {
 }
 
 function samePath(left: string, right: string): boolean {
-    const normalize = (value: string): string =>
-        path.resolve(value).replaceAll('\\', '/').toLowerCase();
-    return normalize(left) === normalize(right);
+    return sameRepoRoot(left, right);
 }
 
 function describeSessionError(error: unknown): string {
@@ -250,7 +249,11 @@ async function createDshSession(
                 directory: await realpath(candidate.path).catch(() => null),
             })),
         );
-        const exact = paths.filter(({ directory }) => directory === root);
+        const exact = paths.filter(
+            ({ directory }) => directory !== null && sameRepoRoot(directory, root),
+        );
+        const rootKey = canonicalRepoKey(root);
+        const rootPrefix = rootKey.endsWith(path.sep) ? rootKey : `${rootKey}${path.sep}`;
         const matches =
             label === '审查' || exact.length
                 ? exact
@@ -259,15 +262,15 @@ async function createDshSession(
                           paths.map(async (entry) => {
                               if (
                                   !entry.directory ||
-                                  !entry.directory.startsWith(
-                                      root.endsWith(path.sep) ? root : root + path.sep,
-                                  )
+                                  !canonicalRepoKey(entry.directory).startsWith(rootPrefix)
                               )
                                   return null;
                               const worktree = await resolveWorktree(entry.directory).catch(
                                   () => null,
                               );
-                              return worktree?.root === root ? entry : null;
+                              return worktree?.root && sameRepoRoot(worktree.root, root)
+                                  ? entry
+                                  : null;
                           }),
                       )
                   ).filter((entry) => entry !== null);
@@ -279,12 +282,11 @@ async function createDshSession(
         }
         workspace = matches[0]!.candidate;
     }
-    if (
-        label === '审查' &&
-        workspace &&
-        (await realpath(workspace.path).catch(() => null)) !== (await realpath(input.cwd))
-    )
-        workspace = undefined;
+    if (label === '审查' && workspace) {
+        const wsReal = await realpath(workspace.path).catch(() => null);
+        const inputReal = await realpath(input.cwd);
+        if (!wsReal || !sameRepoRoot(wsReal, inputReal)) workspace = undefined;
+    }
     input.signal?.throwIfAborted();
     let created: { sessionId?: unknown };
     try {
@@ -462,7 +464,8 @@ export function apply(ctx: HostContext): void {
                       }
                     | undefined;
                 if (!sessions?.get) return undefined;
-                return sessions.get(sessionId)?.header?.cwd;
+                const cwd = sessions.get(sessionId)?.header?.cwd;
+                return typeof cwd === 'string' && cwd.trim() ? path.resolve(cwd) : undefined;
             },
             clientEntry: () => {
                 const modules = ctx.get('clientModules') as

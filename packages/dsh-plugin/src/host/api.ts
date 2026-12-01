@@ -76,7 +76,7 @@ import type { AuditStage } from './audit-prompts.js';
 import type { AuditExecutor } from './audit-stage-runner.js';
 import { DesktopAuditSessionCoordinator } from './desktop-audit-coordinator.js';
 import { JobManager } from './jobs.js';
-import { RepoRecoveryStore } from './recovery-store.js';
+import { canonicalRepoKey, RepoRecoveryStore, sameRepoRoot } from './recovery-store.js';
 import { matchRoute } from './routes.js';
 import { atomicWriteJson, dshHome, inspectVcsDirectory, validateSettings } from './settings.js';
 import { ReviewStore } from './store.js';
@@ -156,7 +156,9 @@ export class ReviewApi implements ApiHost {
         const resolvedRepo = deps.settings.repoRoot ? path.resolve(deps.settings.repoRoot) : '';
         const stateInsideRepo = Boolean(
             resolvedRepo &&
-                resolvedState.toLowerCase().startsWith(`${resolvedRepo.toLowerCase()}${path.sep}`),
+                canonicalRepoKey(resolvedState).startsWith(
+                    `${canonicalRepoKey(resolvedRepo)}${path.sep}`,
+                ),
         );
         const recoveryFile = stateInsideRepo
             ? path.join(
@@ -170,7 +172,7 @@ export class ReviewApi implements ApiHost {
               );
         this.auditLifecycle = new AuditLifecycle(new FileLeaseStore(stateFile));
         this.recoveryStore = new RepoRecoveryStore(recoveryFile);
-        this.fixSessionRegistry = new FixSessionRegistry(stateFile);
+        this.fixSessionRegistry = new FixSessionRegistry(stateFile, this.recoveryStore);
         this.initPromise = Promise.all([
             this.auditLifecycle.load(),
             this.recoveryStore.load(),
@@ -307,19 +309,12 @@ export class ReviewApi implements ApiHost {
         }
 
         const expectedRoot = url.searchParams.get('expectedRepoRoot')?.trim();
-        if (expectedRoot) {
-            const resolvedExpected = path.resolve(expectedRoot);
-            const sameRoot =
-                process.platform === 'win32'
-                    ? resolvedExpected.toLowerCase() === targetRoot.toLowerCase()
-                    : resolvedExpected === targetRoot;
-            if (!sameRoot) {
-                throw new ApiError(
-                    409,
-                    'conflict',
-                    `仓库上下文已切换（期望 ${expectedRoot}，当前 ${targetRoot}），请刷新页面`,
-                );
-            }
+        if (expectedRoot && !sameRepoRoot(expectedRoot, targetRoot)) {
+            throw new ApiError(
+                409,
+                'conflict',
+                `仓库上下文已切换（期望 ${expectedRoot}，当前 ${targetRoot}），请刷新页面`,
+            );
         }
 
         const inspected = inspectVcsDirectory(targetRoot);
@@ -357,7 +352,8 @@ export class ReviewApi implements ApiHost {
         const validation = await validateSettings({ ...this.settings, repoRoot: targetRoot });
         this._lastConfigErrors = validation.errors;
 
-        const existing = this.runtimeCache.get(targetRoot);
+        const cacheKey = canonicalRepoKey(targetRoot);
+        const existing = this.runtimeCache.get(cacheKey);
         if (existing && existing.vcsType === detected) return existing;
 
         const rawVcs = createVcs(detected, targetRoot, this.settings.baseBranch);
@@ -372,7 +368,7 @@ export class ReviewApi implements ApiHost {
             const oldest = this.runtimeCache.keys().next().value;
             if (oldest) this.runtimeCache.delete(oldest);
         }
-        this.runtimeCache.set(targetRoot, runtime);
+        this.runtimeCache.set(cacheKey, runtime);
         return runtime;
     }
 

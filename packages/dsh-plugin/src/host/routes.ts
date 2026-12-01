@@ -10,7 +10,7 @@ export interface RouteDefinition {
     category: RouteCategory;
     /** 是否在存在活动审查租约或提案会话占用时阻塞。 */
     blockedByActiveAudit: boolean;
-    /** 是否在仓库处于持久化 RECOVERY_REQUIRED 态时阻塞（/recovery/clear、/fix-session/release 与人工确认释放租约 /audit/release 豁免）。 */
+    /** 是否在仓库处于持久化 RECOVERY_REQUIRED 态时阻塞（仅 /recovery/clear 与 /fix-session/release 豁免，对齐 AC-RECOVERY-01）。 */
     blockedByRecovery: boolean;
     /** 是否需要在进程内 repo 锁中执行。 */
     requiresRepoLock: boolean;
@@ -150,7 +150,7 @@ export const ROUTES: readonly RouteDefinition[] = [
         requiresRepoLock: true,
     },
 
-    // 审查编排与租约控制（RECOVERY_REQUIRED 期间阻断审查启动与收尾；/audit/release、/recovery/clear、/fix-session/release 豁免）
+    // 审查编排与租约控制（RECOVERY_REQUIRED 期间阻断全部 /audit*，仅 /recovery/clear 与 /fix-session/release 豁免，对齐 AC-RECOVERY-01）
     {
         method: 'POST',
         path: '/audit/session',
@@ -188,7 +188,7 @@ export const ROUTES: readonly RouteDefinition[] = [
         path: '/audit/release',
         category: 'audit_control',
         blockedByActiveAudit: false,
-        blockedByRecovery: false,
+        blockedByRecovery: true,
         requiresRepoLock: true,
     },
     {
