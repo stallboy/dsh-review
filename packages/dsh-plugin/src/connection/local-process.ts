@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { access } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { debugLog } from '../host/debug-log.js';
 
 export interface LocalReady {
     centerUrl: string;
@@ -51,7 +52,13 @@ export class LocalCentralProcess {
             throw new Error('本机中央需要 Node.js 24 或更新运行时');
         if (!(await this.available(entry)))
             throw new Error('当前插件未包含中央运行包，请安装本机整合插件包，或连接已有中央');
-        const child = this.spawnProcess(process.execPath, [fileURLToPath(entry)], {
+        const entryPath = fileURLToPath(entry);
+        debugLog('local-central', '拉起本机中央子进程', {
+            entryPath,
+            dataDir: input.dataDir,
+            reviewIdentity: input.reviewIdentity,
+        });
+        const child = this.spawnProcess(process.execPath, [entryPath], {
             windowsHide: true,
             shell: false,
             env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
@@ -61,10 +68,15 @@ export class LocalCentralProcess {
         this.terminated = false;
         this.exited = new Promise((resolve) => {
             let settled = false;
-            const settle = () => {
+            const settle = (code?: number | null, signal?: NodeJS.Signals | null) => {
                 if (settled) return;
                 settled = true;
                 child.off('exit', settle);
+                debugLog('local-central', '本机中央子进程退出', {
+                    pid: child.pid,
+                    code: code ?? child.exitCode,
+                    signal: signal ?? child.signalCode,
+                });
                 if (this.child === child) {
                     this.child = null;
                     this.terminated = true;
@@ -72,8 +84,12 @@ export class LocalCentralProcess {
                 resolve();
                 this.onExit();
             };
-            const onProcessError = () => {
+            const onProcessError = (error?: Error) => {
                 if (settled) return;
+                debugLog('local-central', '本机中央子进程 spawn error', {
+                    pid: child.pid,
+                    error: error?.message,
+                });
                 // AC-PLUGIN-CENTRAL-02：spawn 失败仅触发 error 不触发 exit，须同步 resolve exited 并记录终态，防止 stop() 挂起死锁队列。
                 if (
                     child.pid !== undefined &&
@@ -98,17 +114,31 @@ export class LocalCentralProcess {
                 const onExit = () =>
                     finish(new Error('本机中央在就绪前退出，请检查运行包和本地审核身份'));
                 const onMessage = (message: unknown) => {
-                    const value = message as Partial<LocalReady> & { type?: string };
-                    if (value?.type === 'error')
+                    const value = message as Partial<LocalReady> & {
+                        type?: string;
+                        message?: string;
+                    };
+                    if (value?.type === 'error') {
+                        debugLog('local-central', '本机中央返回初始化错误', {
+                            detail: value.message,
+                        });
                         finish(new Error('本机中央初始化失败，请检查运行包、数据目录和审核身份'));
+                    }
                     if (
                         value?.type === 'ready' &&
                         typeof value.centerUrl === 'string' &&
                         typeof value.centralId === 'string' &&
                         typeof value.nodeId === 'string' &&
                         typeof value.token === 'string'
-                    )
+                    ) {
+                        debugLog('local-central', '本机中央已就绪', {
+                            pid: child.pid,
+                            centerUrl: value.centerUrl,
+                            centralId: value.centralId,
+                            nodeId: value.nodeId,
+                        });
                         finish(undefined, value as LocalReady);
+                    }
                 };
                 const finish = (error?: Error, value?: LocalReady) => {
                     clearTimeout(timer);

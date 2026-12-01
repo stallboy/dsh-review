@@ -12,6 +12,7 @@ import type {
     CurrentTokenProcessBindings,
     SpawnedJobProcess,
 } from '@deepseek-ai/dsh-win32-process';
+import { debugLog, isVerboseDebugLogEnabled } from './debug-log.js';
 import {
     resolveWindowsExecutable,
     type ProcessBufferResult,
@@ -37,16 +38,57 @@ const MAX_LINE_BUFFER_CHARS = 4 * 1024 * 1024;
 const MAX_STDERR_BYTES = 1024 * 1024;
 const POLL_BACKOFF_MS = [2, 5, 10, 25] as const;
 
+/** Win32 CreateProcessW 标志：禁止为无控制台的 GUI 宿主（如 Electron/DSH 桌面端）弹出控制台/Windows Terminal 窗口。 */
+export const WIN32_CREATE_NO_WINDOW = 0x08000000;
+
+/** 包装 dsh-win32-process 绑定表，强制为所有 Job Object 子进程附加 CREATE_NO_WINDOW，避免 GUI 宿主下反复闪窗或触发 ConPTY 0x800700e8。 */
+export function withNoWindowCreateProcess(
+    rawApi: CurrentTokenProcessBindings,
+): CurrentTokenProcessBindings {
+    return {
+        ...rawApi,
+        createProcessW(
+            applicationName,
+            commandLine,
+            processAttributes,
+            threadAttributes,
+            inheritHandles,
+            creationFlags,
+            environment,
+            currentDirectory,
+            startupInfo,
+            processInfo,
+        ) {
+            return rawApi.createProcessW(
+                applicationName,
+                commandLine,
+                processAttributes,
+                threadAttributes,
+                inheritHandles,
+                (creationFlags | WIN32_CREATE_NO_WINDOW) >>> 0,
+                environment,
+                currentDirectory,
+                startupInfo,
+                processInfo,
+            );
+        },
+    };
+}
+
 let cachedRuntimePromise: Promise<LoadedWin32Runtime> | undefined;
 
 function loadWin32Runtime(): Promise<LoadedWin32Runtime> {
     if (!cachedRuntimePromise) {
         cachedRuntimePromise = import('@deepseek-ai/dsh-win32-process')
-            .then((mod) => ({
-                mod,
-                api: mod.loadWin32ProcessBindings(),
-            }))
+            .then((mod) => {
+                debugLog('win32-job', '已加载 dsh-win32-process 绑定表并启用 CREATE_NO_WINDOW');
+                return {
+                    mod,
+                    api: withNoWindowCreateProcess(mod.loadWin32ProcessBindings()),
+                };
+            })
             .catch((error) => {
+                debugLog('win32-job', '加载 dsh-win32-process 失败', { error });
                 cachedRuntimePromise = undefined;
                 throw error;
             });
@@ -300,6 +342,7 @@ async function executeWin32Job(
 
     hooks.attachStreams(stdoutPipe.socket, stderrPipe.socket, stdinPipe?.socket ?? null, terminate);
 
+    const startedAt = Date.now();
     try {
         child = mod.spawnCurrentTokenJobProcess(api, {
             applicationName: spawnApp,
@@ -315,11 +358,18 @@ async function executeWin32Job(
         });
     } catch (error) {
         cleanupPipes();
+        const message = error instanceof Error ? error.message : String(error);
+        debugLog('win32-job', '子进程启动失败', {
+            exe,
+            args,
+            cwd: options.cwd,
+            error: message,
+        });
         return {
             code: null,
             timedOut: false,
             aborted: false,
-            error: error instanceof Error ? error.message : String(error),
+            error: message,
             processTreeStopped: true,
         };
     } finally {
@@ -392,8 +442,27 @@ async function executeWin32Job(
             drainAttempt += 1;
         }
         processTreeStopped = mod.isJobEmpty(api, child.job);
+        if (timedOut || aborted || !processTreeStopped || isVerboseDebugLogEnabled()) {
+            debugLog('win32-job', '子进程结束', {
+                exe,
+                args,
+                cwd: options.cwd,
+                code,
+                timedOut,
+                aborted,
+                processTreeStopped,
+                durationMs: Date.now() - startedAt,
+            });
+        }
     } catch (error) {
         runtimeError = error instanceof Error ? error.message : String(error);
+        debugLog('win32-job', '子进程等待/清理异常', {
+            exe,
+            args,
+            cwd: options.cwd,
+            error: runtimeError,
+            durationMs: Date.now() - startedAt,
+        });
         if (child) {
             try {
                 mod.terminateJob(api, child.job, 143);
