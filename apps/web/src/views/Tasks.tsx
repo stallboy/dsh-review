@@ -64,7 +64,10 @@ export function Tasks() {
     useEffect(() => {
         if (!selectedCommandId) return;
         let active = true;
+        let inFlight = false;
         const poll = async () => {
+            if (inFlight) return;
+            inFlight = true;
             try {
                 const since = logOffsetRef.current;
                 const query = since === null ? '' : `?since=${String(since)}`;
@@ -81,6 +84,8 @@ export function Tasks() {
                 setLogError(null);
             } catch (err) {
                 if (active && logCommandRef.current === selectedCommandId) setLogError(err);
+            } finally {
+                inFlight = false;
             }
         };
         void poll();

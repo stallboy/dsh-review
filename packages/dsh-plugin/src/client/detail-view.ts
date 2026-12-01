@@ -212,7 +212,19 @@ export function createDetailView(
         const items = (candidate.meta.humanDecisions ?? []).map((decision) => ({
             id: decision.id,
             label: decision.question,
+            note: decision.note,
         }));
+        const allComments =
+            detail.comments.length > 0 ? detail.comments : (candidate.meta.comments ?? []);
+        const hasRelevantUnresolvedComments = Boolean(
+            selectedOption &&
+                allComments.some(
+                    (item) =>
+                        item.status !== 'resolved' &&
+                        (!item.optionId || item.optionId === selectedOption.id),
+                ),
+        );
+        const hasPendingDrafts = batchDrafts.length > 0 || general.trim().length > 0;
         const coverage = evaluateHumanDecisions(
             candidate.meta.humanDecisions ?? [],
             items.filter((item) => ack[item.id]).map((item) => item.id),
@@ -410,7 +422,21 @@ export function createDetailView(
                                                   [item.id]: Boolean(e.target.checked),
                                               }),
                                       }),
-                                      h('span', null, item.label),
+                                      h(
+                                          'span',
+                                          null,
+                                          item.label,
+                                          item.note
+                                              ? h(
+                                                    'div',
+                                                    {
+                                                        className: 'dcr-small dcr-muted',
+                                                        style: { marginTop: 2 },
+                                                    },
+                                                    item.note,
+                                                )
+                                              : null,
+                                      ),
                                   ),
                                   h('input', {
                                       className: 'dcr-input',
@@ -811,6 +837,16 @@ export function createDetailView(
                                       'div',
                                       { className: 'dcr-grow' },
                                       h('div', { className: 'dcr-judge-label' }, item.label),
+                                      item.note
+                                          ? h(
+                                                'div',
+                                                {
+                                                    className: 'dcr-small dcr-muted',
+                                                    style: { marginTop: 2 },
+                                                },
+                                                item.note,
+                                            )
+                                          : null,
                                       !ack[item.id]
                                           ? h('input', {
                                                 className: 'dcr-input',
@@ -1031,14 +1067,14 @@ export function createDetailView(
                                           busy ||
                                           fixLaunching ||
                                           fixPromptLoading ||
-                                          (batchDrafts.length === 0 && !general.trim()),
+                                          (!hasPendingDrafts && !hasRelevantUnresolvedComments),
                                       onClick: () => {
                                           const drafts = [
                                               ...batchDrafts,
                                               ...(general.trim() ? [general.trim()] : []),
                                           ];
                                           void onSubmitFeedbackAndFix(drafts).then((ok) => {
-                                              if (ok) {
+                                              if (ok && drafts.length > 0) {
                                                   setBatchDrafts([]);
                                                   setGeneral('');
                                               }
@@ -1049,9 +1085,13 @@ export function createDetailView(
                                       ? '正在创建会话…'
                                       : fixPromptLoading
                                         ? '生成提示词…'
-                                        : fixTarget === 'session'
-                                          ? '提交意见并新建修订会话'
-                                          : '提交意见并导出修订提示词',
+                                        : hasPendingDrafts
+                                          ? fixTarget === 'session'
+                                              ? '提交意见并新建修订会话'
+                                              : '提交意见并导出修订提示词'
+                                          : fixTarget === 'session'
+                                            ? '基于已有意见新建修订会话'
+                                            : '基于已有意见导出修订提示词',
                               )
                             : null,
                         h(

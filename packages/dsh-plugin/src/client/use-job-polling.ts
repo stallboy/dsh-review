@@ -39,10 +39,45 @@ export function useJobPolling(
     const [job, setJob] = useState<Job | null>(null);
     const jobLogOffsetRef = useRef<number | null>(null);
     const jobLogRef = useRef<string[]>([]);
+    const handledTerminalJobIdRef = useRef<string | null>(null);
 
     // 将最新回调与视图上下文保存在 ref，防止每次日志更新重建 1.2s 定时器。
     const pollContextRef = useRef(context);
     pollContextRef.current = context;
+
+    const handleTerminalJob = async (value: Job): Promise<void> => {
+        setBusy(false);
+        if (handledTerminalJobIdRef.current === value.id) return;
+        handledTerminalJobIdRef.current = value.id;
+        const ctx = pollContextRef.current;
+        if (ctx.selectedId) {
+            let nextSelection: { optionId: string; patchId: number } | null | undefined;
+            if (
+                value.type === 'ai_fix' ||
+                (value.type === 'approve' &&
+                    value.result?.status === 'FALLBACK_TO_PENDING' &&
+                    value.result?.reason === 'MATERIAL_CHANGE')
+            ) {
+                if (typeof value.result?.newPatchId === 'number') {
+                    const optionId = value.result.optionId ?? ctx.selectedIssue?.optionId ?? '';
+                    nextSelection = optionId
+                        ? { optionId, patchId: value.result.newPatchId }
+                        : null;
+                } else {
+                    // 清除旧 patchId 固定选择，让详情自动回落到最新补丁。
+                    nextSelection = null;
+                }
+                ctx.setSelectedIssue(
+                    nextSelection ? { id: ctx.selectedId, ...nextSelection } : null,
+                );
+            }
+            ctx.onRebindDetail();
+            await ctx.loadDetail(ctx.selectedId, nextSelection);
+            await ctx.loadDiff(ctx.selectedId, ctx.diffMode, ctx.diffFrom, nextSelection);
+        }
+        await ctx.loadQueue();
+        await ctx.refreshHealth();
+    };
 
     const jobId = job?.id ?? '';
     const jobStatus = job?.status ?? '';
@@ -50,10 +85,13 @@ export function useJobPolling(
     useEffect(() => {
         if (!jobId || jobStatus !== 'running') return;
         let active = true;
+        let inFlight = false;
         const timer = setInterval(() => {
+            if (inFlight) return;
+            inFlight = true;
             void (async () => {
                 try {
-                    // 服务端截断日志后绝对偏移仍递增，必须按绝对 offset 增量拉取并处理 reset。
+                    // 服务端截断日志后绝对偏移仍递增，必须按绝对 offset 增量拉取并处理 reset；在途互斥防止慢请求重复追加同 since 日志。
                     const since = jobLogOffsetRef.current;
                     const value = await api.get<
                         Job & { logOffset?: number; logResetRequired?: boolean }
@@ -69,47 +107,12 @@ export function useJobPolling(
                     jobLogOffsetRef.current = value.logOffset ?? jobLogRef.current.length;
                     setJob({ ...value, log: [...jobLogRef.current] });
                     if (value.status !== 'running') {
-                        setBusy(false);
-                        const ctx = pollContextRef.current;
-                        if (ctx.selectedId) {
-                            let nextSelection:
-                                | { optionId: string; patchId: number }
-                                | null
-                                | undefined;
-                            if (
-                                value.type === 'ai_fix' ||
-                                (value.type === 'approve' &&
-                                    value.result?.status === 'FALLBACK_TO_PENDING' &&
-                                    value.result?.reason === 'MATERIAL_CHANGE')
-                            ) {
-                                if (typeof value.result?.newPatchId === 'number') {
-                                    const optionId =
-                                        value.result.optionId ?? ctx.selectedIssue?.optionId ?? '';
-                                    nextSelection = optionId
-                                        ? { optionId, patchId: value.result.newPatchId }
-                                        : null;
-                                } else {
-                                    // 清除旧 patchId 固定选择，让详情自动回落到最新补丁。
-                                    nextSelection = null;
-                                }
-                                ctx.setSelectedIssue(
-                                    nextSelection ? { id: ctx.selectedId, ...nextSelection } : null,
-                                );
-                            }
-                            ctx.onRebindDetail();
-                            await ctx.loadDetail(ctx.selectedId, nextSelection);
-                            await ctx.loadDiff(
-                                ctx.selectedId,
-                                ctx.diffMode,
-                                ctx.diffFrom,
-                                nextSelection,
-                            );
-                        }
-                        await ctx.loadQueue();
-                        await ctx.refreshHealth();
+                        await handleTerminalJob(value);
                     }
                 } catch {
                     /* 保留轮询，容忍短暂读取失败。 */
+                } finally {
+                    inFlight = false;
                 }
             })();
         }, 1200);
@@ -122,6 +125,7 @@ export function useJobPolling(
     const attachJob = (next: Job): void => {
         jobLogRef.current = [];
         jobLogOffsetRef.current = null;
+        handledTerminalJobIdRef.current = null;
         setJob(next);
     };
 
@@ -131,6 +135,7 @@ export function useJobPolling(
         try {
             jobLogRef.current = [];
             jobLogOffsetRef.current = null;
+            handledTerminalJobIdRef.current = null;
             const payload =
                 typeof body === 'object' &&
                 body !== null &&
@@ -139,6 +144,9 @@ export function useJobPolling(
                     : body;
             const response = await api.post<{ jobId: string; job: Job }>(path, payload);
             setJob(response.job);
+            if (response.job.status !== 'running') {
+                await handleTerminalJob(response.job);
+            }
         } catch (e) {
             setBusy(false);
             setError(e instanceof Error ? e.message : String(e));
@@ -150,7 +158,12 @@ export function useJobPolling(
         if (!job) return;
         void api
             .post<{ job: Job }>(`/jobs/${encodeURIComponent(job.id)}/cancel`, {})
-            .then((value) => setJob(value.job))
+            .then(async (value) => {
+                setJob(value.job);
+                if (value.job.status !== 'running') {
+                    await handleTerminalJob(value.job);
+                }
+            })
             .catch((e) => setError(e instanceof Error ? e.message : String(e)));
     };
 

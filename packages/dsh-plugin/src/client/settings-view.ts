@@ -1,5 +1,22 @@
 import type { Health, ReactLike, Settings, SettingsResponse } from './types.js';
 
+export const MIN_GATE_TIMEOUT_SEC = 2;
+export const MAX_GATE_TIMEOUT_SEC = 3600;
+export const DEFAULT_GATE_TIMEOUT_SEC = 600;
+
+/** 按契约 2s–3600s（2000–3600000ms）校验并夹取门禁超时；留空或非法输入回退默认 600s。 */
+export function clampGateTimeoutMs(rawSeconds: string): number {
+    const trimmed = rawSeconds.trim();
+    if (!trimmed) return DEFAULT_GATE_TIMEOUT_SEC * 1000;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) return DEFAULT_GATE_TIMEOUT_SEC * 1000;
+    const clampedSec = Math.min(
+        MAX_GATE_TIMEOUT_SEC,
+        Math.max(MIN_GATE_TIMEOUT_SEC, Math.round(parsed)),
+    );
+    return clampedSec * 1000;
+}
+
 export interface SettingsViewProps {
     screen: 'setup' | 'settings';
     settings: Settings | null;
@@ -7,8 +24,11 @@ export interface SettingsViewProps {
     settingsResponse: SettingsResponse | null;
     health: Health | null;
     busy: boolean;
-    onSave(): Promise<void>;
+    error?: string;
+    loading?: boolean;
+    onSave(override?: Partial<Settings>): Promise<void>;
     onInitReviewers(): Promise<void>;
+    onRetryLoad?(): Promise<void> | void;
     onBack(): void;
 }
 
@@ -16,6 +36,7 @@ export type SettingsViewComponent = (props: SettingsViewProps) => unknown;
 
 export function createSettingsView(React: ReactLike): SettingsViewComponent {
     const h = React.createElement;
+    const { useState, useEffect, useRef } = React;
 
     return function SettingsView(props: SettingsViewProps) {
         const {
@@ -25,12 +46,84 @@ export function createSettingsView(React: ReactLike): SettingsViewComponent {
             settingsResponse,
             health,
             busy,
+            error = '',
+            loading = false,
             onSave,
             onInitReviewers,
+            onRetryLoad,
             onBack,
         } = props;
-        if (!settings) return h('div', { className: 'dcr-empty' }, '加载设置…');
+
+        const [gateTimeoutText, setGateTimeoutText] = useState<string>(() =>
+            settings ? String(Math.round(settings.gateTimeoutMs / 1000)) : '',
+        );
+        const lastSyncedTimeoutMs = useRef<number | null>(settings?.gateTimeoutMs ?? null);
+
+        useEffect(() => {
+            if (!settings) return;
+            if (lastSyncedTimeoutMs.current !== settings.gateTimeoutMs) {
+                lastSyncedTimeoutMs.current = settings.gateTimeoutMs;
+                setGateTimeoutText(String(Math.round(settings.gateTimeoutMs / 1000)));
+            }
+        }, [settings?.gateTimeoutMs]);
+
+        if (!settings) {
+            return h(
+                'div',
+                { className: 'dcr-body' },
+                h(
+                    'div',
+                    { className: 'dcr-wrap' },
+                    error
+                        ? h('div', { className: 'dcr-banner err', role: 'alert' }, error)
+                        : h('div', { className: 'dcr-empty' }, '加载设置…'),
+                    error || screen === 'settings'
+                        ? h(
+                              'div',
+                              { className: 'dcr-card' },
+                              h(
+                                  'div',
+                                  { className: 'dcr-row' },
+                                  onRetryLoad
+                                      ? h(
+                                            'button',
+                                            {
+                                                className: 'dcr-btn p',
+                                                disabled: loading || busy,
+                                                onClick: () => {
+                                                    void onRetryLoad();
+                                                },
+                                            },
+                                            loading ? '重试中…' : '重新加载设置',
+                                        )
+                                      : null,
+                                  screen === 'settings'
+                                      ? h(
+                                            'button',
+                                            {
+                                                className: 'dcr-btn',
+                                                disabled: busy,
+                                                onClick: onBack,
+                                            },
+                                            '返回评审',
+                                        )
+                                      : null,
+                              ),
+                          )
+                        : null,
+                ),
+            );
+        }
         const update = (patch: Partial<Settings>): void => setSettings({ ...settings, ...patch });
+        const commitGateTimeout = (): number => {
+            const nextMs = clampGateTimeoutMs(gateTimeoutText);
+            lastSyncedTimeoutMs.current = nextMs;
+            setGateTimeoutText(String(Math.round(nextMs / 1000)));
+            if (nextMs !== settings.gateTimeoutMs) {
+                update({ gateTimeoutMs: nextMs });
+            }
+            return nextMs;
+        };
 
         return h(
             'div',
@@ -38,6 +131,7 @@ export function createSettingsView(React: ReactLike): SettingsViewComponent {
             h(
                 'div',
                 { className: 'dcr-wrap' },
+                error ? h('div', { className: 'dcr-banner err', role: 'alert' }, error) : null,
                 h(
                     'div',
                     { className: 'dcr-card' },
@@ -141,16 +235,18 @@ export function createSettingsView(React: ReactLike): SettingsViewComponent {
                         h(
                             'div',
                             { className: 'dcr-field' },
-                            h('label', null, '门禁超时（秒）'),
+                            h('label', null, '门禁超时（秒，2–3600）'),
                             h('input', {
                                 className: 'dcr-input',
                                 type: 'number',
-                                value: Math.round(settings.gateTimeoutMs / 1000),
+                                min: MIN_GATE_TIMEOUT_SEC,
+                                max: MAX_GATE_TIMEOUT_SEC,
+                                value: gateTimeoutText,
                                 onChange: (e: { target: { value: string } }) =>
-                                    update({
-                                        gateTimeoutMs:
-                                            Math.max(60, Number(e.target.value) || 600) * 1000,
-                                    }),
+                                    setGateTimeoutText(e.target.value),
+                                onBlur: () => {
+                                    commitGateTimeout();
+                                },
                             }),
                         ),
                         h(
@@ -238,7 +334,8 @@ export function createSettingsView(React: ReactLike): SettingsViewComponent {
                                 className: 'dcr-btn p',
                                 disabled: busy,
                                 onClick: () => {
-                                    void onSave();
+                                    const nextMs = commitGateTimeout();
+                                    void onSave({ gateTimeoutMs: nextMs });
                                 },
                             },
                             busy ? '保存中…' : '保存',

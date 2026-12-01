@@ -94,6 +94,14 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
             setCollapsed({});
         }, [diffScopeKey]);
 
+        const allowLeft = diffMode !== 'incremental';
+        // 增量对比左侧对应旧补丁而非当前基线，切换至增量模式时清理残留的 LEFT 草稿。
+        useEffect(() => {
+            if (!allowLeft && draft?.side === 'LEFT') {
+                setDraft(null);
+            }
+        }, [allowLeft, draft?.side, setDraft]);
+
         const toggleFile = (filePath: string): void => {
             setCollapsed((prev) => ({ ...prev, [filePath]: !prev[filePath] }));
         };
@@ -197,7 +205,7 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
             side: 'LEFT' | 'RIGHT',
             rowNo: number | null,
         ): unknown =>
-            canAct && rowNo !== null
+            canAct && rowNo !== null && (side !== 'LEFT' || allowLeft)
                 ? h(
                       'span',
                       {
@@ -261,7 +269,7 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
                 const no = side === 'LEFT' ? line.oldNo : line.newNo;
                 const commentSide =
                     side === 'LEFT'
-                        ? line.kind === 'del' || line.kind === 'context'
+                        ? allowLeft && (line.kind === 'del' || line.kind === 'context')
                         : line.kind !== 'del';
                 return h(
                     'div',
@@ -414,10 +422,23 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
                           '统一',
                       ),
                 splitView
-                    ? h('span', { className: 'dcr-small dcr-muted' }, '左：基线 · 右：补丁')
+                    ? h(
+                          'span',
+                          { className: 'dcr-small dcr-muted' },
+                          allowLeft
+                              ? '左：基线 · 右：补丁'
+                              : `左：patch ${String(diffFrom)}（仅只读）· 右：patch ${String(currentPatchId)}`,
+                      )
                     : null,
                 diffLoading ? h('span', { className: 'dcr-small dcr-muted' }, '加载差异…') : null,
             ),
+            !allowLeft
+                ? h(
+                      'div',
+                      { className: 'dcr-banner info', style: { margin: 8 } },
+                      '增量比较仅可在当前版本右侧（RIGHT）添加定位意见。',
+                  )
+                : null,
             !crossBaseFallback && diffFiles.length > 1
                 ? h(
                       'div',
@@ -582,7 +603,10 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
                                   'button',
                                   {
                                       className: 'dcr-btn p',
-                                      disabled: !canAct || !draft.text.trim(),
+                                      disabled:
+                                          !canAct ||
+                                          !draft.text.trim() ||
+                                          (!allowLeft && draft.side === 'LEFT'),
                                       onClick: () => {
                                           const value = draft.text;
                                           const side = draft.side;

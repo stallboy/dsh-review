@@ -1,7 +1,7 @@
 import { useContext, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { filterQueueItems, REVIEW_STATUSES } from '@dsh-review/protocol';
+import { filterQueueItems, REVIEW_STATUSES, scopeMatchesPaths } from '@dsh-review/protocol';
 import { command, type FindingView, type QueueItem } from '../api.js';
 import s from '../App.module.css';
 import { CandidateList } from '../components/CandidateList.js';
@@ -88,15 +88,45 @@ export function Queue() {
                 writable: view.writable,
             })),
         );
-    const filteredFindings = findings.filter(
-        ({ finding }) =>
-            (!owner || finding.owner === owner) &&
-            (!status || finding.issueStatus === status) &&
-            (!q ||
-                `${finding.title} ${finding.findingId} ${finding.id} ${finding.owner}`
-                    .toLowerCase()
-                    .includes(q)),
-    );
+    const allItemKeys = new Set(allItems.map((item) => `${item.projectId}\0${item.id}`));
+    const matchedItemKeys = new Set(items.map((item) => `${item.projectId}\0${item.id}`));
+    const hasQueueOnlyFilter = Boolean(tag.trim() || createdAfterIso || createdBeforeIso);
+    const dirFilter = dir.trim();
+    const dirLower = dirFilter.toLowerCase();
+    const normalizedDirLower = dirLower
+        .replaceAll('\\', '/')
+        .replace(/^(?:\.\/)+/, '')
+        .replace(/\/+$/, '');
+    const filteredFindings = findings.filter(({ finding, projectId: itemProjectId }) => {
+        const key = `${itemProjectId}\0${finding.id}`;
+        if (allItemKeys.has(key)) {
+            return matchedItemKeys.has(key);
+        }
+        if (hasQueueOnlyFilter) return false;
+        if (owner && finding.owner !== owner) return false;
+        if (status && finding.issueStatus !== status) return false;
+        if (dirFilter) {
+            const matchedDir =
+                scopeMatchesPaths(dirFilter, finding.targetFiles) ||
+                scopeMatchesPaths(
+                    dirLower,
+                    finding.targetFiles.map((file) => file.toLowerCase()),
+                ) ||
+                (normalizedDirLower !== '' &&
+                    normalizedDirLower !== '.' &&
+                    finding.module.trim().toLowerCase() === normalizedDirLower);
+            if (!matchedDir) return false;
+        }
+        if (
+            q &&
+            !`${finding.title} ${finding.findingId} ${finding.id} ${finding.module} ${finding.owner}`
+                .toLowerCase()
+                .includes(q)
+        ) {
+            return false;
+        }
+        return true;
+    });
 
     return (
         <>

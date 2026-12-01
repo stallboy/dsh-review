@@ -115,7 +115,7 @@ export function CandidatePage() {
     const meta = value?.candidate.meta;
     const owner = meta?.owner === user.reviewIdentity;
     const version = meta
-        ? `${meta.recordRevision}/${meta.updatedAt}/${value?.selection?.optionId ?? ''}/${value?.selection?.patchId ?? ''}`
+        ? `${meta.recordRevision}/${meta.owner}/${meta.updatedAt}/${value?.selection?.optionId ?? ''}/${value?.selection?.patchId ?? ''}`
         : '';
     const finding = value?.finding;
     const selectedOption =
@@ -171,6 +171,7 @@ export function CandidatePage() {
         setWaived({});
         setDecisionVersion('');
         setApproveOpen(false);
+        setApprovalVersion('');
         setSubmission(null);
     }, [draftKey]);
 
@@ -256,16 +257,24 @@ export function CandidatePage() {
         },
     });
 
-    const draftStale = Boolean(
-        (comment || anchor) && draftVersion && version && draftVersion !== version,
-    );
     const hasDraft = Boolean(comment || anchor);
+    const hasDecisionInput =
+        confirmed.length > 0 || Object.values(waived).some((entry) => entry.length > 0);
+    // AC-LOCK-01：草稿、人工判断勾选/放弃理由或已展开审批面板任一绑定旧版本时，锁定写入并展示页面级过期横幅。
+    const draftStale = Boolean(hasDraft && draftVersion && version && draftVersion !== version);
+    const decisionStale = Boolean(
+        hasDecisionInput && decisionVersion && version && decisionVersion !== version,
+    );
+    const approvalStale = Boolean(
+        approveOpen && approvalVersion && approvalTarget && approvalVersion !== approvalTarget,
+    );
+    const pageStale = draftStale || decisionStale || approvalStale;
     const writable = Boolean(
         project.data?.writable &&
             owner &&
             !value?.candidate.parseError &&
             !run.isPending &&
-            !draftStale,
+            !pageStale,
     );
     const commentable = Boolean(
         meta && ['pending', 'changes_requested', 'repair_failed'].includes(meta.status),
@@ -280,11 +289,22 @@ export function CandidatePage() {
             gateChecks.length > 0,
     );
     const decisions = meta?.humanDecisions ?? [];
-    const decisionCoverage = evaluateHumanDecisions(
-        decisions,
-        decisionVersion === version ? confirmed : [],
-        decisionVersion === version ? waived : {},
-    );
+    const decisionCoverage = evaluateHumanDecisions(decisions, confirmed, waived);
+    const reloadAndRebind = () => {
+        if (draftStale) saveDraft('', null, '');
+        setConfirmed([]);
+        setWaived({});
+        setDecisionVersion('');
+        setApproveOpen(false);
+        setApprovalVersion('');
+        void project.refetch?.();
+        void candidate.refetch?.();
+    };
+    const applyToCurrentVersion = () => {
+        if (draftStale) saveDraft(comment, null, version);
+        if (decisionStale) setDecisionVersion(version);
+        if (approvalStale) setApprovalVersion(approvalTarget);
+    };
     const comparison = useQuery({
         queryKey: [
             'comparison',
@@ -319,6 +339,7 @@ export function CandidatePage() {
         approvalVersion === approvalTarget &&
         canApproveOption &&
         writable &&
+        !pageStale &&
         value?.candidate.humanJudgmentDeclared &&
         !value.validation.length &&
         decisionCoverage.allCovered;
@@ -403,7 +424,7 @@ export function CandidatePage() {
                         <div className={s.actions}>
                             {!owner && !['approved', 'resolved'].includes(meta.status) && (
                                 <button
-                                    disabled={!project.data?.writable || run.isPending}
+                                    disabled={!project.data?.writable || run.isPending || pageStale}
                                     onClick={() => {
                                         if (
                                             window.confirm(
@@ -436,20 +457,17 @@ export function CandidatePage() {
                             )}
                         </div>
                     </div>
-                    {draftStale && (
+                    {pageStale && (
                         <div className={s.error} role="alert">
                             <span>
-                                问题版本已更新，未提交草稿已保留且写操作已暂时锁定。请核对最新代码后再应用草稿。
+                                该问题已在其他窗口更新（版本或负责人变化），当前页面已锁定提交，未提交的评论草稿与人工判断已保留。请核对最新内容后再重新加载并重绑。
                             </span>
                             <div className={s.actions} style={{ marginTop: 8 }}>
-                                <button
-                                    type="button"
-                                    onClick={() => saveDraft(comment, null, version)}
-                                >
-                                    已核对，应用草稿到当前版本
+                                <button type="button" onClick={reloadAndRebind}>
+                                    重新加载并重绑
                                 </button>
-                                <button type="button" onClick={() => saveDraft('', null, '')}>
-                                    丢弃旧草稿并解锁
+                                <button type="button" onClick={applyToCurrentVersion}>
+                                    已核对，绑定到当前版本
                                 </button>
                             </div>
                         </div>
@@ -507,7 +525,9 @@ export function CandidatePage() {
                             ))}
                             {!canApprove && (
                                 <small>
-                                    请覆盖全部人工判断项并确保节点在线、无过期草稿与未决任务。
+                                    {pageStale
+                                        ? '该问题版本已变更，当前页面已锁定提交；请先在页面顶部重新加载并重绑后再批准。'
+                                        : '请覆盖全部人工判断项并确保节点在线、无过期状态与未决任务。'}
                                 </small>
                             )}
                             <div className={s.actions}>
@@ -540,7 +560,7 @@ export function CandidatePage() {
                             key={`${finding.id}/${finding.recordRevision}`}
                             finding={finding}
                             projectId={projectId}
-                            writable={project.data?.writable && owner && !draftStale}
+                            writable={project.data?.writable && owner && !pageStale}
                             selected={id}
                             selectedOption={value.selection?.optionId}
                         />
@@ -819,14 +839,16 @@ export function CandidatePage() {
                                                 新增审核意见
                                                 <textarea
                                                     required
+                                                    readOnly={pageStale}
                                                     value={comment}
-                                                    onChange={(event) =>
+                                                    onChange={(event) => {
+                                                        if (pageStale) return;
                                                         saveDraft(
                                                             event.target.value,
                                                             anchor,
                                                             draftVersion || version,
-                                                        )
-                                                    }
+                                                        );
+                                                    }}
                                                     placeholder="说明问题、期望行为与验证方式…"
                                                 />
                                             </label>
@@ -840,7 +862,7 @@ export function CandidatePage() {
                                                     !writable ||
                                                     !commentable ||
                                                     !comment.trim() ||
-                                                    draftStale ||
+                                                    pageStale ||
                                                     Boolean(
                                                         submitted &&
                                                             status.data?.command.state !==
@@ -975,28 +997,28 @@ export function CandidatePage() {
                                                 <label className={s.check}>
                                                     <input
                                                         type="checkbox"
-                                                        checked={
-                                                            decisionVersion === version &&
-                                                            confirmed.includes(item.id)
-                                                        }
+                                                        disabled={pageStale}
+                                                        checked={confirmed.includes(item.id)}
                                                         onChange={(event) => {
-                                                            setDecisionVersion(version);
-                                                            setConfirmed((current) => {
-                                                                const base =
-                                                                    decisionVersion === version
-                                                                        ? current
-                                                                        : [];
-                                                                return event.target.checked
-                                                                    ? [
-                                                                          ...new Set([
-                                                                              ...base,
-                                                                              item.id,
-                                                                          ]),
-                                                                      ]
-                                                                    : base.filter(
-                                                                          (x) => x !== item.id,
-                                                                      );
-                                                            });
+                                                            if (pageStale) return;
+                                                            const base =
+                                                                decisionVersion === version
+                                                                    ? confirmed
+                                                                    : [];
+                                                            const next = event.target.checked
+                                                                ? [...new Set([...base, item.id])]
+                                                                : base.filter((x) => x !== item.id);
+                                                            setConfirmed(next);
+                                                            const hasWaive = Object.values(
+                                                                decisionVersion === version
+                                                                    ? waived
+                                                                    : {},
+                                                            ).some((entry) => entry.length > 0);
+                                                            setDecisionVersion(
+                                                                next.length > 0 || hasWaive
+                                                                    ? version
+                                                                    : '',
+                                                            );
                                                         }}
                                                     />
                                                     <span>
@@ -1004,25 +1026,35 @@ export function CandidatePage() {
                                                         {item.note && <small>{item.note}</small>}
                                                     </span>
                                                 </label>
-                                                {!(
-                                                    decisionVersion === version &&
-                                                    confirmed.includes(item.id)
-                                                ) && (
+                                                {!confirmed.includes(item.id) && (
                                                     <input
                                                         placeholder="或填写放弃理由（选填）"
-                                                        value={
-                                                            decisionVersion === version
-                                                                ? (waived[item.id] ?? '')
-                                                                : ''
-                                                        }
+                                                        disabled={pageStale}
+                                                        value={waived[item.id] ?? ''}
                                                         onChange={(event) => {
-                                                            setDecisionVersion(version);
-                                                            setWaived((current) => ({
-                                                                ...(decisionVersion === version
-                                                                    ? current
-                                                                    : {}),
+                                                            if (pageStale) return;
+                                                            const base =
+                                                                decisionVersion === version
+                                                                    ? waived
+                                                                    : {};
+                                                            const next = {
+                                                                ...base,
                                                                 [item.id]: event.target.value,
-                                                            }));
+                                                            };
+                                                            setWaived(next);
+                                                            const hasConfirmed =
+                                                                (decisionVersion === version
+                                                                    ? confirmed
+                                                                    : []
+                                                                ).length > 0;
+                                                            const hasWaive = Object.values(
+                                                                next,
+                                                            ).some((entry) => entry.length > 0);
+                                                            setDecisionVersion(
+                                                                hasConfirmed || hasWaive
+                                                                    ? version
+                                                                    : '',
+                                                            );
                                                         }}
                                                     />
                                                 )}

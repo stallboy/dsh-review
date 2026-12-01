@@ -1,4 +1,4 @@
-import { REVIEW_STATUSES } from '@dsh-review/protocol';
+import { REVIEW_STATUSES, scopeMatchesPaths } from '@dsh-review/protocol';
 import { short, statsText, statusText } from './api.js';
 import type { FindingCardComponent } from './finding-card.js';
 import type { CandidateSummary, Health, IssueFindingView, Queue, ReactLike } from './types.js';
@@ -11,6 +11,61 @@ export interface QueueFilterState {
     dir: string;
     createdAfter: string;
     createdBefore: string;
+}
+
+/** 按队列当前筛选结果与路径段前缀语义过滤问题发现卡片，保证与下方队列列表一致。 */
+export function filterQueueFindings(
+    findings: readonly IssueFindingView[],
+    filter: QueueFilterState,
+    queueItems: readonly CandidateSummary[] | null,
+): IssueFindingView[] {
+    const queueById =
+        queueItems !== null ? new Map(queueItems.map((item) => [item.id, item])) : null;
+    const ownerFilter = filter.owner.trim();
+    const statuses = filter.statuses
+        ? filter.statuses
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+        : [];
+    const dirFilter = filter.dir.trim();
+    const dirLower = dirFilter.toLowerCase();
+    const normalizedDirLower = dirLower
+        .replaceAll('\\', '/')
+        .replace(/^(?:\.\/)+/, '')
+        .replace(/\/+$/, '');
+    const textFilter = filter.text.trim().toLowerCase();
+    const hasQueueOnlyFilter = Boolean(
+        filter.tag.trim() ||
+            (filter.createdAfter && Number.isFinite(Date.parse(filter.createdAfter))) ||
+            (filter.createdBefore && Number.isFinite(Date.parse(filter.createdBefore))),
+    );
+
+    return findings.filter((finding) => {
+        const queueItem = queueById ? queueById.get(finding.id) : undefined;
+        if (queueById !== null && !queueItem) return false;
+        if (queueById === null && hasQueueOnlyFilter) return false;
+        if (ownerFilter && finding.owner !== ownerFilter) return false;
+        if (statuses.length > 0 && !statuses.includes(finding.issueStatus)) return false;
+        if (dirFilter) {
+            const matchedDir =
+                scopeMatchesPaths(dirFilter, finding.targetFiles) ||
+                scopeMatchesPaths(
+                    dirLower,
+                    finding.targetFiles.map((file) => file.toLowerCase()),
+                ) ||
+                (normalizedDirLower !== '' &&
+                    normalizedDirLower !== '.' &&
+                    finding.module.trim().toLowerCase() === normalizedDirLower);
+            if (!matchedDir) return false;
+        }
+        if (textFilter) {
+            const hay =
+                `${finding.id} ${finding.findingId} ${finding.title} ${queueItem?.ticket ?? ''} ${finding.module} ${finding.owner} ${(queueItem?.tags ?? []).join(' ')}`.toLowerCase();
+            if (!hay.includes(textFilter)) return false;
+        }
+        return true;
+    });
 }
 
 export interface QueueViewProps {
@@ -112,16 +167,7 @@ export function createQueueView(
 
         const filteredItems: CandidateSummary[] = queue?.items ?? [];
         const me = queue?.me || defaultOwner;
-        const visibleFindings = findings.filter(
-            (finding) =>
-                (!filter.owner || finding.owner === filter.owner) &&
-                (!filter.statuses || filter.statuses.split(',').includes(finding.issueStatus)) &&
-                (!filter.dir || finding.targetFiles.some((file) => file.includes(filter.dir))) &&
-                (!filter.text ||
-                    `${finding.title} ${finding.findingId} ${finding.id}`
-                        .toLowerCase()
-                        .includes(filter.text.toLowerCase())),
-        );
+        const visibleFindings = filterQueueFindings(findings, filter, queue ? filteredItems : null);
         const localTotal = filteredItems.filter((item) => item.local).length;
         const hasActiveFilter = Boolean(
             filter.owner ||
@@ -269,7 +315,7 @@ export function createQueueView(
                         { className: 'dcr-row', style: { marginTop: 8 } },
                         h('input', {
                             className: 'dcr-input',
-                            placeholder: '目录包含',
+                            placeholder: '目录前缀（如 src/host）',
                             value: filter.dir,
                             onChange: (e: { target: { value: string } }) =>
                                 setFilter({ ...filter, dir: e.target.value }),

@@ -400,7 +400,7 @@ export interface DetailState {
 export type DetailAction =
     | { type: 'open'; id: string }
     | { type: 'leave' }
-    | { type: 'loaded'; detail: Detail }
+    | { type: 'loaded'; detail: Detail; bindingVersion?: number }
     | { type: 'rebind' };
 
 export const EMPTY_DETAIL_STATE: DetailState = {
@@ -439,6 +439,12 @@ export function detailReducer(state: DetailState, action: DetailAction): DetailS
         case 'leave':
             return { ...EMPTY_DETAIL_STATE, bindingVersion: state.bindingVersion + 1 };
         case 'loaded': {
+            if (
+                action.bindingVersion !== undefined &&
+                action.bindingVersion !== state.bindingVersion
+            ) {
+                return state;
+            }
             const meta = action.detail.candidate.meta;
             const nextGuard: GuardSnapshot = {
                 revision: meta.recordRevision,
