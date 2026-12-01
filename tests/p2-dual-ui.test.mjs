@@ -521,7 +521,8 @@ function createLocalAppFixture(fetchHandler) {
         .createDetailView(React, RichText, FindingCard, DiffView);
     const App = suite.loadModule('./app.js').createApp(React, SettingsView, QueueView, DetailView);
 
-    const mounted = mount(() => React.createElement(App, { onRepoChange: () => {} }));
+    const onRepoChange = () => {};
+    const mounted = mount(() => React.createElement(App, { onRepoChange }));
     const settle = async (rounds = 8) => {
         for (let i = 0; i < rounds; i++) {
             mounted.commit();
@@ -974,7 +975,7 @@ test('P2-15A/B/C：useJobPolling 在途互斥防日志重复，且 cancelJob/sta
     await flushMicrotasks(4);
     mounted.commit();
     assert.deepEqual(getPaths, ['/jobs/job-1', '/jobs/job-1?since=1']);
-    assert.deepEqual(hookState.job.log, ['line-1', 'line-2']);
+    assert.deepEqual([...hookState.job.log], ['line-1', 'line-2']);
 
     // P2-15C：cancelJob 收到终态 Job 时立即 setBusy(false) 并刷新详情/差异/队列/健康
     cancelResponse = {

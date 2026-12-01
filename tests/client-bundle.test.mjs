@@ -251,7 +251,7 @@ test('§10.2（A9）：详情页 id/detail/stale/guard 由单一 reducer 驱动�
     assert.match(bundleSource, /function detailReducer\(state, action\)/, '详情页状态机必须存在');
     assert.match(
         bundleSource,
-        /dispatchDetail\(\{\s*type:\s*['"]loaded['"],\s*detail:\s*value\s*\}\)/,
+        /dispatchDetail\(\{\s*type:\s*['"]loaded['"],\s*detail:\s*value,\s*bindingVersion:\s*requestBinding,?\s*\}\)/,
     );
     assert.match(bundleSource, /dispatchDetail\(\{\s*type:\s*['"]rebind['"]\s*\}\)/);
     assert.match(bundleSource, /dispatchDetail\(\{\s*type:\s*['"]open['"],\s*id\s*\}\)/);
