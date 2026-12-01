@@ -298,7 +298,7 @@ export function svnRepoPathToRelative(prefix: string, repoPath: string): string 
 export async function git(root: string, args: string[], timeoutMs = VCS_TIMEOUT_MS): Promise<ProcessResult> {
   return runProcess(
     'git',
-    ['--no-optional-locks', '-c', 'core.quotepath=false', '-c', 'color.ui=false', ...args],
+    ['--no-optional-locks', '-c', 'core.quotepath=false', '-c', 'color.ui=false', '-c', 'core.fsmonitor=false', ...args],
     { cwd: root, timeoutMs, maxBytes: 8 * 1024 * 1024, killTreeOnExit: true },
   );
 }

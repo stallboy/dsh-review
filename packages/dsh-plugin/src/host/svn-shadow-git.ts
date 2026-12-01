@@ -422,6 +422,7 @@ async function initFreshShadowRepo(
     ['core.bare', 'false'],
     ['core.autocrlf', 'false'],
     ['core.quotepath', 'false'],
+    ['core.fsmonitor', 'false'],
     ['core.filemode', process.platform === 'win32' ? 'false' : 'true'],
     ['commit.gpgsign', 'false'],
   ] as const) {

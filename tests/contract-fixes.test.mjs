@@ -7,7 +7,7 @@ import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
 import { parseReviewMarkdown, serializeReviewMarkdown } from '../packages/dsh-plugin/dist/host/frontmatter.js';
 import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invariants.js';
-import { createGitFixture, runCommand } from './helpers.mjs';
+import { createGitFixture, runCommand, createIsolatedStatePath } from './helpers.mjs';
 import { patchFixture, reviewFixture, sha256Hex, writeCandidate } from './fixtures/contract.mjs';
 
 const servers = [];
@@ -20,7 +20,7 @@ async function startApi(root, settingsPatch = {}) {
     ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git', runner: 'manual', syncBeforeApprove: false,
     ...settingsPatch,
   };
-  const api = new ReviewApi({ settings, saveSettings: async (next) => next });
+  const api = new ReviewApi({ settings, saveSettings: async (next) => next, statePath: await createIsolatedStatePath() });
   await api.init();
   const server = createServer((req, res) => {
     void api.handle(req, res);

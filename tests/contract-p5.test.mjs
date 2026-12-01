@@ -6,7 +6,7 @@ import path from 'node:path';
 import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
 import { validateHumanDecisionsCoverage } from '../packages/dsh-plugin/dist/host/approval.js';
-import { createGitFixture, runCommand } from './helpers.mjs';
+import { createGitFixture, runCommand, createIsolatedStatePath } from './helpers.mjs';
 import { writeCandidate as writeSchemaCandidate } from './fixtures/contract.mjs';
 
 const servers = [];
@@ -23,7 +23,7 @@ async function startApi(root) {
     runner: 'manual',
     syncBeforeApprove: false,
   };
-  const api = new ReviewApi({ settings, saveSettings: async (next) => next });
+  const api = new ReviewApi({ settings, saveSettings: async (next) => next, statePath: await createIsolatedStatePath() });
   await api.init();
   const server = createServer((req, res) => {
     void api.handle(req, res);
@@ -58,10 +58,11 @@ async function approveAndWait(base, payload) {
   });
   if (response.status !== 202) return { httpStatus: response.status, body: await response.json() };
   const { jobId } = await response.json();
-  for (let i = 0; i < 60; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 200));
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
     const job = await (await fetch(`${base}/jobs/${jobId}`)).json();
     if (job.status === 'succeeded' || job.status === 'failed') return { httpStatus: 202, job };
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error('approve job 超时');
 }

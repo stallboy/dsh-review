@@ -12,7 +12,7 @@ import {
   entryFromCandidate,
 } from '../packages/dsh-plugin/dist/host/memory.js';
 import { queryAuditHistoryEnvelope } from '../packages/dsh-plugin/dist/host/audit-history.js';
-import { createGitFixture, fakeAuditAgentPath, runCommand } from './helpers.mjs';
+import { createGitFixture, fakeAuditAgentPath, runCommand, createIsolatedStatePath } from './helpers.mjs';
 import { writeCandidate } from './fixtures/contract.mjs';
 
 const servers = [];
@@ -30,7 +30,7 @@ async function startApi(root) {
     externalCommand: `"${process.execPath}" "${fakeAuditAgentPath()}"`,
     syncBeforeApprove: false,
   };
-  const api = new ReviewApi({ settings, saveSettings: async (next) => next });
+  const api = new ReviewApi({ settings, saveSettings: async (next) => next, statePath: await createIsolatedStatePath() });
   await api.init();
   const server = createServer((req, res) => {
     void api.handle(req, res);

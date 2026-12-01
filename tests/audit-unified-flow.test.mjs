@@ -80,8 +80,9 @@ test('外部通道随 Host 关闭撤销，重启后的未封存租约仍可核�
     await restarted.closeAudit();
 });
 
-async function waitForJob(api, id) {
-    for (let attempt = 0; attempt < 500; attempt++) {
+async function waitForJob(api, id, timeoutMs = 60_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
         const { body } = await api.invoke({ method: 'GET', path: '/jobs/' + id });
         if (body.status !== 'running') return body;
         await new Promise(resolve => setTimeout(resolve, 40));
@@ -91,7 +92,7 @@ async function waitForJob(api, id) {
 
 for (const vcsType of ['git', 'svn']) {
     for (const mode of ['external', 'headless']) {
-        test(vcsType + ' ' + mode + ' 共用原目录阶段、纯索引档案和提案预检', { timeout: 35_000 }, async t => {
+        test(vcsType + ' ' + mode + ' 共用原目录阶段、纯索引档案和提案预检', { timeout: 90_000 }, async t => {
             const { root, temp } = await workspace(t, vcsType);
             const sourceFile = vcsType === 'svn' ? 'src/math@case.js' : 'src/math.js';
             const external = fileURLToPath(new URL('./fixtures/phased-audit-agent.mjs', import.meta.url));

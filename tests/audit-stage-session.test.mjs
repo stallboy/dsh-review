@@ -190,7 +190,8 @@ async function runRetryAudit(t, tamper, twoOptions = false) {
 
   finishTurn();
   let job;
-  for (let attempt = 0; attempt < 150; attempt += 1) {
+  const finalizeDeadline = Date.now() + 60_000;
+  while (Date.now() < finalizeDeadline) {
     ({ body: job } = await api.invoke({ method: 'GET', path: '/jobs/' + body.jobId }));
     if (job.status !== 'running') break;
     await new Promise(resolve => setTimeout(resolve, 100));
@@ -297,29 +298,37 @@ test('AC-AUDIT-03：外部执行器名称归一化、可用性探测与优雅降
   assert.equal(direct.ok, true, JSON.stringify(direct));
   assert.equal(direct.executorUsed, 'dsh-subagent');
 
-  // 请求外部执行器且外部不可用时，优雅降级至 dsh-subagent
+  // 请求外部执行器且外部不可用时，优雅降级至 dsh-subagent（隔离 PATH 防止命中本机真实 codex）
   const logs = [];
-  const degraded = await executeAuditCli({
-    stage: 'scan',
-    runner: 'codex',
-    cwd: process.cwd(),
-    prompt: 'test',
-    schema: { type: 'object' },
-    timeoutMs: 10_000,
-    signal: new AbortController().signal,
-    dshCommand: fakeSubagent,
-    onLog: (line) => logs.push(line),
-  });
-  if (degraded.degradedFrom) {
-    assert.equal(degraded.ok, true, JSON.stringify(degraded));
-    assert.equal(degraded.executorUsed, 'dsh-subagent');
-    assert.equal(degraded.degradedFrom, 'codex');
+  const prevPath = process.env.PATH;
+  const emptyBinDir = path.join(tmpDir, 'empty-bin');
+  await mkdir(emptyBinDir, { recursive: true });
+  process.env.PATH = emptyBinDir;
+  let degraded;
+  try {
+    degraded = await executeAuditCli({
+      stage: 'scan',
+      runner: 'codex',
+      cwd: process.cwd(),
+      prompt: 'test',
+      schema: { type: 'object' },
+      timeoutMs: 10_000,
+      signal: new AbortController().signal,
+      dshCommand: fakeSubagent,
+      onLog: (line) => logs.push(line),
+    });
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
   }
+  assert.equal(degraded.ok, true, JSON.stringify(degraded));
+  assert.equal(degraded.executorUsed, 'dsh-subagent');
+  assert.equal(degraded.degradedFrom, 'codex');
 });
 
-test('AC-AUDIT-04：verify 阶段严格拒绝越权字段并仅传递白名单定位事实', async () => {
+test('AC-AUDIT-04：verify 阶段严格拒绝越权字段并仅传递白名单定位事实', async (t) => {
   const { AuditStageSession } = await import('../packages/dsh-plugin/dist/host/audit-stages.js');
-  const root = await createGitFixture();
+  const root = await createGitFixture(t);
   const baseRevision = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
   let capturedVerifyPrompt = '';
   const session = new AuditStageSession({

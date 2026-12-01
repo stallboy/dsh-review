@@ -43,11 +43,12 @@ async function writeCandidate(root, slug, owner = 'tester') {
   });
 }
 
-async function waitForJob(base, jobId) {
-  for (let i = 0; i < 100; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 150));
+async function waitForJob(base, jobId, timeoutMs = 60_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
     const job = await (await fetch(`${base}/jobs/${encodeURIComponent(jobId)}`)).json();
     if (job.status === 'succeeded' || job.status === 'failed') return job;
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error('job 超时');
 }

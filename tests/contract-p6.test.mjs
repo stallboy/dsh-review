@@ -12,7 +12,7 @@ import {
   scopeCovers,
   serializeAuditMarkdown,
 } from '../packages/dsh-plugin/dist/host/audit-archive.js';
-import { createGitFixture, runCommand } from './helpers.mjs';
+import { createGitFixture, runCommand, createIsolatedStatePath } from './helpers.mjs';
 import { patchFixture, sha256Hex, writeCandidate } from './fixtures/contract.mjs';
 
 const servers = [];
@@ -24,7 +24,7 @@ async function startApi(root) {
   const settings = {
     ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git', runner: 'manual', syncBeforeApprove: false,
   };
-  const api = new ReviewApi({ settings, saveSettings: async (next) => next });
+  const api = new ReviewApi({ settings, saveSettings: async (next) => next, statePath: await createIsolatedStatePath() });
   await api.init();
   const server = createServer((req, res) => {
     void api.handle(req, res);

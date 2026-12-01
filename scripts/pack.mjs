@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,18 +19,50 @@ function samePath(left, right) {
     return norm(left) === norm(right);
 }
 
+function resolveNpmCli() {
+    const candidates = [
+        process.env.npm_execpath,
+        path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'),
+        path.resolve(path.dirname(process.execPath), '../lib/node_modules/npm/bin/npm-cli.js'),
+    ];
+    for (const directory of (process.env.PATH ?? '').split(path.delimiter)) {
+        if (!directory) continue;
+        const file = path.join(directory, 'npm');
+        if (existsSync(file)) {
+            try { candidates.push(realpathSync(file)); } catch {}
+        }
+    }
+    const cli = candidates.find(file => file && /\.(?:c?js|mjs)$/.test(file) && existsSync(file));
+    if (!cli) throw new Error('未找到 npm CLI，请确认 Node.js/npm 已完整安装');
+    return cli;
+}
+
+const rawArgv = process.argv.slice(2);
+const positional = [];
+let outDirArg = process.env.DSH_PACK_OUT_DIR || '';
+let cacheDirArg = process.env.DSH_PACK_CACHE_DIR || '';
+let stageRootArg = process.env.DSH_PACK_STAGE_ROOT || '';
+for (let i = 0; i < rawArgv.length; i += 1) {
+    const token = rawArgv[i];
+    if (token === '--out-dir' && rawArgv[i + 1]) { outDirArg = rawArgv[++i]; }
+    else if (token === '--cache-dir' && rawArgv[i + 1]) { cacheDirArg = rawArgv[++i]; }
+    else if (token === '--stage-root' && rawArgv[i + 1]) { stageRootArg = rawArgv[++i]; }
+    else positional.push(token);
+}
+
 const workspaces = {
     plugin: { name: 'dsh-code-review', directory: 'packages/dsh-plugin' },
     central: { name: '@dsh-review/server', directory: 'apps/server' },
 };
-const mode = process.argv[2];
-const args = process.argv.slice(3);
+const mode = positional[0];
+const args = positional.slice(1);
 const preview = mode === 'plugin-local-preview';
 const lightweight = preview && args.length === 1 && args[0] === '--lightweight';
 const downloadable = mode === 'plugin-downloadable';
 const local = (preview && !lightweight) || mode === 'plugin-local';
 const workspace = workspaces[local || lightweight || downloadable ? 'plugin' : mode];
-if (!workspace || !process.env.npm_execpath) throw new Error('请通过 npm run pack:plugin、npm run pack:central、npm run pack:local、npm run pack:downloadable 或 npm run preview:market 打包');
+const npmCli = resolveNpmCli();
+if (!workspace) throw new Error('请通过 npm run pack:plugin、npm run pack:central、npm run pack:local、npm run pack:downloadable 或 npm run preview:market 打包');
 if (preview && args.length && !lightweight) throw new Error('用法：npm run preview:market -- --lightweight，省略参数则预览整合包');
 
 function releaseUrl(input) {
@@ -46,11 +78,13 @@ const releaseBase = downloadable ? releaseUrl(args[0]) : null;
 const releaseVersion = downloadable ? releaseUrl(args[1]) : null;
 if (releaseBase && !releaseBase.pathname.endsWith('/')) releaseBase.pathname += '/';
 const root = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
-const destination = fileURLToPath(new URL('../dist/', import.meta.url));
+const destination = outDirArg ? path.resolve(outDirArg) : fileURLToPath(new URL('../dist/', import.meta.url));
+const cacheDir = cacheDirArg ? path.resolve(cacheDirArg) : path.join(root, '.npm-cache');
+const scratch = stageRootArg ? path.resolve(stageRootArg) : path.join(root, '.tmp');
 await mkdir(destination, { recursive: true });
 
 function npm(args, cwd) {
-    const result = spawnSync(process.execPath, [process.env.npm_execpath, ...args], { cwd, encoding: 'utf8', windowsHide: true });
+    const result = spawnSync(process.execPath, [npmCli, ...args], { cwd, encoding: 'utf8', windowsHide: true });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(result.stderr || result.stdout);
     return result.stdout;
@@ -76,13 +110,22 @@ async function stageWorkspace(workspace, stage) {
     return manifest;
 }
 
-const scratch = path.join(root, '.tmp');
 await mkdir(scratch, { recursive: true });
 const stage = await mkdtemp(path.join(scratch, 'pack-'));
 
 function pack(directory, output) {
     return npm(['pack', '--workspaces=false', '--pack-destination', output,
-        '--ignore-scripts', '--json', '--cache', path.join(root, '.npm-cache')], directory);
+        '--ignore-scripts', '--json', '--cache', cacheDir], directory);
+}
+
+async function moveFile(source, destinationPath) {
+    try {
+        await rename(source, destinationPath);
+    } catch (error) {
+        if (error?.code !== 'EXDEV') throw error;
+        await cp(source, destinationPath);
+        await rm(source, { force: true });
+    }
 }
 
 async function packWithRuntimeSource(plugin, manifest) {
@@ -112,7 +155,7 @@ async function packWithRuntimeSource(plugin, manifest) {
 
     const filename = await packPlugin(new URL(centralPackage.filename, releaseBase).href, releaseVersion.href);
     const artifact = `dsh-code-review-downloadable-${manifest.version}.tgz`;
-    await rename(path.join(stage, filename), path.join(destination, artifact));
+    await moveFile(path.join(stage, filename), path.join(destination, artifact));
     const versionFile = 'dsh-review-central-version.json';
     await writeFile(path.join(destination, versionFile), `${JSON.stringify({ version }, null, 4)}\n`);
     console.log([artifact, centralPackage.filename, versionFile].map(name => path.join(destination, name)).join('\n'));
@@ -138,7 +181,7 @@ try {
             const filename = `dsh-code-review-local-${manifest.version}.tgz`;
             const archivePath = path.join(packDestination, packed[0].filename);
             if (preview) previewPackage = { manifest, archive: await readFile(archivePath) };
-            await rename(archivePath, path.join(destination, filename));
+            await moveFile(archivePath, path.join(destination, filename));
             packed[0].filename = filename;
             output = `${JSON.stringify(packed, null, 4)}\n`;
         }

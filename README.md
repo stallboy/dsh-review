@@ -82,8 +82,10 @@ npm run build
 ```bash
 npm run typecheck
 npm run build
-node --test --test-concurrency=1 --test-reporter=tap tests/*.test.mjs
+node scripts/run-tests.mjs
 ```
+
+`scripts/run-tests.mjs` 默认启用自适应并发、长尾优先排程与进程级临时目录 / `DSH_HOME` 沙箱隔离（支持传 `--concurrency=<N>`、`TEST_CONCURRENCY=<N>` 或指定单个测试文件）。
 
 如需在真实 DSH 桌面会话中验证 `/audit/session` 挂载与提示词受理，可运行：
 

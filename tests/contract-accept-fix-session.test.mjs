@@ -53,14 +53,15 @@ function post(base, route, body) {
   });
 }
 
-async function waitJob(base, jobId, attempts = 400) {
+async function waitJob(base, jobId, timeoutMs = 60_000) {
+  const deadline = Date.now() + timeoutMs;
   let job;
-  for (let index = 0; index < attempts; index += 1) {
+  while (Date.now() < deadline) {
     job = await (await fetch(`${base}/jobs/${encodeURIComponent(jobId)}`)).json();
     if (job.status !== 'running') return job;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  return job;
+  throw new Error(`job 等待超时（${String(timeoutMs)}ms）：${JSON.stringify(job)}`);
 }
 
 async function approveAndWait(base, payload) {

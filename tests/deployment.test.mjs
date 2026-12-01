@@ -1,99 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { once } from 'node:events';
-import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { createGitFixture, runCommand } from './helpers.mjs';
-
-const root = fileURLToPath(new URL('../', import.meta.url));
-const deploy = path.join(root, 'scripts/deploy.mjs');
-const start = path.join(root, 'scripts/start.mjs');
-const password = 'deployment-test-password';
-let artifacts;
-const processes = new WeakMap();
-
-function run(file, args, options = {}) {
-    return spawnSync(process.execPath, [file, ...args], { cwd: root, encoding: 'utf8', timeout: 180000,
-        ...options, env: { ...process.env, DSH_REVIEW_PASSWORD: password, ...options.env } });
-}
-
-function successful(result) {
-    assert.equal(result.status, 0, `${result.error ?? ''}\n${result.stdout}\n${result.stderr}`);
-    return result;
-}
-
-async function fixture(t) {
-    const temporaryRoot = await realpath(os.tmpdir());
-    const directory = await mkdtemp(path.join(temporaryRoot, 'dsh-deploy-test-'));
-    t.after(async () => {
-        for (const { child, target } of processes.get(t) ?? []) {
-            let record;
-            try { record = JSON.parse(await readFile(path.join(target, '.running.json'), 'utf8')); } catch {}
-            if (record?.childPid) {
-                try { process.kill(record.childPid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
-            }
-            if (child.exitCode === null && child.signalCode === null) {
-                const timer = setTimeout(() => child.kill(), 5000);
-                try { await once(child, 'exit'); } finally { clearTimeout(timer); }
-            }
-        }
-        assert.ok(path.resolve(directory).startsWith(temporaryRoot + path.sep));
-        await rm(directory, { recursive: true, force: true });
-    });
-    return directory;
-}
-
-async function packages() {
-    if (!artifacts) {
-        artifacts = (async () => {
-            for (const role of ['central', 'plugin']) {
-                const result = spawnSync(`npm run pack:${role}`, { cwd: root, shell: true, encoding: 'utf8', timeout: 180000 });
-                successful(result);
-            }
-            return { central: path.join(root, 'dist/dsh-review-server-0.1.0.tgz'), node: path.join(root, 'dist/dsh-code-review-0.3.0.tgz') };
-        })();
-    }
-    return artifacts;
-}
-
-async function deployCentral(t, extra = []) {
-    const directory = await fixture(t);
-    const target = path.join(directory, '部署 & space');
-    const archive = (await packages()).central;
-    successful(run(deploy, ['--role', 'central', '--target', target, '--package', archive, '--port', '0', ...extra]));
-    return { directory, target, archive };
-}
-
-async function launch(t, target) {
-    const command = process.platform === 'win32' ? 'cmd.exe' : path.join(target, 'start.sh');
-    const args = process.platform === 'win32' ? ['/d', '/s', '/c', `""${path.join(target, 'start.cmd')}""`] : [];
-    const child = spawn(command, args, { cwd: os.tmpdir(), stdio: ['ignore', 'pipe', 'pipe'], windowsVerbatimArguments: process.platform === 'win32' });
-    processes.set(t, [...(processes.get(t) ?? []), { child, target }]);
-    const listening = await new Promise((resolve, reject) => {
-        let stderr = '', stdout = '';
-        const timer = setTimeout(() => reject(new Error('启动超时')), 15000);
-        child.once('error', reject);
-        child.stderr.on('data', data => { stderr += data; });
-        child.stdout.on('data', data => {
-            stdout += data;
-            const match = /(?:http:\/\/|监听地址：)(127\.0\.0\.1|0\.0\.0\.0):(\d+)\r?\n/.exec(stdout);
-            if (match) { clearTimeout(timer); resolve({ child, host: match[1], url: `http://127.0.0.1:${match[2]}` }); }
-        });
-        child.once('exit', code => { clearTimeout(timer); reject(new Error(`启动提前结束：${code}\n${stderr}`)); });
-    });
-    const marker = path.join(target, '.running.json');
-    const deadline = Date.now() + 5000;
-    while (!existsSync(marker)) {
-        assert.ok(Date.now() < deadline && child.exitCode === null && child.signalCode === null, '启动脚本未发布运行标记');
-        await delay(25);
-    }
-    return listening;
-}
+import { deploy, fixture, packages, root, run, start, successful } from './deployment-helpers.mjs';
 
 test('部署和启动是不同入口，启动拒绝 Git 更新参数，Node 低版本被拒绝', async () => {
     assert.ok(existsSync(deploy), '需要独立的一键部署脚本');
@@ -157,95 +72,9 @@ test('平台入口实际调用不同脚本并传递退出状态', () => {
     }
 });
 
-test('中央重复部署替换全部程序但保留数据库、账号和配置，启动不依赖源码', async t => {
-    const { target, archive } = await deployCentral(t);
-    const manifest = path.join(target, 'deployment.json');
-    const config = JSON.parse(await readFile(manifest, 'utf8'));
-    assert.equal(config.host, '127.0.0.1');
-    assert.equal(config.port, 0);
-    await writeFile(path.join(target, 'app/obsolete.txt'), 'old program');
-    await writeFile(path.join(config.dataDir, 'keep.txt'), '业务数据');
-    successful(run(deploy, ['--role', 'central', '--target', target, '--package', archive], { env: { DSH_REVIEW_PASSWORD: '' } }));
-    assert.equal(existsSync(path.join(target, 'app/obsolete.txt')), false);
-    assert.equal(await readFile(path.join(config.dataDir, 'keep.txt'), 'utf8'), '业务数据');
-    assert.equal(JSON.parse(await readFile(manifest, 'utf8')).port, 0);
-    assert.doesNotMatch(await readFile(manifest, 'utf8'), /deployment-test-password/);
-    const { url } = await launch(t, target);
-    assert.equal((await (await fetch(`${url}/health`)).json()).service, 'dsh-review-central');
-    assert.equal((await fetch(`${url}/api/v1/auth/session`)).status, 401);
-    const login = await fetch(`${url}/api/v1/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'reviewer', password }) });
-    assert.equal(login.status, 200);
-    assert.equal((await fetch(url)).status, 200);
-    assert.notEqual(run(start, ['--target', target]).status, 0);
-    assert.notEqual(run(deploy, ['--role', 'central', '--target', target, '--package', archive]).status, 0);
-});
-
-test('独立中央以 HTTPS 公开地址默认监听外部网卡，缺省监听配置时仍须登录', async t => {
-    const publicUrl = 'https://review.example.test';
-    const { target } = await deployCentral(t, ['--public-url', publicUrl]);
-    const manifest = path.join(target, 'deployment.json');
-    const config = JSON.parse(await readFile(manifest, 'utf8'));
-    assert.equal(config.host, '0.0.0.0');
-    await t.test('显式回环监听优先并继续要求登录', async t => {
-        const { target: explicitTarget, archive } = await deployCentral(t, ['--public-url', publicUrl]);
-        successful(run(deploy, ['--target', explicitTarget, '--package', archive, '--host', '127.0.0.1']));
-        assert.equal(JSON.parse(await readFile(path.join(explicitTarget, 'deployment.json'), 'utf8')).host, '127.0.0.1');
-        const explicit = await launch(t, explicitTarget);
-        assert.equal(explicit.host, '127.0.0.1');
-        assert.equal((await fetch(`${explicit.url}/api/v1/workbench`)).status, 401);
-    });
-    delete config.host;
-    await writeFile(manifest, JSON.stringify(config));
-    const { host, url } = await launch(t, target);
-    assert.equal(host, '0.0.0.0');
-    assert.equal((await fetch(`${url}/api/v1/workbench`)).status, 401);
-    const login = await fetch(`${url}/api/v1/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'reviewer', password }) });
-    assert.equal(login.status, 200);
-    assert.match(login.headers.get('set-cookie'), /; Secure/);
-    const cookie = login.headers.get('set-cookie').split(';')[0];
-    assert.equal((await fetch(`${url}/api/v1/workbench`, { headers: { cookie } })).status, 200);
-});
-
-test('安装失败不破坏旧部署，数据目录与程序重叠时拒绝', async t => {
-    const { target, directory } = await deployCentral(t);
-    const before = await readFile(path.join(target, 'deployment.json'), 'utf8');
-    const invalid = path.join(directory, 'invalid.tgz');
-    await writeFile(invalid, 'not a package');
-    assert.notEqual(run(deploy, ['--target', target, '--package', invalid]).status, 0);
-    assert.equal(await readFile(path.join(target, 'deployment.json'), 'utf8'), before);
-    assert.ok(existsSync(path.join(target, 'app/node_modules/@dsh-review/server/dist/cli.js')));
-    assert.notEqual(run(deploy, ['--target', target, '--data-dir', path.join(target, 'app/data'), '--package', invalid]).status, 0);
-    assert.equal(existsSync(path.join(target, '.deploy.lock')), false);
-    assert.notEqual(run(deploy, ['--target', root, '--package', invalid]).status, 0);
-});
-
-test('发布配置失败时恢复旧程序和全部启动文件', async t => {
-    const { target, directory, archive } = await deployCentral(t);
-    const files = ['scripts/start.mjs', 'scripts/deployment-common.mjs', 'start.cmd', 'start.sh', 'start.command'];
-    const before = new Map();
-    for (const name of files) {
-        const file = path.join(target, name), marker = name.endsWith('.cmd') ? '\r\nrem old-version\r\n' : '\n';
-        const content = (await readFile(file, 'utf8')) + marker;
-        await writeFile(file, content);
-        before.set(name, content);
-    }
-    const configFile = path.join(target, 'deployment.json'), config = await readFile(configFile, 'utf8');
-    const sentinel = path.join(target, 'app/old-version.txt');
-    await writeFile(sentinel, 'old app');
-    const preload = path.join(directory, 'fail-publish.mjs');
-    await writeFile(preload, `import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';import path from 'node:path';const original=fs.promises.rename;fs.promises.rename=async function(source,dest){if(path.resolve(dest)===${JSON.stringify(configFile)})throw Object.assign(new Error('test-publication-failure'),{code:'EACCES'});return original.call(this,source,dest);};syncBuiltinESMExports();`);
-    const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, deploy, '--target', target, '--package', archive], { cwd: os.tmpdir(), encoding: 'utf8', timeout: 180000 });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /test-publication-failure/);
-    for (const [name, content] of before) assert.equal(await readFile(path.join(target, name), 'utf8'), content);
-    assert.equal(await readFile(sentinel, 'utf8'), 'old app');
-    assert.equal(await readFile(configFile, 'utf8'), config);
-    assert.equal(existsSync(path.join(target, '.deploy.lock')), false);
-});
-
 test('节点覆盖部署保留连接与执行记录，独立启动传递 DSH_HOME 和凭据环境', async t => {
     const directory = await fixture(t);
-    const workspace = await createGitFixture();
+    const workspace = await createGitFixture(t);
     t.after(() => rm(workspace, { recursive: true, force: true }));
     const target = path.join(directory, 'node'), home = path.join(directory, 'dsh-home');
     const fake = path.join(directory, 'fake-dsh.mjs'), output = path.join(directory, 'node-start.json');

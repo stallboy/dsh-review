@@ -8,7 +8,7 @@ import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
 import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
 import { resolveOwner } from '../packages/dsh-plugin/dist/host/reviewers.js';
 import { queryAuditHistoryEnvelope } from '../packages/dsh-plugin/dist/host/audit-history.js';
-import { createGitFixture, runCommand } from './helpers.mjs';
+import { createGitFixture, runCommand, createIsolatedStatePath } from './helpers.mjs';
 import { writeCandidate } from './fixtures/contract.mjs';
 
 const servers = [];
@@ -18,7 +18,7 @@ after(async () => {
 
 async function startApi(root, settingsPatch = {}) {
   const settings = { ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git', runner: 'manual', syncBeforeApprove: false, ...settingsPatch };
-  const api = new ReviewApi({ settings, saveSettings: async (next) => next });
+  const api = new ReviewApi({ settings, saveSettings: async (next) => next, statePath: await createIsolatedStatePath() });
   await api.init();
   const server = createServer((req, res) => { void api.handle(req, res); });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));

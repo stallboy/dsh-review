@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
-import { createGitFixture, runCommand } from './helpers.mjs';
+import { createGitFixture, runCommand, createIsolatedStatePath } from './helpers.mjs';
 import { writeCandidate as writeSchemaCandidate } from './fixtures/contract.mjs';
 
 const servers = [];
@@ -17,7 +17,7 @@ async function startApi(root) {
   const settings = {
     ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git', runner: 'manual', syncBeforeApprove: false,
   };
-  const api = new ReviewApi({ settings, saveSettings: async (next) => next });
+  const api = new ReviewApi({ settings, saveSettings: async (next) => next, statePath: await createIsolatedStatePath() });
   await api.init();
   const server = createServer((req, res) => { void api.handle(req, res); });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -82,7 +82,7 @@ test('切换本地评审仓库后，旧页面无法写入含同一候选的工�
   runCommand('git', ['fetch', first, 'HEAD'], second);
   runCommand('git', ['reset', '--hard', 'FETCH_HEAD'], second);
   const head = runCommand('git', ['rev-parse', 'HEAD'], first).stdout.trim();
-  const api = new ReviewApi({ settings: { ...DEFAULT_SETTINGS, repoRoot: first, owner: 'tester' }, saveSettings: async (next) => next });
+  const api = new ReviewApi({ settings: { ...DEFAULT_SETTINGS, repoRoot: first, owner: 'tester' }, saveSettings: async (next) => next, statePath: await createIsolatedStatePath() });
   await api.init();
   const opened = await api.invoke({ method: 'GET', path: '/candidate', query: { id: guardOf(slug).id, expectedRepoRoot: first } });
   assert.equal(opened.status, 200);

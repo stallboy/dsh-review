@@ -388,7 +388,8 @@ test('外部反馈提案严格收尾并回到共享审核，旧 guard 不提交'
     });
     await api.init();
     const waitJob = async (jobId) => {
-        for (let i = 0; i < 100; i += 1) {
+        const deadline = Date.now() + 60_000;
+        while (Date.now() < deadline) {
             const job = api.jobManager.get(jobId);
             if (job && job.status !== 'running') return job.result;
             await new Promise((r) => setTimeout(r, 25));

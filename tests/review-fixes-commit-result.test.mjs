@@ -40,10 +40,11 @@ async function fixture(t, audit = false) {
 async function resultOf(api, response) {
     assert.equal(response.status, 202, JSON.stringify(response.body));
     const jobId = response.body.jobId;
-    for (let attempt = 0; attempt < 500; attempt++) {
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
         const job = api.jobManager.get(jobId);
         if (job.status !== 'running') return job.result;
-        await delay(20);
+        await delay(25);
     }
     throw new Error('等待任务结束超时');
 }

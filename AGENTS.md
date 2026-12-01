@@ -71,9 +71,9 @@
    ```bash
    npm run typecheck
    npm run build
-   node --test --test-reporter=tap tests/*.test.mjs
+   node scripts/run-tests.mjs
    ```
-   > **并行与串行说明**：默认鼓励并行运行以缩短耗时；若当前环境触发遗留测试夹具冲突，可临时附加 `--test-concurrency=1` 完成验证并记录冲突源头以便根治，不得长期以串行掩盖测试隔离缺陷。
+   > **并行运行说明**：`scripts/run-tests.mjs` 自动完成进程级 `DSH_HOME` / `%TEMP%` 沙箱隔离、LPT 长尾优先排程与自适应并发度（支持 `--concurrency=<N>` / `TEST_CONCURRENCY` 覆盖），且所有测试亦兼容原生 `node --test` 并发执行；不得再依赖 `--test-concurrency=1` 掩盖隔离缺陷。
 3. **同 SHA 证据复用**：最终提交通过全量终验后，只要 SHA 未变，审查与合并阶段直接复核该次输出，不重复全量跑测。
 
 ### 5.2 测试纪律

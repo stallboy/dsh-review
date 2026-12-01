@@ -325,7 +325,7 @@ test('Phase 2A: Job.stage / Job.stages 6 步进度、Git baseBranch 对齐校验
   t.after(() => rm(stateDir, { recursive: true, force: true, maxRetries: 3 }));
   const api = new ReviewApi({
     settings: { ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git', syncBeforeApprove: false },
-    stateDir,
+    statePath: path.join(stateDir, 'runtime-state.json'),
     saveSettings: async () => {},
   });
   const store = new ReviewStore(root);

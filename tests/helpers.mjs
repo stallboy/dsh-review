@@ -1,14 +1,53 @@
 import { spawnSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { chmod, cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // 批量测试临时仓库时，fsmonitor 守护进程会累积并让 git add 卡在 IPC。
 // 用可继承的 GIT_CONFIG_* 禁用它，使测试与被测插件启动的 Git 子进程都生效。
-process.env.GIT_CONFIG_COUNT ??= '1';
-process.env.GIT_CONFIG_KEY_0 ??= 'core.fsmonitor';
-process.env.GIT_CONFIG_VALUE_0 ??= 'false';
+function ensureFsmonitorDisabled() {
+  const existingCount = Number.parseInt(process.env.GIT_CONFIG_COUNT ?? '0', 10);
+  const count = Number.isInteger(existingCount) && existingCount > 0 ? existingCount : 0;
+  for (let i = 0; i < count; i += 1) {
+    if ((process.env[`GIT_CONFIG_KEY_${i}`] ?? '').toLowerCase() === 'core.fsmonitor') {
+      process.env[`GIT_CONFIG_VALUE_${i}`] = 'false';
+      return;
+    }
+  }
+  process.env.GIT_CONFIG_COUNT = String(count + 1);
+  process.env[`GIT_CONFIG_KEY_${count}`] = 'core.fsmonitor';
+  process.env[`GIT_CONFIG_VALUE_${count}`] = 'false';
+}
+
+ensureFsmonitorDisabled();
+
+const trackedTempDirs = new Set();
+
+function trackTempDir(dir) {
+  trackedTempDirs.add(dir);
+  return dir;
+}
+
+// 进程退出兜底回收，避免单跑任意测试文件且未显式 t.after(rm) 时向系统 %TEMP% 持续泄漏目录。
+process.on('exit', () => {
+  for (const dir of trackedTempDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // 忽略退出阶段瞬态占用
+    }
+  }
+});
+
+// 若未由统一运行器注入隔离 DSH_HOME，则按进程自动分配临时 DSH_HOME，
+// 避免直接运行原生 `node --test tests/*.test.mjs` 时跨进程竞态写入真实 ~/.dsh/dsh-code-review/*。
+if (!process.env.DSH_HOME) {
+  const isolatedHome = mkdtempSync(path.join(os.tmpdir(), 'dsh-test-home-'));
+  trackTempDir(isolatedHome);
+  process.env.DSH_HOME = isolatedHome;
+}
 
 const fixturesDir = path.dirname(fileURLToPath(import.meta.url));
 const fixtureGitName = 'audit-test';
@@ -19,6 +58,7 @@ export function runCommand(command, args, cwd, input) {
     cwd,
     encoding: 'utf8',
     input,
+    windowsHide: true,
     env: {
       ...process.env,
       GIT_AUTHOR_NAME: fixtureGitName,
@@ -34,22 +74,59 @@ export function runCommand(command, args, cwd, input) {
   return result;
 }
 
-export async function createGitFixture() {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-audit-test-'));
-  await mkdir(path.join(root, 'src'), { recursive: true });
-  await writeFile(path.join(root, 'src', 'math.js'), 'export const add = (a, b) => a - b;\n', 'utf8');
-  await writeFile(
-    path.join(root, 'package.json'),
-    `${JSON.stringify({ name: 'audit-fixture', private: true, type: 'module' }, null, 2)}\n`,
-    'utf8',
-  );
-  runCommand('git', ['init', '-q'], root);
-  runCommand('git', ['config', '--local', 'user.name', fixtureGitName], root);
-  runCommand('git', ['config', '--local', 'user.email', fixtureGitEmail], root);
-  runCommand('git', ['config', '--local', 'core.autocrlf', 'false'], root);
-  runCommand('git', ['add', '-A'], root);
-  runCommand('git', ['commit', '-q', '-m', 'baseline'], root);
+let templateGitPromise = null;
+
+async function ensureGitFixtureTemplate() {
+  if (!templateGitPromise) {
+    templateGitPromise = (async () => {
+      const template = trackTempDir(await mkdtemp(path.join(os.tmpdir(), 'dsh-audit-tpl-')));
+      await mkdir(path.join(template, 'src'), { recursive: true });
+      await writeFile(path.join(template, 'src', 'math.js'), 'export const add = (a, b) => a - b;\n', 'utf8');
+      await writeFile(
+        path.join(template, 'package.json'),
+        `${JSON.stringify({ name: 'audit-fixture', private: true, type: 'module' }, null, 2)}\n`,
+        'utf8',
+      );
+      runCommand('git', ['init', '-q'], template);
+      runCommand('git', ['config', '--local', 'user.name', fixtureGitName], template);
+      runCommand('git', ['config', '--local', 'user.email', fixtureGitEmail], template);
+      runCommand('git', ['config', '--local', 'core.autocrlf', 'false'], template);
+      runCommand('git', ['config', '--local', 'core.fsmonitor', 'false'], template);
+      runCommand('git', ['add', '-A'], template);
+      runCommand('git', ['commit', '-q', '-m', 'baseline'], template);
+      return template;
+    })().catch((error) => {
+      templateGitPromise = null;
+      throw error;
+    });
+  }
+  return templateGitPromise;
+}
+
+/** 从进程内只读模板快速拷贝独立 Git 仓库，减少重复子进程启动并自动追踪退出清理。 */
+export async function createGitFixture(t) {
+  const template = await ensureGitFixtureTemplate();
+  const root = trackTempDir(await mkdtemp(path.join(os.tmpdir(), 'dsh-audit-test-')));
+  await cp(template, root, { recursive: true });
+  if (t && typeof t.after === 'function') {
+    t.after(async () => {
+      trackedTempDirs.delete(root);
+      await rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }).catch(() => undefined);
+    });
+  }
   return root;
+}
+
+/** 创建自动回收的独立 runtime-state.json 路径，避免 ReviewApi 回落共享状态文件。 */
+export async function createIsolatedStatePath(t, prefix = 'dcr-state-') {
+  const dir = trackTempDir(await mkdtemp(path.join(os.tmpdir(), prefix)));
+  if (t && typeof t.after === 'function') {
+    t.after(async () => {
+      trackedTempDirs.delete(dir);
+      await rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }).catch(() => undefined);
+    });
+  }
+  return path.join(dir, 'runtime-state.json');
 }
 
 /** 默认审查替身会为成功路径生成一份候选和一份报告。 */
@@ -71,8 +148,14 @@ export function invalidCandidateAgentPath() {
 }
 
 /** 替身可在 DSH 命令入口后直接运行审查夹具，测试无需调用模型。 */
-export async function createFakeDshCommand() {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-audit-dsh-'));
+export async function createFakeDshCommand(t) {
+  const dir = trackTempDir(await mkdtemp(path.join(os.tmpdir(), 'dsh-audit-dsh-')));
+  if (t && typeof t.after === 'function') {
+    t.after(async () => {
+      trackedTempDirs.delete(dir);
+      await rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }).catch(() => undefined);
+    });
+  }
   if (process.platform === 'win32') {
     const file = path.join(dir, 'dsh.cmd');
     await writeFile(file, `@echo off\r\n"${process.execPath}" "${fakeAuditAgentPath()}"\r\n`, 'utf8');

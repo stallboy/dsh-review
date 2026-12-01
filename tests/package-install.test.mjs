@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFile, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stageCentralWeb } from '../scripts/stage-central-web.mjs';
+import { createPackDir, installArchiveIsolated, runNpm, runPackIsolated } from './pack-helpers.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -15,30 +18,11 @@ function run(command, args, cwd, env = {}) {
     return result.stdout;
 }
 
-function npm(command, cwd) {
-    const result = spawnSync(command, { cwd, shell: true, encoding: 'utf8', windowsHide: true, timeout: 120000 });
-    assert.equal(result.status, 0, `${result.error ?? ''}\n${result.stdout}\n${result.stderr}`);
-    return result.stdout;
-}
-
-async function install(t, artifact) {
-    const scratch = os.tmpdir();
-    await mkdir(scratch, { recursive: true });
-    const directory = await mkdtemp(path.join(scratch, 'package-install-'));
-    t.after(async () => {
-        assert.ok(path.resolve(directory).startsWith(path.resolve(scratch) + path.sep));
-        await rm(directory, { recursive: true, force: true });
-    });
-    await writeFile(path.join(directory, 'package.json'), '{"private":true,"type":"module"}\n');
-    await copyFile(path.join(root, 'dist', artifact), path.join(directory, 'artifact.tgz'));
-    npm('npm install ./artifact.tgz --offline --omit=dev --ignore-scripts --no-audit --no-fund --cache ./cache', directory);
-    return directory;
-}
-
 test('独立插件包离线安装后可加载宿主、界面和资源，不携带中央应用', async t => {
-    npm('npm run pack:plugin', root);
-    const directory = await install(t, 'dsh-code-review-0.3.0.tgz');
-    const help = npm('npm exec --offline -- dsh-review-validate --help', directory);
+    const packDir = await createPackDir(t, 'package-install-plugin-');
+    runPackIsolated('plugin', packDir);
+    const directory = await installArchiveIsolated(t, path.join(packDir, 'dsh-code-review-0.3.0.tgz'), 'package-install-');
+    const help = runNpm('npm exec --offline -- dsh-review-validate --help', directory);
     assert.match(help, /只读检查 Frontmatter/);
     run(process.execPath, ['--input-type=module', '-e', `
         import assert from 'node:assert/strict';
@@ -110,9 +94,21 @@ test('独立插件包离线安装后可加载宿主、界面和资源，不携�
 });
 
 test('独立中央服务包离线安装后提供 API、Web 静态资源和 CLI', async t => {
-    await writeFile(path.join(root, 'apps/server/dist/public/obsolete.js'), 'obsolete');
-    npm('npm run pack:central', root);
-    const directory = await install(t, 'dsh-review-server-0.1.0.tgz');
+    // 独立目录验证 stageCentralWeb 会先清理陈旧静态资源，避免污染工作区 apps/server/dist/public/
+    const stageTestDir = await mkdtemp(path.join(os.tmpdir(), 'stage-central-web-'));
+    t.after(() => rm(stageTestDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+    await mkdir(stageTestDir, { recursive: true });
+    await writeFile(path.join(stageTestDir, 'obsolete.js'), 'obsolete');
+    await stageCentralWeb({
+        source: path.join(root, 'apps/web/dist'),
+        destination: stageTestDir,
+    });
+    assert.equal(existsSync(path.join(stageTestDir, 'obsolete.js')), false, 'stageCentralWeb 必须清理陈旧静态产物');
+    assert.equal(existsSync(path.join(stageTestDir, 'index.html')), true);
+
+    const packDir = await createPackDir(t, 'package-install-central-');
+    runPackIsolated('central', packDir);
+    const directory = await installArchiveIsolated(t, path.join(packDir, 'dsh-review-server-0.1.0.tgz'), 'package-install-');
     const manifest = JSON.parse(await readFile(path.join(directory, 'node_modules/@dsh-review/server/package.json'), 'utf8'));
     assert.equal(manifest.bin['dsh-review-central'], 'dist/cli.js');
     run(process.execPath, ['--input-type=module', '-e', `
