@@ -122,8 +122,10 @@ export class DshEventStreamParser {
             return false;
         }
 
-        if (obj['structured_output'] !== undefined) {
-            this.structuredOutput = obj['structured_output'];
+        // 仅非 null 纯对象视为有效 structured_output；null 或非对象时回退后续 result/assistant 提取或交由上层降级。
+        const structured = obj['structured_output'];
+        if (structured !== null && typeof structured === 'object' && !Array.isArray(structured)) {
+            this.structuredOutput = structured;
             this.hasStructuredOutput = true;
             return true;
         }
@@ -211,7 +213,13 @@ export class DshEventStreamParser {
         }
 
         // 若本身就是非包裹结构的纯 JSON 载荷（如直接输出 { verdict, ... } 或 { leads, ... }），保留原行供 JSON 解析
-        if (!eventType && !role && !('tool_call_id' in obj) && !('tool_use_id' in obj)) {
+        if (
+            !eventType &&
+            !role &&
+            !('tool_call_id' in obj) &&
+            !('tool_use_id' in obj) &&
+            !('structured_output' in obj)
+        ) {
             this.appendText(trimmed, true);
             return true;
         }

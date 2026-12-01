@@ -106,6 +106,10 @@ export function probeStageExecutors(
     return { executors, availableRunners };
 }
 
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 async function runExternalExecutor(
     executor: 'codex' | 'claude',
     request: StageRunRequest,
@@ -182,15 +186,18 @@ async function runExternalExecutor(
         let parsed: unknown;
         if (executor === 'codex') {
             const fromFile = await readFile(outputPath, 'utf8').catch(() => '');
-            parsed = parseJsonPayload(fromFile) ?? parseJsonPayload(stdoutTail.join('\n'));
+            const fileParsed = parseJsonPayload(fromFile);
+            parsed = isJsonObject(fileParsed)
+                ? fileParsed
+                : parseJsonPayload(stdoutTail.join('\n'));
         } else {
             parsed = streamParser.extractJsonOutput();
         }
-        if (parsed === undefined) {
+        if (!isJsonObject(parsed)) {
             return {
                 ok: false,
                 reason: 'invalid_output',
-                diagnostic: `${executor} 未输出合法结构化 JSON`,
+                diagnostic: `${executor} 未输出合法结构化 JSON 对象`,
             };
         }
         return { ok: true, output: parsed, executorUsed: executor };
@@ -254,11 +261,11 @@ async function runNativeHarnessSubagent(request: StageRunRequest): Promise<Stage
         };
     }
     const parsed = streamParser.extractJsonOutput();
-    if (parsed === undefined) {
+    if (!isJsonObject(parsed)) {
         return {
             ok: false,
             reason: 'invalid_output',
-            diagnostic: 'dsh-subagent 未输出合法结构化 JSON',
+            diagnostic: 'dsh-subagent 未输出合法结构化 JSON 对象',
         };
     }
     return { ok: true, output: parsed, executorUsed: 'dsh-subagent' };

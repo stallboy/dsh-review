@@ -304,6 +304,8 @@ export class AuditStageSession {
     private taskSeq = 0;
     private published = false;
     private stopUnknownReason: string | null = null;
+    /** I18：子阶段交接还原失败或工作区残留脏态时的粘滞阻断原因，阻断后续阶段与发布。 */
+    private dirtyWorkspaceReason: string | null = null;
     private activeWork: string | null = null;
     private historyCache: AuditHistorySnapshot | undefined;
     private reviewersCache: ReviewersConfig | undefined;
@@ -324,6 +326,10 @@ export class AuditStageSession {
 
     getStopUnknownReason(): string | null {
         return this.stopUnknownReason;
+    }
+
+    getDirtyWorkspaceReason(): string | null {
+        return this.dirtyWorkspaceReason;
     }
 
     private async getHistory(): Promise<AuditHistorySnapshot> {
@@ -451,15 +457,23 @@ export class AuditStageSession {
         return { valid, errors };
     }
 
-    /** I18 / SPEC §5.6：子阶段交接前强制还原所有非 .ai-review/ 改动、清空 .tmp/ 并核验业务工作区干净。 */
+    /** I18：子阶段交接前强制还原所有非 .ai-review/ 改动、清空 .tmp/ 并核验业务工作区干净；失败时置粘滞脏态阻断后续阶段与发布。 */
     private async cleanupAfterSubStage(): Promise<void> {
-        await this.options.vcs.revertBusinessWorkspace();
-        await rm(path.join(this.options.root, '.tmp'), { recursive: true, force: true });
-        const clean = await this.options.vcs.ensureCleanWorkspace();
-        if (!clean.clean) {
-            throw new Error(
-                `子阶段交接还原后工作区仍存在非 .ai-review/ 残留：${clean.dirtyPaths.join(', ')}`,
-            );
+        try {
+            await this.options.vcs.revertBusinessWorkspace();
+            await rm(path.join(this.options.root, '.tmp'), { recursive: true, force: true });
+            const clean = await this.options.vcs.ensureCleanWorkspace();
+            if (!clean.clean) {
+                throw new Error(
+                    `子阶段交接还原后工作区仍存在非 .ai-review/ 残留：${clean.dirtyPaths.join(', ') || clean.message}`,
+                );
+            }
+        } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            if (!this.dirtyWorkspaceReason) {
+                this.dirtyWorkspaceReason = `子阶段交接还原失败，工作区处于脏态，已阻断后续阶段与发布：${detail}`;
+            }
+            throw new Error(this.dirtyWorkspaceReason);
         }
     }
 
@@ -471,6 +485,9 @@ export class AuditStageSession {
     ): Promise<unknown> {
         if (this.stopUnknownReason) {
             throw new AuditStopUnknown(this.stopUnknownReason);
+        }
+        if (this.dirtyWorkspaceReason) {
+            throw new Error(this.dirtyWorkspaceReason);
         }
         if (this.published) throw new Error('本轮审查已发布，不能继续派发阶段任务');
         // 须在首个 await 前同步抢占独占权，防止并发阶段或发布交错还原共享工作区或提前清除 stageProcessActive。
@@ -592,7 +609,17 @@ export class AuditStageSession {
                     throw error;
                 }
                 if (!cleanupAttempted && !skipCatchCleanup) {
-                    await this.cleanupAfterSubStage().catch(() => undefined);
+                    // I18：异常分支还原失败不得吞错，由 cleanupAfterSubStage 置粘滞脏态阻断后续阶段与发布。
+                    try {
+                        await this.cleanupAfterSubStage();
+                    } catch (cleanupError) {
+                        const origDetail = error instanceof Error ? error.message : String(error);
+                        const cleanDetail =
+                            cleanupError instanceof Error
+                                ? cleanupError.message
+                                : String(cleanupError);
+                        throw new Error(`${cleanDetail}（原阶段错误：${origDetail}）`);
+                    }
                 }
                 throw error;
             } finally {
@@ -995,286 +1022,293 @@ export class AuditStageSession {
 
         const artifactRel = `.ai-review/audits/${this.options.auditId}/stage-${taskId}`;
         const artifactAbs = await createArtifactDirectory(this.options.root, artifactRel);
-        const reviewers = await this.getReviewers();
+        let preserveForStopUnknown = false;
+        try {
+            const reviewers = await this.getReviewers();
 
-        const prompt = await renderAuditTemplate('patch', {
-            auditId: this.options.auditId,
-            baseRevision: this.options.baseRevision,
-            scope: this.options.scope || '.',
-            vcsType: this.options.vcs.type,
-            taskId,
-            subjectId,
-            confirmedFact: verified.reason,
-            evidence: verified.evidence,
-            auditType,
-            allowedPaths,
-            acceptance,
-            gateCommands,
-            ownerRouting: { defaultOwner: reviewers.defaultOwner },
-            candidate: {
-                artifactDir: artifactAbs,
-                artifactRelDir: artifactRel,
-                ...(typeof task['approach'] === 'string' && task['approach'].trim()
-                    ? { approach: task['approach'].trim() }
-                    : {}),
-                ...(typeof task['optionId'] === 'string' && task['optionId'].trim()
-                    ? { suggestedOptionId: task['optionId'].trim() }
-                    : {}),
-            },
-            existingIssue: existing
-                ? {
-                      id: existing.id,
-                      findingId: existing.meta.findingId,
-                      status: existing.meta.status,
-                      guard: {
-                          expectedRevision: existing.meta.recordRevision,
-                          expectedOwner: existing.meta.owner,
-                          expectedUpdatedAt: existing.meta.updatedAt,
-                      },
-                      optionIds: existing.meta.options.map((o) => o.id),
-                      currentPatches: Object.fromEntries(
-                          existing.meta.options.map((o) => [o.id, o.currentPatch]),
-                      ),
-                      retiredOptionIds: [...retiredSet],
-                  }
-                : null,
-        });
+            const prompt = await renderAuditTemplate('patch', {
+                auditId: this.options.auditId,
+                baseRevision: this.options.baseRevision,
+                scope: this.options.scope || '.',
+                vcsType: this.options.vcs.type,
+                taskId,
+                subjectId,
+                confirmedFact: verified.reason,
+                evidence: verified.evidence,
+                auditType,
+                allowedPaths,
+                acceptance,
+                gateCommands,
+                ownerRouting: { defaultOwner: reviewers.defaultOwner },
+                candidate: {
+                    artifactDir: artifactAbs,
+                    artifactRelDir: artifactRel,
+                    ...(typeof task['approach'] === 'string' && task['approach'].trim()
+                        ? { approach: task['approach'].trim() }
+                        : {}),
+                    ...(typeof task['optionId'] === 'string' && task['optionId'].trim()
+                        ? { suggestedOptionId: task['optionId'].trim() }
+                        : {}),
+                },
+                existingIssue: existing
+                    ? {
+                          id: existing.id,
+                          findingId: existing.meta.findingId,
+                          status: existing.meta.status,
+                          guard: {
+                              expectedRevision: existing.meta.recordRevision,
+                              expectedOwner: existing.meta.owner,
+                              expectedUpdatedAt: existing.meta.updatedAt,
+                          },
+                          optionIds: existing.meta.options.map((o) => o.id),
+                          currentPatches: Object.fromEntries(
+                              existing.meta.options.map((o) => [o.id, o.currentPatch]),
+                          ),
+                          retiredOptionIds: [...retiredSet],
+                      }
+                    : null,
+            });
 
-        const outcome = await runWithHandoffCleanup(prompt, PATCH_SCHEMA, artifactAbs);
-        if (!outcome.ok) {
-            this.stageFailures += 1;
-            await rm(artifactAbs, { recursive: true, force: true }).catch(() => undefined);
-            return {
-                ok: false,
-                stage,
-                taskId,
-                reason: outcome.reason,
-                diagnostic: outcome.diagnostic,
-            };
-        }
+            const outcome = await runWithHandoffCleanup(prompt, PATCH_SCHEMA, artifactAbs);
+            if (!outcome.ok) {
+                this.stageFailures += 1;
+                return {
+                    ok: false,
+                    stage,
+                    taskId,
+                    reason: outcome.reason,
+                    diagnostic: outcome.diagnostic,
+                };
+            }
 
-        const data = asObj(outcome.output, 'patch.output');
-        if (data['status'] === 'blocked') {
-            await rm(artifactAbs, { recursive: true, force: true }).catch(() => undefined);
-            return {
-                ok: true,
-                stage,
-                taskId,
-                status: 'blocked',
-                reason: oneLine(String(data['reason'] ?? '无法生成安全补丁')),
-                tradeoff: oneLine(String(data['tradeoff'] ?? '')),
-                executorUsed: outcome.executorUsed ?? runner,
-            };
-        }
+            const data = asObj(outcome.output, 'patch.output');
+            if (data['status'] === 'blocked') {
+                return {
+                    ok: true,
+                    stage,
+                    taskId,
+                    status: 'blocked',
+                    reason: oneLine(String(data['reason'] ?? '无法生成安全补丁')),
+                    tradeoff: oneLine(String(data['tradeoff'] ?? '')),
+                    executorUsed: outcome.executorUsed ?? runner,
+                };
+            }
 
-        // 登记前即强校验 optionId、归属与 2 方案名额上限；畸形产物直接拒绝且不占死名额
-        const optionId = typeof data['optionId'] === 'string' ? data['optionId'].trim() : '';
-        if (!optionId || !OPTION_ID_PATTERN.test(optionId)) {
-            await rm(artifactAbs, { recursive: true, force: true }).catch(() => undefined);
-            return {
-                ok: false,
-                stage,
-                taskId,
-                reason: 'invalid_output',
-                diagnostic: `patch 返回的 optionId 缺失或格式非法（须匹配 ^[a-z0-9][a-z0-9-]{0,63}$）：${optionId || '(空)'}；未占用方案名额，可修正重交`,
-            };
-        }
-        if (retiredSet.has(optionId)) {
-            await rm(artifactAbs, { recursive: true, force: true }).catch(() => undefined);
-            return {
-                ok: false,
-                stage,
-                taskId,
-                reason: 'invalid_output',
-                diagnostic: `optionId（${optionId}）已在该问题的历史周期中退役，不得复用；未占用方案名额，请换用新 optionId 重交`,
-            };
-        }
-        if (existingProposals.some((p) => p.proposal.optionId === optionId)) {
-            await rm(artifactAbs, { recursive: true, force: true }).catch(() => undefined);
-            return {
-                ok: false,
-                stage,
-                taskId,
-                reason: 'invalid_output',
-                diagnostic: `同轮已登记过 optionId=${optionId} 的方案，互斥备选须使用不同 optionId；未占用额外名额`,
-            };
-        }
-        if (
-            existing &&
-            !(existing.meta.status === 'approved' || existing.meta.status === 'resolved')
-        ) {
-            const mergedOptionIds = new Set([
-                ...existing.meta.options.map((o) => o.id),
-                ...existingProposals.map((p) => p.proposal.optionId),
-                optionId,
-            ]);
-            if (mergedOptionIds.size > 2) {
-                await rm(artifactAbs, { recursive: true, force: true }).catch(() => undefined);
+            // 登记前即强校验 optionId、归属与 2 方案名额上限；畸形产物直接拒绝且不占死名额
+            const optionId = typeof data['optionId'] === 'string' ? data['optionId'].trim() : '';
+            if (!optionId || !OPTION_ID_PATTERN.test(optionId)) {
                 return {
                     ok: false,
                     stage,
                     taskId,
                     reason: 'invalid_output',
-                    diagnostic: `跨轮更新问题 ${existing.meta.findingId} 时，已有方案与新增方案总数超过 2 个上限（当前已有：${existing.meta.options.map((o) => o.id).join(', ')}）`,
+                    diagnostic: `patch 返回的 optionId 缺失或格式非法（须匹配 ^[a-z0-9][a-z0-9-]{0,63}$）：${optionId || '(空)'}；未占用方案名额，可修正重交`,
                 };
             }
-        }
+            if (retiredSet.has(optionId)) {
+                return {
+                    ok: false,
+                    stage,
+                    taskId,
+                    reason: 'invalid_output',
+                    diagnostic: `optionId（${optionId}）已在该问题的历史周期中退役，不得复用；未占用方案名额，请换用新 optionId 重交`,
+                };
+            }
+            if (existingProposals.some((p) => p.proposal.optionId === optionId)) {
+                return {
+                    ok: false,
+                    stage,
+                    taskId,
+                    reason: 'invalid_output',
+                    diagnostic: `同轮已登记过 optionId=${optionId} 的方案，互斥备选须使用不同 optionId；未占用额外名额`,
+                };
+            }
+            if (
+                existing &&
+                !(existing.meta.status === 'approved' || existing.meta.status === 'resolved')
+            ) {
+                const mergedOptionIds = new Set([
+                    ...existing.meta.options.map((o) => o.id),
+                    ...existingProposals.map((p) => p.proposal.optionId),
+                    optionId,
+                ]);
+                if (mergedOptionIds.size > 2) {
+                    return {
+                        ok: false,
+                        stage,
+                        taskId,
+                        reason: 'invalid_output',
+                        diagnostic: `跨轮更新问题 ${existing.meta.findingId} 时，已有方案与新增方案总数超过 2 个上限（当前已有：${existing.meta.options.map((o) => o.id).join(', ')}）`,
+                    };
+                }
+            }
 
-        const realRoot = await realpath(this.options.root);
-        const realArtifactAbs = await realpath(artifactAbs);
-        const normalizeCmp = (p: string): string =>
-            process.platform === 'win32' ? p.toLowerCase() : p;
-        const isInsideDir = (baseDir: string, candidate: string): boolean => {
-            const rel = path.relative(normalizeCmp(baseDir), normalizeCmp(candidate));
-            return (
-                Boolean(rel) &&
-                rel !== '..' &&
-                !rel.startsWith(`..${path.sep}`) &&
-                !path.isAbsolute(rel)
-            );
-        };
-        const patchPathRaw = typeof data['patchPath'] === 'string' ? data['patchPath'].trim() : '';
-        let patchAbs = patchPathRaw ? path.resolve(realRoot, patchPathRaw) : '';
-        if (patchPathRaw && path.isAbsolute(patchPathRaw)) {
-            const configuredRoot = path.resolve(this.options.root);
-            if (isInsideDir(configuredRoot, patchAbs)) {
-                const relFromConfiguredRoot = path.relative(configuredRoot, patchAbs);
-                patchAbs = path.resolve(realRoot, relFromConfiguredRoot);
+            const realRoot = await realpath(this.options.root);
+            const realArtifactAbs = await realpath(artifactAbs);
+            const normalizeCmp = (p: string): string =>
+                process.platform === 'win32' ? p.toLowerCase() : p;
+            const isInsideDir = (baseDir: string, candidate: string): boolean => {
+                const rel = path.relative(normalizeCmp(baseDir), normalizeCmp(candidate));
+                return (
+                    Boolean(rel) &&
+                    rel !== '..' &&
+                    !rel.startsWith(`..${path.sep}`) &&
+                    !path.isAbsolute(rel)
+                );
+            };
+            const patchPathRaw =
+                typeof data['patchPath'] === 'string' ? data['patchPath'].trim() : '';
+            let patchAbs = patchPathRaw ? path.resolve(realRoot, patchPathRaw) : '';
+            if (patchPathRaw && path.isAbsolute(patchPathRaw)) {
+                const configuredRoot = path.resolve(this.options.root);
+                if (isInsideDir(configuredRoot, patchAbs)) {
+                    const relFromConfiguredRoot = path.relative(configuredRoot, patchAbs);
+                    patchAbs = path.resolve(realRoot, relFromConfiguredRoot);
+                }
+            }
+            const realPatchAbs = patchAbs ? await realpath(patchAbs).catch(() => null) : null;
+            if (!patchPathRaw || !realPatchAbs || !isInsideDir(realArtifactAbs, realPatchAbs)) {
+                return {
+                    ok: false,
+                    stage,
+                    taskId,
+                    reason: 'invalid_output',
+                    diagnostic: `patchPath 必须位于本阶段产物目录内：${patchPathRaw}`,
+                };
+            }
+
+            const patchPathRel = path.relative(realRoot, realPatchAbs).split(path.sep).join('/');
+            const patchRead = await auditFiles(this.options.root, {
+                op: 'read',
+                paths: [patchPathRel],
+            }).catch(() => null);
+            const patchBytes = patchRead?.bytes ?? null;
+            if (!patchBytes || patchBytes.length === 0) {
+                return {
+                    ok: false,
+                    stage,
+                    taskId,
+                    reason: 'invalid_output',
+                    diagnostic: '补丁文件不存在或为空',
+                };
+            }
+            const patchText = patchBytes.toString('utf8');
+            const parsedPatch = parsePatch(patchText);
+            if (parsedPatch.unsafeModes.length > 0) {
+                return {
+                    ok: false,
+                    stage,
+                    taskId,
+                    reason: 'invalid_output',
+                    diagnostic: `补丁包含禁止的文件模式（${parsedPatch.unsafeModes.join(', ')}），禁止符号链接或子模块变更`,
+                };
+            }
+            const allowedSet = new Set(allowedPaths);
+            if (
+                parsedPatch.paths.length === 0 ||
+                parsedPatch.paths.some(
+                    (p) => !validSourcePath(p) || isAiReviewPath(p) || !allowedSet.has(p),
+                )
+            ) {
+                return {
+                    ok: false,
+                    stage,
+                    taskId,
+                    reason: 'invalid_output',
+                    diagnostic: '补丁触及了允许范围之外或禁止路径',
+                };
+            }
+
+            // I18：仅做不改写业务文件的只读应用预检，严禁应用补丁或跑修复门禁！
+            const precheck = await this.options.vcs.checkPatch(patchAbs);
+            if (!precheck.ok) {
+                return {
+                    ok: false,
+                    stage,
+                    taskId,
+                    reason: 'invalid_output',
+                    diagnostic: `补丁在基线 ${this.options.baseRevision} 只读应用预检失败：${precheck.message}；未占用名额，可修正重交`,
+                };
+            }
+
+            const rawConf =
+                typeof data['confidence'] === 'number' && Number.isFinite(data['confidence'])
+                    ? data['confidence']
+                    : 80;
+            const confidence = Number.isInteger(rawConf)
+                ? Math.max(0, Math.min(1, rawConf / 100))
+                : Math.max(0, Math.min(1, rawConf));
+            const humanDecisions: HumanDecision[] = Array.isArray(data['humanDecisions'])
+                ? (data['humanDecisions'] as unknown[])
+                      .filter((d): d is Record<string, unknown> =>
+                          Boolean(d && typeof d === 'object' && !Array.isArray(d)),
+                      )
+                      .map((d, idx) => ({
+                          id:
+                              typeof d['id'] === 'string' && d['id'].trim()
+                                  ? d['id'].trim()
+                                  : `h${String(idx + 1)}`,
+                          question: oneLine(String(d['question'] ?? '')),
+                          ...(typeof d['note'] === 'string' && d['note'].trim()
+                              ? { note: oneLine(d['note']) }
+                              : {}),
+                      }))
+                      .filter((d) => d.question.length > 0)
+                : [];
+
+            const proposal: PublishedPatchProposal = {
+                optionId,
+                title: oneLine(String(data['title'] ?? data['summary'] ?? optionId)) || optionId,
+                tradeoff:
+                    oneLine(String(data['tradeoff'] ?? data['reason'] ?? '见方案说明')) ||
+                    '见方案说明',
+                confidence,
+                auditType,
+                gateChecks: gateCommands,
+                humanDecisions,
+                patchText,
+                patchBytes,
+                summary: oneLine(String(data['summary'] ?? '')),
+            };
+
+            const list = this.proposalsBySubject.get(subjectId) ?? [];
+            list.push({
+                subjectId,
+                ...(requestedFindingId ? { findingId: requestedFindingId } : {}),
+                proposal,
+            });
+            this.proposalsBySubject.set(subjectId, list);
+
+            return {
+                ok: true,
+                stage,
+                taskId,
+                status: 'ready',
+                optionId,
+                registeredCount: list.length,
+                patchStats: parsedPatch.stats,
+                executorUsed: outcome.executorUsed ?? runner,
+                ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
+            };
+        } catch (error) {
+            if (error instanceof AuditStopUnknown) {
+                preserveForStopUnknown = true;
+            }
+            throw error;
+        } finally {
+            // I18：无论 patch 阶段正常返回或抛异常均清理临时目录 stage-<taskId>；仅 AuditStopUnknown 保留现场勿删。
+            if (!preserveForStopUnknown && !this.stopUnknownReason) {
+                await rm(artifactAbs, { recursive: true, force: true }).catch(() => undefined);
             }
         }
-        const realPatchAbs = patchAbs ? await realpath(patchAbs).catch(() => null) : null;
-        if (!patchPathRaw || !realPatchAbs || !isInsideDir(realArtifactAbs, realPatchAbs)) {
-            await rm(artifactAbs, { recursive: true, force: true }).catch(() => undefined);
-            return {
-                ok: false,
-                stage,
-                taskId,
-                reason: 'invalid_output',
-                diagnostic: `patchPath 必须位于本阶段产物目录内：${patchPathRaw}`,
-            };
-        }
-
-        const patchPathRel = path.relative(realRoot, realPatchAbs).split(path.sep).join('/');
-        const patchRead = await auditFiles(this.options.root, {
-            op: 'read',
-            paths: [patchPathRel],
-        }).catch(() => null);
-        const patchBytes = patchRead?.bytes ?? null;
-        if (!patchBytes || patchBytes.length === 0) {
-            await rm(artifactAbs, { recursive: true, force: true }).catch(() => undefined);
-            return {
-                ok: false,
-                stage,
-                taskId,
-                reason: 'invalid_output',
-                diagnostic: '补丁文件不存在或为空',
-            };
-        }
-        const patchText = patchBytes.toString('utf8');
-        const parsedPatch = parsePatch(patchText);
-        if (parsedPatch.unsafeModes.length > 0) {
-            await rm(artifactAbs, { recursive: true, force: true }).catch(() => undefined);
-            return {
-                ok: false,
-                stage,
-                taskId,
-                reason: 'invalid_output',
-                diagnostic: `补丁包含禁止的文件模式（${parsedPatch.unsafeModes.join(', ')}），禁止符号链接或子模块变更`,
-            };
-        }
-        const allowedSet = new Set(allowedPaths);
-        if (
-            parsedPatch.paths.length === 0 ||
-            parsedPatch.paths.some(
-                (p) => !validSourcePath(p) || isAiReviewPath(p) || !allowedSet.has(p),
-            )
-        ) {
-            await rm(artifactAbs, { recursive: true, force: true }).catch(() => undefined);
-            return {
-                ok: false,
-                stage,
-                taskId,
-                reason: 'invalid_output',
-                diagnostic: '补丁触及了允许范围之外或禁止路径',
-            };
-        }
-
-        // I18：仅做不改写业务文件的只读应用预检，严禁应用补丁或跑修复门禁！
-        const precheck = await this.options.vcs.checkPatch(patchAbs);
-        await rm(artifactAbs, { recursive: true, force: true }).catch(() => undefined);
-        if (!precheck.ok) {
-            return {
-                ok: false,
-                stage,
-                taskId,
-                reason: 'invalid_output',
-                diagnostic: `补丁在基线 ${this.options.baseRevision} 只读应用预检失败：${precheck.message}；未占用名额，可修正重交`,
-            };
-        }
-
-        const rawConf =
-            typeof data['confidence'] === 'number' && Number.isFinite(data['confidence'])
-                ? data['confidence']
-                : 80;
-        const confidence = Number.isInteger(rawConf)
-            ? Math.max(0, Math.min(1, rawConf / 100))
-            : Math.max(0, Math.min(1, rawConf));
-        const humanDecisions: HumanDecision[] = Array.isArray(data['humanDecisions'])
-            ? (data['humanDecisions'] as unknown[])
-                  .filter((d): d is Record<string, unknown> =>
-                      Boolean(d && typeof d === 'object' && !Array.isArray(d)),
-                  )
-                  .map((d, idx) => ({
-                      id:
-                          typeof d['id'] === 'string' && d['id'].trim()
-                              ? d['id'].trim()
-                              : `h${String(idx + 1)}`,
-                      question: oneLine(String(d['question'] ?? '')),
-                      ...(typeof d['note'] === 'string' && d['note'].trim()
-                          ? { note: oneLine(d['note']) }
-                          : {}),
-                  }))
-                  .filter((d) => d.question.length > 0)
-            : [];
-
-        const proposal: PublishedPatchProposal = {
-            optionId,
-            title: oneLine(String(data['title'] ?? data['summary'] ?? optionId)) || optionId,
-            tradeoff:
-                oneLine(String(data['tradeoff'] ?? data['reason'] ?? '见方案说明')) || '见方案说明',
-            confidence,
-            auditType,
-            gateChecks: gateCommands,
-            humanDecisions,
-            patchText,
-            patchBytes,
-            summary: oneLine(String(data['summary'] ?? '')),
-        };
-
-        const list = this.proposalsBySubject.get(subjectId) ?? [];
-        list.push({
-            subjectId,
-            ...(requestedFindingId ? { findingId: requestedFindingId } : {}),
-            proposal,
-        });
-        this.proposalsBySubject.set(subjectId, list);
-
-        return {
-            ok: true,
-            stage,
-            taskId,
-            status: 'ready',
-            optionId,
-            registeredCount: list.length,
-            patchStats: parsedPatch.stats,
-            executorUsed: outcome.executorUsed ?? runner,
-            ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
-        };
     }
 
     async publish(rawPublication: unknown, _signal: AbortSignal): Promise<unknown> {
         if (this.stopUnknownReason) {
             throw new AuditStopUnknown(this.stopUnknownReason);
+        }
+        if (this.dirtyWorkspaceReason) {
+            throw new Error(this.dirtyWorkspaceReason);
         }
         if (this.published) throw new Error('本轮审查已发布，不能重复发布');
         if (this.activeWork) {

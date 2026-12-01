@@ -235,7 +235,56 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
     }
 
     if (deps.signal?.aborted || runResult.aborted) {
-        await vcs.revertBusinessWorkspace().catch(() => undefined);
+        // I18 / AC-RECOVERY-01：Headless 取消时不得静默吞掉还原异常，必须核验工作区洁净，还原不完整时持久化 RECOVERY_REQUIRED。
+        let revertError: string | null = null;
+        try {
+            await vcs.revertBusinessWorkspace();
+        } catch (error) {
+            revertError = error instanceof Error ? error.message : String(error);
+        }
+        let cleanError: string | null = null;
+        let clean: Awaited<ReturnType<VcsAdapter['ensureCleanWorkspace']>> | null = null;
+        try {
+            clean = await vcs.ensureCleanWorkspace();
+        } catch (error) {
+            cleanError = error instanceof Error ? error.message : String(error);
+        }
+        if (revertError !== null || !clean?.clean) {
+            const parts: string[] = [];
+            if (revertError) parts.push(`还原异常：${revertError}`);
+            if (cleanError) parts.push(`洁净校验异常：${cleanError}`);
+            else if (clean && !clean.clean) {
+                parts.push(
+                    `残留未还原路径：${clean.dirtyPaths.join(', ') || clean.message || '工作区不干净'}`,
+                );
+            }
+            const detail = `仓库审查取消后业务工作区未能还原干净（${parts.join('；')}）`;
+            await deps.recoveryStore
+                ?.markRecoveryRequired(root, {
+                    kind: 'audit',
+                    reason: 'RESTORE_INCOMPLETE',
+                    detail,
+                })
+                .catch(() => undefined);
+            return {
+                manual: false,
+                status: 'RECOVERY_REQUIRED',
+                reason: 'RESTORE_INCOMPLETE',
+                detail,
+                auditId: lease.auditId,
+                created: [],
+                issues: [],
+                report: null,
+                commitRevision: null,
+                baseRevision: base,
+                targetPath: target.targetPath,
+                warnings: [detail],
+                message: detail,
+                ...(runResult.outputTail
+                    ? { outputTail: channel.redact(runResult.outputTail) }
+                    : {}),
+            };
+        }
         return {
             manual: false,
             status: 'ABORTED',
