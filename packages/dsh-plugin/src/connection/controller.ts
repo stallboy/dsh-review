@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { PROTOCOL_VERSION } from '@dsh-review/protocol';
+import { inspectVcsDirectory } from '../host/settings.js';
 import {
     startManagedNode,
     type ManagedHandle,
@@ -10,6 +11,7 @@ import {
 } from '../managed/managed-config.js';
 import { NodeRegistrationError } from '../managed/managed-node.js';
 import {
+    AMBIGUOUS_VCS_ERROR,
     normalizeCenterUrl,
     readJson,
     saveJson,
@@ -998,21 +1000,91 @@ export class ConnectionController {
         );
     }
 
+    private async verifySavedExternalCentralForForget(
+        centralId: string,
+        centerUrl: string,
+        force: boolean,
+    ): Promise<void> {
+        // 删除仍持凭据的已保存外部中央前，必须核验本地日志与远端未决指令（AC-PLUGIN-CENTRAL-04）。
+        const local = this.localBlockers(centralId);
+        const credentials = this.secrets.nodes[centralId];
+        if (!credentials) {
+            if (local) throw local;
+            return;
+        }
+        let status: NodeStatus;
+        try {
+            const verified = await this.inspectCentral(centerUrl);
+            if (verified.centralId !== centralId) {
+                throw new ConnectionIssueError(
+                    'server',
+                    'central_identity_changed',
+                    '该地址已属于另一中央，请核对原中央地址',
+                );
+            }
+            status = (await this.request(
+                centerUrl,
+                'node-api/v1/status',
+                credentials.token,
+                {},
+            )) as NodeStatus;
+            if (status.centralId !== centralId || status.nodeId !== credentials.nodeId) {
+                throw new ConnectionIssueError(
+                    'server',
+                    'central_identity_changed',
+                    '原中央或节点身份已变化，请核对原连接',
+                );
+            }
+        } catch (error) {
+            if (local) throw local;
+            // 仅在本地日志无未决阻塞且用户显式强制确认时，允许在远端不可达或凭据校验失败时继续删除（AC-PLUGIN-CENTRAL-04）。
+            const unreachableOrRejected =
+                isCentralOffline(error) ||
+                error instanceof CentralRequestError ||
+                (error instanceof ConnectionIssueError && error.code === 'server_unavailable');
+            if (force && unreachableOrRejected) {
+                this.record('原中央不可达或无法核验，已按显式强制确认继续删除已保存配置');
+                return;
+            }
+            throw error;
+        }
+        const issue = this.pendingIssue(status, this.localBlockers(centralId));
+        if (issue) {
+            if (!force) throw issue;
+            const currentLocal = this.localBlockers(centralId);
+            if (currentLocal) throw currentLocal;
+            this.record('已按显式强制确认删除仍有远端未决任务的外部中央配置');
+            return;
+        }
+        if (status.activeInstance === true && !force) {
+            throw new ConnectionIssueError(
+                'startup',
+                'connection_busy',
+                '原节点仍有活动实例，请先确认旧节点已停止',
+            );
+        }
+    }
+
     async forget(input: Record<string, unknown>): Promise<void> {
         return this.run(() =>
             this.withOwnership(async () => {
                 const centralId = typeof input.centralId === 'string' ? input.centralId : '';
                 const config = this.config;
-                if (!config || !this.savedAddress(centralId))
-                    throw new Error('已保存的连接不存在，请刷新连接列表');
+                const centerUrl = this.savedAddress(centralId);
+                if (!config || !centerUrl) throw new Error('已保存的连接不存在，请刷新连接列表');
                 const configFile = path.join(this.options.directory, 'connection.json');
                 const current = config.mode === 'external' && config.centralId === centralId;
+                const force = input.force === true;
                 if (current) {
                     if (config.forcedStopped)
                         throw new Error('请先恢复强制退出的原连接，再删除配置');
                     if (config.enabled && input.stopCurrent !== true)
                         throw new Error('该连接正在使用，请刷新后确认停止并删除');
-                    await this.idle();
+                    if (config.enabled) {
+                        await this.idle();
+                    } else {
+                        await this.verifySavedExternalCentralForForget(centralId, centerUrl, force);
+                    }
                     await this.shutdown(false);
                     if (config.enabled) {
                         const stopped = { ...config, enabled: false };
@@ -1024,9 +1096,7 @@ export class ConnectionController {
                     this.issue = undefined;
                     this.generation++;
                 } else {
-                    // 删除非当前已保存外部连接前仍须核验该连接的本地未决日志，防止误删仍有未确认回报的凭据。
-                    const local = this.localBlockers(centralId);
-                    if (local) throw local;
+                    await this.verifySavedExternalCentralForForget(centralId, centerUrl, force);
                 }
 
                 const next = structuredClone(config);
@@ -1078,6 +1148,10 @@ export class ConnectionController {
                     );
                     if (!candidate || candidate.error || !candidate.vcsType || !candidate.target)
                         throw new Error(candidate?.error ?? '项目候选已变化，请刷新后重新选择');
+                    // 防御性校验：即使候选列表未报错，共存 .svn/.git 目录也必须阻断接入（AC-APPROVE-MERGE-01）。
+                    if (inspectVcsDirectory(candidate.root).ambiguous) {
+                        throw new Error(AMBIGUOUS_VCS_ERROR);
+                    }
                     const normalizeRoot = (value: string): string => {
                         const resolved = path.resolve(value);
                         return process.platform === 'win32' ? resolved.toLowerCase() : resolved;

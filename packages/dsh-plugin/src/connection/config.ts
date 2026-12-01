@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { inspectVcsDirectory } from '../host/settings.js';
 import { runProcess } from '../host/shell.js';
+
+export const AMBIGUOUS_VCS_ERROR =
+    '工作副本目录同时存在 .svn 与 .git，请在设置/节点配置中显式指定 vcsType 为 "svn" 或 "git"';
 
 export interface Candidate {
     id: string;
@@ -82,19 +86,40 @@ export async function saveJson(filename: string, value: unknown): Promise<void> 
 export async function resolveWorktree(
     directory: string,
 ): Promise<{ root: string; vcsType: 'git' | 'svn' }> {
-    const git = await runProcess('git', ['rev-parse', '--show-toplevel'], {
-        cwd: directory,
-        timeoutMs: 10000,
-        killTreeOnExit: true,
-    });
-    if (git.code === 0) return { root: await realpath(git.stdout.trim()), vcsType: 'git' };
-    const svn = await runProcess('svn', ['info', '--show-item', 'wc-root', '.'], {
-        cwd: directory,
-        timeoutMs: 10000,
-        killTreeOnExit: true,
-    });
-    if (svn.code !== 0) throw new Error('不是有效的 Git/SVN 工作副本，或所需工具不可用');
-    return { root: await realpath(svn.stdout.trim()), vcsType: 'svn' };
+    // 对齐 host/settings.ts 的 VCS 探测语义（AC-APPROVE-MERGE-01）：
+    // 先检查 .svn/.git 共存与最近层级归属，避免共存目录或嵌套于父 Git 仓下的 SVN 副本被静默判为 git。
+    const targetDir = await realpath(directory).catch(() => directory);
+    const inspected = inspectVcsDirectory(targetDir);
+    if (inspected.ambiguous) {
+        throw new Error(AMBIGUOUS_VCS_ERROR);
+    }
+    if (inspected.vcsType === 'svn') {
+        const svn = await runProcess('svn', ['info', '--show-item', 'wc-root', '.'], {
+            cwd: targetDir,
+            timeoutMs: 10000,
+            killTreeOnExit: true,
+        });
+        if (svn.code !== 0) throw new Error('不是有效的 Git/SVN 工作副本，或所需工具不可用');
+        const root = await realpath(svn.stdout.trim());
+        if (inspectVcsDirectory(root).ambiguous) {
+            throw new Error(AMBIGUOUS_VCS_ERROR);
+        }
+        return { root, vcsType: 'svn' };
+    }
+    if (inspected.vcsType === 'git') {
+        const git = await runProcess('git', ['rev-parse', '--show-toplevel'], {
+            cwd: targetDir,
+            timeoutMs: 10000,
+            killTreeOnExit: true,
+        });
+        if (git.code !== 0) throw new Error('不是有效的 Git/SVN 工作副本，或所需工具不可用');
+        const root = await realpath(git.stdout.trim());
+        if (inspectVcsDirectory(root).ambiguous) {
+            throw new Error(AMBIGUOUS_VCS_ERROR);
+        }
+        return { root, vcsType: 'git' };
+    }
+    throw new Error('不是有效的 Git/SVN 工作副本，或所需工具不可用');
 }
 
 export async function discoverCandidates(
