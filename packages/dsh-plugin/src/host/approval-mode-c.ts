@@ -164,7 +164,8 @@ export async function runModeCAssist(params: {
         );
     }
 
-    const verdict = parseModeCOutput(modeCResult.assistantText || modeCResult.outputTail);
+    // AC-REPAIR-ASSIST / I19：严禁回退 outputTail，防止非助手事件（tool_result / stderr）伪造 Mode C 裁决。
+    const verdict = parseModeCOutput(modeCResult.assistantText);
     const postHead = await vcs.getCurrentBase();
     const postBranch = vcs.type === 'git' ? ((await vcs.getCurrentBranch?.()) ?? null) : null;
     const postSvnUrl = vcs.type === 'svn' ? ((await vcs.getSvnUrl?.()) ?? null) : null;
@@ -492,7 +493,7 @@ export async function runModeCAssist(params: {
         }
         if (committed.status === 'recovery_required') {
             return recoverOutcome(
-                'COMMIT_OUTCOME_UNKNOWN',
+                committed.reason,
                 committed.detail,
                 `Mode C 新补丁提交进入恢复态：${committed.detail}`,
             );

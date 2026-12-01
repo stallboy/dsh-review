@@ -372,7 +372,8 @@ export async function runAgent(input: RunAgentInput): Promise<RunAgentResult> {
     });
 
     const combinedTail = tailLines(tailBuffer.join('\n'), 120);
-    const assistantText = streamParser.getAssistantText() || combinedTail;
+    // AC-REPAIR-ASSIST / I19：仅使用流解析器从 stdout 提取的助手文本，禁止回退含 tool_result 或 stderr 的 combinedTail。
+    const assistantText = streamParser.getAssistantText();
     const treeStopped = result.processTreeStopped !== false;
     const ok =
         !result.timedOut && !result.aborted && !result.error && result.code === 0 && treeStopped;

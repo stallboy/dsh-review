@@ -571,9 +571,9 @@ export class SvnAdapter implements VcsAdapter {
             '-r',
             `${String(fromNumber + 1)}:${String(toNumber)}`,
         ]);
-        if (result.code !== 0) return null;
+        if (result.code !== 0 || result.truncated) return null;
         const prefix = await svn(this.root, ['info', '--show-item', 'relative-url', '--', '.']);
-        if (prefix.code !== 0) return null;
+        if (prefix.code !== 0 || prefix.truncated) return null;
         const changes = new Set<string>();
         for (const match of result.stdout.matchAll(
             /<path\b[^>]*\baction="([^"]+)"[^>]*>([^<]+)<\/path>/g,
