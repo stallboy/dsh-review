@@ -629,7 +629,7 @@ test('AC-UI-01：审查跟踪 Job 运行中面板内收尾按钮不被 busy 死�
     );
     assert.match(
         source,
-        /disabled:\s*auditLaunching,\s*onClick:\s*\(\)\s*=>\s*onFinalizeAudit\(auditLeaseId\)/,
+        /disabled:\s*auditLaunching\s*\|\|\s*recoveryBlocked,\s*title:\s*recoveryBlockTitle,\s*onClick:\s*\(\)\s*=>\s*onFinalizeAudit\(auditLeaseId\)/,
     );
 });
 
