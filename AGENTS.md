@@ -35,16 +35,17 @@
 - ❌ 禁止在主副本 `master` 直接提交业务代码。
 - ❌ 禁止在 worktree 内 `push`、`merge` 到主分支或改写主副本 `HEAD`。
 - ❌ 禁止多个 worktree 共享同一份 `.ai-review/` 做写入验证。
+- ❌ 禁止在 worktree 中使用 `mklink /J` 等目录联接复用主副本 `node_modules`（递归回收 worktree 会穿透联接及 npm workspace 联接清空主副本）；worktree 须独立安装依赖或在删除前先解除联接。
 - 临时脚本与输出一律放 `.tmp/`（已被 git 忽略），任务结束前清空。
 
 ---
 
 ## 4. 验证节奏、提交与发布规范
 
-- **分级验证，控制全量测试频次**：
-  - **日常局部改动与单任务合入**：运行 `npm run typecheck`、受影响包 `build` 与定向测试（`node scripts/run-tests.mjs tests/<target>.test.mjs`）或 `npm run test:fast`（排除打包/安装/部署 E2E）；连续关联小任务合完一批再统一回归。
-  - **全量测试（`node scripts/run-tests.mjs`）**：仅在改动跨包公共协议、打包/部署/启动脚本、核心状态机或 VCS 事务、批次收口或推送前执行一次；同一精确 SHA 已有可复现验证记录的直接复用，无代码变更或疑点时不机械重跑。
+- **分级验证与全量测试授权门禁**：
+  - **日常局部改动、单任务合入与子代理验证**：仅运行 `npm run typecheck`、受影响包 `build` 与定向测试（`node scripts/run-tests.mjs tests/<target>.test.mjs`）或 `npm run test:fast`（排除打包/安装/部署 E2E）；**禁止子代理擅自启动全量测试**，多批次改动须先合并回主分支后再按需验证。
+  - **全量测试（`node scripts/run-tests.mjs`）必须经用户明确授意**：**未经用户明确指示，严禁自行启动全量测试**；确需全量回归（如改动跨包公共协议、打包/部署/启动脚本、核心状态机或 VCS 事务、批次收口或推送前）时，应先汇报定向验证结果并请示用户，获明确授权后再执行；同一精确 SHA 已有可复现验证记录的直接复用，无代码变更或疑点时不机械重跑。
 - **提交信息**：使用中文，格式 `type(scope): 摘要`（如 `refactor(audit): 收口阶段调度边界`）；正文写清 **改了什么 / 为什么 / 如何验证**，涉及契约时标注 `AC-*` / `G<n>` / `I<n>`。
 - **推送与发布授权**：默认只 `commit` 不 `push`；推送以及任何发版动作（修改版本号、创建/推送版本标签、发布 GitHub Release、上传产物）均须经用户明确授权。
-- **推送前干净环境复核**：若待推 SHA 涉及依赖、打包、CI 脚本变更，或尚未在 Node.js 24 + `svn`/`svnadmin` 环境下完成全量验证，须在隔离副本执行 `npm ci --no-audit --no-fund`、`npm run typecheck`、`npm run build`、`node scripts/run-tests.mjs`。
+- **推送前干净环境复核**：若待推 SHA 涉及依赖、打包、CI 脚本变更，或尚未在 Node.js 24 + `svn`/`svnadmin` 环境下完成全量验证，须在**获用户明确授权后**于隔离副本执行 `npm ci --no-audit --no-fund`、`npm run typecheck`、`npm run build`、`node scripts/run-tests.mjs`。
 - **主分支与标签 CI 门禁**：推送 `master` 或版本标签前，须确认已获授权候选分支上的「三平台部署与启动」（Windows / Ubuntu / macOS）作业全部成功，且对应提交 SHA 与目标完全一致；变基或修改产生新 SHA 后须重验。
