@@ -76,6 +76,9 @@ export function createApp(
             patchId: number;
         } | null>(null);
         const detailFetch = useRef(0);
+        const detailBindingRef = useRef(0);
+        const queueFetch = useRef(0);
+        const diffFetch = useRef(0);
         const [ack, setAck] = useState<Record<string, boolean>>({});
         const [waiveReason, setWaiveReason] = useState<Record<string, string>>({});
         const [general, setGeneral] = useState('');
@@ -152,7 +155,26 @@ export function createApp(
             return value;
         }, [api]);
 
+        const reloadSettings = useCallback(async (): Promise<void> => {
+            setLoading(true);
+            setError('');
+            try {
+                await loadSettings();
+            } catch (e) {
+                setError(e instanceof Error ? e.message : String(e));
+            } finally {
+                setLoading(false);
+            }
+        }, [loadSettings]);
+
+        const rebindDetail = useCallback((): void => {
+            detailFetch.current += 1;
+            detailBindingRef.current += 1;
+            dispatchDetail({ type: 'rebind' });
+        }, []);
+
         const loadQueue = useCallback(async (): Promise<void> => {
+            const requestId = ++queueFetch.current;
             setLoading(true);
             try {
                 const query = new URLSearchParams();
@@ -172,12 +194,14 @@ export function createApp(
                 const value = await api.get<Queue>(
                     `/queue${query.size > 0 ? `?${query.toString()}` : ''}`,
                 );
+                if (requestId !== queueFetch.current) return;
                 setQueue(value);
                 if (value.configured) {
                     const { findings: latest, errors } = await api.get<{
                         findings: IssueFindingView[];
                         errors: string[];
                     }>('/findings');
+                    if (requestId !== queueFetch.current) return;
                     setFindings(latest);
                     setFindingErrors(errors);
                 } else {
@@ -186,9 +210,10 @@ export function createApp(
                 }
                 setError('');
             } catch (e) {
+                if (requestId !== queueFetch.current) return;
                 setError(e instanceof Error ? e.message : String(e));
             } finally {
-                setLoading(false);
+                if (requestId === queueFetch.current) setLoading(false);
             }
         }, [api, filter]);
 
@@ -197,9 +222,10 @@ export function createApp(
                 id: string,
                 overrideSelection?: { optionId: string; patchId: number } | null,
             ): Promise<void> => {
+                const requestId = ++detailFetch.current;
+                const requestBinding = detailBindingRef.current;
                 setLoading(true);
                 try {
-                    const requestId = ++detailFetch.current;
                     const activeSelection =
                         overrideSelection !== undefined
                             ? overrideSelection
@@ -213,12 +239,17 @@ export function createApp(
                         `/candidate?id=${encodeURIComponent(id)}${selected}`,
                     );
                     if (requestId !== detailFetch.current) return;
-                    dispatchDetail({ type: 'loaded', detail: value });
+                    dispatchDetail({
+                        type: 'loaded',
+                        detail: value,
+                        bindingVersion: requestBinding,
+                    });
                     setError('');
                 } catch (e) {
+                    if (requestId !== detailFetch.current) return;
                     setError(e instanceof Error ? e.message : String(e));
                 } finally {
-                    setLoading(false);
+                    if (requestId === detailFetch.current) setLoading(false);
                 }
             },
             [api, selectedIssue],
@@ -231,6 +262,7 @@ export function createApp(
                 from: number,
                 overrideSelection?: { optionId: string; patchId: number } | null,
             ): Promise<void> => {
+                const requestId = ++diffFetch.current;
                 setDiffLoading(true);
                 try {
                     const activeSelection =
@@ -247,8 +279,11 @@ export function createApp(
                         params.set('optionId', activeSelection.optionId);
                         params.set('patchId', String(activeSelection.patchId));
                     }
-                    setDiff(await api.get<DiffResult>(`/diff?${params.toString()}`));
+                    const result = await api.get<DiffResult>(`/diff?${params.toString()}`);
+                    if (requestId !== diffFetch.current) return;
+                    setDiff(result);
                 } catch (e) {
+                    if (requestId !== diffFetch.current) return;
                     setDiff({
                         mode,
                         unifiedDiff: '',
@@ -260,7 +295,7 @@ export function createApp(
                         notes: [e instanceof Error ? e.message : String(e)],
                     });
                 } finally {
-                    setDiffLoading(false);
+                    if (requestId === diffFetch.current) setDiffLoading(false);
                 }
             },
             [api, selectedIssue],
@@ -268,7 +303,7 @@ export function createApp(
 
         const reloadCurrent = (): void => {
             if (!selectedId) return;
-            dispatchDetail({ type: 'rebind' });
+            rebindDetail();
             void loadDetail(selectedId);
             void loadDiff(selectedId, diffMode, diffFrom);
         };
@@ -284,7 +319,7 @@ export function createApp(
                 diffMode,
                 diffFrom,
                 setSelectedIssue,
-                onRebindDetail: () => dispatchDetail({ type: 'rebind' }),
+                onRebindDetail: rebindDetail,
                 loadDetail,
                 loadDiff,
                 loadQueue,
@@ -311,8 +346,11 @@ export function createApp(
                 const current = await refreshHealth();
                 try {
                     await loadSettings();
-                } catch {
-                    /* 健康检查已足以决定打开哪个页面。 */
+                } catch (e) {
+                    /* 未配置仓库将进入 setup 页，保留错误信息以便展示重试入口。 */
+                    if (!current?.configured) {
+                        setError(e instanceof Error ? e.message : String(e));
+                    }
                 }
                 const auditJobId = current?.configured
                     ? auditJobsByRepo.get(current.repoRoot)
@@ -442,7 +480,7 @@ export function createApp(
                     ...(isInline ? { side } : {}),
                     ...(isInline && anchor ? { anchor } : {}),
                 });
-                dispatchDetail({ type: 'rebind' });
+                rebindDetail();
                 await afterWrite();
                 return true;
             } catch (e) {
@@ -465,7 +503,7 @@ export function createApp(
                     comments: drafts.map((content) => ({ content })),
                     autoFix: false,
                 });
-                dispatchDetail({ type: 'rebind' });
+                rebindDetail();
                 await afterWrite();
                 return true;
             } catch (e) {
@@ -490,7 +528,7 @@ export function createApp(
                     commentId,
                     status,
                 });
-                dispatchDetail({ type: 'rebind' });
+                rebindDetail();
                 await afterWrite();
             } catch (e) {
                 setError(e instanceof Error ? e.message : String(e));
@@ -500,13 +538,14 @@ export function createApp(
             }
         };
 
-        const saveSettings = async (): Promise<void> => {
+        const saveSettings = async (override?: Partial<Settings>): Promise<void> => {
             if (!settings) return;
+            const nextSettings: Settings = override ? { ...settings, ...override } : settings;
             setBusy(true);
             setError('');
             try {
-                const repoRoot = settings.repoRoot.trim();
-                await api.put('/settings', { ...settings, repoRoot });
+                const repoRoot = nextSettings.repoRoot.trim();
+                await api.put('/settings', { ...nextSettings, repoRoot });
                 if (repoRoot !== settingsResponse?.settings.repoRoot) {
                     onRepoChange();
                     return;
@@ -530,7 +569,7 @@ export function createApp(
                     ...guard(),
                     owner: detail.me,
                 });
-                dispatchDetail({ type: 'rebind' });
+                rebindDetail();
                 await afterWrite();
             } catch (e) {
                 setError(e instanceof Error ? e.message : String(e));
@@ -657,61 +696,75 @@ export function createApp(
             }
         };
 
-        /** 先保存并刷新意见，并用写回的最新并发守卫启动修复会话或导出提示词，避免旧闭包 guard 导致 409。 */
+        /** 先保存并刷新意见（如有新草稿），再用最新并发守卫启动修复会话或导出提示词；已有未解决评论时可直接发起修订。 */
         const submitFeedbackAndFix = async (drafts: string[]): Promise<boolean> => {
-            if (!detail || drafts.length === 0) return false;
-            setBusy(true);
-            setError('');
+            if (!detail || !detail.selection) return false;
+            const trimmedDrafts = drafts.map((item) => item.trim()).filter(Boolean);
+            const selectedOptionId = detail.selection.optionId;
+            const allComments =
+                detail.comments.length > 0
+                    ? detail.comments
+                    : (detail.candidate.meta.comments ?? []);
+            const hasExistingUnresolved = allComments.some(
+                (item) =>
+                    item.status !== 'resolved' &&
+                    (!item.optionId || item.optionId === selectedOptionId),
+            );
+            if (trimmedDrafts.length === 0 && !hasExistingUnresolved) return false;
             let nextGuard:
                 | { expectedRevision: number; expectedOwner: string; expectedUpdatedAt: string }
                 | undefined;
-            try {
-                const res =
-                    drafts.length > 1
-                        ? await api.post<{
-                              candidate?: {
-                                  meta: {
-                                      recordRevision: number;
-                                      owner: string;
-                                      updatedAt: string;
+            if (trimmedDrafts.length > 0) {
+                setBusy(true);
+                setError('');
+                try {
+                    const res =
+                        trimmedDrafts.length > 1
+                            ? await api.post<{
+                                  candidate?: {
+                                      meta: {
+                                          recordRevision: number;
+                                          owner: string;
+                                          updatedAt: string;
+                                      };
                                   };
-                              };
-                          }>('/comments/batch', {
-                              id: detail.candidate.id,
-                              ...guard(),
-                              comments: drafts.map((content) => ({ content })),
-                              autoFix: false,
-                          })
-                        : await api.post<{
-                              candidate?: {
-                                  meta: {
-                                      recordRevision: number;
-                                      owner: string;
-                                      updatedAt: string;
+                              }>('/comments/batch', {
+                                  id: detail.candidate.id,
+                                  ...guard(),
+                                  comments: trimmedDrafts.map((content) => ({ content })),
+                                  autoFix: false,
+                              })
+                            : await api.post<{
+                                  candidate?: {
+                                      meta: {
+                                          recordRevision: number;
+                                          owner: string;
+                                          updatedAt: string;
+                                      };
                                   };
-                              };
-                          }>('/comments', {
-                              id: detail.candidate.id,
-                              ...guard(),
-                              content: drafts[0],
-                              autoFix: false,
-                          });
-                if (res?.candidate?.meta) {
-                    nextGuard = {
-                        expectedRevision: res.candidate.meta.recordRevision,
-                        expectedOwner: res.candidate.meta.owner,
-                        expectedUpdatedAt: res.candidate.meta.updatedAt,
-                    };
+                              }>('/comments', {
+                                  id: detail.candidate.id,
+                                  ...guard(),
+                                  content: trimmedDrafts[0],
+                                  autoFix: false,
+                              });
+                    if (res?.candidate?.meta) {
+                        nextGuard = {
+                            expectedRevision: res.candidate.meta.recordRevision,
+                            expectedOwner: res.candidate.meta.owner,
+                            expectedUpdatedAt: res.candidate.meta.updatedAt,
+                        };
+                    }
+                    rebindDetail();
+                    await afterWrite();
+                } catch (e) {
+                    setError(e instanceof Error ? e.message : String(e));
+                    void refreshHealth();
+                    setBusy(false);
+                    return false;
                 }
-                dispatchDetail({ type: 'rebind' });
-                await afterWrite();
-            } catch (e) {
-                setError(e instanceof Error ? e.message : String(e));
-                void refreshHealth();
                 setBusy(false);
-                return false;
             }
-            setBusy(false);
             setFixCopied(false);
             if (fixTarget === 'session') await launchFixSession(nextGuard);
             else await exportFixPrompt(nextGuard?.expectedRevision);
@@ -735,11 +788,10 @@ export function createApp(
             setError('');
             try {
                 await api.post('/resume', { id: detail.candidate.id, ...guard() });
-                dispatchDetail({ type: 'rebind' });
+                rebindDetail();
                 setAck({});
                 setWaiveReason({});
-                if (selectedId) await loadDetail(selectedId);
-                await loadQueue();
+                await afterWrite();
             } catch (e) {
                 setError(e instanceof Error ? e.message : String(e));
                 void refreshHealth();
@@ -753,9 +805,8 @@ export function createApp(
             setError('');
             try {
                 await api.post(path, body);
-                dispatchDetail({ type: 'rebind' });
-                await loadQueue();
-                if (selectedId) await loadDetail(selectedId);
+                rebindDetail();
+                await afterWrite();
             } catch (e) {
                 setError(e instanceof Error ? e.message : String(e));
                 void refreshHealth();
@@ -768,7 +819,9 @@ export function createApp(
             id: string,
             selection?: { optionId: string; patchId: number },
         ): void => {
-            detailFetch.current++;
+            detailFetch.current += 1;
+            diffFetch.current += 1;
+            detailBindingRef.current += 1;
             setSelectedIssue(selection ? { id, ...selection } : null);
             setPanel('');
             setAck({});
@@ -842,8 +895,11 @@ export function createApp(
                 settingsResponse,
                 health,
                 busy,
+                error,
+                loading,
                 onSave: saveSettings,
                 onInitReviewers: initReviewers,
+                onRetryLoad: reloadSettings,
                 onBack: () => setScreen('queue'),
             });
         } else if (screen === 'queue') {
@@ -1039,6 +1095,7 @@ export function createApp(
                             void refreshHealth();
                             if (screen === 'queue') void loadQueue();
                             if (screen === 'detail') reloadCurrent();
+                            if (screen === 'settings' || screen === 'setup') void reloadSettings();
                         },
                     },
                     '刷新',
@@ -1050,11 +1107,8 @@ export function createApp(
                         disabled: busy,
                         onClick: () => {
                             void (async () => {
-                                try {
-                                    await loadSettings();
-                                } finally {
-                                    setScreen('settings');
-                                }
+                                await reloadSettings();
+                                setScreen('settings');
                             })();
                         },
                     },
