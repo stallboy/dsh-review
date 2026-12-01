@@ -12,8 +12,17 @@ const reportMatch =
 const reportPath = reportMatch ? reportMatch[1] : '.ai-review/audits/20261031-130000-repo/audit.md';
 const trigger = /"trigger"\s*:\s*"scheduled"/.test(prompt) ? 'scheduled' : 'manual';
 const base = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+const reportFile = path.join(process.cwd(), reportPath);
+const auditDirName = path.basename(path.dirname(reportFile));
+const tsMatch = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-/.exec(auditDirName);
+const createdAtUtc = tsMatch
+    ? `${tsMatch[1]}-${tsMatch[2]}-${tsMatch[3]}T${tsMatch[4]}:${tsMatch[5]}:${tsMatch[6]}.000Z`
+    : '2026-10-31T13:00:00.000Z';
 
 const source = path.join(process.cwd(), 'src', 'math.js');
+const baselineExcerpt = execFileSync('git', ['show', 'HEAD:src/math.js'], { encoding: 'utf8' })
+    .replace(/\r\n/g, '\n')
+    .split('\n')[0];
 writeFileSync(source, 'export const add = (a, b) => a + b;\n', 'utf8');
 const patch = execFileSync('git', ['diff', '--binary'], { encoding: 'utf8' });
 const patchSha = createHash('sha256').update(Buffer.from(patch, 'utf8')).digest('hex');
@@ -57,7 +66,17 @@ options:
     current_patch: 1
     gate_checks:
       - "node --version"
-observations: []
+observations:
+  - audit_id: "${auditDirName}"
+    base_revision: "${base}"
+    at: "${createdAtUtc}"
+    verdict: confirmed
+    reason: "src/math.js 中的 add 函数误用减法运算符"
+    evidence:
+      - path: "src/math.js"
+        line: 1
+        excerpt: ${JSON.stringify(baselineExcerpt)}
+        reason: "起始基线第 1 行返回 a - b"
 decisions: []
 repair_attempts: []
 comments: []
@@ -94,13 +113,7 @@ commit_message: "math: 修复加法实现"
 );
 execFileSync('git', ['checkout', '--', 'src/math.js']);
 
-const reportFile = path.join(process.cwd(), reportPath);
 mkdirSync(path.dirname(reportFile), { recursive: true });
-const auditDirName = path.basename(path.dirname(reportFile));
-const tsMatch = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-/.exec(auditDirName);
-const createdAtUtc = tsMatch
-    ? `${tsMatch[1]}-${tsMatch[2]}-${tsMatch[3]}T${tsMatch[4]}:${tsMatch[5]}:${tsMatch[6]}.000Z`
-    : '2026-10-31T13:00:00.000Z';
 writeFileSync(
     reportFile,
     [
