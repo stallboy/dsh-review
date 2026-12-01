@@ -77,7 +77,7 @@ export async function deriveGitApprovalCommit(
         '--',
         input.reviewPath,
     ]);
-    if (history.code !== 0) {
+    if (history.code !== 0 || history.truncated) {
         return {
             revision: null,
             lookup: 'unknown',
@@ -94,6 +94,7 @@ export async function deriveGitApprovalCommit(
     ];
     const matches: string[] = [];
     let shallowSkipped = false;
+    let unreadableCommit: string | null = null;
 
     for (const commit of commits) {
         const reviewTextAtCommit = await vcs.readFileAt(commit, input.reviewPath);
@@ -101,7 +102,10 @@ export async function deriveGitApprovalCommit(
         if (!currentApproval || approvalIdentityKey(currentApproval) !== expectedKey) continue;
 
         const parentList = await git(vcs.root, ['show', '-s', '--format=%P', commit]);
-        if (parentList.code !== 0) continue;
+        if (parentList.code !== 0 || parentList.truncated) {
+            unreadableCommit = commit;
+            continue;
+        }
         const parents = [
             ...new Set(
                 parentList.stdout
@@ -154,15 +158,16 @@ export async function deriveGitApprovalCommit(
         if (!allPatchesPresent) continue;
 
         const changed = await vcs.listCommitPaths?.(commit);
-        if (!changed) continue;
+        if (!changed) {
+            unreadableCommit = commit;
+            continue;
+        }
         const changedSet = new Set(changed);
         if (!changedSet.has(toRepoRelative(input.reviewPath))) continue;
         if (!deliveryPaths.some((file) => changedSet.has(file))) continue;
         matches.push(commit);
     }
 
-    if (matches.length === 1 && matches[0] !== undefined)
-        return { revision: matches[0], lookup: 'found' };
     if (matches.length > 1) {
         return {
             revision: null,
@@ -170,6 +175,15 @@ export async function deriveGitApprovalCommit(
             diagnostic: `${String(matches.length)} 个提交同时满足派生条件，需人工确认`,
         };
     }
+    if (unreadableCommit) {
+        return {
+            revision: null,
+            lookup: 'unknown',
+            diagnostic: `提交 ${unreadableCommit.slice(0, 12)} 变更路径或父提交信息不可读（可能输出截断），无法证明批准提交唯一性`,
+        };
+    }
+    if (matches.length === 1 && matches[0] !== undefined)
+        return { revision: matches[0], lookup: 'found' };
     if (shallowSkipped) {
         return {
             revision: null,
@@ -223,7 +237,7 @@ export async function deriveSvnApprovalCommit(
     const upperRev = probe ?? (await vcs.getCurrentBase()) ?? 'HEAD';
     const dirTarget = dir.includes('@') ? `${dir}@` : dir;
     const log = await svn(vcs.root, ['log', '-v', '--xml', '-r', `${upperRev}:1`, '--', dirTarget]);
-    if (log.code !== 0)
+    if (log.code !== 0 || log.truncated)
         return {
             revision: null,
             lookup: 'unknown',

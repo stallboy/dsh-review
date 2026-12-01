@@ -108,7 +108,22 @@ export async function syncScheduledAudit(
                 signal,
                 killTreeOnExit: true,
             });
-        const fetched = await git(['fetch', '--no-tags', 'origin', `refs/heads/${target}`]);
+        const configuredRemote = await git(['config', '--get', `branch.${target}.remote`]);
+        if (configuredRemote.processTreeStopped === false)
+            throw await uncertain(
+                runtime,
+                '读取远端配置进程树未确认停止，需要核验现场',
+                recoveryStore,
+            );
+        assertNotCancelled();
+        const candidateRemote = configuredRemote.code === 0 ? configuredRemote.stdout.trim() : '';
+        const remoteName =
+            candidateRemote &&
+            /^[a-zA-Z0-9._/-]+$/.test(candidateRemote) &&
+            !candidateRemote.startsWith('-')
+                ? candidateRemote
+                : 'origin';
+        const fetched = await git(['fetch', '--no-tags', remoteName, `refs/heads/${target}`]);
         if (fetched.processTreeStopped === false)
             throw await uncertain(
                 runtime,

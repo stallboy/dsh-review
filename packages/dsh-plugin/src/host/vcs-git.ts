@@ -4,10 +4,11 @@
  */
 
 import { constants, existsSync } from 'node:fs';
-import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { detectPatchStrip } from './approval-merge.js';
 import { buildHunkFallbackDiff, isAiReviewPath } from './patch.js';
 import { runProcess, tailLines, type ProcessResult } from './shell.js';
 import type {
@@ -61,6 +62,11 @@ async function hasGitMarkers(root: string, markers: readonly string[]): Promise<
     if (res.code !== 0) return true;
     const paths = res.stdout.trimEnd().split(/\r?\n/);
     return paths.some((file) => file.length > 0 && existsSync(path.resolve(root, file)));
+}
+
+async function patchStripForFile(patchPath: string): Promise<'-p0' | '-p1'> {
+    const text = await readFile(patchPath, 'utf8').catch(() => '');
+    return text ? detectPatchStrip(text) : '-p1';
 }
 
 export class GitAdapter implements VcsAdapter {
@@ -383,7 +389,7 @@ export class GitAdapter implements VcsAdapter {
             '-z',
             rev,
         ]);
-        if (result.code !== 0) return null;
+        if (result.code !== 0 || result.truncated) return null;
         return result.stdout
             .split('\0')
             .map((item) => item.trim())
@@ -409,7 +415,7 @@ export class GitAdapter implements VcsAdapter {
             '.',
             ':(exclude).ai-review',
         ]);
-        if (result.code !== 0) return null;
+        if (result.code !== 0 || result.truncated) return null;
         return result.stdout
             .split('\0')
             .map((line) => line.trim())
@@ -723,9 +729,28 @@ export class GitAdapter implements VcsAdapter {
     async applyPatch(patchPath: string, threeWay: boolean): Promise<ApplyPatchResult> {
         if (!existsSync(patchPath))
             return { ok: false, conflict: false, message: `补丁不存在：${patchPath}` };
+        const strip = await patchStripForFile(patchPath);
         const args = threeWay
-            ? ['apply', '--3way', '--binary', patchPath]
-            : ['apply', '--check', '--binary', patchPath];
+            ? [
+                  '-c',
+                  'apply.whitespace=nowarn',
+                  'apply',
+                  '--3way',
+                  strip,
+                  '--binary',
+                  '--',
+                  patchPath,
+              ]
+            : [
+                  '-c',
+                  'apply.whitespace=nowarn',
+                  'apply',
+                  '--check',
+                  strip,
+                  '--binary',
+                  '--',
+                  patchPath,
+              ];
         if (!threeWay) {
             const check = await git(this.root, args);
             if (check.code !== 0) {
@@ -735,7 +760,15 @@ export class GitAdapter implements VcsAdapter {
                     message: tailLines(describeProcess(check), 80),
                 };
             }
-            const apply = await git(this.root, ['apply', '--binary', patchPath]);
+            const apply = await git(this.root, [
+                '-c',
+                'apply.whitespace=nowarn',
+                'apply',
+                strip,
+                '--binary',
+                '--',
+                patchPath,
+            ]);
             return apply.code === 0
                 ? { ok: true, conflict: false, message: '补丁已应用到工作区' }
                 : { ok: false, conflict: true, message: tailLines(describeProcess(apply), 80) };
@@ -757,9 +790,25 @@ export class GitAdapter implements VcsAdapter {
             killTreeOnExit: true,
             ...(signal ? { signal } : {}),
         };
+        const strip = await patchStripForFile(patchPath);
+        // AC-APPROVE-01：显式关闭空白改写与误报错，并按补丁头剥离层应用，避免全局 apply.whitespace 或 -p0 Unified Diff 破坏严格应用。
         const checked = await runProcess(
             'git',
-            ['apply', '--check', '--binary', '--', patchPath],
+            [
+                '--no-optional-locks',
+                '-c',
+                'core.quotepath=false',
+                '-c',
+                'color.ui=false',
+                '-c',
+                'apply.whitespace=nowarn',
+                'apply',
+                '--check',
+                strip,
+                '--binary',
+                '--',
+                patchPath,
+            ],
             options,
         );
         if (checked.processTreeStopped === false) {
@@ -788,7 +837,24 @@ export class GitAdapter implements VcsAdapter {
                 message: tailLines(describeProcess(checked), 80),
             };
         }
-        const applied = await runProcess('git', ['apply', '--binary', '--', patchPath], options);
+        const applied = await runProcess(
+            'git',
+            [
+                '--no-optional-locks',
+                '-c',
+                'core.quotepath=false',
+                '-c',
+                'color.ui=false',
+                '-c',
+                'apply.whitespace=nowarn',
+                'apply',
+                strip,
+                '--binary',
+                '--',
+                patchPath,
+            ],
+            options,
+        );
         if (applied.processTreeStopped === false) {
             return {
                 ok: false,
@@ -810,7 +876,17 @@ export class GitAdapter implements VcsAdapter {
     async checkPatch(patchPath: string): Promise<ApplyPatchResult> {
         if (!existsSync(patchPath))
             return { ok: false, conflict: false, message: `补丁不存在：${patchPath}` };
-        const check = await git(this.root, ['apply', '--check', '--binary', patchPath]);
+        const strip = await patchStripForFile(patchPath);
+        const check = await git(this.root, [
+            '-c',
+            'apply.whitespace=nowarn',
+            'apply',
+            '--check',
+            strip,
+            '--binary',
+            '--',
+            patchPath,
+        ]);
         return check.code === 0
             ? { ok: true, conflict: false, message: '补丁可应用到当前基线' }
             : { ok: false, conflict: true, message: tailLines(describeProcess(check), 40) };
@@ -831,7 +907,10 @@ export class GitAdapter implements VcsAdapter {
                 () => undefined,
             );
         }
+        // AC-APPROVE-01：强制开启 a/ b/ 前缀，防止用户全局 diff.noprefix=true 导出无前缀补丁破坏下游预检与三方合并。
         const diff = await git(this.root, [
+            '-c',
+            'diff.noprefix=false',
             '--literal-pathspecs',
             'diff',
             '--binary',
@@ -895,7 +974,16 @@ export class GitAdapter implements VcsAdapter {
     }
 
     private async materialize(dir: string, patchPath: string, label: string): Promise<string> {
-        const apply = await git(dir, ['apply', '--binary', patchPath]);
+        const strip = await patchStripForFile(patchPath);
+        const apply = await git(dir, [
+            '-c',
+            'apply.whitespace=nowarn',
+            'apply',
+            strip,
+            '--binary',
+            '--',
+            patchPath,
+        ]);
         if (apply.code !== 0) throw new Error(`${label}补丁应用失败：${describeProcess(apply)}`);
         await git(dir, ['add', '-A']);
         const commit = await git(dir, [
@@ -954,6 +1042,8 @@ export class GitAdapter implements VcsAdapter {
                                 `rev ${String(input.toRevision)}`,
                             );
                             const diff = await git(dir, [
+                                '-c',
+                                'diff.noprefix=false',
                                 'diff',
                                 '--no-ext-diff',
                                 '--binary',
@@ -994,7 +1084,17 @@ export class GitAdapter implements VcsAdapter {
                 input.toPatchText,
                 (fromFile, toFile) =>
                     this.withIsolatedDiffRepo(input.toBase, async (dir) => {
-                        const appliable = await git(dir, ['apply', '--3way', '--binary', fromFile]);
+                        const fromStrip = await patchStripForFile(fromFile);
+                        const appliable = await git(dir, [
+                            '-c',
+                            'apply.whitespace=nowarn',
+                            'apply',
+                            '--3way',
+                            fromStrip,
+                            '--binary',
+                            '--',
+                            fromFile,
+                        ]);
                         if (appliable.code !== 0) {
                             throw new Error(`旧补丁无法三方应用：${describeProcess(appliable)}`);
                         }
@@ -1021,6 +1121,8 @@ export class GitAdapter implements VcsAdapter {
                             `rev ${String(input.toRevision)}`,
                         );
                         const diff = await git(dir, [
+                            '-c',
+                            'diff.noprefix=false',
                             'diff',
                             '--no-ext-diff',
                             '--binary',

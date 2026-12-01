@@ -34,12 +34,25 @@ import { runGateChecks } from './validator.js';
 import { collectCommitEntries } from './vcs.js';
 import type {
     ApprovalOutcome,
+    ApprovalRecoveryReason,
     ApprovalStage,
     ApprovalStageEntry,
     RepairApplyMode,
 } from './types.js';
 
 export const MAX_COMMIT_RETRIES = 2;
+
+const APPROVAL_RECOVERY_REASONS: ReadonlySet<ApprovalRecoveryReason> = new Set([
+    'COMMIT_OUTCOME_UNKNOWN',
+    'SYNC_STATE_UNKNOWN',
+    'RESTORE_INCOMPLETE',
+]);
+
+function toApprovalRecoveryReason(reason: string): ApprovalRecoveryReason {
+    return APPROVAL_RECOVERY_REASONS.has(reason as ApprovalRecoveryReason)
+        ? (reason as ApprovalRecoveryReason)
+        : 'COMMIT_OUTCOME_UNKNOWN';
+}
 
 export { validateHumanDecisionsCoverage, type ApprovalDeps, type ApproveInput };
 
@@ -81,13 +94,13 @@ export async function runApprovalTransaction(
         message: message ?? `批准进入恢复态：${detail}`,
     });
 
-    // 若仓库当前存在未解除的持久化恢复阻塞，直接拒绝进入事务
+    // 若仓库当前存在未解除的持久化恢复阻塞，直接拒绝进入事务并保留合法恢复原因枚举（AC-RECOVERY-01）
     const existingBlocker = recoveryStore?.blockerFor(vcs.root);
     if (existingBlocker) {
         return {
             status: 'RECOVERY_REQUIRED',
             jobId,
-            reason: 'COMMIT_OUTCOME_UNKNOWN',
+            reason: toApprovalRecoveryReason(existingBlocker.reason),
             detail: existingBlocker.detail,
             message: `仓库处于待恢复阻塞态（${existingBlocker.reason}），请先人工核对现场并解除阻塞`,
         };
@@ -97,7 +110,7 @@ export async function runApprovalTransaction(
 
     const finalizeOutcome = async (outcome: ApprovalOutcome): Promise<ApprovalOutcome> => {
         if (outcome.status === 'RECOVERY_REQUIRED') {
-            // 避免与 commitWithThreeBranchRecovery 重复写入相同的 recovery 记录。
+            // 避免与 commitWithThreeBranchRecovery 重复写入相同的 recovery 记录；若需更新则显式保留已持久化的探针与上下文。
             const currentBlocker = recoveryStore?.blockerFor(vcs.root);
             if (
                 !currentBlocker ||
@@ -110,6 +123,12 @@ export async function runApprovalTransaction(
                     detail: outcome.detail,
                     jobId,
                     candidateId: input.id,
+                    ...(currentBlocker?.jobId === jobId && currentBlocker.attemptSnapshot
+                        ? { attemptSnapshot: currentBlocker.attemptSnapshot }
+                        : {}),
+                    ...(currentBlocker?.jobId === jobId && currentBlocker.commitProbe
+                        ? { commitProbe: currentBlocker.commitProbe }
+                        : {}),
                 });
             }
         } else if (writeWindowOpened) {
