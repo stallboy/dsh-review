@@ -5,6 +5,7 @@ import type { DiffDraft } from './diff-view.js';
 import { createJobPanel } from './job-panel.js';
 import { createLeaseBanner } from './lease-banner.js';
 import type { QueueFilterState, QueueViewComponent } from './queue-view.js';
+import { createRecoveryBanner } from './recovery-banner.js';
 import type { SettingsViewComponent } from './settings-view.js';
 import { useAuditFlow } from './use-audit-flow.js';
 import { useJobPolling } from './use-job-polling.js';
@@ -34,6 +35,7 @@ export function createApp(
     const useLayoutEffect = React.useLayoutEffect ?? useEffect;
     const JobPanel = createJobPanel(React);
     const LeaseBanner = createLeaseBanner(React);
+    const RecoveryBanner = createRecoveryBanner(React);
     const auditJobsByRepo = new Map<string, string>();
 
     return function App({ onRepoChange }: { onRepoChange: () => void }) {
@@ -60,6 +62,10 @@ export function createApp(
         const [loading, setLoading] = useState(false);
         const [error, setError] = useState('');
         const [busy, setBusy] = useState(false);
+        const [recoveryChecked, setRecoveryChecked] = useState(false);
+        const [recoveryReason, setRecoveryReason] = useState('');
+        const [recoveryClearing, setRecoveryClearing] = useState(false);
+        const [recoveryError, setRecoveryError] = useState('');
         const [detailState, dispatchDetail] = useReducer(detailReducer, EMPTY_DETAIL_STATE);
         const { detail, stale } = detailState;
         const selectedId = detailState.id;
@@ -218,12 +224,6 @@ export function createApp(
             [api, selectedIssue],
         );
 
-        const reloadCurrent = (): void => {
-            if (!selectedId) return;
-            dispatchDetail({ type: 'rebind' });
-            void loadDetail(selectedId);
-        };
-
         const loadDiff = useCallback(
             async (
                 id: string,
@@ -265,6 +265,13 @@ export function createApp(
             },
             [api, selectedIssue],
         );
+
+        const reloadCurrent = (): void => {
+            if (!selectedId) return;
+            dispatchDetail({ type: 'rebind' });
+            void loadDetail(selectedId);
+            void loadDiff(selectedId, diffMode, diffFrom);
+        };
 
         const { job, setJob, attachJob, startJob, cancelJob } = useJobPolling(React, {
             api,
@@ -356,6 +363,7 @@ export function createApp(
             void loadDiff(selectedId, diffMode, diffFrom);
         }, [screen, selectedId, diffMode, diffFrom, loadDiff]);
 
+        // AC-LOCK-01：仅在切换候选、显式 rebind 或写成功后重置草稿；7s 后台过期轮询期间必须保留未提交输入。
         useEffect(() => {
             setAck({});
             setWaiveReason({});
@@ -367,7 +375,13 @@ export function createApp(
             setFixSession(null);
             setFixPrompt(null);
             setFixCopied(false);
-        }, [detail?.candidate.id, detail?.candidate.meta.recordRevision]);
+        }, [detailState.id, detailState.bindingVersion]);
+
+        useEffect(() => {
+            setRecoveryChecked(false);
+            setRecoveryReason('');
+            setRecoveryError('');
+        }, [health?.recoveryBlocker?.updatedAt, health?.recoveryBlocker?.reason]);
 
         useEffect(() => {
             if (!panel) return;
@@ -433,6 +447,7 @@ export function createApp(
                 return true;
             } catch (e) {
                 setError(e instanceof Error ? e.message : String(e));
+                void refreshHealth();
                 return false;
             } finally {
                 setBusy(false);
@@ -455,6 +470,7 @@ export function createApp(
                 return true;
             } catch (e) {
                 setError(e instanceof Error ? e.message : String(e));
+                void refreshHealth();
                 return false;
             } finally {
                 setBusy(false);
@@ -478,6 +494,7 @@ export function createApp(
                 await afterWrite();
             } catch (e) {
                 setError(e instanceof Error ? e.message : String(e));
+                void refreshHealth();
             } finally {
                 setBusy(false);
             }
@@ -517,6 +534,7 @@ export function createApp(
                 await afterWrite();
             } catch (e) {
                 setError(e instanceof Error ? e.message : String(e));
+                void refreshHealth();
             } finally {
                 setBusy(false);
             }
@@ -553,8 +571,35 @@ export function createApp(
                 await loadQueue();
             } catch (e) {
                 setError(e instanceof Error ? e.message : String(e));
+                void refreshHealth();
             } finally {
                 setBusy(false);
+            }
+        };
+
+        /** AC-RECOVERY-01：人工确认工作区与 .ai-review/ 干净后显式解除持久化 RECOVERY_REQUIRED 阻塞。 */
+        const clearRecoveryBlocker = async (): Promise<void> => {
+            if (!health?.recoveryBlocker || !recoveryChecked || recoveryClearing) return;
+            setRecoveryClearing(true);
+            setRecoveryError('');
+            setError('');
+            try {
+                await api.clearRecovery({
+                    confirmWorkspaceChecked: true,
+                    ...(recoveryReason.trim() ? { reason: recoveryReason.trim() } : {}),
+                });
+                setRecoveryChecked(false);
+                setRecoveryReason('');
+                await refreshHealth();
+                await loadQueue();
+                if (screen === 'detail' && selectedId) reloadCurrent();
+            } catch (e) {
+                const message = e instanceof Error ? e.message : String(e);
+                setRecoveryError(message);
+                setError(message);
+                await refreshHealth();
+            } finally {
+                setRecoveryClearing(false);
             }
         };
 
@@ -662,6 +707,7 @@ export function createApp(
                 await afterWrite();
             } catch (e) {
                 setError(e instanceof Error ? e.message : String(e));
+                void refreshHealth();
                 setBusy(false);
                 return false;
             }
@@ -696,6 +742,7 @@ export function createApp(
                 await loadQueue();
             } catch (e) {
                 setError(e instanceof Error ? e.message : String(e));
+                void refreshHealth();
             } finally {
                 setBusy(false);
             }
@@ -711,6 +758,7 @@ export function createApp(
                 if (selectedId) await loadDetail(selectedId);
             } catch (e) {
                 setError(e instanceof Error ? e.message : String(e));
+                void refreshHealth();
             } finally {
                 setBusy(false);
             }
@@ -829,6 +877,7 @@ export function createApp(
                 renderJob,
                 renderLeaseBanner,
                 onRefresh: () => {
+                    void refreshHealth();
                     void loadQueue();
                 },
                 onInitReviewers: () => {
@@ -965,6 +1014,9 @@ export function createApp(
                                   short(health.currentBase),
                               )
                             : null,
+                        health?.recoveryBlocker
+                            ? h('span', { className: 'dcr-chip repair_failed' }, '待恢复阻塞')
+                            : null,
                     ),
                     h(
                         'div',
@@ -1009,6 +1061,18 @@ export function createApp(
                     '设置',
                 ),
             ),
+            h(RecoveryBanner, {
+                blocker: health?.recoveryBlocker,
+                confirmed: recoveryChecked,
+                onConfirmedChange: setRecoveryChecked,
+                reason: recoveryReason,
+                onReasonChange: setRecoveryReason,
+                clearing: recoveryClearing,
+                error: recoveryError,
+                onClear: () => {
+                    void clearRecoveryBlocker();
+                },
+            }),
             content,
         );
     };

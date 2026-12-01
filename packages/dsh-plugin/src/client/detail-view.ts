@@ -403,6 +403,7 @@ export function createDetailView(
                                       h('input', {
                                           type: 'checkbox',
                                           checked: Boolean(ack[item.id]),
+                                          disabled: !canAct,
                                           onChange: (e: { target: { checked: boolean } }) =>
                                               setAck({
                                                   ...ack,
@@ -414,6 +415,7 @@ export function createDetailView(
                                   h('input', {
                                       className: 'dcr-input',
                                       style: { width: 220 },
+                                      disabled: !canAct,
                                       placeholder: '放弃理由（选填）',
                                       value: waiveReason[item.id] ?? '',
                                       onChange: (e: { target: { value: string } }) =>
@@ -496,7 +498,7 @@ export function createDetailView(
                           h(
                               'div',
                               null,
-                              '该问题已在其他窗口更新（版本或 owner 变化），当前页面已锁定。',
+                              '该问题已在其他窗口更新（版本或负责人变化），当前页面已锁定提交，未提交的评论草稿与人工判断已保留。',
                           ),
                           h(
                               'button',
@@ -505,7 +507,7 @@ export function createDetailView(
                                   style: { marginTop: 6 },
                                   onClick: onReloadCurrent,
                               },
-                              '加载最新并解除锁定',
+                              '重新加载并重绑',
                           ),
                       )
                     : null,
@@ -644,7 +646,7 @@ export function createDetailView(
                                       'button',
                                       {
                                           className: 'dcr-btn',
-                                          disabled: busy,
+                                          disabled: busy || stale,
                                           onClick: () => {
                                               void onTakeover();
                                           },
@@ -916,7 +918,9 @@ export function createDetailView(
                         disabled: !canAct,
                         placeholder: canAct
                             ? '写给 AI/作者的整体意见（可加入草稿批量提交）…'
-                            : '仅 owner 可提交意见',
+                            : stale
+                              ? '页面已过期并锁定提交，草稿已保留；请先重新加载并重绑'
+                              : '仅 owner 可提交意见',
                         onChange: (e: { target: { value: string } }) => setGeneral(e.target.value),
                     }),
                     h(
@@ -1002,6 +1006,7 @@ export function createDetailView(
                                           'button',
                                           {
                                               className: 'dcr-btn',
+                                              disabled: !canAct,
                                               onClick: () =>
                                                   setBatchDrafts(
                                                       batchDrafts.filter((_, i) => i !== index),

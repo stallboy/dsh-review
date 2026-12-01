@@ -189,6 +189,29 @@ export interface ConnectionStatus {
     legacy?: boolean;
 }
 
+export type RecoveryKind = 'approve' | 'commit' | 'sync' | 'audit';
+
+export interface RecoveryBlocker {
+    repoRoot: string;
+    state: 'active_write' | 'recovery_required';
+    kind: RecoveryKind;
+    reason: string;
+    detail: string;
+    jobId?: string;
+    candidateId?: string;
+    updatedAt: string;
+}
+
+export interface ClearRecoveryRequest {
+    confirmWorkspaceChecked: true;
+    reason?: string;
+}
+
+export interface ClearRecoveryResponse {
+    cleared: boolean;
+    previous?: RecoveryBlocker;
+}
+
 export interface Health {
     managed?: { centerUrl: string; nodeId: string };
     app: string;
@@ -200,6 +223,9 @@ export interface Health {
     currentBase: string | null;
     diagnostics: string[];
     counts: Record<string, number>;
+    auditLease?: AuditLeaseInfo;
+    fixSessionOccupancy?: FixSessionInfo;
+    recoveryBlocker?: RecoveryBlocker;
 }
 
 export interface SettingsResponse {
@@ -367,6 +393,8 @@ export interface DetailState {
     detail: Detail | null;
     stale: boolean;
     guard: GuardSnapshot | null;
+    /** 每次 open / leave / rebind 递增，区分显式重绑与后台过期轮询。 */
+    bindingVersion: number;
 }
 
 export type DetailAction =
@@ -375,7 +403,13 @@ export type DetailAction =
     | { type: 'loaded'; detail: Detail }
     | { type: 'rebind' };
 
-export const EMPTY_DETAIL_STATE: DetailState = { id: '', detail: null, stale: false, guard: null };
+export const EMPTY_DETAIL_STATE: DetailState = {
+    id: '',
+    detail: null,
+    stale: false,
+    guard: null,
+    bindingVersion: 0,
+};
 export const EMPTY_STATS: PatchStats = { files: 0, additions: 0, deletions: 0, entries: [] };
 
 /** AC-LOCK-01：评论可在版本和负责人不变时推进 updatedAt，旧页面也须判为过期。 */
@@ -391,13 +425,19 @@ export function isGuardStale(
     );
 }
 
-/** 集中管理详情与 guard，避免切换候选或刷新时沿用旧快照。 */
+/** AC-LOCK-01：集中管理详情与 guard；过期轮询冻结当前 detail 以保留草稿与人工判断，仅显式 open/rebind 推进绑定代数。 */
 export function detailReducer(state: DetailState, action: DetailAction): DetailState {
     switch (action.type) {
         case 'open':
-            return { id: action.id, detail: null, stale: false, guard: null };
+            return {
+                id: action.id,
+                detail: null,
+                stale: false,
+                guard: null,
+                bindingVersion: state.bindingVersion + 1,
+            };
         case 'leave':
-            return EMPTY_DETAIL_STATE;
+            return { ...EMPTY_DETAIL_STATE, bindingVersion: state.bindingVersion + 1 };
         case 'loaded': {
             const meta = action.detail.candidate.meta;
             const nextGuard: GuardSnapshot = {
@@ -405,12 +445,22 @@ export function detailReducer(state: DetailState, action: DetailAction): DetailS
                 owner: meta.owner,
                 updatedAt: meta.updatedAt,
             };
-            if (!state.guard) return { ...state, detail: action.detail, guard: nextGuard };
+            if (!state.guard) {
+                return { ...state, detail: action.detail, stale: false, guard: nextGuard };
+            }
             const stale = isGuardStale(state.guard, meta) || state.stale;
-            return { ...state, detail: action.detail, stale };
+            if (stale) {
+                return { ...state, detail: state.detail ?? action.detail, stale: true };
+            }
+            return { ...state, detail: action.detail, stale: false };
         }
         case 'rebind':
-            return { ...state, stale: false, guard: null };
+            return {
+                ...state,
+                stale: false,
+                guard: null,
+                bindingVersion: state.bindingVersion + 1,
+            };
         default:
             return state;
     }

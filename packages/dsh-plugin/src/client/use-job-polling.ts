@@ -142,6 +142,7 @@ export function useJobPolling(
         } catch (e) {
             setBusy(false);
             setError(e instanceof Error ? e.message : String(e));
+            void pollContextRef.current.refreshHealth();
         }
     };
 

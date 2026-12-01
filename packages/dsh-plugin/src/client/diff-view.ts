@@ -570,6 +570,7 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
                           h('textarea', {
                               className: 'dcr-textarea',
                               autoFocus: true,
+                              disabled: !canAct,
                               value: draft.text,
                               onChange: (e: { target: { value: string } }) =>
                                   setDraft({ ...draft, text: e.target.value }),
@@ -581,7 +582,7 @@ export function createDiffView(React: ReactLike, RichText: RichTextComponent): D
                                   'button',
                                   {
                                       className: 'dcr-btn p',
-                                      disabled: !draft.text.trim(),
+                                      disabled: !canAct || !draft.text.trim(),
                                       onClick: () => {
                                           const value = draft.text;
                                           const side = draft.side;
