@@ -17,6 +17,8 @@
         "format:check": "biome format .",
         "test": "npm run build && node scripts/run-tests.mjs",
         "test:only": "node scripts/run-tests.mjs",
+        "test:fast": "node scripts/run-tests.mjs --suite fast",
+        "test:deploy": "node scripts/run-tests.mjs --suite deploy",
         "pack:plugin": "npm run build:plugin && node scripts/pack.mjs plugin",
         "pack:local": "npm run build && node scripts/pack.mjs plugin-local",
         "pack:downloadable": "npm run build && node scripts/pack.mjs plugin-downloadable",

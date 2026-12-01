@@ -21,6 +21,23 @@ const TESTS_DIR = path.join(ROOT, 'tests');
 const SETUP_HOOK = pathToFileURL(path.join(TESTS_DIR, 'test-env-setup.mjs')).href;
 const PACK_SCRIPT = path.join(ROOT, 'scripts/pack.mjs');
 
+const VALID_SUITES = new Set(['all', 'fast', 'deploy']);
+
+/** 打包、安装与部署 E2E 测试集：由 `--suite deploy` 专项执行，由 `--suite fast` 排除。 */
+const DEPLOY_SUITE_FILES = new Set([
+    'deployment.test.mjs',
+    'deployment-central.test.mjs',
+    'deployment-central-recovery.test.mjs',
+    'package-install.test.mjs',
+    'plugin-central-package.test.mjs',
+    'plugin-central-package-downloadable.test.mjs',
+]);
+
+export function isDeployTestFile(file) {
+    const name = path.basename(file);
+    return DEPLOY_SUITE_FILES.has(name) || /^deployment(?:-[^\\/]+)?\.test\.mjs$/.test(name);
+}
+
 /**
  * 重型测试文件优先权重（值越大越早调度）。
  * 配合 node:test 编程式 run() 保证最重文件在 t=0 即占满并发槽，彻底消除尾部空闲核干等。
@@ -74,10 +91,12 @@ function defaultConcurrency(fileCount) {
     return Math.min(cap, Math.max(1, fileCount));
 }
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
     let concurrency = null;
     let reporter = 'tap';
     let timeout = null;
+    let suite = 'all';
+    let listOnly = false;
     const targetFiles = [];
 
     for (let i = 0; i < argv.length; i += 1) {
@@ -100,12 +119,25 @@ function parseCliArgs(argv) {
             timeout = Number.parseInt(arg.slice('--timeout='.length), 10);
         } else if (arg.startsWith('--test-timeout=')) {
             timeout = Number.parseInt(arg.slice('--test-timeout='.length), 10);
+        } else if (arg === '--suite') {
+            if (!argv[i + 1]) {
+                throw new Error('缺少 --suite 参数值，可选：all | fast | deploy');
+            }
+            suite = argv[++i];
+        } else if (arg.startsWith('--suite=')) {
+            suite = arg.slice('--suite='.length);
+        } else if (arg === '--list') {
+            listOnly = true;
         } else if (!arg.startsWith('-')) {
             targetFiles.push(arg);
         }
     }
 
-    return { concurrency, reporter, timeout, targetFiles };
+    if (!VALID_SUITES.has(suite)) {
+        throw new Error(`未知测试套件 "${suite}"，可选：all | fast | deploy`);
+    }
+
+    return { concurrency, reporter, timeout, suite, listOnly, targetFiles };
 }
 
 function resolveReporter(name) {
@@ -115,12 +147,23 @@ function resolveReporter(name) {
     return reporters.tap;
 }
 
-function discoverTestFiles(targetFiles) {
+function matchesSuite(file, suite) {
+    if (suite === 'fast') return !isDeployTestFile(file);
+    if (suite === 'deploy') return isDeployTestFile(file);
+    return true;
+}
+
+export function discoverTestFiles(targetFiles, suite = 'all') {
+    if (!VALID_SUITES.has(suite)) {
+        throw new Error(`未知测试套件 "${suite}"，可选：all | fast | deploy`);
+    }
     if (targetFiles.length > 0) {
-        return targetFiles.map((file) => path.resolve(ROOT, file));
+        return targetFiles
+            .map((file) => path.resolve(ROOT, file))
+            .filter((file) => matchesSuite(file, suite));
     }
     return readdirSync(TESTS_DIR)
-        .filter((name) => name.endsWith('.test.mjs'))
+        .filter((name) => name.endsWith('.test.mjs') && matchesSuite(name, suite))
         .sort((left, right) => {
             const diff = (HEAVY_PRIORITY.get(right) ?? 0) - (HEAVY_PRIORITY.get(left) ?? 0);
             return diff !== 0 ? diff : left.localeCompare(right);
@@ -159,11 +202,24 @@ function prebuildDeployArchives(packDir) {
 }
 
 async function main() {
-    const parsed = parseCliArgs(process.argv.slice(2));
-    const files = discoverTestFiles(parsed.targetFiles);
+    let parsed;
+    try {
+        parsed = parseCliArgs(process.argv.slice(2));
+    } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exit(1);
+    }
+    const files = discoverTestFiles(parsed.targetFiles, parsed.suite);
     if (files.length === 0) {
         console.error('未发现可执行的测试文件。');
         process.exit(1);
+    }
+
+    if (parsed.listOnly) {
+        for (const file of files) {
+            console.log(path.relative(ROOT, file).replace(/\\/g, '/'));
+        }
+        return;
     }
 
     const concurrency =
@@ -238,4 +294,10 @@ async function main() {
     }
 }
 
-await main();
+const IS_DIRECT_RUN =
+    typeof process.argv[1] === 'string' &&
+    path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (IS_DIRECT_RUN) {
+    await main();
+}
