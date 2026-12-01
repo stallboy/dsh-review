@@ -134,7 +134,7 @@ test('AC-SCHEDULE-01：手动会话审查创建租约与跟踪 Job，租约存�
     assert.equal(created.length, 1);
 });
 
-test('AC-SCHEDULE-01：未释放手动租约阻止 /audit 与 /audit/session', async () => {
+test('AC-SCHEDULE-01：未释放会话审查租约阻止 /audit 与 /audit/session', async () => {
     const root = await createGitFixture();
     await ensureReviewers(root);
     const created = [];
@@ -144,19 +144,22 @@ test('AC-SCHEDULE-01：未释放手动租约阻止 /audit 与 /audit/session', a
             return { sessionId: 'sess-manual' };
         },
     });
-    const manual = await (await post(base, '/audit/manual', { targetPath: '', note: '' })).json();
-    assert.ok(manual.auditId);
+    const session = await (await post(base, '/audit/session', { targetPath: '', note: '' })).json();
+    assert.ok(session.auditId);
+    assert.equal(created.length, 1);
 
     assert.equal((await post(base, '/audit', { targetPath: '', note: '' })).status, 409);
     assert.equal((await post(base, '/audit/session', { targetPath: '', note: '' })).status, 409);
-    assert.equal(created.length, 0);
+    assert.equal(created.length, 1);
 });
 
 test('AC-SCHEDULE-01：finalize 提交失败保留租约，正常收尾后才释放', async () => {
     const root = await createGitFixture();
     await ensureReviewers(root);
-    const { base, statePath } = await startApi(root);
-    const manual = await (await post(base, '/audit/manual', { targetPath: '', note: '' })).json();
+    const { base, statePath } = await startApi(root, {
+        createAuditSession: async () => ({ sessionId: 'sess-finalize' }),
+    });
+    const manual = await (await post(base, '/audit/session', { targetPath: '', note: '' })).json();
 
     await writeCandidate(root, '20261110-lease-finalize');
     const hook = path.join(root, '.git', 'hooks', 'pre-commit');

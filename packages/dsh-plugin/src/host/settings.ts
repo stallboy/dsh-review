@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import type { AppSettings, RunnerType, VcsType } from './types.js';
+import type { AppSettings, NodeExecutionSettings, RunnerType, VcsType } from './types.js';
 
 /** 原子写入 JSON 文件（UUID 临时文件防同毫秒碰撞，失败自动清理）。 */
 export async function atomicWriteJson(filePath: string, value: unknown): Promise<void> {
@@ -20,12 +20,8 @@ export async function atomicWriteJson(filePath: string, value: unknown): Promise
 
 export const DEFAULT_STAGE_EXECUTORS = ['codex', 'claude'] as const;
 
-export const DEFAULT_SETTINGS: AppSettings = {
-    repoRoot: '',
-    owner: '',
-    vcsType: 'auto',
+export const DEFAULT_EXECUTION_SETTINGS: NodeExecutionSettings = {
     shadowGitRoot: '',
-    baseBranch: '',
     runner: 'dsh',
     dshCommand: '',
     externalCommand: '',
@@ -35,13 +31,17 @@ export const DEFAULT_SETTINGS: AppSettings = {
     syncBeforeApprove: true,
 };
 
+export const DEFAULT_SETTINGS: AppSettings = {
+    ...DEFAULT_EXECUTION_SETTINGS,
+    repoRoot: '',
+    owner: '',
+    vcsType: 'auto',
+    baseBranch: '',
+};
+
 export function dshHome(): string {
     const fromEnv = process.env['DSH_HOME']?.trim();
     return fromEnv && fromEnv.length > 0 ? path.resolve(fromEnv) : path.join(homedir(), '.dsh');
-}
-
-export function settingsFilePath(): string {
-    return path.join(dshHome(), 'dsh-code-review', 'settings.json');
 }
 
 export function normalizeStageExecutors(value: unknown): string[] {
@@ -79,56 +79,142 @@ function normalizeRunner(value: unknown): RunnerType {
     return value === 'dsh' || value === 'manual' || value === 'external' ? value : 'dsh';
 }
 
+export function normalizeNodeExecutionSettings(
+    raw: Partial<NodeExecutionSettings> | Record<string, unknown> | null | undefined,
+    fallback: NodeExecutionSettings = DEFAULT_EXECUTION_SETTINGS,
+): NodeExecutionSettings {
+    const input = (raw ?? {}) as Record<string, unknown>;
+    const shadowGitRoot =
+        typeof input['shadowGitRoot'] === 'string'
+            ? input['shadowGitRoot'].trim()
+            : fallback.shadowGitRoot;
+    const dshCommand =
+        typeof input['dshCommand'] === 'string' ? input['dshCommand'].trim() : fallback.dshCommand;
+    const externalCommand =
+        typeof input['externalCommand'] === 'string'
+            ? input['externalCommand'].trim()
+            : fallback.externalCommand;
+    return {
+        shadowGitRoot: shadowGitRoot.length > 0 ? path.resolve(shadowGitRoot) : '',
+        runner: input['runner'] === undefined ? fallback.runner : normalizeRunner(input['runner']),
+        dshCommand,
+        externalCommand,
+        stageExecutors:
+            input['stageExecutors'] === undefined
+                ? [...fallback.stageExecutors]
+                : normalizeStageExecutors(input['stageExecutors']),
+        autoFixOnFailure:
+            typeof input['autoFixOnFailure'] === 'boolean'
+                ? input['autoFixOnFailure']
+                : fallback.autoFixOnFailure,
+        gateTimeoutMs:
+            input['gateTimeoutMs'] === undefined
+                ? fallback.gateTimeoutMs
+                : clampTimeout(input['gateTimeoutMs']),
+        syncBeforeApprove:
+            typeof input['syncBeforeApprove'] === 'boolean'
+                ? input['syncBeforeApprove']
+                : fallback.syncBeforeApprove,
+    };
+}
+
+/** 仅归一化用户显式提供的覆盖键，未提供的键保持省略以便继承节点默认值。 */
+export function normalizePartialNodeExecutionSettings(
+    raw: Partial<NodeExecutionSettings> | Record<string, unknown> | null | undefined,
+): Partial<NodeExecutionSettings> {
+    if (!raw || typeof raw !== 'object') return {};
+    const input = raw as Record<string, unknown>;
+    const result: Partial<NodeExecutionSettings> = {};
+    if (typeof input['shadowGitRoot'] === 'string') {
+        const trimmed = input['shadowGitRoot'].trim();
+        result.shadowGitRoot = trimmed.length > 0 ? path.resolve(trimmed) : '';
+    }
+    if (input['runner'] !== undefined) result.runner = normalizeRunner(input['runner']);
+    if (typeof input['dshCommand'] === 'string') result.dshCommand = input['dshCommand'].trim();
+    if (typeof input['externalCommand'] === 'string') {
+        result.externalCommand = input['externalCommand'].trim();
+    }
+    if (input['stageExecutors'] !== undefined) {
+        result.stageExecutors = normalizeStageExecutors(input['stageExecutors']);
+    }
+    if (typeof input['autoFixOnFailure'] === 'boolean') {
+        result.autoFixOnFailure = input['autoFixOnFailure'];
+    }
+    if (input['gateTimeoutMs'] !== undefined) {
+        result.gateTimeoutMs = clampTimeout(input['gateTimeoutMs']);
+    }
+    if (typeof input['syncBeforeApprove'] === 'boolean') {
+        result.syncBeforeApprove = input['syncBeforeApprove'];
+    }
+    return result;
+}
+
+export async function validateShadowGitRootOutsideRepo(
+    repoRoot: string,
+    shadowGitRoot: string,
+): Promise<string | null> {
+    if (!repoRoot || !shadowGitRoot || shadowGitRoot.trim().length === 0) return null;
+    const resolveNearest = async (input: string): Promise<string> => {
+        const abs = path.resolve(input);
+        const tail: string[] = [];
+        let cur = abs;
+        while (true) {
+            try {
+                const real = await realpath(cur);
+                return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+            } catch {
+                const parent = path.dirname(cur);
+                if (parent === cur) return abs;
+                tail.push(path.basename(cur));
+                cur = parent;
+            }
+        }
+    };
+    const resolvedRepo = await resolveNearest(repoRoot);
+    const resolvedShadow = await resolveNearest(shadowGitRoot);
+    const norm = (p: string): string => {
+        const s = p.replaceAll('\\', '/').replace(/\/+$/, '');
+        return process.platform === 'win32' ? s.toLowerCase() : s;
+    };
+    const r = norm(resolvedRepo);
+    const s = norm(resolvedShadow);
+    if (s === r || s.startsWith(`${r}/`)) {
+        return `shadowGitRoot 不能位于仓库工作副本内部（${shadowGitRoot}）。`;
+    }
+    return null;
+}
+
+export async function validateNodeExecutionSettings(
+    settings: NodeExecutionSettings,
+    repoRoots: readonly string[] = [],
+): Promise<string[]> {
+    const errors: string[] = [];
+    if (settings.runner === 'external' && !settings.externalCommand.trim()) {
+        errors.push('runner 为 external 时必须配置 externalCommand。');
+    }
+    if (settings.shadowGitRoot.trim().length > 0) {
+        for (const root of repoRoots) {
+            const problem = await validateShadowGitRootOutsideRepo(root, settings.shadowGitRoot);
+            if (problem) errors.push(problem);
+        }
+    }
+    return errors;
+}
+
 export function normalizeSettings(
     raw: Partial<AppSettings> | Record<string, unknown> | null | undefined,
 ): AppSettings {
     const input = (raw ?? {}) as Record<string, unknown>;
     const repoRoot = typeof input['repoRoot'] === 'string' ? input['repoRoot'].trim() : '';
     const owner = typeof input['owner'] === 'string' ? input['owner'].trim() : '';
-    const shadowGitRoot =
-        typeof input['shadowGitRoot'] === 'string' ? input['shadowGitRoot'].trim() : '';
     const baseBranch = typeof input['baseBranch'] === 'string' ? input['baseBranch'].trim() : '';
-    const dshCommand = typeof input['dshCommand'] === 'string' ? input['dshCommand'].trim() : '';
-    const externalCommand =
-        typeof input['externalCommand'] === 'string' ? input['externalCommand'].trim() : '';
     return {
+        ...normalizeNodeExecutionSettings(input),
         repoRoot: repoRoot.length > 0 ? path.resolve(repoRoot) : '',
         owner,
         vcsType: normalizeVcs(input['vcsType']),
-        shadowGitRoot: shadowGitRoot.length > 0 ? path.resolve(shadowGitRoot) : '',
         baseBranch,
-        runner: normalizeRunner(input['runner']),
-        dshCommand,
-        externalCommand,
-        stageExecutors: normalizeStageExecutors(input['stageExecutors']),
-        autoFixOnFailure:
-            typeof input['autoFixOnFailure'] === 'boolean'
-                ? input['autoFixOnFailure']
-                : DEFAULT_SETTINGS.autoFixOnFailure,
-        gateTimeoutMs: clampTimeout(input['gateTimeoutMs']),
-        syncBeforeApprove:
-            typeof input['syncBeforeApprove'] === 'boolean'
-                ? input['syncBeforeApprove']
-                : DEFAULT_SETTINGS.syncBeforeApprove,
     };
-}
-
-export async function loadSettings(): Promise<AppSettings> {
-    const file = settingsFilePath();
-    try {
-        const text = await readFile(file, 'utf8');
-        const parsed = JSON.parse(text) as Record<string, unknown>;
-        return normalizeSettings(parsed);
-    } catch {
-        return normalizeSettings(DEFAULT_SETTINGS);
-    }
-}
-
-export async function saveSettings(partial: Partial<AppSettings>): Promise<AppSettings> {
-    const current = await loadSettings();
-    const next = normalizeSettings({ ...current, ...partial });
-    await atomicWriteJson(settingsFilePath(), next);
-    return next;
 }
 
 export interface VcsDirectoryInspection {

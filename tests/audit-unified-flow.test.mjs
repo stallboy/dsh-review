@@ -58,7 +58,13 @@ test('SVN 同 revision 切换目录后不能沿用原审查基线', async (t) =>
 test('外部通道随 Host 关闭撤销，重启后的未封存租约仍可核验释放', async (t) => {
     const { root, temp } = await workspace(t, 'git');
     const deps = {
-        settings: { ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git' },
+        settings: {
+            ...DEFAULT_SETTINGS,
+            repoRoot: root,
+            owner: 'tester',
+            vcsType: 'git',
+            runner: 'manual',
+        },
         statePath: path.join(temp, 'runtime.json'),
         saveSettings: async (settings) => settings,
         auditStageExecutor: async () => {
@@ -69,7 +75,8 @@ test('外部通道随 Host 关闭撤销，重启后的未封存租约仍可核�
     await api.init();
     const request = (api, endpoint, body = {}) =>
         api.invoke({ method: 'POST', path: endpoint, body });
-    const start = await request(api, '/audit/manual');
+    const start = await request(api, '/audit');
+    assert.equal(start.status, 202, JSON.stringify(start.body));
     const { auditId, prompt } = start.body;
     const address = /http:\/\/127\.0\.0\.1:\d+\//.exec(prompt)?.[0];
     assert.ok(address);
@@ -77,14 +84,14 @@ test('外部通道随 Host 关闭撤销，重启后的未封存租约仍可核�
     await assert.rejects(fetch(address, { method: 'POST' }));
     const restarted = new ReviewApi(deps);
     await restarted.init();
-    // SPEC §5.6 / AC-SCHEDULE-01：重启后原 active 租约自动降级为 releasable（仍阻塞新写，并直接开放 confirmStopped=true 核验释放）。
-    assert.equal((await request(restarted, '/audit/manual', { targetPath: 'src' })).status, 409);
+    // SPEC AC-SCHEDULE-01：重启后原 active 租约自动降级为 releasable（仍阻塞新写，并直接开放 confirmStopped=true 核验释放）。
+    assert.equal((await request(restarted, '/audit', { targetPath: 'src' })).status, 409);
     assert.equal((await request(restarted, '/audit/release', { auditId })).status, 422);
     assert.equal(
         (await request(restarted, '/audit/release', { auditId, confirmStopped: true })).status,
         200,
     );
-    const next = await request(restarted, '/audit/manual', { targetPath: 'src' });
+    const next = await request(restarted, '/audit', { targetPath: 'src' });
     assert.equal(next.status, 202);
     await assert.rejects(api.leaseTransition(auditId, 'released'), /Host 已停止/);
     assert.equal(
@@ -122,7 +129,7 @@ for (const vcsType of ['git', 'svn']) {
                     repoRoot: root,
                     owner: 'tester',
                     vcsType,
-                    runner: 'external',
+                    runner: mode === 'external' ? 'manual' : 'external',
                     externalCommand: '"' + process.execPath + '" "' + external + '" hold',
                 },
                 statePath: path.join(temp, 'runtime.json'),
@@ -197,13 +204,13 @@ for (const vcsType of ['git', 'svn']) {
             t.after(() => api.closeAudit());
             const post = (endpoint, body = {}) =>
                 api.invoke({ method: 'POST', path: endpoint, body });
-            const start = await post(mode === 'external' ? '/audit/manual' : '/audit');
+            const start = await post('/audit');
             assert.equal(start.status, 202, JSON.stringify(start.body));
             let job = start.body.jobId;
             if (mode === 'external') {
                 const { auditId, prompt } = start.body;
                 const result = await runAuditChannel(prompt);
-                assert.equal(result.reportPath, start.body.reportPath);
+                assert.ok(result.reportPath.endsWith(`/${auditId}/audit.md`), result.reportPath);
                 const final = await post('/audit/finalize', { auditId });
                 assert.equal(final.status, 202, JSON.stringify(final.body));
                 job = final.body.jobId;

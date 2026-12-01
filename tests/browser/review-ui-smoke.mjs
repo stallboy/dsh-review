@@ -256,55 +256,9 @@ try {
     await click('评审');
     await waitFor(`document.querySelector('input[aria-label="审核身份"]')!==null`);
     await check(
-        '无会话时可从全局导航打开评审，聊天输入区不被改写',
-        `document.querySelector('main .dcr-workbench') && document.getElementById('seat').offsetHeight===180 && document.getElementById('other-seat').offsetHeight===80`,
+        '无会话时可从全局导航打开评审（无纯本地评审入口），聊天输入区不被改写',
+        `document.querySelector('main .dcr-workbench') && ![...document.querySelectorAll('button')].some(button=>button.textContent==='本地评审') && document.getElementById('seat').offsetHeight===180 && document.getElementById('other-seat').offsetHeight===80`,
     );
-    await evaluate('test.auditFixture=true');
-    await click('本地评审');
-    await waitFor(
-        `[...document.querySelectorAll('button')].some(button=>button.textContent==='收尾并提交候选')`,
-    );
-    await click('收尾并提交候选');
-    await waitFor(`document.querySelector('.dcr-job')?.textContent.includes('评审文件校验')`);
-    await check(
-        '收尾后直接展示两类文件及字段错误',
-        `(()=>{const job=document.querySelector('.dcr-job');return job.textContent.includes('1/3 个文件通过') && job.textContent.includes('.ai-review/2026-11/bad/review.md') && job.textContent.includes('owner 是必填字段') && job.textContent.includes('.ai-review/audits/20261119-120000-repo/audit.md') && job.textContent.includes('previous_audit 是必填字段')})()`,
-    );
-    await click('中央连接');
-    await click('本地评审');
-    await waitFor(
-        `[...document.querySelectorAll('button')].some(button=>button.textContent==='审查仓库')`,
-    );
-    await click('审查仓库');
-    await click('启动审查会话');
-    await waitFor(`document.querySelector('.dcr-job')!==null`);
-    await evaluate('test.hideReview();test.mountReview()');
-    await waitFor(
-        `[...document.querySelectorAll('button')].some(button=>button.textContent==='本地评审')`,
-    );
-    await click('本地评审');
-    await waitFor(`document.querySelector('.dcr-job')?.textContent.includes('评审文件校验')`);
-    await check(
-        '重开同一工作副本后恢复自动收尾诊断',
-        `test.manualFinalizes===1 && document.querySelector('.dcr-job').textContent.includes('previous_audit 是必填字段')`,
-    );
-    await click('中央连接');
-    await evaluate("test.auditRepoRoot='/test/other'");
-    await click('本地评审');
-    await waitFor(
-        `document.querySelector('.dcr-sub')?.textContent.includes('/test/other') && [...document.querySelectorAll('button')].some(button=>button.textContent==='审查仓库')`,
-    );
-    await check('另一工作副本不恢复上一副本的任务', `document.querySelector('.dcr-job')===null`);
-    await evaluate('test.reviewFindings=true');
-    await click('刷新');
-    await waitFor(`document.body.textContent.includes('纯文字方案')`);
-    await check(
-        '本地纯文字方案只提供处置入口',
-        `(()=>{const card=document.querySelector('[aria-label="纯文字方案"]');return card.textContent.includes('本次不修改')&&card.textContent.includes('人工接手')&&!card.textContent.includes('接受并应用')})()`,
-    );
-    await evaluate('test.reviewFindings=false');
-    await click('中央连接');
-    await evaluate('test.auditFixture=false');
     await evaluate(
         `test.hideReview();Object.assign(test.status,{localAvailable:false,localRuntimeDownload:{version:'0.1.0',size:1048576,url:'https://runtime.example.test/central.tgz',sha256:'a'.repeat(64)}});test.mountReview()`,
     );

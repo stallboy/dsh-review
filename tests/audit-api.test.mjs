@@ -76,24 +76,14 @@ async function waitForJob(base, jobId) {
     throw new Error('audit job timed out');
 }
 
-test('API exposes audit prompt and runs a full audit job', async () => {
+test('API runs a full audit job and rejects abolished /audit/prompt endpoint', async () => {
     const root = await createGitFixture();
     await seedReviewers(root);
     const server = await startApi(root);
     servers.push(server);
-    const baseRevision = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
 
-    const exported = await getJson(
-        `${server.base}/audit/prompt?targetPath=src&note=${encodeURIComponent('重点看错误处理')}&mode=session`,
-    );
-    assert.equal(exported.baseRevision, baseRevision);
-    assert.match(exported.prompt, /重点看错误处理/);
-    assert.match(exported.reportPath, /^\.ai-review\/audits\/.+\/audit\.md$/);
-
-    const headlessPrompt = await getJson(
-        `${server.base}/audit/prompt?targetPath=src&mode=headless`,
-    );
-    assert.match(headlessPrompt.prompt, /总调度|审查/);
+    const promptRes = await fetch(`${server.base}/audit/prompt?targetPath=src&mode=session`);
+    assert.equal(promptRes.status, 404);
 
     const started = await getJson(`${server.base}/audit`, {
         method: 'POST',

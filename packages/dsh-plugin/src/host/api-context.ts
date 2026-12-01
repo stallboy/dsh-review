@@ -108,7 +108,7 @@ export interface ApiDeps {
         signal?: AbortSignal;
     }) => Promise<RunAgentResult>;
     settings: AppSettings;
-    saveSettings: (settings: AppSettings) => Promise<AppSettings>;
+    saveSettings?: (settings: AppSettings) => Promise<AppSettings>;
     resolveCredential?: (reference: string) => Promise<string | undefined>;
     decorateVcs?: (vcs: VcsAdapter) => VcsAdapter;
     resolveSessionCwd?: (sessionId: string) => string | undefined;
@@ -120,14 +120,6 @@ export interface ApiDeps {
         requireWorkspace?: boolean;
         cwdOnly?: true;
         signal?: AbortSignal;
-        ownerSessionId?: string;
-        onCreated?: (sessionId: string) => Promise<void>;
-    }) => Promise<{ sessionId: string }>;
-    createFixSession?: (input: {
-        cwd: string;
-        title: string;
-        prompt: string;
-        requestId?: string;
         ownerSessionId?: string;
         onCreated?: (sessionId: string) => Promise<void>;
     }) => Promise<{ sessionId: string }>;
@@ -143,8 +135,7 @@ export interface ApiDeps {
         processStopped: Promise<boolean>,
     ) => Promise<boolean>;
     onAuditTurnEnd?: (sessionId: string, callback: () => void) => () => void;
-    clientEntry?: () => unknown;
-    /** 缺省落在 DSH_HOME/dsh-code-review/runtime-state.json，使未释放的租约与占用在宿主重启后仍能阻塞写入。 */
+    /** 缺省落在 DSH_HOME/dsh-code-review/runtime-state.json，使未释放的租约在宿主重启后仍能阻塞写入。 */
     statePath?: string;
 }
 
@@ -347,19 +338,6 @@ export class RepoLock {
     }
 }
 
-export interface FixSessionOccupancy {
-    root: string;
-    candidateId: string;
-    optionId: string;
-    patchId: number;
-    sessionId: string;
-    owner: string;
-    createdAt: string;
-    state: 'creating' | 'active' | 'verifying';
-    /** 本次占用的唯一令牌，用于将进行中创建与回滚/更新精确绑定到同一占用实例；旧持久化记录可缺省。 */
-    occupancyToken?: string;
-}
-
 export interface ApiHost {
     readonly deps: ApiDeps;
     currentSettings(): AppSettings;
@@ -388,9 +366,4 @@ export interface ApiHost {
         selection: IssueSelection,
         intent?: 'revise' | 'rebase',
     ): Promise<JobRecord>;
-
-    readonly fixSessionGuard: {
-        activeFor(root: string): FixSessionOccupancy | undefined;
-        releaseVerified(root: string, runtime: Runtime): Promise<boolean>;
-    };
 }

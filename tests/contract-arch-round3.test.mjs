@@ -111,7 +111,7 @@ test('§5.7：审查运行中不允许并发启动第二次审查（C2），互�
     const firstBody = await first.json();
     await new Promise((resolve) => setTimeout(resolve, 300));
 
-    const second = await post(base, '/audit/manual', { targetPath: '', note: '' });
+    const second = await post(base, '/audit', { targetPath: '', note: '' });
     assert.equal(second.status, 409);
     const secondBody = await second.json();
     assert.match(secondBody.error.message, /审查|任务/);

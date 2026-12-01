@@ -16,7 +16,7 @@ after(async () => {
     await Promise.all(servers.map((server) => server.close()));
 });
 
-async function startApi(root, settingsPatch = {}) {
+async function startApi(root, settingsPatch = {}, extraDeps = {}) {
     const settings = {
         ...DEFAULT_SETTINGS,
         repoRoot: root,
@@ -30,6 +30,7 @@ async function startApi(root, settingsPatch = {}) {
         settings,
         saveSettings: async (next) => next,
         statePath: await createIsolatedStatePath(),
+        ...extraDeps,
     });
     await api.init();
     const server = createServer((req, res) => {
@@ -144,14 +145,18 @@ test('AC-API-01：/comments/batch 全有或全无，且 Host 为行内评论兜�
     assert.equal(comment.anchor?.snippet, 'export const add = (a, b) => a + b;');
 });
 
-test('§6.3：/audit/manual 创建可追踪 audit Job；active 租约 release 409，取消后置 releasable', async () => {
+test('AC-SCHEDULE-01：/audit/session 创建可追踪 audit Job；active 租约 release 409，取消后置 releasable', async () => {
     const root = await createGitFixture();
     await writeSharedCandidate(root, '20261110-manual-lease');
-    const { base } = await startApi(root);
-    const manualRes = await post(base, '/audit/manual', { targetPath: '', note: '' });
+    const { base } = await startApi(
+        root,
+        {},
+        { createAuditSession: async () => ({ sessionId: 'sess-round3' }) },
+    );
+    const manualRes = await post(base, '/audit/session', { targetPath: '', note: '' });
     assert.equal(manualRes.status, 202);
     const manual = await manualRes.json();
-    assert.ok(manual.jobId, 'manual 必须返回 jobId');
+    assert.ok(manual.jobId, 'audit session 必须返回 jobId');
     assert.equal(manual.job?.type, 'audit');
 
     const active = await post(base, '/audit/release', {

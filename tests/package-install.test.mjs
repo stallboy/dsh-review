@@ -92,14 +92,14 @@ test('独立插件包离线安装后可加载宿主、界面和资源，不携�
         assert.ok(preview.prompt.includes('离线保留 {{baseRevision}}'));
         assert.ok(preview.prompt.length > 200);
         const api = new ReviewApi({
-            settings: { ...DEFAULT_SETTINGS, repoRoot: repo, vcsType: 'git', owner: 'offline' },
+            settings: { ...DEFAULT_SETTINGS, repoRoot: repo, vcsType: 'git', owner: 'offline', runner: 'manual' },
             saveSettings: async next => next,
             statePath: path.resolve('offline-state.json'),
         });
         await api.init();
         const orchestrator = path.join(packageRoot, 'assets/audit/orchestrator.md');
         renameSync(orchestrator, orchestrator + '.missing');
-        const failure = await api.invoke({ method: 'POST', path: '/audit/manual', body: {} });
+        const failure = await api.invoke({ method: 'POST', path: '/audit', body: {} });
         assert.equal(failure.status, 500);
         const queue = await api.invoke({ method: 'GET', path: '/queue' });
         assert.equal(queue.status, 200);

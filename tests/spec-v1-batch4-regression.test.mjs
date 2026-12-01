@@ -398,7 +398,7 @@ test('Batch4/Central：/tasks/:id/logs 返回规范增量字段并正确处理 s
     assert.deepEqual(reset.log, ['line-1', 'line-2', 'line-3']);
 });
 
-test('ReviewFix/P1-1+P1-2：filterQueueItems 排除 local/localOnly 计数，Client 轮询使用 ai_fix 与 MATERIAL_CHANGE 刷新 patchId', async () => {
+test('ReviewFix/P1-1+P1-2：filterQueueItems 排除 local/localOnly 计数，且插件前端 bundle 不再包含纯本地评审 API', async () => {
     const items = [
         makeCandidate({ id: '2026-11/shared', owner: 'alice', status: 'pending' }),
         makeCandidate({ id: '2026-11/local-view', owner: 'alice', status: 'pending', local: true }),
@@ -416,9 +416,8 @@ test('ReviewFix/P1-1+P1-2：filterQueueItems 排除 local/localOnly 计数，Cli
         new URL('../packages/dsh-plugin/dist/client.js', import.meta.url),
         'utf8',
     );
-    assert.match(bundle, /value\.type\s*===\s*["']ai_fix["']/);
-    assert.match(bundle, /MATERIAL_CHANGE/);
-    assert.doesNotMatch(bundle, /value\.type\s*===\s*["']ai-fix["']/);
+    assert.doesNotMatch(bundle, /\/dsh-code-review\/api/);
+    assert.match(bundle, /\/dsh-code-review\/connection/);
 });
 
 test('ReviewFix/P1-3：stderr 伪造 JSON 不得劫持 stdout 结构化助手裁决', async () => {

@@ -1,6 +1,12 @@
-/** 中央连接面板「项目接入」Tab 子视图。 */
+/** 中央连接面板「项目接入」Tab 子视图（含单工作副本本地执行配置覆盖）。 */
 
-import type { ConnectionFailure, ConnectionStatus, ReactLike } from './types.js';
+import { createNodeSettingsEditor } from './node-settings-card.js';
+import type {
+    ConnectionFailure,
+    ConnectionStatus,
+    NodeExecutionSettings,
+    ReactLike,
+} from './types.js';
 
 export interface ConnectionProjectsTabProps {
     status: ConnectionStatus | null;
@@ -11,12 +17,16 @@ export interface ConnectionProjectsTabProps {
     onAddCandidate(candidateId: string): void;
     onToggleProject(workspaceId: string, enabled: boolean): void;
     onOpenProject(projectId: string, event: { preventDefault(): void }): void;
+    onSaveWorkspaceSettings(workspaceId: string, settings: NodeExecutionSettings | null): void;
 }
 
 export function createConnectionProjectsTab(
     React: ReactLike,
 ): (props: ConnectionProjectsTabProps) => unknown {
     const h = React.createElement;
+    const { useState } = React;
+    const NodeSettingsEditor = createNodeSettingsEditor(React);
+
     return function ConnectionProjectsTab({
         status,
         disabled,
@@ -26,7 +36,10 @@ export function createConnectionProjectsTab(
         onAddCandidate,
         onToggleProject,
         onOpenProject,
+        onSaveWorkspaceSettings,
     }: ConnectionProjectsTabProps) {
+        const [expandedSettings, setExpandedSettings] = useState<string | null>(null);
+
         return h(
             'div',
             { className: 'dcr-body' },
@@ -94,14 +107,22 @@ export function createConnectionProjectsTab(
                       )
                     : null,
                 h('h2', null, '已保存的项目'),
-                ...(status?.projects ?? []).map((project) =>
-                    h(
+                ...(status?.projects ?? []).map((project) => {
+                    const hasOverride = Boolean(
+                        project.settings && Object.keys(project.settings).length > 0,
+                    );
+                    const editingThis = expandedSettings === project.workspaceId;
+                    const effective = project.effectiveSettings ?? status?.executionSettings;
+                    return h(
                         'section',
                         { className: 'dcr-card', key: project.workspaceId },
                         h(
                             'div',
                             { className: 'dcr-row' },
                             h('strong', { className: 'dcr-grow' }, project.label),
+                            hasOverride
+                                ? h('span', { className: 'dcr-chip' }, '自定义执行参数')
+                                : null,
                             h(
                                 'span',
                                 { className: 'dcr-chip' },
@@ -138,6 +159,20 @@ export function createConnectionProjectsTab(
                                 },
                                 project.enabled ? '停用项目' : '启用项目',
                             ),
+                            effective && !status?.staticManaged
+                                ? h(
+                                      'button',
+                                      {
+                                          className: 'dcr-btn',
+                                          disabled,
+                                          onClick: () =>
+                                              setExpandedSettings(
+                                                  editingThis ? null : project.workspaceId,
+                                              ),
+                                      },
+                                      editingThis ? '收起执行配置' : '执行配置',
+                                  )
+                                : null,
                             project.projectId
                                 ? h(
                                       'a',
@@ -151,8 +186,22 @@ export function createConnectionProjectsTab(
                                   )
                                 : h('span', { className: 'dcr-muted' }, '等待中央绑定'),
                         ),
-                    ),
-                ),
+                        editingThis && effective && !status?.staticManaged
+                            ? h(NodeSettingsEditor, {
+                                  idPrefix: `dcr-ws-${project.workspaceId}`,
+                                  title: '工作副本执行配置覆盖',
+                                  description:
+                                      '仅对当前工作副本生效（如为大型 SVN 仓库指定独立 shadowGitRoot 或门禁超时）；保存在本机节点配置，不由中央下发。',
+                                  value: effective,
+                                  disabled,
+                                  hasOverride,
+                                  onSave: (next: NodeExecutionSettings) =>
+                                      onSaveWorkspaceSettings(project.workspaceId, next),
+                                  onReset: () => onSaveWorkspaceSettings(project.workspaceId, null),
+                              })
+                            : null,
+                    );
+                }),
             ),
         );
     };

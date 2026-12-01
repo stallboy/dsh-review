@@ -1,14 +1,8 @@
 /**
  * DSH 评审面板浏览器入口：由 esbuild 打包为单文件 IIFE，供宿主以 classic script 加载。
+ * 插件前端仅承载中央连接、项目接入、节点本地执行配置与内嵌中央工作台入口（SPEC §9.10）。
  */
-import { createApp } from './app.js';
 import { createReviewPanel } from './connection-panel.js';
-import { createDetailView } from './detail-view.js';
-import { createDiffView } from './diff-view.js';
-import { createFindingCard } from './finding-card.js';
-import { createQueueView } from './queue-view.js';
-import { createRichText } from './rich-text.js';
-import { createSettingsView } from './settings-view.js';
 import { CSS } from './styles.js';
 import type { ClientCtx, Loader, ReactLike } from './types.js';
 
@@ -19,14 +13,7 @@ const NS = 'dsh-code-review';
 function createPlugin(require: (id: string) => unknown): unknown {
     const React = require('react') as ReactLike;
     const h = React.createElement;
-    const RichText = createRichText(React);
-    const FindingCard = createFindingCard(React, RichText);
-    const DiffView = createDiffView(React, RichText);
-    const SettingsView = createSettingsView(React);
-    const QueueView = createQueueView(React, FindingCard);
-    const DetailView = createDetailView(React, RichText, FindingCard, DiffView);
-    const App = createApp(React, SettingsView, QueueView, DetailView);
-    const ReviewPanel = createReviewPanel(React, App);
+    const ReviewPanel = createReviewPanel(React);
 
     return {
         inject: ['slots', 'locale'],

@@ -945,7 +945,7 @@ test('存在已保存中央配置时隐藏本地评审，不加载旧可写面�
     panel.unmount();
 });
 
-test('尚未保存中央配置时仍能打开原本地评审面板', async () => {
+test('AC-PLUGIN-CENTRAL-08：未配置中央时不显示本地评审入口，也不发起纯本地 API 请求', async () => {
     const panel = createPanel({
         ...initialStatus(),
         configured: false,
@@ -953,19 +953,60 @@ test('尚未保存中央配置时仍能打开原本地评审面板', async () =>
         phase: 'stopped',
     });
     await panel.flush();
-    panel.button('本地评审').props.onClick();
-    await panel.flush();
     assert.equal(
-        panel.requests.some((request) => request.url.pathname === '/dsh-code-review/api/health'),
-        true,
+        panel
+            .nodes()
+            .some((node) => node.type === 'button' && node.children.join('') === '本地评审'),
+        false,
     );
+    assert.equal(
+        panel.requests.some((request) => request.url.pathname.startsWith('/dsh-code-review/api')),
+        false,
+    );
+    panel.button('应用并启动');
     panel.unmount();
 });
 
-test('旧托管节点诊断提示先处理任务并停用后重启，禁止覆盖连接及本地写入口', async () => {
-    const panel = createPanel({ ...initialStatus(), legacy: true, configured: false });
+test('AC-SETTINGS-01：插件连接面板支持展开编辑并保存节点默认执行配置', async () => {
+    const panel = createPanel({
+        ...initialStatus(),
+        executionSettings: {
+            shadowGitRoot: '',
+            runner: 'dsh',
+            dshCommand: '',
+            externalCommand: '',
+            stageExecutors: ['codex', 'claude'],
+            autoFixOnFailure: true,
+            gateTimeoutMs: 600_000,
+            syncBeforeApprove: true,
+        },
+    });
     await panel.flush();
-    assert.match(panel.text(), /旧托管配置/);
+    panel.button('展开配置').props.onClick();
+    await panel.flush();
+    const timeoutInput = panel
+        .nodes()
+        .find((node) => node.type === 'input' && node.props.id === 'dcr-node-default-timeout');
+    assert.ok(timeoutInput, '缺少门禁超时输入框');
+    timeoutInput.props.onChange({ target: { value: '180' } });
+    await panel.flush();
+    panel.button('保存执行配置').props.onClick();
+    await panel.flush();
+    const saved = panel.requests.find(
+        (request) =>
+            request.init.method === 'POST' &&
+            request.url.pathname === '/dsh-code-review/connection/settings',
+    );
+    assert.ok(saved, '应提交节点执行配置到 /connection/settings');
+    assert.equal(saved.body.scope, 'node');
+    assert.equal(saved.body.settings.gateTimeoutMs, 180_000);
+    panel.unmount();
+});
+
+test('静态托管节点诊断提示先处理任务并停用后重启，禁止覆盖连接且无本地写入口', async () => {
+    const panel = createPanel({ ...initialStatus(), staticManaged: true, configured: false });
+    await panel.flush();
+    assert.match(panel.text(), /静态托管/);
     assert.match(panel.text(), /处理.*任务.*停用.*重启/);
     assert.equal(
         panel
@@ -996,14 +1037,14 @@ test('旧托管节点诊断提示先处理任务并停用后重启，禁止覆�
     panel.unmount();
 });
 
-test('旧托管配置保留既有中央外链并隐藏本地评审', async () => {
+test('静态托管配置保留既有中央外链且不显示本地评审', async () => {
     const panel = createPanel({
         ...initialStatus(),
-        legacy: true,
+        staticManaged: true,
         configured: false,
         enabled: false,
         phase: 'stopped',
-        centerUrl: 'https://legacy-central.example',
+        centerUrl: 'https://static-central.example',
     });
     await panel.flush();
     assert.equal(
@@ -1018,8 +1059,8 @@ test('旧托管配置保留既有中央外链并隐藏本地评审', async () =>
         const link = panel
             .nodes()
             .find((node) => node.type === 'a' && node.children.join('') === '打开已有中央工作台');
-        assert.ok(link, '旧托管配置缺少既有中央入口');
-        assert.equal(link.props.href, 'https://legacy-central.example');
+        assert.ok(link, '静态托管配置缺少既有中央入口');
+        assert.equal(link.props.href, 'https://static-central.example');
         assert.equal(link.props.target, '_blank');
         assert.equal(link.props.rel, 'noopener noreferrer');
         assert.equal(
@@ -1038,10 +1079,10 @@ test('旧托管配置保留既有中央外链并隐藏本地评审', async () =>
     panel.unmount();
 });
 
-test('旧托管中央地址无效时明确提示且不生成外链或网关 iframe', async () => {
+test('静态托管中央地址无效时明确提示且不生成外链或网关 iframe', async () => {
     const panel = createPanel({
         ...initialStatus(),
-        legacy: true,
+        staticManaged: true,
         configured: false,
         enabled: false,
         phase: 'stopped',
@@ -1173,39 +1214,6 @@ test('应用等待新的写后状态，迟到轮询不能恢复启动表单或�
     panel.unmount();
 });
 
-test('其他页面接入中央后当前本地面板自动退出，故障和停止都不重新开放', async () => {
-    const panel = createPanel({
-        ...initialStatus(),
-        configured: false,
-        enabled: false,
-        phase: 'stopped',
-    });
-    await panel.flush();
-    panel.button('本地评审').props.onClick();
-    await panel.flush();
-    panel.setStatus(initialStatus());
-    await panel.poll();
-    const previousReads = panel.requests.filter((request) =>
-        request.url.pathname.startsWith('/dsh-code-review/api'),
-    ).length;
-    for (const phase of ['ready', 'error', 'stopped']) {
-        panel.setStatus({ ...initialStatus(), phase });
-        await panel.poll();
-        assert.equal(
-            panel
-                .nodes()
-                .some((node) => node.type === 'button' && node.children.join('') === '本地评审'),
-            false,
-        );
-    }
-    assert.equal(
-        panel.requests.filter((request) => request.url.pathname.startsWith('/dsh-code-review/api'))
-            .length,
-        previousReads,
-    );
-    panel.unmount();
-});
-
 test('写后状态读取失败时继续禁止应用，轮询恢复后才显示已连接', async () => {
     const panel = createPanel({
         ...initialStatus(),
@@ -1231,71 +1239,6 @@ test('写后状态读取失败时继续禁止应用，轮询恢复后才显示�
     assert.equal(panel.requests.filter((request) => request.init.method === 'POST').length, 1);
     await panel.poll();
     assert.match(panel.text(), /中央已连接/);
-    panel.unmount();
-});
-
-test('本地评审可在无会话时保存明确的仓库，切换会话后保持队列和仓库', async () => {
-    const panel = createPanel({
-        ...initialStatus(),
-        configured: false,
-        enabled: false,
-        phase: 'stopped',
-    });
-    await panel.flush();
-    panel.button('本地评审').props.onClick();
-    await panel.flush();
-    const repoInput = panel.nodes().find((node) => node.props.id === 'dcr-repo-root');
-    assert.equal(repoInput.props.value, '');
-    repoInput.props.onChange({ target: { value: ' C:/review/repo ' } });
-    await panel.flush();
-    panel.button('保存').props.onClick();
-    await panel.flush();
-    const saved = panel.requests.find((request) => request.init.method === 'PUT');
-    assert.equal(saved.body.repoRoot, 'C:/review/repo');
-    assert.match(panel.text(), /C:\/review\/repo/);
-    assert.ok(
-        panel.requests.some(
-            (request) =>
-                request.url.pathname.endsWith('/queue') &&
-                request.url.searchParams.get('expectedRepoRoot') === 'C:/review/repo',
-        ),
-    );
-    const reads = panel.requests.length;
-    panel.setSession('session-b');
-    await panel.flush();
-    assert.match(panel.text(), /C:\/review\/repo/);
-    assert.equal(panel.requests.length, reads);
-    assert.ok(panel.requests.every((request) => !request.url.searchParams.has('sessionId')));
-    panel.button('设置').props.onClick();
-    await panel.flush();
-    panel
-        .nodes()
-        .find((node) => node.props.id === 'dcr-repo-root')
-        .props.onChange({ target: { value: 'C:/review/other' } });
-    await panel.flush();
-    panel.button('保存').props.onClick();
-    await panel.flush();
-    assert.match(panel.text(), /C:\/review\/other/);
-    assert.doesNotMatch(panel.text(), /C:\/review\/repo/);
-    panel.setLocalRepoRoot('C:/review/remote-change');
-    await panel.poll();
-    assert.equal(
-        panel.requests
-            .filter((request) => request.url.pathname.endsWith('/queue'))
-            .at(-1)
-            .url.searchParams.get('expectedRepoRoot'),
-        'C:/review/other',
-    );
-    panel.button('刷新').props.onClick();
-    await panel.flush();
-    assert.match(panel.text(), /C:\/review\/remote-change/);
-    assert.equal(
-        panel.requests
-            .filter((request) => request.url.pathname.endsWith('/queue'))
-            .at(-1)
-            .url.searchParams.get('expectedRepoRoot'),
-        'C:/review/remote-change',
-    );
     panel.unmount();
 });
 

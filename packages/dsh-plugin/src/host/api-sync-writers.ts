@@ -24,7 +24,6 @@ import { commitWithThreeBranchRecovery } from './commit-recovery.js';
 import { buildFindingView, parseDecisionRequest } from './issue-review.js';
 import { anchorFromPatch } from './patch.js';
 import { loadReviewers, reviewersPath, serializeInitialReviewers } from './reviewers.js';
-import { validateSettings } from './settings.js';
 import type { SharedCandidateSource } from './shared-facts.js';
 import type { AddCommentInput } from './store.js';
 import { gitBlobHash } from './vcs.js';
@@ -165,18 +164,6 @@ async function resolveAnchorForInlineComment(
         }
     }
     return undefined;
-}
-
-export async function handlePutSettings(
-    host: ApiHost,
-    req: ApiRequest,
-    res: ApiResponse,
-): Promise<void> {
-    const body = await readJson(req);
-    const saved = await host.deps.saveSettings({ ...host.currentSettings(), ...body });
-    host.updateSettings(saved);
-    const validation = await validateSettings(saved);
-    sendJson(res, 200, { settings: saved, validation });
 }
 
 /** POST /reviewers/init — 工作区干净且 reviewers.yml 不存在时初始化并原子提交。 */

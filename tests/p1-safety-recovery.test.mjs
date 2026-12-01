@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
 import { RepoLock } from '../packages/dsh-plugin/dist/host/api-context.js';
-import { FixSessionRegistry } from '../packages/dsh-plugin/dist/host/api-fix-session.js';
 import { AuditLifecycle } from '../packages/dsh-plugin/dist/host/audit-lifecycle.js';
 import {
     parseReviewMarkdown,
@@ -109,7 +108,7 @@ function validObservationYaml(auditId, baseRevision) {
 }
 
 // ============================================================================
-// P1-01：RECOVERY_REQUIRED 下阻断 /audit/release 且 /fix-session/release 禁调 revert
+// P1-01：RECOVERY_REQUIRED 下阻断 /audit/release 且严禁破坏待排查业务现场
 // ============================================================================
 
 test('P1-01 / AC-RECOVERY-01：RECOVERY_REQUIRED 期间阻断 POST /audit/release 且不得破坏待排查业务现场', async () => {
@@ -120,6 +119,7 @@ test('P1-01 / AC-RECOVERY-01：RECOVERY_REQUIRED 期间阻断 POST /audit/releas
         root,
         {},
         {
+            createAuditSession: async () => ({ sessionId: 'sess-p101-release' }),
             decorateVcs(vcs) {
                 const origRevert = vcs.revertBusinessWorkspace.bind(vcs);
                 vcs.revertBusinessWorkspace = async () => {
@@ -133,7 +133,7 @@ test('P1-01 / AC-RECOVERY-01：RECOVERY_REQUIRED 期间阻断 POST /audit/releas
 
     const manual = await api.invoke({
         method: 'POST',
-        path: '/audit/manual',
+        path: '/audit/session',
         body: { targetPath: '', note: '' },
     });
     assert.equal(manual.status, 202);
@@ -164,82 +164,8 @@ test('P1-01 / AC-RECOVERY-01：RECOVERY_REQUIRED 期间阻断 POST /audit/releas
     );
 });
 
-test('P1-01 / AC-RECOVERY-01：RECOVERY_REQUIRED 期间 POST /fix-session/release 禁止调用 revertBusinessWorkspace，仅做只读洁净校验', async () => {
-    const root = await createGitFixture();
-    await seedReviewers(root);
-    const baseRev = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
-    const candidate = await commitCandidate(root, 'p1-01-fix-session', {
-        review: {
-            baseRevision: JSON.stringify(baseRev),
-            comments:
-                '\n  - id: c1\n    revision: 1\n    file: ""\n    line: 0\n    author: tester\n    content: 请修订\n    status: unresolved',
-        },
-    });
-
-    let revertCalls = 0;
-    const { api } = await createApi(
-        root,
-        {},
-        {
-            createFixSession: async () => ({ sessionId: 'fix-sess-p101' }),
-            stopAuditSession: async () => true,
-            decorateVcs(vcs) {
-                const origRevert = vcs.revertBusinessWorkspace.bind(vcs);
-                vcs.revertBusinessWorkspace = async () => {
-                    revertCalls += 1;
-                    return origRevert();
-                };
-                return vcs;
-            },
-        },
-    );
-
-    const created = await api.invoke({
-        method: 'POST',
-        path: '/fix-session',
-        body: {
-            ...guardFixture(candidate.id),
-            optionId: 'opt-a',
-            patchId: 1,
-        },
-    });
-    assert.equal(created.status, 202, JSON.stringify(created.body));
-
-    // 写入脏现场并进入 RECOVERY_REQUIRED
-    await writeFile(path.join(root, 'src', 'math.js'), '// FIX_SESSION_RECOVERY_SCENE\n', 'utf8');
-    await api.recoveryStore.markRecoveryRequired(root, {
-        kind: 'commit',
-        reason: 'RESTORE_INCOMPLETE',
-        detail: '模拟恢复态下的提案会话释放',
-    });
-
-    // 脏现场下 /fix-session/release 必须拒绝释放且零次调用 revertBusinessWorkspace
-    const blockedRelease = await api.invoke({
-        method: 'POST',
-        path: '/fix-session/release',
-        body: { confirmStopped: true },
-    });
-    assert.equal(blockedRelease.status, 409, JSON.stringify(blockedRelease.body));
-    assert.equal(revertCalls, 0, '恢复态下 /fix-session/release 严禁盲目还原业务工作区');
-    assert.equal(
-        await readFile(path.join(root, 'src', 'math.js'), 'utf8'),
-        '// FIX_SESSION_RECOVERY_SCENE\n',
-        '业务现场未被破坏',
-    );
-
-    // 人工清理工作区后，仅凭只读洁净校验即可释放占用（依然零次调用 revertBusinessWorkspace）
-    runCommand('git', ['checkout', '--', 'src/math.js'], root);
-    const okRelease = await api.invoke({
-        method: 'POST',
-        path: '/fix-session/release',
-        body: { confirmStopped: true },
-    });
-    assert.equal(okRelease.status, 200, JSON.stringify(okRelease.body));
-    assert.equal(revertCalls, 0);
-});
-
 // ============================================================================
-// P1-07：3 处返回/抛出 RECOVERY_REQUIRED 前持久化 markRecoveryRequired
+// P1-07：返回/抛出 RECOVERY_REQUIRED 前持久化 markRecoveryRequired
 // ============================================================================
 
 test('P1-07a / AC-RECOVERY-01：自动化 Mode B 还原不完整时持久化 RECOVERY_REQUIRED 且重启后持续阻塞写操作', async () => {
@@ -272,6 +198,7 @@ await writeFile(path.join(process.cwd(), 'src', 'math.js'), '// DIRTY_LEFT_BY_MO
             externalCommand: `"${process.execPath}" "${script}"`,
         },
         {
+            createAuditSession: async () => ({ sessionId: 'sess-p101-release' }),
             decorateVcs(vcs) {
                 // 模拟 revertBusinessWorkspace 无法清干净工作区
                 vcs.revertBusinessWorkspace = async () => undefined;
@@ -309,61 +236,6 @@ await writeFile(path.join(process.cwd(), 'src', 'math.js'), '// DIRTY_LEFT_BY_MO
     assert.equal(syncBlocked.body.error.details.status, 'RECOVERY_REQUIRED');
 });
 
-test('P1-07b / AC-RECOVERY-01：/candidate/finalize 会话停止不明时持久化 RECOVERY_REQUIRED 并通过 /health 暴露', async () => {
-    const root = await createGitFixture();
-    await seedReviewers(root);
-    const baseRev = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
-    const candidate = await commitCandidate(root, 'p1-07-finalize-stop', {
-        review: {
-            baseRevision: JSON.stringify(baseRev),
-            comments:
-                '\n  - id: c1\n    revision: 1\n    file: ""\n    line: 0\n    author: tester\n    content: 请修订\n    status: unresolved',
-        },
-    });
-
-    const { api } = await createApi(
-        root,
-        {},
-        {
-            createFixSession: async () => ({ sessionId: 'fix-sess-unstoppable' }),
-            stopAuditSession: async () => false,
-        },
-    );
-
-    const fixStart = await api.invoke({
-        method: 'POST',
-        path: '/fix-session',
-        body: {
-            ...guardFixture(candidate.id),
-            optionId: 'opt-a',
-            patchId: 1,
-        },
-    });
-    assert.equal(fixStart.status, 202, JSON.stringify(fixStart.body));
-
-    const fin = await api.invoke({
-        method: 'POST',
-        path: '/candidate/finalize',
-        body: {
-            ...guardFixture(candidate.id),
-            optionId: 'opt-a',
-            patchId: 1,
-        },
-    });
-    assert.equal(fin.status, 202, JSON.stringify(fin.body));
-    const job = await waitJob(api, fin.body.jobId);
-    assert.equal(job.result.status, 'RECOVERY_REQUIRED', JSON.stringify(job.result));
-    assert.equal(job.result.reason, 'SYNC_STATE_UNKNOWN');
-
-    const blocker = api.recoveryStore.blockerFor(root);
-    assert.ok(blocker, '必须持久化 RECOVERY_REQUIRED 标记');
-    assert.equal(blocker.reason, 'SYNC_STATE_UNKNOWN');
-
-    const health = await api.invoke({ method: 'GET', path: '/health' });
-    assert.equal(health.status, 200);
-    assert.equal(health.body.recoveryBlocker?.reason, 'SYNC_STATE_UNKNOWN');
-});
-
 test('P1-07c / AC-RECOVERY-01：定时审查同步状态不明抛出 RECOVERY_REQUIRED 前持久化恢复阻塞', async () => {
     const root = await createGitFixture();
     await seedReviewers(root);
@@ -379,6 +251,7 @@ test('P1-07c / AC-RECOVERY-01：定时审查同步状态不明抛出 RECOVERY_RE
         root,
         {},
         {
+            createAuditSession: async () => ({ sessionId: 'sess-p101-release' }),
             decorateVcs(vcs) {
                 const origClean = vcs.ensureCleanWorkspace.bind(vcs);
                 vcs.ensureCleanWorkspace = async () => {
@@ -422,23 +295,13 @@ test('P1-07c / AC-RECOVERY-01：定时审查同步状态不明抛出 RECOVERY_RE
 // P1-08：锁内复查 assertNotBlocked（防 TOCTOU）+ Windows 路径键大小写归一化
 // ============================================================================
 
-test('P1-08a / AC-RECOVERY-01：/audit/manual 与 /fix-session 在等待写锁期间进入恢复态时，锁内复查必须阻断穿透', async () => {
+test('P1-08a / AC-RECOVERY-01：/audit 在等待写锁期间进入恢复态时，锁内复查必须阻断穿透', async () => {
     const root = await createGitFixture();
     await seedReviewers(root);
-    const baseRev = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
-    const candidate = await commitCandidate(root, 'p1-08-toctou', {
-        review: {
-            baseRevision: JSON.stringify(baseRev),
-            comments:
-                '\n  - id: c1\n    revision: 1\n    file: ""\n    line: 0\n    author: tester\n    content: 请修订\n    status: unresolved',
-        },
-    });
     const { api } = await createApi(
         root,
         {},
-        {
-            createFixSession: async () => ({ sessionId: 'should-not-create' }),
-        },
+        { createAuditSession: async () => ({ sessionId: 'sess-p111-obs' }) },
     );
 
     const lockHeld = Promise.withResolvers();
@@ -454,32 +317,19 @@ test('P1-08a / AC-RECOVERY-01：/audit/manual 与 /fix-session 在等待写锁�
     });
     await lockHeld.promise;
 
-    // 两个请求在锁外预检时均未被阻塞，随即排队等待 withWriteLock
-    const manualPending = api.invoke({
+    const auditPending = api.invoke({
         method: 'POST',
-        path: '/audit/manual',
+        path: '/audit',
         body: { targetPath: '', note: '' },
-    });
-    const fixPending = api.invoke({
-        method: 'POST',
-        path: '/fix-session',
-        body: {
-            ...guardFixture(candidate.id),
-            optionId: 'opt-a',
-            patchId: 1,
-        },
     });
     await new Promise((resolve) => setTimeout(resolve, 40));
     releaseLock.resolve();
     await holder;
 
-    const [manualRes, fixRes] = await Promise.all([manualPending, fixPending]);
-    assert.equal(manualRes.status, 409, JSON.stringify(manualRes.body));
-    assert.equal(manualRes.body.error.details.status, 'RECOVERY_REQUIRED');
-    assert.equal(fixRes.status, 409, JSON.stringify(fixRes.body));
-    assert.equal(fixRes.body.error.details.status, 'RECOVERY_REQUIRED');
+    const auditRes = await auditPending;
+    assert.equal(auditRes.status, 409, JSON.stringify(auditRes.body));
+    assert.equal(auditRes.body.error.details.status, 'RECOVERY_REQUIRED');
     assert.equal(api.auditLifecycle.blockingLeaseFor(root), undefined);
-    assert.equal(api.fixSessionRegistry.activeFor(root), undefined);
 });
 
 test('P1-08b / AC-RECOVERY-01：finalizeIssueAudit 与 /audit/finalize 在执行 revertBusinessWorkspace 前复查恢复阻塞，严禁破坏现场', async () => {
@@ -573,42 +423,16 @@ test('P1-08c：Windows 路径大小写差异在 RepoLock / AuditLifecycle / FixS
     });
     assert.equal(lifecycle.blockingLeaseFor(altRoot)?.auditId, '20261110-100000-case');
 
-    // 3) FixSessionRegistry 跨大小写共享同一占用键
-    const regDir = await mkdtemp(path.join(os.tmpdir(), 'dcr-p108-reg-'));
-    const registry = new FixSessionRegistry(path.join(regDir, 'state.json'));
-    await registry.acquire({
-        root,
-        candidateId: '2026-11/x',
-        optionId: 'opt-a',
-        patchId: 1,
-        sessionId: 'sess-1',
-        owner: 'tester',
-        createdAt: new Date().toISOString(),
-        state: 'active',
-    });
-    assert.equal(registry.activeFor(altRoot)?.sessionId, 'sess-1');
-    await assert.rejects(
-        () =>
-            registry.acquire({
-                root: altRoot,
-                candidateId: '2026-11/y',
-                optionId: 'opt-a',
-                patchId: 1,
-                sessionId: 'sess-2',
-                owner: 'tester',
-                createdAt: new Date().toISOString(),
-                state: 'active',
-            }),
-        /占用/,
-    );
-
-    // 4) ReviewApi 经不同大小写 sessionCwd 共享 runtimeCache 且 /audit/release 不误报 404
+    // 3) ReviewApi 经不同大小写 sessionCwd 共享 runtimeCache 且 /audit/release 不误报 404
     let currentCwd = root;
     const { api } = await createApi(
         root,
         {},
         {
             resolveSessionCwd: () => currentCwd,
+            auditSessionTools: true,
+            createAuditSession: async () => ({ sessionId: 'sess-case-1' }),
+            stopAuditSession: async () => true,
         },
     );
     const rt1 = await api.runtimeFor(new URL('http://localhost/health?sessionId=s1'));
@@ -617,14 +441,15 @@ test('P1-08c：Windows 路径大小写差异在 RepoLock / AuditLifecycle / FixS
     assert.equal(rt1, rt2, '不同大小写路径应复用同一 runtimeCache 实例');
 
     currentCwd = root;
-    const manual = await api.invoke({
+    const started = await api.invoke({
         method: 'POST',
-        path: '/audit/manual',
+        path: '/audit/session',
         query: { sessionId: 's1' },
         body: { targetPath: '', note: '' },
     });
-    assert.equal(manual.status, 202);
-    await api.invoke({ method: 'POST', path: `/jobs/${manual.body.jobId}/cancel`, body: {} });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    await api.invoke({ method: 'POST', path: `/jobs/${started.body.jobId}/cancel`, body: {} });
+    await api.leaseTransition(started.body.auditId, 'releasable');
 
     // 切换为异大小写 sessionCwd 释放原租约，不得返回 404
     currentCwd = altRoot;
@@ -632,7 +457,7 @@ test('P1-08c：Windows 路径大小写差异在 RepoLock / AuditLifecycle / FixS
         method: 'POST',
         path: '/audit/release',
         query: { sessionId: 's1' },
-        body: { auditId: manual.body.auditId, confirmStopped: true },
+        body: { auditId: started.body.auditId, confirmStopped: true },
     });
     assert.equal(released.status, 200, JSON.stringify(released.body));
 });
@@ -965,7 +790,11 @@ test('P1-10 / I11 / I14：端到端 /candidate/finalize 拦截伪造新增评论
         'utf8',
     );
 
-    const { api } = await createApi(root);
+    const { api } = await createApi(
+        root,
+        {},
+        { createAuditSession: async () => ({ sessionId: 'sess-p111-obs' }) },
+    );
     const res = await api.invoke({
         method: 'POST',
         path: '/candidate/finalize',
@@ -1009,12 +838,16 @@ test('P1-11 / I15：手动收尾拒绝 observations=[] 或仅 unverified+空证�
     runCommand('git', ['add', 'outside/fake.js'], root);
     runCommand('git', ['commit', '-qm', 'add outside file'], root);
     const baseRev = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
-    const { api } = await createApi(root);
+    const { api } = await createApi(
+        root,
+        {},
+        { createAuditSession: async () => ({ sessionId: 'sess-p111-obs' }) },
+    );
 
     // 1) 新建 repair 且 observations: [] -> 手动 /audit/finalize 必须 VALIDATION_FAILED 且不提交
     const m1 = await api.invoke({
         method: 'POST',
-        path: '/audit/manual',
+        path: '/audit/session',
         body: { targetPath: 'src', note: '' },
     });
     assert.equal(m1.status, 202);
@@ -1052,7 +885,7 @@ test('P1-11 / I15：手动收尾拒绝 observations=[] 或仅 unverified+空证�
     // 2) 新建 confirm 且仅含 verdict: unverified + evidence: [] -> 手动 /audit/finalize 必须 VALIDATION_FAILED
     const m2 = await api.invoke({
         method: 'POST',
-        path: '/audit/manual',
+        path: '/audit/session',
         body: { targetPath: 'src', note: '' },
     });
     await writeSchemaCandidate(root, 'p1-11-unverified-confirm', {
@@ -1094,7 +927,7 @@ test('P1-11 / I15：手动收尾拒绝 observations=[] 或仅 unverified+空证�
     // 3) 正例：带有效 confirmed + 基线证据的 repair 问题 + 依赖它的 deferred 问题（无证据）-> COMMITTED
     const m3 = await api.invoke({
         method: 'POST',
-        path: '/audit/manual',
+        path: '/audit/session',
         body: { targetPath: 'src', note: '' },
     });
     await writeSchemaCandidate(root, 'p1-11-valid-repair', {

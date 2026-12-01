@@ -3,30 +3,30 @@ import { ApiResponseError, createApi, runtimeBytes, type ApiClient } from './api
 import { createConnectionFeedback, RUNTIME_STAGE_LABELS } from './connection-feedback.js';
 import { createConnectionConfirmations, createConnectionForm } from './connection-form.js';
 import { createConnectionProjectsTab } from './connection-projects-tab.js';
+import { createNodeSettingsEditor } from './node-settings-card.js';
 import type {
     ConnectionCheck,
     ConnectionDraft,
     ConnectionFailure,
     ConnectionStatus,
+    NodeExecutionSettings,
     ReactLike,
     RuntimeProgress,
     SavedConnection,
 } from './types.js';
 
-export type AppComponent = (props: { onRepoChange: () => void }) => unknown;
-
-export function createReviewPanel(React: ReactLike, App: AppComponent): () => unknown {
+export function createReviewPanel(React: ReactLike): () => unknown {
     const h = React.createElement;
     const { useState, useEffect, useRef, useCallback } = React;
     const { renderCheckSteps, renderFeedback, renderDiagnostics } = createConnectionFeedback(React);
     const ConnectionProjectsTab = createConnectionProjectsTab(React);
     const renderConnectionConfirmations = createConnectionConfirmations(React);
     const ConnectionForm = createConnectionForm(React);
+    const NodeSettingsEditor = createNodeSettingsEditor(React);
 
     return function ReviewPanel() {
-        const [tab, setTab] = useState<'connection' | 'projects' | 'central' | 'local'>(
-            'connection',
-        );
+        const [tab, setTab] = useState<'connection' | 'projects' | 'central'>('connection');
+        const [showNodeSettings, setShowNodeSettings] = useState(false);
         const [status, setStatus] = useState<ConnectionStatus | null>(null);
         const [draft, setDraft] = useState<ConnectionDraft>({
             mode: 'local',
@@ -65,8 +65,6 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
             projectId?: string;
             commandId?: string;
         } | null>(null);
-        const [localRepoRevision, setLocalRepoRevision] = useState(0);
-        const reloadLocalRepo = useCallback(() => setLocalRepoRevision((value) => value + 1), []);
         const initialized = useRef(false);
         const edited = useRef(false);
         const confirmationPanel = useRef<HTMLElement | null>(null);
@@ -103,13 +101,6 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
                     ? `${centralHome}tasks?${new URLSearchParams({ commandId: frameProject.commandId, ...(frameProject.projectId ? { projectId: frameProject.projectId } : {}) })}`
                     : `${centralHome}projects/${encodeURIComponent(frameProject.projectId!)}`
                 : centralHome;
-        const showLocal = Boolean(
-            confirmed && !working && status && !status.configured && !status.legacy,
-        );
-
-        useEffect(() => {
-            if (status && !showLocal && tab === 'local') setTab('connection');
-        }, [showLocal, tab, status]);
 
         useEffect(() => {
             if (
@@ -263,7 +254,7 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
                 !scope.ready ||
                 scope.writing ||
                 working ||
-                status?.legacy
+                status?.staticManaged
             )
                 return false;
             const revision = draftRevision.current;
@@ -447,8 +438,10 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
             setTab('central');
         };
 
-        const disabled = controlsLocked || !status || !confirmed || Boolean(status.legacy);
-        const showForm = Boolean(status && !status.legacy && (!status.configured || editing));
+        const disabled = controlsLocked || !status || !confirmed || Boolean(status.staticManaged);
+        const showForm = Boolean(
+            status && !status.staticManaged && (!status.configured || editing),
+        );
         const localStartLabel = localDownload ? '正在下载并启动…' : '正在启动…';
         const switchingConnection = Boolean(
             status?.configured &&
@@ -476,8 +469,8 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
             !progress?.error && progress?.received !== undefined && progress.total !== undefined;
         const phaseTitle = !status
             ? '正在读取状态…'
-            : status.legacy
-              ? '旧托管配置'
+            : status.staticManaged
+              ? '静态托管节点'
               : starting
                 ? '正在连接…'
                 : status.phase === 'error'
@@ -557,37 +550,12 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
             tab === 'projects' && visibleFailure?.issue?.stage === 'registration'
                 ? visibleFailure
                 : null;
-        const safeLegacyCenterUrl = status?.centerUrl ? safeExternalHref(status.centerUrl) : null;
+        const safeStaticCenterUrl = status?.centerUrl ? safeExternalHref(status.centerUrl) : null;
 
         let content: unknown;
-        if (tab === 'local') {
-            content =
-                !status || !confirmed || working
-                    ? h('div', { className: 'dcr-empty' }, '正在检查中央连接状态…')
-                    : status.configured || status.legacy
-                      ? h(
-                            'div',
-                            { className: 'dcr-body' },
-                            h(
-                                'section',
-                                { className: 'dcr-card' },
-                                h('h2', null, '此节点由中央管理'),
-                                h(
-                                    'p',
-                                    null,
-                                    '请通过中央工作台查看项目并执行评审。已保存中央配置时，本地评审写入保持停用。',
-                                ),
-                                h(
-                                    'button',
-                                    { className: 'dcr-btn p', onClick: () => setTab('central') },
-                                    '进入中央工作台',
-                                ),
-                            ),
-                        )
-                      : h(App, { key: localRepoRevision, onRepoChange: reloadLocalRepo });
-        } else if (tab === 'central') {
-            content = status?.legacy
-                ? safeLegacyCenterUrl
+        if (tab === 'central') {
+            content = status?.staticManaged
+                ? safeStaticCenterUrl
                     ? h(
                           'div',
                           { className: 'dcr-body' },
@@ -598,13 +566,13 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
                               h(
                                   'p',
                                   null,
-                                  '请在已有中央处理未决任务，再停用旧托管配置并重启插件。',
+                                  '当前节点处于静态托管模式（managed-node.json），请在对应中央工作台处理评审任务。',
                               ),
                               h(
                                   'a',
                                   {
                                       className: 'dcr-btn p',
-                                      href: safeLegacyCenterUrl,
+                                      href: safeStaticCenterUrl,
                                       target: '_blank',
                                       rel: 'noopener noreferrer',
                                   },
@@ -615,7 +583,7 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
                     : h(
                           'div',
                           { className: 'dcr-empty' },
-                          '旧托管配置中的中央地址无效，请检查 managed-node.json。',
+                          '静态托管节点配置中的中央地址无效，请检查 managed-node.json。',
                       )
                 : status?.phase === 'ready' && !starting
                   ? h('iframe', {
@@ -643,10 +611,16 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
                     void write('/projects', { workspaceId, enabled });
                 },
                 onOpenProject: openProject,
+                onSaveWorkspaceSettings: (
+                    workspaceId: string,
+                    settings: NodeExecutionSettings | null,
+                ) => {
+                    void write('/settings', { scope: 'workspace', workspaceId, settings });
+                },
             });
         } else {
             const hasProjects = status?.projects.some((project) => project.enabled);
-            const canEnterWorkbench = status?.legacy || status?.phase === 'ready';
+            const canEnterWorkbench = status?.staticManaged || status?.phase === 'ready';
             const firstProject = status?.phase === 'ready' && status.nodeOnline && !hasProjects;
             content = h(
                 'div',
@@ -721,7 +695,7 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
                                   : null,
                           )
                         : null,
-                    status && (hasConnection || status.legacy)
+                    status && (hasConnection || status.staticManaged)
                         ? h(
                               'section',
                               { className: 'dcr-card dcr-connection-card' },
@@ -810,7 +784,7 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
                                             '管理项目',
                                         )
                                       : null,
-                                  !status.legacy &&
+                                  !status.staticManaged &&
                                       (status.phase === 'error' || status.phase === 'stopped')
                                       ? h(
                                             'button',
@@ -843,7 +817,7 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
                                                   : '启动已保存连接',
                                         )
                                       : null,
-                                  !status.legacy &&
+                                  !status.staticManaged &&
                                       (!showForm ||
                                           visibleFailure?.issue?.code === 'connection_busy') &&
                                       canEnterWorkbench &&
@@ -863,7 +837,7 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
                                                 : '前往工作台切换账号',
                                         )
                                       : null,
-                                  !status.legacy && !showForm
+                                  !status.staticManaged && !showForm
                                       ? h(
                                             'button',
                                             {
@@ -874,7 +848,7 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
                                             '修改连接',
                                         )
                                       : null,
-                                  status.configured && !status.legacy && !showForm
+                                  status.configured && !status.staticManaged && !showForm
                                       ? h(
                                             'button',
                                             {
@@ -892,7 +866,7 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
                                         )
                                       : null,
                                   status.enabled &&
-                                      !status.legacy &&
+                                      !status.staticManaged &&
                                       !showForm &&
                                       visibleFailure?.stopFailed
                                       ? h(
@@ -906,7 +880,7 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
                                             '强制退出连接',
                                         )
                                       : null,
-                                  !status.legacy && !showForm && status.mode === 'external'
+                                  !status.staticManaged && !showForm && status.mode === 'external'
                                       ? h(
                                             'button',
                                             {
@@ -928,7 +902,7 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
                         : visibleFailure && !showForm
                           ? feedback(visibleFailure)
                           : null,
-                    status?.configured && !status.legacy && !showForm
+                    status?.configured && !status.staticManaged && !showForm
                         ? h(
                               'section',
                               { className: 'dcr-card dcr-connection-card' },
@@ -1073,6 +1047,51 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
                               onCancelEditing: cancelEditing,
                           })
                         : null,
+                    status?.configured &&
+                        !status.staticManaged &&
+                        !showForm &&
+                        status.executionSettings
+                        ? h(
+                              'section',
+                              { className: 'dcr-card dcr-connection-card' },
+                              h(
+                                  'div',
+                                  { className: 'dcr-row' },
+                                  h('h2', { className: 'dcr-grow' }, '节点执行配置'),
+                                  h(
+                                      'button',
+                                      {
+                                          type: 'button',
+                                          className: 'dcr-btn',
+                                          disabled,
+                                          onClick: () => setShowNodeSettings((prev) => !prev),
+                                      },
+                                      showNodeSettings ? '收起配置' : '展开配置',
+                                  ),
+                              ),
+                              h(
+                                  'p',
+                                  { className: 'dcr-muted' },
+                                  `Runner: ${status.executionSettings.runner} · 外部执行器: ${status.executionSettings.stageExecutors.join(', ') || '仅本 Harness 子代理'} · 门禁超时: ${String(Math.round(status.executionSettings.gateTimeoutMs / 1000))}s`,
+                              ),
+                              showNodeSettings
+                                  ? h(NodeSettingsEditor, {
+                                        idPrefix: 'dcr-node-default',
+                                        title: '节点默认执行参数',
+                                        description:
+                                            '保存在本机节点配置（connection.json），应用于所有未单独覆盖的工作副本；修改后自动向中央更新执行配置哈希。',
+                                        value: status.executionSettings,
+                                        disabled,
+                                        onSave: (next: NodeExecutionSettings) => {
+                                            void write('/settings', {
+                                                scope: 'node',
+                                                settings: next,
+                                            });
+                                        },
+                                    })
+                                  : null,
+                          )
+                        : null,
                     diagnosticDetails,
                 ),
             );
@@ -1089,7 +1108,6 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
                         ['connection', '中央连接'],
                         ['projects', '项目接入'],
                         ['central', '中央工作台'],
-                        ...(showLocal ? [['local', '本地评审']] : []),
                     ] as [typeof tab, string][]
                 ).map(([key, label]) =>
                     h(
@@ -1122,11 +1140,11 @@ export function createReviewPanel(React: ReactLike, App: AppComponent): () => un
             tab !== 'connection' && visibleFailure && !projectRegistrationFailure
                 ? h('div', { className: 'dcr-banner err', role: 'alert' }, visibleFailure.message)
                 : null,
-            status?.legacy
+            status?.staticManaged
                 ? h(
                       'div',
                       { className: 'dcr-banner info', role: 'status' },
-                      '当前正在使用旧托管配置（managed-node.json）。请先在原中央处理未决任务，再停用旧托管配置并重启插件，然后设置新中央连接。',
+                      '当前节点处于静态托管模式（managed-node.json）。如需改为桌面交互连接，请先在原中央处理未决任务，停用静态托管配置并重启插件。',
                   )
                 : null,
             content,

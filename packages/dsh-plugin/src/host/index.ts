@@ -3,13 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { stopDshAuditSession, withDshAuditSessionIdle } from './audit-session-idle.js';
 import path from 'node:path';
-import { API_PREFIX, ReviewApi } from './api.js';
 import { executeAuditCli } from './audit-stage-runner.js';
 import type { ApiDeps } from './api-context.js';
 import { registerAuditStageTools, type AuditToolRegistry } from './audit-stage-tools.js';
 import { canonicalRepoKey, sameRepoRoot } from './recovery-store.js';
-import { dshHome, loadSettings, saveSettings } from './settings.js';
-import { ApiError, type AppSettings } from './types.js';
+import { dshHome } from './settings.js';
+import { ApiError } from './types.js';
 import {
     loadManagedNode,
     type ManagedAuditSessions,
@@ -113,18 +112,6 @@ export interface AuditSessionHost {
 
 export const inject = ['webServer'];
 
-function writeJson(res: ServerResponse, status: number, body: unknown): void {
-    const payload = JSON.stringify(body);
-    res.statusCode = status;
-    res.setHeader('content-type', 'application/json; charset=utf-8');
-    res.setHeader('cache-control', 'no-store');
-    res.end(payload);
-}
-
-function errorBody(message: string): unknown {
-    return { error: { code: 'internal', message } };
-}
-
 function samePath(left: string, right: string): boolean {
     return sameRepoRoot(left, right);
 }
@@ -190,21 +177,6 @@ export async function createDshAuditSession(
     input: Parameters<NonNullable<ApiDeps['createAuditSession']>>[0],
 ): Promise<{ sessionId: string }> {
     return createDshSession(host, input, '审查');
-}
-
-/** 与审查共用创建流程，单列动作标签以便失败提示指向用户刚选的入口。 */
-export async function createDshFixSession(
-    host: AuditSessionHost,
-    input: {
-        cwd: string;
-        title: string;
-        prompt: string;
-        requestId?: string;
-        ownerSessionId?: string;
-        onCreated?: (sessionId: string) => Promise<void>;
-    },
-): Promise<{ sessionId: string }> {
-    return createDshSession(host, input, '修复');
 }
 
 /** 将会话挂到 cwd 对应的工作区，才能让侧栏在正确的工作区展示它。 */
@@ -334,12 +306,9 @@ async function createDshSession(
 
 export function apply(ctx: HostContext): void {
     const logger = ctx.logger;
-    let api: ReviewApi | undefined;
     let managed: ManagedHandle | null = null;
     let disposed = false;
     const shutdown = new AbortController();
-    let initError: Error | undefined;
-    let localWrites = 0;
     let removeStageTools: (() => void) | undefined;
 
     const resolveCredential = async (reference: string): Promise<string | undefined> => {
@@ -382,12 +351,6 @@ export function apply(ctx: HostContext): void {
         directory: path.join(dshHome(), 'dsh-code-review'),
         resolveCredential,
         auditSessions,
-        beforeConfigure: () => {
-            if (initError) throw new Error(`本地评审恢复状态无法核验：${initError.message}`);
-            if (localWrites || api?.jobManager.list().some((job) => job.status === 'running'))
-                throw new Error('本地评审仍有操作执行中，请先处理后启用中央连接');
-            api?.ensureNoAuditRunning();
-        },
         candidates: async (sessionId) => {
             const registry = ctx.get('workspaceRegistry') as WorkspaceRegistryLike | undefined;
             const sessions = ctx.get('sessions') as SessionsLike | undefined;
@@ -404,8 +367,7 @@ export function apply(ctx: HostContext): void {
             removeStageTools = registerAuditStageTools(
                 tools,
                 (sessionId) =>
-                    connection.auditStageApi(sessionId) ??
-                    (api?.hasAuditStageSession(sessionId) ? api : undefined),
+                    connection.auditStageApi(sessionId) ?? managed?.auditStageApi(sessionId),
             );
         }
         await connection.init();
@@ -424,128 +386,13 @@ export function apply(ctx: HostContext): void {
             return;
         }
         if (managed) {
-            logger?.info('dsh-code-review: 托管节点已启动');
-            return;
+            logger?.info('dsh-code-review: 静态托管节点已启动');
         }
-        let settings: AppSettings;
-        try {
-            settings = await loadSettings();
-        } catch (error) {
-            logger?.warn(
-                `dsh-code-review: 读取本地设置失败，使用默认值：${error instanceof Error ? error.message : String(error)}`,
-            );
-            const { DEFAULT_SETTINGS } = await import('./settings.js');
-            settings = { ...DEFAULT_SETTINGS };
-        }
-        const instance = new ReviewApi({
-            settings,
-            saveSettings: async (next) => {
-                const saved = await saveSettings(next);
-                logger?.info(`dsh-code-review: 设置已保存（repo=${saved.repoRoot || '未配置'}）`);
-                return saved;
-            },
-            resolveCredential,
-            ...auditSessions,
-            ...(typeof ctx.on === 'function'
-                ? {
-                      onAuditTurnEnd: (sessionId: string, callback: () => void) => {
-                          const off = ctx.on!('session.idle', (event: { sessionId?: string }) => {
-                              if (event?.sessionId === sessionId) callback();
-                          });
-                          return typeof off === 'function' ? off : () => {};
-                      },
-                  }
-                : {}),
-            createFixSession: (input) => createDshFixSession(ctx, input),
-            resolveSessionCwd: (sessionId) => {
-                const sessions = ctx.get('sessions') as
-                    | {
-                          get?: (id: string) => { header?: { cwd?: string } } | undefined;
-                      }
-                    | undefined;
-                if (!sessions?.get) return undefined;
-                const cwd = sessions.get(sessionId)?.header?.cwd;
-                return typeof cwd === 'string' && cwd.trim() ? path.resolve(cwd) : undefined;
-            },
-            clientEntry: () => {
-                const modules = ctx.get('clientModules') as
-                    | {
-                          graph?: () => {
-                              entries?: Array<{ id?: string; url?: string; rev?: string }>;
-                          };
-                      }
-                    | undefined;
-                if (!modules?.graph) return null;
-                return (
-                    modules.graph().entries?.find((entry) => entry.id === 'dsh-code-review') ?? null
-                );
-            },
-        });
-        await instance.init();
-        if (disposed) return;
-        api = instance;
-        logger?.info(`dsh-code-review host mounted（repo=${settings.repoRoot || '未配置'}）`);
     })().catch((error: unknown) => {
-        initError = error instanceof Error ? error : new Error(String(error));
-        logger?.error(`dsh-code-review: 初始化失败：${initError.message}`);
+        const message = error instanceof Error ? error.message : String(error);
+        logger?.error(`dsh-code-review: 初始化失败：${message}`);
     });
 
-    const off = ctx.webServer.register({
-        kind: 'prefix',
-        path: API_PREFIX,
-        handler: async (req, res) => {
-            await ready;
-            if (managed || connection.configured) {
-                const endpoint = new URL(req.url ?? '/', 'http://localhost').pathname;
-                if (
-                    req.method === 'GET' &&
-                    [API_PREFIX, `${API_PREFIX}/`, `${API_PREFIX}/health`].includes(endpoint)
-                ) {
-                    const state = managed ?? (await connection.status());
-                    writeJson(res, 200, {
-                        managed: { centerUrl: state.centerUrl, nodeId: state.nodeId },
-                        configured: true,
-                        counts: {},
-                    });
-                } else
-                    writeJson(res, 409, {
-                        error: {
-                            code: 'managed_mode',
-                            message: '当前节点由中央工作台管理，请通过中央服务操作',
-                        },
-                    });
-                return;
-            }
-            if (!api) {
-                writeJson(
-                    res,
-                    500,
-                    errorBody(`评审初始化失败：${initError?.message ?? '未知错误'}`),
-                );
-                return;
-            }
-            try {
-                if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method ?? 'GET')) localWrites++;
-                const handled = await api.handle(req, res);
-                if (!handled)
-                    writeJson(res, 404, {
-                        error: { code: 'not_found', message: 'unknown endpoint' },
-                    });
-            } catch (error) {
-                if (!res.headersSent) {
-                    writeJson(
-                        res,
-                        500,
-                        errorBody(error instanceof Error ? error.message : String(error)),
-                    );
-                } else {
-                    res.end();
-                }
-            } finally {
-                if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method ?? 'GET')) localWrites--;
-            }
-        },
-    });
     const offConnection = ctx.webServer.register({
         kind: 'prefix',
         path: CONNECTION_PREFIX,
@@ -566,16 +413,10 @@ export function apply(ctx: HostContext): void {
         () => async () => {
             disposed = true;
             shutdown.abort();
-            off();
             removeStageTools?.();
             offConnection();
             offCentral();
-            const results = await Promise.allSettled([
-                connection.stop(),
-                managed?.stop(),
-                api?.closeAudit(),
-                ready,
-            ]);
+            const results = await Promise.allSettled([connection.stop(), managed?.stop(), ready]);
             for (const result of results)
                 if (result.status === 'rejected')
                     logger?.error(`dsh-code-review: 节点停止失败：${String(result.reason)}`);

@@ -1,4 +1,4 @@
-/** 只读接口处理器（SPEC §6.2）：/health /settings /queue /candidate /patch /diff /fix-prompt /reviewers /audits /findings。 */
+/** 只读接口处理器（SPEC §6.2）：/health /queue /candidate /patch /diff /reviewers /audits /findings。 */
 
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -18,9 +18,7 @@ import { scopeMatchesPaths } from '@dsh-review/protocol';
 import { AuditArchive } from './audit-archive.js';
 import { buildFindingView, isPatchBanned, resolveOptionSelection } from './issue-review.js';
 import { parsePatch } from './patch.js';
-import { buildModeBPrompt, loadProposalSystemPrompt, wrapAgentPrompt } from './runner.js';
 import { loadReviewers } from './reviewers.js';
-import { validateSettings } from './settings.js';
 import type { SharedCandidateSource } from './shared-facts.js';
 import { emptyStatusCounts } from './store.js';
 import {
@@ -280,7 +278,6 @@ export async function handleHealth(
         const counts = await runtime.store.listStatusCounts(undefined, view?.source);
         const reviewers = await loadReviewers(runtime.root, view?.source).catch(() => null);
         const lease = host.auditLifecycle.blockingLeaseFor(runtime.root);
-        const fixOccupancy = host.fixSessionGuard.activeFor(runtime.root);
         const recoveryBlocker = host.recoveryStore.blockerFor(runtime.root);
         const diagnostics = [
             ...host.lastConfigErrors,
@@ -315,7 +312,6 @@ export async function handleHealth(
                       },
                   }
                 : {}),
-            ...(fixOccupancy ? { fixSessionOccupancy: fixOccupancy } : {}),
             ...(recoveryBlocker ? { recoveryBlocker } : {}),
         });
     } catch (error) {
@@ -333,38 +329,6 @@ export async function handleHealth(
             counts: emptyStatusCounts(),
         });
     }
-}
-
-export async function handleGetSettings(
-    host: ApiHost,
-    _req: ApiRequest,
-    res: ApiResponse,
-    url: URL,
-): Promise<void> {
-    const settings = host.currentSettings();
-    const validation = await validateSettings(settings);
-    let configured = false;
-    let suggestedOwner = settings.owner;
-    try {
-        const runtime = await host.runtimeFor(url);
-        configured = true;
-        if (!suggestedOwner) {
-            suggestedOwner = await host.ownerFor(runtime.root);
-        }
-    } catch (error) {
-        if (error instanceof ApiError && error.status !== 412) throw error;
-    }
-    sendJson(res, 200, {
-        configured,
-        settings,
-        validation,
-        suggestedOwner,
-        runners: [
-            { value: 'dsh', label: 'DSH Headless（默认）' },
-            { value: 'external', label: '外部命令行执行器' },
-            { value: 'manual', label: '手动提示词模式' },
-        ],
-    });
 }
 
 export async function handleQueue(
@@ -475,7 +439,6 @@ export async function handleQueue(
     }
 
     const lease = host.auditLifecycle.blockingLeaseFor(runtime.root);
-    const fixOccupancy = host.fixSessionGuard.activeFor(runtime.root);
 
     sendJson(res, 200, {
         configured: true,
@@ -501,7 +464,6 @@ export async function handleQueue(
                   },
               }
             : {}),
-        ...(fixOccupancy ? { fixSessionOccupancy: fixOccupancy } : {}),
     });
 }
 
@@ -741,58 +703,6 @@ export async function handleDiff(
         mode: 'incremental',
         optionId: targetOption.id,
         ...diff,
-    });
-}
-
-export async function handleFixPrompt(
-    host: ApiHost,
-    _req: ApiRequest,
-    res: ApiResponse,
-    url: URL,
-): Promise<void> {
-    const id = idFrom(url);
-    const optionId = url.searchParams.get('optionId')?.trim() || '';
-    const rawPatchId = url.searchParams.get('patchId')?.trim() || '';
-    const patchId = rawPatchId ? Number(rawPatchId) : 0;
-    if (!optionId || !Number.isInteger(patchId) || patchId <= 0) {
-        throw new ApiError(
-            400,
-            'bad_request',
-            '导出修订提示词必须显式提供合法的 optionId 与正整数 patchId',
-        );
-    }
-    const mode = url.searchParams.get('mode') === 'session' ? 'session' : 'headless';
-
-    const runtime = await host.runtimeFor(url);
-    const view = await sharedViewFor(runtime);
-    const base = (await runtime.vcs.getCurrentBase()) ?? '';
-    const detail = await runtime.store.get(id, base || null, view?.source, undefined, {
-        optionId,
-        patchId,
-    });
-    if (detail.candidate.parseError)
-        throw new ApiError(409, 'conflict', `问题记录损坏：${detail.candidate.parseError}`);
-    if (!detail.option || !detail.patchEntry) {
-        throw new ApiError(409, 'conflict', '纯文字问题没有可修订的补丁方案');
-    }
-
-    const systemPrompt = await loadProposalSystemPrompt();
-    const userPrompt = buildModeBPrompt({
-        candidate: detail.candidate,
-        option: detail.option,
-        patchEntry: detail.patchEntry,
-        patchText: detail.patchText,
-        targetBase: base || detail.patchEntry.baseRevision,
-        vcsType: runtime.vcsType,
-        intent: 'revise',
-        mode,
-    });
-    sendJson(res, 200, {
-        id,
-        optionId: detail.option.id,
-        patchId: detail.patchEntry.id,
-        mode,
-        prompt: wrapAgentPrompt(systemPrompt, userPrompt),
     });
 }
 

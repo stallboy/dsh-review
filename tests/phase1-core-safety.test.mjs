@@ -478,10 +478,9 @@ test('Phase1 P0-3 & API 边界: /sync uncertain 持久化阻塞 /audit*、/recov
     });
     await api.init();
 
-    // GET /settings 携带 configured: true
+    // GET /settings 已随纯本地模式废止，返回 404
     const settingsRes = await api.invoke({ method: 'GET', path: '/settings' });
-    assert.equal(settingsRes.status, 200);
-    assert.equal(settingsRes.body.configured, true);
+    assert.equal(settingsRes.status, 404);
 
     // GET /health 不吞 expectedRepoRoot 409
     const wrongHealth = await api.invoke({
