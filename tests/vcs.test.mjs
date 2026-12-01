@@ -188,7 +188,9 @@ test('SVN 审批撤销新增文件时保留并发放入同一目录的文件', {
     );
     const svn = (...args) => runCommand('svn', args, root).stdout;
     await mkdir(path.join(root, 'nested'));
-    await writeFile(path.join(root, 'nested/added.txt'), '本次补丁内容\n');
+    // 保持文本可识别字节比例，避免 svn add 将纯非 ASCII 短文本误判为 application/octet-stream 二进制补丁（I19 下二进制补丁转交影子 Git）。
+    const addedContent = 'patch text content: 本次补丁内容\n';
+    await writeFile(path.join(root, 'nested/added.txt'), addedContent);
     svn('add', 'nested');
     await writeFile(path.join(sandbox, 'change.patch'), svn('diff', '--git'));
     svn('revert', '-R', 'nested');
@@ -196,7 +198,7 @@ test('SVN 审批撤销新增文件时保留并发放入同一目录的文件', {
     const vcs = createVcs('svn', root);
     const applied = await vcs.applyPatchForApproval('../change.patch');
     assert.equal(applied.ok, true, JSON.stringify(applied));
-    assert.equal(await readFile(path.join(root, 'nested/added.txt'), 'utf8'), '本次补丁内容\n');
+    assert.equal(await readFile(path.join(root, 'nested/added.txt'), 'utf8'), addedContent);
     await writeFile(path.join(root, 'nested/draft.txt'), '外部草稿');
     assert.ok(applied.restore);
     await assert.rejects(applied.restore());

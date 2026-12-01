@@ -4,7 +4,7 @@
  */
 
 import { createReadStream, existsSync } from 'node:fs';
-import { lstat, readFile, readlink, rm, rmdir } from 'node:fs/promises';
+import { lstat, readdir, readFile, readlink, rm, rmdir } from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { buildHunkFallbackDiff, isAiReviewPath, parsePatch } from './patch.js';
@@ -16,7 +16,10 @@ import type {
     AuthorStats,
     InterRevisionDiff,
 } from './types.js';
-import { checkSvnPatchViaShadowGit } from './svn-shadow-git.js';
+import {
+    checkSvnPatchViaShadowGit,
+    exportSvnWorkingTreeDiffViaShadowGit,
+} from './svn-shadow-git.js';
 import { deriveSvnApprovalCommit } from './vcs-commit-derive.js';
 import {
     acceptedDirtyPath,
@@ -25,6 +28,7 @@ import {
     hasTmpDir,
     normalizeCommitPath,
     svn,
+    svnLocaleEnv,
     svnRepoPathToRelative,
     toRepoRelative,
     VCS_TIMEOUT_MS,
@@ -231,6 +235,7 @@ async function svnContentHash(
             cwd: root,
             timeoutMs: VCS_TIMEOUT_MS,
             maxBytes: Math.max(8 * 1024 * 1024, size + 65_536),
+            env: svnLocaleEnv(),
             killTreeOnExit: true,
         },
     );
@@ -244,6 +249,32 @@ async function svnContentHash(
         return null;
     if (result.stdout.length !== size) return null;
     return gitBlobHash(result.stdout);
+}
+
+/** 展开 SVN 未追踪目录（`?`）内的真实文件路径（对齐 git status -uall 语义），空目录保留目录本身以便拦截。 */
+async function expandUntrackedSvnEntry(root: string, rel: string): Promise<string[]> {
+    const abs = path.join(root, rel);
+    const st = await lstat(abs).catch(() => null);
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) return [rel];
+    const files: string[] = [];
+    const walk = async (curAbs: string, curRel: string): Promise<void> => {
+        const names = (await readdir(curAbs).catch(() => [] as string[])).sort();
+        for (const name of names) {
+            if (name === '.svn' || name === '.git') continue;
+            const childRel = `${curRel}/${name}`;
+            if (!acceptedDirtyPath(childRel)) continue;
+            const childAbs = path.join(curAbs, name);
+            const childStat = await lstat(childAbs).catch(() => null);
+            if (!childStat) continue;
+            if (childStat.isSymbolicLink() || !childStat.isDirectory()) {
+                files.push(childRel);
+            } else {
+                await walk(childAbs, childRel);
+            }
+        }
+    };
+    await walk(abs, rel);
+    return files.length > 0 ? files : [rel];
 }
 
 export class SvnAdapter implements VcsAdapter {
@@ -260,10 +291,23 @@ export class SvnAdapter implements VcsAdapter {
                 message: `无法完整读取 svn 状态：${describeProcess(result)}`,
             };
         }
-        const dirtyPaths = parseSvnStatus(result.stdout).filter(acceptedDirtyPath);
-        if (await hasTmpDir(this.root)) {
-            if (!dirtyPaths.includes('.tmp')) dirtyPaths.push('.tmp');
+        const entries = parseSvnStatusEntries(result.stdout).filter((entry) =>
+            acceptedDirtyPath(entry.path),
+        );
+        const dirtySet = new Set<string>();
+        for (const entry of entries) {
+            if (entry.state === '?') {
+                for (const expanded of await expandUntrackedSvnEntry(this.root, entry.path)) {
+                    dirtySet.add(expanded);
+                }
+            } else {
+                dirtySet.add(entry.path);
+            }
         }
+        if (await hasTmpDir(this.root)) {
+            dirtySet.add('.tmp');
+        }
+        const dirtyPaths = [...dirtySet];
         if (dirtyPaths.length === 0)
             return { clean: true, dirtyPaths, message: '工作区干净（忽略 .ai-review 数据）' };
         return {
@@ -398,6 +442,7 @@ export class SvnAdapter implements VcsAdapter {
                 cwd: this.root,
                 timeoutMs: VCS_TIMEOUT_MS,
                 maxBytes: SVN_APPROVAL_PATCH_LIMIT,
+                env: svnLocaleEnv(),
                 killTreeOnExit: true,
             },
         );
@@ -420,6 +465,7 @@ export class SvnAdapter implements VcsAdapter {
                 cwd: this.root,
                 timeoutMs: VCS_TIMEOUT_MS,
                 maxBytes: SVN_APPROVAL_PATCH_LIMIT,
+                env: svnLocaleEnv(),
                 killTreeOnExit: true,
             },
         );
@@ -607,15 +653,40 @@ export class SvnAdapter implements VcsAdapter {
         return { ok: false, conflict: true, message: tailLines(describeProcess(result), 80) };
     }
 
+    /** 复用安全解析判断是否包含裸 svn patch 无法保真的二进制/重命名/复制段（I19）。 */
+    private requiresShadowPatch(patchText: string, parsed = parsePatch(patchText)): boolean {
+        return parsed.binary || /^(?:rename|copy) (?:from|to) /m.test(patchText);
+    }
+
     async applyPatchForApproval(
         patchPath: string,
         signal?: AbortSignal,
     ): Promise<ApprovalPatchAttempt> {
+        const resolvedPatchPath = path.resolve(this.root, patchPath);
+        const patchText = await readFile(resolvedPatchPath, 'utf8').catch(() => null);
+        if (patchText === null) {
+            return {
+                ok: false,
+                conflict: false,
+                workspace: 'untouched',
+                message: `无法读取补丁文件：${patchPath}`,
+            };
+        }
+        const parsed = parsePatch(patchText);
+        if (this.requiresShadowPatch(patchText, parsed)) {
+            return {
+                ok: false,
+                conflict: false,
+                workspace: 'untouched',
+                canMerge: true,
+                message: '补丁包含二进制、重命名或复制变更，需转交外部影子 Git 完整应用',
+            };
+        }
         const options = {
             cwd: this.root,
             timeoutMs: VCS_TIMEOUT_MS,
             maxBytes: SVN_APPROVAL_PATCH_LIMIT,
-            env: { LC_ALL: '', LC_MESSAGES: 'C', LANGUAGE: 'C' },
+            env: svnLocaleEnv(),
             killTreeOnExit: true,
             ...(signal ? { signal } : {}),
         };
@@ -651,9 +722,7 @@ export class SvnAdapter implements VcsAdapter {
         let paths: string[];
         let before: Awaited<ReturnType<typeof svnApprovalSnapshot>>;
         try {
-            const targets = parsePatch(
-                await readFile(path.resolve(this.root, patchPath), 'utf8'),
-            ).paths;
+            const targets = parsed.paths;
             if (
                 !targets.length ||
                 targets.some(
@@ -761,8 +830,7 @@ export class SvnAdapter implements VcsAdapter {
             return { ok: false, conflict: false, message: `补丁不存在：${patchPath}` };
         const patchText = await readFile(patchPath, 'utf8').catch(() => '');
         const parsed = parsePatch(patchText);
-        const needsShadowCheck = parsed.binary || /^(?:rename|copy) (?:from|to) /m.test(patchText);
-        if (needsShadowCheck) {
+        if (this.requiresShadowPatch(patchText, parsed)) {
             // 非 SVN 工作副本必须保持 fail-closed，避免在普通目录误判通过。
             const wcCheck = await svn(this.root, ['info', '--show-item', 'wc-root', '--', '.']);
             if (wcCheck.code !== 0 || !wcCheck.stdout.trim()) {
@@ -781,7 +849,7 @@ export class SvnAdapter implements VcsAdapter {
                 cwd: this.root,
                 timeoutMs: VCS_TIMEOUT_MS,
                 maxBytes: SVN_APPROVAL_PATCH_LIMIT,
-                env: { LC_ALL: '', LC_MESSAGES: 'C', LANGUAGE: 'C' },
+                env: svnLocaleEnv(),
                 killTreeOnExit: true,
             },
         );
@@ -793,66 +861,12 @@ export class SvnAdapter implements VcsAdapter {
         };
     }
 
-    async exportWorkingTreeDiff(_base: string, paths: string[]): Promise<string> {
-        const rel = [
-            ...new Set(
-                paths
-                    .map((item) => normalizeCommitPath(this.root, item))
-                    .filter((item) => item.length > 0),
-            ),
-        ];
-        if (rel.length === 0) return '';
-        // 记录调用前已调度的 added 路径，临时 `svn add --parents` 未追踪新文件（含新建子目录）导出完整 diff 后精确还原全部新增调度。
-        const beforeXml = await svn(this.root, [
-            'status',
-            '--xml',
-            '--ignore-externals',
-            '--',
-            '.',
-        ]);
-        const beforeAdded = new Set(
-            beforeXml.code === 0
-                ? [...svnCommitStates(this.root, beforeXml.stdout)]
-                      .filter(([, entry]) => entry.state === 'added')
-                      .map(([target]) => target)
-                : [],
-        );
-        const existingTargets = rel.filter((item) => existsSync(path.join(this.root, item)));
-        try {
-            for (const target of existingTargets) {
-                await svn(this.root, ['add', '--force', '--parents', '--', svnPeg(target)]).catch(
-                    () => undefined,
-                );
-            }
-            const diff = await svn(this.root, ['diff', '--', ...rel.map(svnPeg)]);
-            if (diff.code !== 0) throw new Error(`导出工作区 diff 失败：${describeProcess(diff)}`);
-            return diff.stdout;
-        } finally {
-            const afterXml = await svn(this.root, [
-                'status',
-                '--xml',
-                '--ignore-externals',
-                '--',
-                '.',
-            ]).catch(() => null);
-            if (afterXml && afterXml.code === 0) {
-                const newlyAdded = [...svnCommitStates(this.root, afterXml.stdout)]
-                    .filter(
-                        ([target, entry]) => entry.state === 'added' && !beforeAdded.has(target),
-                    )
-                    .map(([target]) => target)
-                    .sort((a, b) => b.split('/').length - a.split('/').length);
-                for (const target of newlyAdded) {
-                    await svn(this.root, [
-                        'revert',
-                        '--depth',
-                        'empty',
-                        '--',
-                        svnPeg(target),
-                    ]).catch(() => undefined);
-                }
-            }
-        }
+    async exportWorkingTreeDiff(base: string, paths: string[]): Promise<string> {
+        return exportSvnWorkingTreeDiffViaShadowGit({
+            svnRoot: this.root,
+            baseRevision: base,
+            paths,
+        });
     }
 
     private async revertEntries(includeAiReview: boolean): Promise<void> {
@@ -1179,6 +1193,15 @@ export class SvnAdapter implements VcsAdapter {
                     name === 'svn:executable' &&
                     verified.get(target)?.mode &&
                     process.platform !== 'win32'
+                )
+                    continue;
+                // 新增二进制文件经 `svn add` 调度时，Subversion 内置二进制嗅探会自动附带 svn:mime-type=application/octet-stream（不改变文件内容字节，AC-APPROVE-MERGE-01）。
+                if (
+                    entry.state === 'added' &&
+                    beforeStates.get(target)?.state !== 'added' &&
+                    name === 'svn:mime-type' &&
+                    currentProperties.get(name) === 'application/octet-stream' &&
+                    !originalProperties.has(name)
                 )
                     continue;
                 if (currentProperties.get(name) !== originalProperties.get(name))

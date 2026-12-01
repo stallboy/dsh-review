@@ -13,6 +13,7 @@ import {
     lstat,
     mkdir,
     mkdtemp,
+    readdir,
     readFile,
     realpath,
     rm,
@@ -31,7 +32,15 @@ import { isAiReviewPath } from './patch.js';
 import { defaultShadowGitConfig, loadReviewers, type ShadowGitConfig } from './reviewers.js';
 import { atomicWriteJson, dshHome } from './settings.js';
 import { runProcess, runProcessBuffer, tailLines } from './shell.js';
-import { describeProcess, svn, toRepoRelative, VCS_TIMEOUT_MS } from './vcs-types.js';
+import {
+    decodeXmlEntities,
+    describeProcess,
+    normalizeCommitPath,
+    svn,
+    svnLocaleEnv,
+    toRepoRelative,
+    VCS_TIMEOUT_MS,
+} from './vcs-types.js';
 
 const MAX_OUTPUT = 8 * 1024 * 1024;
 const EMPTY_TREE_OID = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -119,6 +128,7 @@ export type SvnShadowMergeResult =
     | { status: 'source_mismatch'; detail: string }
     | { status: 'sync_failed'; detail: string }
     | { status: 'process_tree_not_stopped'; detail: string }
+    | { status: 'restore_failed'; detail: string }
     | { status: 'unavailable'; detail: string };
 
 /** 影子 Git 内部子进程退出后未能确认整个后代进程树停止时抛出，用于跨层 fail-closed 并保留现场。 */
@@ -1261,6 +1271,7 @@ async function buildSyntheticBaseAndCurrent(params: {
                     cwd: svnRoot,
                     timeoutMs: VCS_TIMEOUT_MS,
                     maxBytes: MAX_OUTPUT,
+                    env: svnLocaleEnv(),
                     killTreeOnExit: true,
                     ...(signal ? { signal } : {}),
                 },
@@ -1525,6 +1536,9 @@ function createShadowHandle(params: {
                 throw new ShadowProcessTreeNotStoppedError(
                     `中止外部影子 Git 合并退出后无法确认进程树完全停止，已保留现场：${describeProcess(aborted)}`,
                 );
+            }
+            if (aborted.code !== 0) {
+                throw new Error(`中止外部影子 Git 合并失败：${describeProcess(aborted)}`);
             }
         }
         await clearMergeState();
@@ -2052,20 +2066,29 @@ export async function mergeSvnPatchWithShadowGit(params: {
         dirsExistedBefore,
     });
 
-    const tryRestoreOwned = async (): Promise<string | null> => {
+    // I19：严禁吞掉按归属还原异常，还原失败或进程树未停均须明确上抛以转入 RECOVERY_REQUIRED。
+    const tryRestoreOwned = async (): Promise<
+        | { ok: true }
+        | { ok: false; kind: 'process_tree_not_stopped' | 'restore_failed'; detail: string }
+    > => {
         try {
             await handle.restoreOwned();
-            return null;
+            return { ok: true };
         } catch (error) {
-            if (error instanceof ShadowProcessTreeNotStoppedError) return error.message;
-            return null;
+            if (error instanceof ShadowProcessTreeNotStoppedError) {
+                return { ok: false, kind: 'process_tree_not_stopped', detail: error.message };
+            }
+            return {
+                ok: false,
+                kind: 'restore_failed',
+                detail: `SVN 影子 Git 按归属还原失败，已保留现场：${error instanceof Error ? error.message : String(error)}`,
+            };
         }
     };
 
     if (mergeRes.aborted || mergeRes.timedOut) {
-        const restoreUnstopped = await tryRestoreOwned();
-        if (restoreUnstopped)
-            return { status: 'process_tree_not_stopped', detail: restoreUnstopped };
+        const restored = await tryRestoreOwned();
+        if (!restored.ok) return { status: restored.kind, detail: restored.detail };
         return {
             status: 'unavailable',
             detail: `SVN 影子 Git 三方合并中断或超时：${describeProcess(mergeRes)}`,
@@ -2087,9 +2110,8 @@ export async function mergeSvnPatchWithShadowGit(params: {
             };
         }
         if (diffRes.code !== 0 || diffRes.truncated) {
-            const restoreUnstopped = await tryRestoreOwned();
-            if (restoreUnstopped)
-                return { status: 'process_tree_not_stopped', detail: restoreUnstopped };
+            const restored = await tryRestoreOwned();
+            if (!restored.ok) return { status: restored.kind, detail: restored.detail };
             return {
                 status: 'unavailable',
                 detail: `无法读取影子 Git 合并结果差异：${describeProcess(diffRes)}`,
@@ -2100,9 +2122,8 @@ export async function mergeSvnPatchWithShadowGit(params: {
             .map((s) => toRepoRelative(s))
             .filter(Boolean);
         if (changedPaths.length === 0) {
-            const restoreUnstopped = await tryRestoreOwned();
-            if (restoreUnstopped)
-                return { status: 'process_tree_not_stopped', detail: restoreUnstopped };
+            const restored = await tryRestoreOwned();
+            if (!restored.ok) return { status: restored.kind, detail: restored.detail };
             return {
                 status: 'conflict',
                 conflictPaths: [],
@@ -2112,9 +2133,44 @@ export async function mergeSvnPatchWithShadowGit(params: {
         }
         const outOfScope = changedPaths.filter((p) => !allowedSet.has(p) || isAiReviewPath(p));
         if (outOfScope.length > 0) {
-            const restoreUnstopped = await tryRestoreOwned();
-            if (restoreUnstopped)
-                return { status: 'process_tree_not_stopped', detail: restoreUnstopped };
+            const restored = await tryRestoreOwned();
+            if (!restored.ok) return { status: restored.kind, detail: restored.detail };
+            // I19：范围外路径不在 ownedPaths 内，若触及禁止路径或中止合并后仍残留脏条目，必须按还原不完整阻断。
+            if (outOfScope.some((p) => isAiReviewPath(p))) {
+                return {
+                    status: 'restore_failed',
+                    detail: `SVN 影子 Git 合并触及禁止路径（${outOfScope.join(', ')}），无法按归属确认完整还原，已保留现场`,
+                };
+            }
+            const statusCheck = await svn(svnRoot, [
+                'status',
+                '--xml',
+                '--ignore-externals',
+                '--',
+                '.',
+            ]);
+            if (statusCheck.processTreeStopped === false) {
+                return {
+                    status: 'process_tree_not_stopped',
+                    detail: `核验 SVN 范围外路径还原状态退出后无法确认进程树完全停止，已保留现场：${describeProcess(statusCheck)}`,
+                };
+            }
+            const outOfScopeSet = new Set(outOfScope);
+            const hasRemainingOutOfScope =
+                statusCheck.code !== 0 ||
+                statusCheck.truncated ||
+                !/<\/status>\s*$/.test(statusCheck.stdout) ||
+                [...statusCheck.stdout.matchAll(/<entry\b[^>]*\bpath="([^"]+)"/g)].some((match) =>
+                    outOfScopeSet.has(
+                        normalizeCommitPath(svnRoot, decodeXmlEntities(match[1] ?? '')),
+                    ),
+                );
+            if (hasRemainingOutOfScope) {
+                return {
+                    status: 'restore_failed',
+                    detail: `SVN 影子 Git 合并产生范围外脏路径且未能确认完整还原：${outOfScope.join(', ')}`,
+                };
+            }
             return {
                 status: 'unavailable',
                 detail: `SVN 影子 Git 合并产生范围外改动：${outOfScope.join(', ')}`,
@@ -2139,7 +2195,10 @@ export async function mergeSvnPatchWithShadowGit(params: {
             if (error instanceof ShadowProcessTreeNotStoppedError) {
                 return { status: 'process_tree_not_stopped', detail: error.message };
             }
-            throw error;
+            return {
+                status: 'restore_failed',
+                detail: `清理 SVN 影子 Git 合并态失败，已保留现场：${error instanceof Error ? error.message : String(error)}`,
+            };
         }
         return { status: 'merged', changedPaths, handle };
     }
@@ -2172,8 +2231,8 @@ export async function mergeSvnPatchWithShadowGit(params: {
             handle,
         };
     }
-    const restoreUnstopped = await tryRestoreOwned();
-    if (restoreUnstopped) return { status: 'process_tree_not_stopped', detail: restoreUnstopped };
+    const restored = await tryRestoreOwned();
+    if (!restored.ok) return { status: restored.kind, detail: restored.detail };
     return {
         status: 'unavailable',
         detail: `SVN 影子 Git 三方合并失败：${tailLines(describeProcess(mergeRes), 80)}`,
@@ -2273,6 +2332,300 @@ export async function checkSvnPatchViaShadowGit(params: {
             conflict: res.code !== null && !res.timedOut && !res.aborted,
             message: tailLines(describeProcess(res), 80),
         };
+    } finally {
+        await rm(scratch, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }).catch(
+            () => undefined,
+        );
+    }
+}
+
+const SVN_DIFF_IGNORED_SEGMENTS = new Set(['.svn', '.git', '.ai-review', '.tmp', 'node_modules']);
+
+function svnPegTarget(target: string): string {
+    return target.includes('@') ? `${target}@` : target;
+}
+
+async function expandSvnDiffTargets(
+    svnRoot: string,
+    relPaths: readonly string[],
+    signal?: AbortSignal,
+): Promise<string[]> {
+    const collected = new Set<string>();
+    const statusCandidates: string[] = [];
+
+    const walkDisk = async (rel: string): Promise<void> => {
+        if (signal?.aborted) throw new Error('导出 SVN 工作区 diff 已取消');
+        if (!isRepoRelativePath(rel) || isAiReviewPath(rel)) {
+            throw new Error(`导出 SVN 工作区 diff 包含非法或禁止路径：${rel}`);
+        }
+        const abs = path.join(svnRoot, rel);
+        const st = await lstat(abs).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+            throw error;
+        });
+        if (!st) {
+            collected.add(rel);
+            statusCandidates.push(rel);
+            return;
+        }
+        if (st.isSymbolicLink()) {
+            throw new Error(`导出 SVN 工作区 diff 禁止包含符号链接：${rel}`);
+        }
+        if (st.isFile()) {
+            collected.add(rel);
+            return;
+        }
+        if (!st.isDirectory()) return;
+        statusCandidates.push(rel);
+        const entries = (await readdir(abs)).sort();
+        for (const name of entries) {
+            if (SVN_DIFF_IGNORED_SEGMENTS.has(name.toLowerCase())) continue;
+            await walkDisk(`${rel}/${name}`);
+        }
+    };
+
+    for (const rel of relPaths) {
+        await walkDisk(rel);
+    }
+
+    // 展开已版本化目录及被磁盘整体删除（`!`）的目录，补齐其下全部已版本化子文件。
+    for (const candidate of [...new Set(statusCandidates)]) {
+        const status = await svn(svnRoot, [
+            'status',
+            '--xml',
+            '--verbose',
+            '--ignore-externals',
+            '--',
+            svnPegTarget(candidate),
+        ]);
+        if (status.processTreeStopped === false) {
+            throw new Error(
+                `核对 SVN 工作区状态退出后无法确认进程树完全停止：${describeProcess(status)}`,
+            );
+        }
+        if (status.code !== 0 || status.truncated || !/<\/status>\s*$/.test(status.stdout)) {
+            continue;
+        }
+        for (const match of status.stdout.matchAll(/<entry\b([^>]*)>/g)) {
+            const rawPath = /\bpath="([^"]*)"/.exec(match[1] ?? '')?.[1] ?? '';
+            if (!rawPath) continue;
+            const rel = normalizeCommitPath(svnRoot, decodeXmlEntities(rawPath));
+            if (!rel || !isRepoRelativePath(rel) || isAiReviewPath(rel)) continue;
+            if (rel !== candidate && !rel.startsWith(`${candidate}/`)) continue;
+            const st = await lstat(path.join(svnRoot, rel)).catch(() => null);
+            if (st?.isDirectory()) continue;
+            collected.add(rel);
+        }
+    }
+
+    return [...collected].sort();
+}
+
+/**
+ * 经隔离外部影子 Git 导出 SVN 工作区完整 Unified Diff（I12 / I19 / AC-REPAIR-ASSIST）：
+ * 原生覆盖文本修改、新增未追踪文件、已调度/未调度（`!`）删除、重命名头部（`-M`）与二进制差异（`--binary`），
+ * 零污染项目工作副本（不写入 `.git/`、不执行临时 `svn add`/`svn revert`）。
+ */
+export async function exportSvnWorkingTreeDiffViaShadowGit(params: {
+    svnRoot: string;
+    baseRevision?: string;
+    paths: readonly string[];
+    signal?: AbortSignal;
+}): Promise<string> {
+    const { svnRoot, baseRevision, paths, signal } = params;
+    const relInputs = [
+        ...new Set(
+            paths
+                .map((item) => normalizeCommitPath(svnRoot, item))
+                .filter((item) => item.length > 0),
+        ),
+    ];
+    if (relInputs.length === 0) return '';
+
+    const expandedFiles = await expandSvnDiffTargets(svnRoot, relInputs, signal);
+    if (expandedFiles.length === 0) return '';
+    if (await hasSymlinkEscape(svnRoot, expandedFiles)) {
+        throw new Error('导出 SVN 工作区 diff 检测到符号链接或目录逃逸');
+    }
+
+    const trimmedBase = baseRevision?.trim() ?? '';
+    const useExplicitRev = /^\d+$/.test(trimmedBase);
+    let remoteBaseUrl: string | null = null;
+    if (useExplicitRev) {
+        const curRevRes = await svn(svnRoot, ['info', '--show-item', 'revision', '--', '.']);
+        if (curRevRes.processTreeStopped === false) {
+            throw new Error(
+                `读取 SVN 当前基线版本退出后无法确认进程树完全停止：${describeProcess(curRevRes)}`,
+            );
+        }
+        const curRev = curRevRes.code === 0 ? curRevRes.stdout.trim() : '';
+        if (curRev !== trimmedBase) {
+            const urlRes = await svn(svnRoot, ['info', '--show-item', 'url', '--', '.']);
+            if (urlRes.processTreeStopped === false) {
+                throw new Error(
+                    `读取 SVN 仓库 URL 退出后无法确认进程树完全停止：${describeProcess(urlRes)}`,
+                );
+            }
+            if (urlRes.code !== 0 || !urlRes.stdout.trim()) {
+                throw new Error(`无法读取 SVN 仓库 URL 以导出 r${trimmedBase} 基线差异`);
+            }
+            remoteBaseUrl = urlRes.stdout.trim().replace(/\/$/, '');
+        }
+    }
+
+    const scratch = await mkdtemp(path.join(tmpdir(), 'dcr-svn-export-diff-'));
+    try {
+        const tmpGitDir = path.join(scratch, 'repo.git');
+        const noConfig = path.join(scratch, 'no-config');
+        const gitEnv = {
+            GIT_DIR: tmpGitDir,
+            GIT_CONFIG_NOSYSTEM: '1',
+            GIT_CONFIG_GLOBAL: noConfig,
+            GIT_ATTR_NOSYSTEM: '1',
+            LC_ALL: 'C',
+        };
+        const init = await runProcess('git', ['init', '--bare', '-q', tmpGitDir], {
+            cwd: scratch,
+            timeoutMs: VCS_TIMEOUT_MS,
+            env: gitEnv,
+            killTreeOnExit: true,
+            ...(signal ? { signal } : {}),
+        });
+        if (init.processTreeStopped === false || init.code !== 0) {
+            throw new Error(`初始化隔离 SVN diff 导出仓库失败：${describeProcess(init)}`);
+        }
+
+        const baseEntries: Array<{ path: string; mode: '100644' | '100755'; blob: string }> = [];
+        const workingEntries: Array<{ path: string; mode: '100644' | '100755'; blob: string }> = [];
+
+        for (const rel of expandedFiles) {
+            const revArg = remoteBaseUrl ? trimmedBase : 'BASE';
+            const svnTarget = remoteBaseUrl
+                ? `${remoteBaseUrl}/${rel.split('/').map(encodeURIComponent).join('/')}@${trimmedBase}`
+                : svnPegTarget(rel);
+            const cat = await runProcessBuffer(
+                'svn',
+                ['--non-interactive', 'cat', '--ignore-keywords', '-r', revArg, '--', svnTarget],
+                {
+                    cwd: svnRoot,
+                    timeoutMs: VCS_TIMEOUT_MS,
+                    maxBytes: MAX_OUTPUT,
+                    env: svnLocaleEnv(),
+                    killTreeOnExit: true,
+                    ...(signal ? { signal } : {}),
+                },
+            );
+            if (cat.processTreeStopped === false) {
+                throw new Error(`读取 SVN 基线文件 ${rel} 退出后无法确认进程树完全停止`);
+            }
+            if (cat.timedOut || cat.aborted || cat.overflowed) {
+                throw new Error(`读取 SVN 基线文件 ${rel} 超时、中断或超过大小上限`);
+            }
+            if (cat.code === 0) {
+                const specialProp = await svn(svnRoot, [
+                    'propget',
+                    'svn:special',
+                    '-r',
+                    revArg,
+                    '--',
+                    svnTarget,
+                ]);
+                if (specialProp.processTreeStopped === false) {
+                    throw new Error(
+                        `读取 SVN 基线文件 ${rel} 特殊属性退出后无法确认进程树完全停止`,
+                    );
+                }
+                if (specialProp.code === 0 && specialProp.stdout.trim().length > 0) {
+                    throw new Error(`SVN 基线文件 ${rel} 包含禁止的 svn:special 属性`);
+                }
+                let mode: '100644' | '100755' = '100644';
+                if (process.platform !== 'win32') {
+                    const execProp = await svn(svnRoot, [
+                        'propget',
+                        'svn:executable',
+                        '-r',
+                        revArg,
+                        '--',
+                        svnTarget,
+                    ]);
+                    if (execProp.processTreeStopped === false) {
+                        throw new Error(
+                            `读取 SVN 基线文件 ${rel} 可执行属性退出后无法确认进程树完全停止`,
+                        );
+                    }
+                    if (execProp.code === 0 && execProp.stdout.trim().length > 0) mode = '100755';
+                }
+                const blob = await hashBufferToGitBlob(tmpGitDir, cat.stdout, signal);
+                baseEntries.push({ path: rel, mode, blob });
+            } else if (
+                !/W195007|refers to a directory|W200005|W155010|E155010|W160013|E160013|E200009|not under version control|has no pristine version|was not found|does not exist|not found/i.test(
+                    cat.stderr,
+                )
+            ) {
+                throw new Error(`读取 SVN 基线文件 ${rel} 失败：${cat.stderr.trim()}`);
+            }
+
+            const abs = path.join(svnRoot, rel);
+            const st = await lstat(abs).catch((error: NodeJS.ErrnoException) => {
+                if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+                throw error;
+            });
+            if (st !== null) {
+                if (st.isSymbolicLink()) {
+                    throw new Error(`导出 SVN 工作区 diff 禁止包含符号链接：${rel}`);
+                }
+                if (st.isFile()) {
+                    const bytes = await readFile(abs);
+                    const blob = await hashBufferToGitBlob(tmpGitDir, bytes, signal);
+                    const mode: '100644' | '100755' =
+                        process.platform !== 'win32' && (st.mode & 0o111) !== 0
+                            ? '100755'
+                            : '100644';
+                    workingEntries.push({ path: rel, mode, blob });
+                }
+            }
+        }
+
+        const baseTree = await buildTreeFromEntries(tmpGitDir, baseEntries, signal);
+        const workingTree = await buildTreeFromEntries(tmpGitDir, workingEntries, signal);
+        if (baseTree === workingTree) return '';
+
+        const diffRes = await runProcess(
+            'git',
+            [
+                '--no-optional-locks',
+                `--git-dir=${tmpGitDir}`,
+                '-c',
+                'core.quotepath=false',
+                '-c',
+                'color.ui=false',
+                '-c',
+                'diff.noprefix=false',
+                'diff-tree',
+                '-r',
+                '-p',
+                '--binary',
+                '-M',
+                '--no-ext-diff',
+                baseTree,
+                workingTree,
+            ],
+            {
+                cwd: scratch,
+                timeoutMs: VCS_TIMEOUT_MS,
+                maxBytes: MAX_OUTPUT,
+                env: gitEnv,
+                killTreeOnExit: true,
+                ...(signal ? { signal } : {}),
+            },
+        );
+        if (diffRes.processTreeStopped === false) {
+            throw new Error('导出 SVN 工作区 diff 退出后无法确认进程树完全停止');
+        }
+        if (diffRes.code !== 0 || diffRes.truncated || diffRes.timedOut || diffRes.aborted) {
+            throw new Error(`导出 SVN 工作区 diff 失败：${describeProcess(diffRes)}`);
+        }
+        return diffRes.stdout;
     } finally {
         await rm(scratch, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }).catch(
             () => undefined,
