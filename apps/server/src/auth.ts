@@ -28,7 +28,13 @@ export function tokenEquals(actual: unknown, expected: string): boolean {
 export function stableJson(value: unknown): string {
     if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
     if (value !== null && typeof value === 'object') {
-        return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableJson((value as Record<string, unknown>)[key])}`).join(',')}}`;
+        return `{${Object.keys(value)
+            .sort()
+            .map(
+                (key) =>
+                    `${JSON.stringify(key)}:${stableJson((value as Record<string, unknown>)[key])}`,
+            )
+            .join(',')}}`;
     }
     return JSON.stringify(value) ?? 'null';
 }

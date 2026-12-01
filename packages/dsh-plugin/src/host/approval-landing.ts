@@ -9,343 +9,377 @@ import { commitWithThreeBranchRecovery } from './commit-recovery.js';
 import { nextUpdatedAt } from './issue-review.js';
 import { gitBlobHash, type ExpectedCommitEntry } from './vcs.js';
 import type {
-  ApprovalInfo,
-  ApprovalOutcome,
-  GateCheckResult,
-  RepairApplyMode,
-  RepairAttempt,
+    ApprovalInfo,
+    ApprovalOutcome,
+    GateCheckResult,
+    RepairApplyMode,
+    RepairAttempt,
 } from './types.js';
 import {
-  assembleFinalCommitMessage,
-  verifyWorkspaceCleanState,
-  type ApprovalDeps,
-  type ApproveInput,
-  type ValidatedSnapshot,
+    assembleFinalCommitMessage,
+    verifyWorkspaceCleanState,
+    type ApprovalDeps,
+    type ApproveInput,
+    type ValidatedSnapshot,
 } from './approval-preconditions.js';
 
 async function readSharedReviewBackup(snapshot: ValidatedSnapshot): Promise<string> {
-  const fromShared = await snapshot.source?.readReviewText(snapshot.candidate.month, snapshot.candidate.slug);
-  if (fromShared !== null && fromShared !== undefined) return fromShared;
-  return readFile(snapshot.candidate.reviewPath, 'utf8');
+    const fromShared = await snapshot.source?.readReviewText(
+        snapshot.candidate.month,
+        snapshot.candidate.slug,
+    );
+    if (fromShared !== null && fromShared !== undefined) return fromShared;
+    return readFile(snapshot.candidate.reviewPath, 'utf8');
 }
 
 export async function landRepairFailureCommit(params: {
-  deps: ApprovalDeps;
-  input: ApproveInput;
-  snapshot: ValidatedSnapshot;
-  currentBase: string;
-  preHead: string;
-  applyMode: RepairApplyMode;
-  applySummary: string;
-  gateResults: GateCheckResult[];
+    deps: ApprovalDeps;
+    input: ApproveInput;
+    snapshot: ValidatedSnapshot;
+    currentBase: string;
+    preHead: string;
+    applyMode: RepairApplyMode;
+    applySummary: string;
+    gateResults: GateCheckResult[];
 }): Promise<ApprovalOutcome> {
-  const { deps, input, snapshot, currentBase, preHead, applyMode, applySummary, gateResults } = params;
-  const { store, vcs, jobId } = deps;
-  const { candidate, option, patchEntry } = snapshot;
+    const { deps, input, snapshot, currentBase, preHead, applyMode, applySummary, gateResults } =
+        params;
+    const { store, vcs, jobId } = deps;
+    const { candidate, option, patchEntry } = snapshot;
 
-  const failedSummary = gateResults
-    .map((r) => `${r.command} -> exit ${String(r.exitCode)} (${String(r.durationMs)}ms)${r.passed ? ' PASS' : ' FAIL'}`)
-    .join('；');
-  const failedAttempt: RepairAttempt = {
-    id: candidate.meta.repairAttempts.length + 1,
-    optionId: option.id,
-    patchId: patchEntry.id,
-    baseRevision: currentBase,
-    actor: input.actor,
-    at: nextUpdatedAt(candidate.meta.updatedAt),
-    applyMode,
-    result: 'verification_failed',
-    restored: true,
-    evidence: `${applySummary}；门禁失败：${failedSummary}；已完整还原业务工作区至 ${preHead}`,
-  };
-
-  const reviewBackup = await readSharedReviewBackup(snapshot);
-  const updatedCandidate = await store.recordRepairFailure(candidate, failedAttempt);
-  const relReviewPath = `.ai-review/${candidate.id}/review.md`;
-  const expectedReviewBlob = gitBlobHash(await readFile(updatedCandidate.reviewPath));
-
-  const committed = await commitWithThreeBranchRecovery({
-    vcs,
-    probePaths: [relReviewPath],
-    commitInput: {
-      message: `review(${candidate.id}): 门禁验证失败已还原，标记 repair_failed [skip ci]`,
-      paths: [relReviewPath],
-      verifyEntries: [{ path: relReviewPath, blobHash: expectedReviewBlob }],
-    },
-    verifyOnProbeChange: async (rev) => {
-      const text = await vcs.readFileAt(rev, relReviewPath).catch(() => null);
-      return text !== null && gitBlobHash(text) === expectedReviewBlob;
-    },
-    restoreOnProvenNotCommitted: async () => {
-      await auditFiles(vcs.root, { op: 'write', paths: [relReviewPath], text: reviewBackup });
-    },
-    probeExpectation: {
-      expectedReviewPath: relReviewPath,
-      expectedReviewBlob,
-    },
-    ...(deps.recoveryStore ? {
-      recoveryStore: deps.recoveryStore,
-      recoveryContext: { repoRoot: vcs.root, kind: 'approve', jobId, candidateId: candidate.id },
-    } : {}),
-  });
-
-  if (committed.status === 'committed') {
-    return {
-      status: 'REPAIR_FAILED',
-      jobId,
-      reason: 'GATE_CHECK_FAILED',
-      commitRevision: committed.commitRevision,
-      gateResults,
-      message: `门禁验证失败，已还原业务改动并将问题置为 repair_failed（补丁 #${String(patchEntry.id)} 已永久封禁）`,
+    const failedSummary = gateResults
+        .map(
+            (r) =>
+                `${r.command} -> exit ${String(r.exitCode)} (${String(r.durationMs)}ms)${r.passed ? ' PASS' : ' FAIL'}`,
+        )
+        .join('；');
+    const failedAttempt: RepairAttempt = {
+        id: candidate.meta.repairAttempts.length + 1,
+        optionId: option.id,
+        patchId: patchEntry.id,
+        baseRevision: currentBase,
+        actor: input.actor,
+        at: nextUpdatedAt(candidate.meta.updatedAt),
+        applyMode,
+        result: 'verification_failed',
+        restored: true,
+        evidence: `${applySummary}；门禁失败：${failedSummary}；已完整还原业务工作区至 ${preHead}`,
     };
-  }
-  if (committed.status === 'recovery_required') {
+
+    const reviewBackup = await readSharedReviewBackup(snapshot);
+    const updatedCandidate = await store.recordRepairFailure(candidate, failedAttempt);
+    const relReviewPath = `.ai-review/${candidate.id}/review.md`;
+    const expectedReviewBlob = gitBlobHash(await readFile(updatedCandidate.reviewPath));
+
+    const committed = await commitWithThreeBranchRecovery({
+        vcs,
+        probePaths: [relReviewPath],
+        commitInput: {
+            message: `review(${candidate.id}): 门禁验证失败已还原，标记 repair_failed [skip ci]`,
+            paths: [relReviewPath],
+            verifyEntries: [{ path: relReviewPath, blobHash: expectedReviewBlob }],
+        },
+        verifyOnProbeChange: async (rev) => {
+            const text = await vcs.readFileAt(rev, relReviewPath).catch(() => null);
+            return text !== null && gitBlobHash(text) === expectedReviewBlob;
+        },
+        restoreOnProvenNotCommitted: async () => {
+            await auditFiles(vcs.root, { op: 'write', paths: [relReviewPath], text: reviewBackup });
+        },
+        probeExpectation: {
+            expectedReviewPath: relReviewPath,
+            expectedReviewBlob,
+        },
+        ...(deps.recoveryStore
+            ? {
+                  recoveryStore: deps.recoveryStore,
+                  recoveryContext: {
+                      repoRoot: vcs.root,
+                      kind: 'approve',
+                      jobId,
+                      candidateId: candidate.id,
+                  },
+              }
+            : {}),
+    });
+
+    if (committed.status === 'committed') {
+        return {
+            status: 'REPAIR_FAILED',
+            jobId,
+            reason: 'GATE_CHECK_FAILED',
+            commitRevision: committed.commitRevision,
+            gateResults,
+            message: `门禁验证失败，已还原业务改动并将问题置为 repair_failed（补丁 #${String(patchEntry.id)} 已永久封禁）`,
+        };
+    }
+    if (committed.status === 'recovery_required') {
+        return {
+            status: 'RECOVERY_REQUIRED',
+            jobId,
+            reason: committed.reason,
+            detail: `已还原业务但提交 repair_failed 记录进入恢复态：${committed.detail}`,
+            message: `已还原业务但提交 repair_failed 记录失败，请人工确认：${committed.detail}`,
+        };
+    }
     return {
-      status: 'RECOVERY_REQUIRED',
-      jobId,
-      reason: committed.reason,
-      detail: `已还原业务但提交 repair_failed 记录进入恢复态：${committed.detail}`,
-      message: `已还原业务但提交 repair_failed 记录失败，请人工确认：${committed.detail}`,
+        status: 'RECOVERY_REQUIRED',
+        jobId,
+        reason: 'COMMIT_OUTCOME_UNKNOWN',
+        detail: `已还原业务但提交 repair_failed 记录失败（已恢复 review.md）：${committed.errorOutput}`,
+        message: `已还原业务但未能写入 repair_failed 记录：${committed.errorOutput}`,
     };
-  }
-  return {
-    status: 'RECOVERY_REQUIRED',
-    jobId,
-    reason: 'COMMIT_OUTCOME_UNKNOWN',
-    detail: `已还原业务但提交 repair_failed 记录失败（已恢复 review.md）：${committed.errorOutput}`,
-    message: `已还原业务但未能写入 repair_failed 记录：${committed.errorOutput}`,
-  };
 }
 
 export async function landApprovalCommit(params: {
-  deps: ApprovalDeps;
-  input: ApproveInput;
-  snapshot: ValidatedSnapshot;
-  currentBase: string;
-  preHead: string;
-  preBranch: string | null;
-  preSvnUrl: string | null;
-  preAiReviewDigest: string;
-  applyMode: RepairApplyMode;
-  applySummary: string;
-  gateResults: GateCheckResult[];
-  businessPathsToVerify: string[];
-  preGateBusiness: { entries: ExpectedCommitEntry[]; missing: string[] };
-  patchRestore?: () => Promise<void>;
-  attemptNumber: number;
-  maxRetries: number;
+    deps: ApprovalDeps;
+    input: ApproveInput;
+    snapshot: ValidatedSnapshot;
+    currentBase: string;
+    preHead: string;
+    preBranch: string | null;
+    preSvnUrl: string | null;
+    preAiReviewDigest: string;
+    applyMode: RepairApplyMode;
+    applySummary: string;
+    gateResults: GateCheckResult[];
+    businessPathsToVerify: string[];
+    preGateBusiness: { entries: ExpectedCommitEntry[]; missing: string[] };
+    patchRestore?: () => Promise<void>;
+    attemptNumber: number;
+    maxRetries: number;
 }): Promise<{ retry: true } | { retry: false; outcome: ApprovalOutcome }> {
-  const {
-    deps,
-    input,
-    snapshot,
-    currentBase,
-    preHead,
-    preBranch,
-    preSvnUrl,
-    preAiReviewDigest,
-    applyMode,
-    applySummary,
-    gateResults,
-    businessPathsToVerify,
-    preGateBusiness,
-    patchRestore,
-    attemptNumber,
-    maxRetries,
-  } = params;
-  const { store, vcs, jobId, log } = deps;
-  const { candidate, option, patchEntry, patchText } = snapshot;
-
-  const approvedAt = nextUpdatedAt(candidate.meta.updatedAt);
-  const successAttempt: RepairAttempt = {
-    id: candidate.meta.repairAttempts.length + 1,
-    optionId: option.id,
-    patchId: patchEntry.id,
-    baseRevision: currentBase,
-    actor: input.actor,
-    at: approvedAt,
-    applyMode,
-    result: 'applied',
-    restored: false,
-    evidence: `${applySummary}；全部 ${String(gateResults.length)} 项门禁通过`,
-  };
-  const approvalInfo: ApprovalInfo = {
-    approvedBy: input.actor,
-    approvedAt,
-    recordRevision: candidate.meta.recordRevision,
-    optionId: option.id,
-    patchId: patchEntry.id,
-    patchSha256: patchEntry.sha256,
-    repairAttemptId: successAttempt.id,
-    baseRevision: currentBase,
-    gateChecks: [...option.gateChecks],
-    gateResults: gateResults.map((r) => ({
-      command: r.command,
-      exitCode: r.exitCode ?? 0,
-      durationMs: r.durationMs,
-    })),
-    confirmedDecisions: [...input.confirmedDecisions],
-    waivedDecisions: input.waivedDecisions.map((w) => ({ id: w.id, reason: w.reason.trim() })),
-  };
-
-  const relReviewPath = `.ai-review/${candidate.id}/review.md`;
-  const reviewBackup = await readSharedReviewBackup(snapshot);
-  const updatedCandidate = await store.applyApproval(candidate, {
-    approval: approvalInfo,
-    attempt: successAttempt,
-    commitMessage: snapshot.commitMessage,
-    now: new Date(approvedAt),
-  });
-
-  const vcsCommitMessage = await assembleFinalCommitMessage({
-    candidate,
-    optionId: option.id,
-    patchId: patchEntry.id,
-    patchText,
-    commitMessage: snapshot.commitMessage,
-    commitDetail: input.commitDetail,
-    vcs,
-  });
-
-  const updatedReviewBytes = await readFile(updatedCandidate.reviewPath);
-  const expectedReviewBlob = gitBlobHash(updatedReviewBytes);
-
-  if (vcs.type === 'git' && preBranch !== null) {
-    const branchBeforeCommit = (await vcs.getCurrentBranch?.()) ?? null;
-    if (branchBeforeCommit !== preBranch) {
-      await auditFiles(vcs.root, { op: 'write', paths: [relReviewPath], text: reviewBackup }).catch(() => undefined);
-      const detail = `提交前当前分支发生切换（${preBranch} -> ${branchBeforeCommit ?? 'detached'}），已停止提交并保留现场`;
-      return {
-        retry: false,
-        outcome: { status: 'RECOVERY_REQUIRED', jobId, reason: 'SYNC_STATE_UNKNOWN', detail, message: `批准进入恢复态：${detail}` },
-      };
-    }
-    // 防御性清理 MERGE_HEAD / MERGE_MSG / MERGE_MODE，确保最终原子提交为单父线性提交。
-    await vcs.clearMergeState?.();
-  }
-
-  // 在触发提交探针前锁定 Git 目标符号引用，防止探针阶段发生同 SHA 切分支后误推进新分支。
-  const gitTarget = vcs.type === 'git' ? (await vcs.getApprovalTarget?.()) ?? undefined : undefined;
-  const probePaths = [relReviewPath, ...businessPathsToVerify];
-  const committed = await commitWithThreeBranchRecovery({
-    vcs,
-    probePaths,
-    executeCommit: async () => {
-      const verifyEntries: ExpectedCommitEntry[] = [
-        ...preGateBusiness.entries,
-        { path: relReviewPath, blobHash: expectedReviewBlob },
-      ];
-      return vcs.atomicCommit({
-        message: vcsCommitMessage,
-        paths: [...businessPathsToVerify, relReviewPath],
-        ...(preGateBusiness.missing.length > 0 ? { deletePaths: preGateBusiness.missing } : {}),
-        verifyEntries,
-        verifyDeletions: preGateBusiness.missing,
-        ...(gitTarget ? { gitTarget } : {}),
-      });
-    },
-    verifyOnProbeChange: async (rev) => {
-      const blobAt = async (rel: string): Promise<string | null> => {
-        if (vcs.getBlobHashAt) return vcs.getBlobHashAt(rev, rel).catch(() => null);
-        const text = await vcs.readFileAt(rev, rel).catch(() => null);
-        return text !== null ? gitBlobHash(text) : null;
-      };
-      if ((await blobAt(relReviewPath)) !== expectedReviewBlob) return false;
-      for (const entry of preGateBusiness.entries) {
-        if ((await blobAt(entry.path)) !== entry.blobHash) return false;
-      }
-      for (const deleted of preGateBusiness.missing) {
-        if ((await blobAt(deleted)) !== null) return false;
-      }
-      return true;
-    },
-    restoreOnProvenNotCommitted: async () => {
-      await auditFiles(vcs.root, { op: 'write', paths: [relReviewPath], text: reviewBackup });
-      if (patchRestore) {
-        await patchRestore();
-      } else {
-        await vcs.revertBusinessWorkspace();
-      }
-    },
-    // 纯核验，不再重复执行二次 revertBusinessWorkspace。
-    verifyRestored: async () => {
-      const check = await verifyWorkspaceCleanState({
-        vcs,
+    const {
+        deps,
+        input,
+        snapshot,
+        currentBase,
         preHead,
         preBranch,
         preSvnUrl,
         preAiReviewDigest,
-      });
-      return check.ok ? null : check.detail;
-    },
-    probeExpectation: {
-      expectedReviewPath: relReviewPath,
-      expectedReviewBlob,
-      expectedBusinessEntries: preGateBusiness.entries.map((entry) => ({
-        path: entry.path,
-        blobHash: entry.blobHash,
-        ...(entry.mode ? { mode: entry.mode } : {}),
-      })),
-      expectedDeletions: [...preGateBusiness.missing],
-    },
-    ...(deps.recoveryStore ? {
-      recoveryStore: deps.recoveryStore,
-      recoveryContext: { repoRoot: vcs.root, kind: 'approve', jobId, candidateId: candidate.id },
-    } : {}),
-  });
-
-  if (committed.status === 'committed') {
-    log(`步骤 11：批准原子提交成功（${committed.commitRevision.slice(0, 12)}）`);
-    return {
-      retry: false,
-      outcome: {
-        status: 'COMMITTED',
-        jobId,
-        commitRevision: committed.commitRevision,
+        applyMode,
+        applySummary,
         gateResults,
-        message: committed.recoveredFromProbe
-          ? `提交命令异常但已核实落地（${committed.commitRevision.slice(0, 12)}）`
-          : `批准并提交成功：${committed.commitRevision.slice(0, 12)}`,
-      },
-    };
-  }
+        businessPathsToVerify,
+        preGateBusiness,
+        patchRestore,
+        attemptNumber,
+        maxRetries,
+    } = params;
+    const { store, vcs, jobId, log } = deps;
+    const { candidate, option, patchEntry, patchText } = snapshot;
 
-  if (committed.status === 'recovery_required') {
-    return {
-      retry: false,
-      outcome: {
-        status: 'RECOVERY_REQUIRED',
-        jobId,
-        reason: committed.reason,
-        detail: committed.detail,
-        message: `批准进入恢复态：${committed.detail}`,
-      },
+    const approvedAt = nextUpdatedAt(candidate.meta.updatedAt);
+    const successAttempt: RepairAttempt = {
+        id: candidate.meta.repairAttempts.length + 1,
+        optionId: option.id,
+        patchId: patchEntry.id,
+        baseRevision: currentBase,
+        actor: input.actor,
+        at: approvedAt,
+        applyMode,
+        result: 'applied',
+        restored: false,
+        evidence: `${applySummary}；全部 ${String(gateResults.length)} 项门禁通过`,
     };
-  }
+    const approvalInfo: ApprovalInfo = {
+        approvedBy: input.actor,
+        approvedAt,
+        recordRevision: candidate.meta.recordRevision,
+        optionId: option.id,
+        patchId: patchEntry.id,
+        patchSha256: patchEntry.sha256,
+        repairAttemptId: successAttempt.id,
+        baseRevision: currentBase,
+        gateChecks: [...option.gateChecks],
+        gateResults: gateResults.map((r) => ({
+            command: r.command,
+            exitCode: r.exitCode ?? 0,
+            durationMs: r.durationMs,
+        })),
+        confirmedDecisions: [...input.confirmedDecisions],
+        waivedDecisions: input.waivedDecisions.map((w) => ({ id: w.id, reason: w.reason.trim() })),
+    };
 
-  if (committed.outOfDate) {
-    if (attemptNumber < maxRetries) {
-      log(`提交撞车（${committed.errorOutput}），已还原，准备重试`);
-      return { retry: true };
+    const relReviewPath = `.ai-review/${candidate.id}/review.md`;
+    const reviewBackup = await readSharedReviewBackup(snapshot);
+    const updatedCandidate = await store.applyApproval(candidate, {
+        approval: approvalInfo,
+        attempt: successAttempt,
+        commitMessage: snapshot.commitMessage,
+        now: new Date(approvedAt),
+    });
+
+    const vcsCommitMessage = await assembleFinalCommitMessage({
+        candidate,
+        optionId: option.id,
+        patchId: patchEntry.id,
+        patchText,
+        commitMessage: snapshot.commitMessage,
+        commitDetail: input.commitDetail,
+        vcs,
+    });
+
+    const updatedReviewBytes = await readFile(updatedCandidate.reviewPath);
+    const expectedReviewBlob = gitBlobHash(updatedReviewBytes);
+
+    if (vcs.type === 'git' && preBranch !== null) {
+        const branchBeforeCommit = (await vcs.getCurrentBranch?.()) ?? null;
+        if (branchBeforeCommit !== preBranch) {
+            await auditFiles(vcs.root, {
+                op: 'write',
+                paths: [relReviewPath],
+                text: reviewBackup,
+            }).catch(() => undefined);
+            const detail = `提交前当前分支发生切换（${preBranch} -> ${branchBeforeCommit ?? 'detached'}），已停止提交并保留现场`;
+            return {
+                retry: false,
+                outcome: {
+                    status: 'RECOVERY_REQUIRED',
+                    jobId,
+                    reason: 'SYNC_STATE_UNKNOWN',
+                    detail,
+                    message: `批准进入恢复态：${detail}`,
+                },
+            };
+        }
+        // 防御性清理 MERGE_HEAD / MERGE_MSG / MERGE_MODE，确保最终原子提交为单父线性提交。
+        await vcs.clearMergeState?.();
     }
-    return {
-      retry: false,
-      outcome: {
-        status: 'ABORTED',
-        jobId,
-        reason: 'MAX_RETRIES_EXCEEDED',
-        message: `提交连续撞车耗尽重试上限：${committed.errorOutput}`,
-      },
-    };
-  }
 
-  return {
-    retry: false,
-    outcome: {
-      status: 'ABORTED',
-      jobId,
-      reason: 'COMMIT_FAILED',
-      message: `原子提交失败并已完整还原：${committed.errorOutput}`,
-    },
-  };
+    // 在触发提交探针前锁定 Git 目标符号引用，防止探针阶段发生同 SHA 切分支后误推进新分支。
+    const gitTarget =
+        vcs.type === 'git' ? ((await vcs.getApprovalTarget?.()) ?? undefined) : undefined;
+    const probePaths = [relReviewPath, ...businessPathsToVerify];
+    const committed = await commitWithThreeBranchRecovery({
+        vcs,
+        probePaths,
+        executeCommit: async () => {
+            const verifyEntries: ExpectedCommitEntry[] = [
+                ...preGateBusiness.entries,
+                { path: relReviewPath, blobHash: expectedReviewBlob },
+            ];
+            return vcs.atomicCommit({
+                message: vcsCommitMessage,
+                paths: [...businessPathsToVerify, relReviewPath],
+                ...(preGateBusiness.missing.length > 0
+                    ? { deletePaths: preGateBusiness.missing }
+                    : {}),
+                verifyEntries,
+                verifyDeletions: preGateBusiness.missing,
+                ...(gitTarget ? { gitTarget } : {}),
+            });
+        },
+        verifyOnProbeChange: async (rev) => {
+            const blobAt = async (rel: string): Promise<string | null> => {
+                if (vcs.getBlobHashAt) return vcs.getBlobHashAt(rev, rel).catch(() => null);
+                const text = await vcs.readFileAt(rev, rel).catch(() => null);
+                return text !== null ? gitBlobHash(text) : null;
+            };
+            if ((await blobAt(relReviewPath)) !== expectedReviewBlob) return false;
+            for (const entry of preGateBusiness.entries) {
+                if ((await blobAt(entry.path)) !== entry.blobHash) return false;
+            }
+            for (const deleted of preGateBusiness.missing) {
+                if ((await blobAt(deleted)) !== null) return false;
+            }
+            return true;
+        },
+        restoreOnProvenNotCommitted: async () => {
+            await auditFiles(vcs.root, { op: 'write', paths: [relReviewPath], text: reviewBackup });
+            if (patchRestore) {
+                await patchRestore();
+            } else {
+                await vcs.revertBusinessWorkspace();
+            }
+        },
+        // 纯核验，不再重复执行二次 revertBusinessWorkspace。
+        verifyRestored: async () => {
+            const check = await verifyWorkspaceCleanState({
+                vcs,
+                preHead,
+                preBranch,
+                preSvnUrl,
+                preAiReviewDigest,
+            });
+            return check.ok ? null : check.detail;
+        },
+        probeExpectation: {
+            expectedReviewPath: relReviewPath,
+            expectedReviewBlob,
+            expectedBusinessEntries: preGateBusiness.entries.map((entry) => ({
+                path: entry.path,
+                blobHash: entry.blobHash,
+                ...(entry.mode ? { mode: entry.mode } : {}),
+            })),
+            expectedDeletions: [...preGateBusiness.missing],
+        },
+        ...(deps.recoveryStore
+            ? {
+                  recoveryStore: deps.recoveryStore,
+                  recoveryContext: {
+                      repoRoot: vcs.root,
+                      kind: 'approve',
+                      jobId,
+                      candidateId: candidate.id,
+                  },
+              }
+            : {}),
+    });
+
+    if (committed.status === 'committed') {
+        log(`步骤 11：批准原子提交成功（${committed.commitRevision.slice(0, 12)}）`);
+        return {
+            retry: false,
+            outcome: {
+                status: 'COMMITTED',
+                jobId,
+                commitRevision: committed.commitRevision,
+                gateResults,
+                message: committed.recoveredFromProbe
+                    ? `提交命令异常但已核实落地（${committed.commitRevision.slice(0, 12)}）`
+                    : `批准并提交成功：${committed.commitRevision.slice(0, 12)}`,
+            },
+        };
+    }
+
+    if (committed.status === 'recovery_required') {
+        return {
+            retry: false,
+            outcome: {
+                status: 'RECOVERY_REQUIRED',
+                jobId,
+                reason: committed.reason,
+                detail: committed.detail,
+                message: `批准进入恢复态：${committed.detail}`,
+            },
+        };
+    }
+
+    if (committed.outOfDate) {
+        if (attemptNumber < maxRetries) {
+            log(`提交撞车（${committed.errorOutput}），已还原，准备重试`);
+            return { retry: true };
+        }
+        return {
+            retry: false,
+            outcome: {
+                status: 'ABORTED',
+                jobId,
+                reason: 'MAX_RETRIES_EXCEEDED',
+                message: `提交连续撞车耗尽重试上限：${committed.errorOutput}`,
+            },
+        };
+    }
+
+    return {
+        retry: false,
+        outcome: {
+            status: 'ABORTED',
+            jobId,
+            reason: 'COMMIT_FAILED',
+            message: `原子提交失败并已完整还原：${committed.errorOutput}`,
+        },
+    };
 }

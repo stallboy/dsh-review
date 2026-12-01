@@ -4,7 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { compatibleAuditBase, readSvnAuditUrl } from '../packages/dsh-plugin/dist/host/audit-stage-artifacts.js';
+import {
+    compatibleAuditBase,
+    readSvnAuditUrl,
+} from '../packages/dsh-plugin/dist/host/audit-stage-artifacts.js';
 import { SvnAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
 import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
@@ -28,14 +31,17 @@ async function workspace(t, vcsType) {
         runCommand('svn', ['add', 'src'], root);
     }
     await mkdir(path.join(root, '.ai-review'));
-    await writeFile(path.join(root, '.ai-review/reviewers.yml'), 'default_owner: tester\nrules: []\n');
+    await writeFile(
+        path.join(root, '.ai-review/reviewers.yml'),
+        'default_owner: tester\nrules: []\n',
+    );
     runCommand(vcsType, vcsType === 'git' ? ['add', '-A'] : ['add', '.ai-review'], root);
     runCommand(vcsType, ['commit', '-m', 'audit baseline'], root);
     if (vcsType === 'svn') runCommand('svn', ['update'], root);
     return { root, temp };
 }
 
-test('SVN 同 revision 切换目录后不能沿用原审查基线', async t => {
+test('SVN 同 revision 切换目录后不能沿用原审查基线', async (t) => {
     const { root, temp } = await workspace(t, 'svn');
     const repo = pathToFileURL(path.join(temp, 'repo')).href;
     runCommand('svn', ['copy', repo + '/src', repo + '/alternate', '-m', 'create alternate'], root);
@@ -49,17 +55,20 @@ test('SVN 同 revision 切换目录后不能沿用原审查基线', async t => {
     assert.equal(await compatibleAuditBase(vcs, revision, original), false);
 });
 
-test('外部通道随 Host 关闭撤销，重启后的未封存租约仍可核验释放', async t => {
+test('外部通道随 Host 关闭撤销，重启后的未封存租约仍可核验释放', async (t) => {
     const { root, temp } = await workspace(t, 'git');
     const deps = {
         settings: { ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git' },
         statePath: path.join(temp, 'runtime.json'),
-        saveSettings: async settings => settings,
-        auditStageExecutor: async () => { throw new Error('测试不会派发阶段'); },
+        saveSettings: async (settings) => settings,
+        auditStageExecutor: async () => {
+            throw new Error('测试不会派发阶段');
+        },
     };
     const api = new ReviewApi(deps);
     await api.init();
-    const request = (api, endpoint, body = {}) => api.invoke({ method: 'POST', path: endpoint, body });
+    const request = (api, endpoint, body = {}) =>
+        api.invoke({ method: 'POST', path: endpoint, body });
     const start = await request(api, '/audit/manual');
     const { auditId, prompt } = start.body;
     const address = /http:\/\/127\.0\.0\.1:\d+\//.exec(prompt)?.[0];
@@ -71,12 +80,19 @@ test('外部通道随 Host 关闭撤销，重启后的未封存租约仍可核�
     // SPEC §5.6 / AC-SCHEDULE-01：重启后原 active 租约自动降级为 releasable（仍阻塞新写，并直接开放 confirmStopped=true 核验释放）。
     assert.equal((await request(restarted, '/audit/manual', { targetPath: 'src' })).status, 409);
     assert.equal((await request(restarted, '/audit/release', { auditId })).status, 422);
-    assert.equal((await request(restarted, '/audit/release', { auditId, confirmStopped: true })).status, 200);
+    assert.equal(
+        (await request(restarted, '/audit/release', { auditId, confirmStopped: true })).status,
+        200,
+    );
     const next = await request(restarted, '/audit/manual', { targetPath: 'src' });
     assert.equal(next.status, 202);
     await assert.rejects(api.leaseTransition(auditId, 'released'), /Host 已停止/);
-    assert.equal(JSON.parse(await readFile(deps.statePath, 'utf8')).leases.some(
-        lease => lease.auditId === next.body.auditId && lease.state === 'active'), true);
+    assert.equal(
+        JSON.parse(await readFile(deps.statePath, 'utf8')).leases.some(
+            (lease) => lease.auditId === next.body.auditId && lease.state === 'active',
+        ),
+        true,
+    );
     await restarted.closeAudit();
 });
 
@@ -85,17 +101,21 @@ async function waitForJob(api, id, timeoutMs = 60_000) {
     while (Date.now() < deadline) {
         const { body } = await api.invoke({ method: 'GET', path: '/jobs/' + id });
         if (body.status !== 'running') return body;
-        await new Promise(resolve => setTimeout(resolve, 40));
+        await new Promise((resolve) => setTimeout(resolve, 40));
     }
     throw new Error('审查任务未结束');
 }
 
 for (const vcsType of ['git', 'svn']) {
     for (const mode of ['external', 'headless']) {
-        test(vcsType + ' ' + mode + ' 共用原目录阶段、纯索引档案和提案预检', { timeout: 90_000 }, async t => {
+        test(vcsType + ' ' + mode + ' 共用原目录阶段、纯索引档案和提案预检', {
+            timeout: 90_000,
+        }, async (t) => {
             const { root, temp } = await workspace(t, vcsType);
             const sourceFile = vcsType === 'svn' ? 'src/math@case.js' : 'src/math.js';
-            const external = fileURLToPath(new URL('./fixtures/phased-audit-agent.mjs', import.meta.url));
+            const external = fileURLToPath(
+                new URL('./fixtures/phased-audit-agent.mjs', import.meta.url),
+            );
             const api = new ReviewApi({
                 settings: {
                     ...DEFAULT_SETTINGS,
@@ -106,37 +126,56 @@ for (const vcsType of ['git', 'svn']) {
                     externalCommand: '"' + process.execPath + '" "' + external + '" hold',
                 },
                 statePath: path.join(temp, 'runtime.json'),
-                saveSettings: async settings => settings,
+                saveSettings: async (settings) => settings,
                 auditStageExecutor: async ({ stage, runner, artifactDir, prompt }) => {
-                    if (stage === 'scan') return {
-                        ok: true,
-                        executorUsed: runner,
-                        output: {
-                            leads: ['local-fix', 'policy-fix', 'future-fix'].map(leadId => ({
-                                leadId,
-                                entry: leadId,
-                                path: sourceFile,
-                                line: 1,
-                                precondition: '运行加法',
-                                expected: '正确计算',
-                                impact: '计算错误',
-                            })),
-                            coverage: [],
-                            limits: [],
-                        },
-                    };
-                    if (stage === 'verify') return {
-                        ok: true,
-                        executorUsed: runner,
-                        output: {
-                            verdict: 'confirmed',
-                            reason: '基线中实际执行减法',
-                            evidence: [{ path: sourceFile, line: 1, excerpt: source, reason: '计算表达式' }],
-                        },
-                    };
+                    if (stage === 'scan')
+                        return {
+                            ok: true,
+                            executorUsed: runner,
+                            output: {
+                                leads: ['local-fix', 'policy-fix', 'future-fix'].map((leadId) => ({
+                                    leadId,
+                                    entry: leadId,
+                                    path: sourceFile,
+                                    line: 1,
+                                    precondition: '运行加法',
+                                    expected: '正确计算',
+                                    impact: '计算错误',
+                                })),
+                                coverage: [],
+                                limits: [],
+                            },
+                        };
+                    if (stage === 'verify')
+                        return {
+                            ok: true,
+                            executorUsed: runner,
+                            output: {
+                                verdict: 'confirmed',
+                                reason: '基线中实际执行减法',
+                                evidence: [
+                                    {
+                                        path: sourceFile,
+                                        line: 1,
+                                        excerpt: source,
+                                        reason: '计算表达式',
+                                    },
+                                ],
+                            },
+                        };
                     const data = taskData(prompt);
-                    const patchRel = path.posix.join(data.candidate.artifactRelDir, 'proposal.patch');
-                    await writeFile(path.join(artifactDir, 'proposal.patch'), fullPatch(sourceFile, source + '\n', source.replace('a - b', 'a + b') + '\n'));
+                    const patchRel = path.posix.join(
+                        data.candidate.artifactRelDir,
+                        'proposal.patch',
+                    );
+                    await writeFile(
+                        path.join(artifactDir, 'proposal.patch'),
+                        fullPatch(
+                            sourceFile,
+                            source + '\n',
+                            source.replace('a - b', 'a + b') + '\n',
+                        ),
+                    );
                     return {
                         ok: true,
                         executorUsed: runner,
@@ -156,7 +195,8 @@ for (const vcsType of ['git', 'svn']) {
             });
             await api.init();
             t.after(() => api.closeAudit());
-            const post = (endpoint, body = {}) => api.invoke({ method: 'POST', path: endpoint, body });
+            const post = (endpoint, body = {}) =>
+                api.invoke({ method: 'POST', path: endpoint, body });
             const start = await post(mode === 'external' ? '/audit/manual' : '/audit');
             assert.equal(start.status, 202, JSON.stringify(start.body));
             let job = start.body.jobId;
@@ -176,7 +216,7 @@ for (const vcsType of ['git', 'svn']) {
             assert.match(report, /schema_version: 1/);
             const { body: findings } = await api.invoke({ method: 'GET', path: '/findings' });
             assert.equal(findings.findings.length, 3);
-            assert.ok(findings.findings.every(item => item.id));
+            assert.ok(findings.findings.every((item) => item.id));
         });
     }
 }

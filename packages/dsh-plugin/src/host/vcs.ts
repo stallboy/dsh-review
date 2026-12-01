@@ -9,8 +9,13 @@ import type { VcsAdapter } from './vcs-types.js';
 
 export * from './vcs-types.js';
 export { GitAdapter } from './vcs-git.js';
-export { SvnAdapter, classifySvnApprovalPatch, parseSvnStatusEntries, svnPatchReportsConflict } from './vcs-svn.js';
+export {
+    SvnAdapter,
+    classifySvnApprovalPatch,
+    parseSvnStatusEntries,
+    svnPatchReportsConflict,
+} from './vcs-svn.js';
 
 export function createVcs(type: VcsType, root: string, baseBranch = ''): VcsAdapter {
-  return type === 'git' ? new GitAdapter(root, baseBranch) : new SvnAdapter(root);
+    return type === 'git' ? new GitAdapter(root, baseBranch) : new SvnAdapter(root);
 }

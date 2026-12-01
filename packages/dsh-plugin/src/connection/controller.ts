@@ -3,9 +3,20 @@ import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { PROTOCOL_VERSION } from '@dsh-review/protocol';
-import { startManagedNode, type ManagedHandle, type ManagedConfiguration } from '../managed/managed-config.js';
+import {
+    startManagedNode,
+    type ManagedHandle,
+    type ManagedConfiguration,
+} from '../managed/managed-config.js';
 import { NodeRegistrationError } from '../managed/managed-node.js';
-import { normalizeCenterUrl, readJson, saveJson, type Candidate, type ConnectionConfig, type ConnectionSecrets } from './config.js';
+import {
+    normalizeCenterUrl,
+    readJson,
+    saveJson,
+    type Candidate,
+    type ConnectionConfig,
+    type ConnectionSecrets,
+} from './config.js';
 import { CentralGateway, CENTRAL_PREFIX, requestBody } from './gateway.js';
 import { LocalCentralProcess } from './local-process.js';
 import { LocalCentralRuntime, type RuntimeProgress } from './local-runtime.js';
@@ -38,7 +49,10 @@ interface ControllerOptions {
 
 export class ConnectionController {
     private config: ConnectionConfig | null = null;
-    private secrets: ConnectionSecrets = { password: randomBytes(32).toString('base64url'), nodes: {} };
+    private secrets: ConnectionSecrets = {
+        password: randomBytes(32).toString('base64url'),
+        nodes: {},
+    };
     private node: ManagedHandle | null = null;
     private readonly local: LocalCentralProcess;
     private localAccess = false;
@@ -77,7 +91,14 @@ export class ConnectionController {
             if (this.phase === 'ready' && !this.disposed) {
                 this.clearRemoteStatusCache();
                 this.phase = 'error';
-                this.fail(new ConnectionIssueError('startup', 'local_exited', '本机中央已退出，请点击重试；未决任务须核验后恢复'), '本机中央已退出');
+                this.fail(
+                    new ConnectionIssueError(
+                        'startup',
+                        'local_exited',
+                        '本机中央已退出，请点击重试；未决任务须核验后恢复',
+                    ),
+                    '本机中央已退出',
+                );
                 this.gateway.close();
             }
         });
@@ -89,10 +110,17 @@ export class ConnectionController {
         this.inflightPollStatus = undefined;
     }
 
-    get configured(): boolean { return this.config !== null || this.claimed; }
+    get configured(): boolean {
+        return this.config !== null || this.claimed;
+    }
 
     private redact(message: string, extraSecret?: string): string {
-        for (const secret of [extraSecret, this.controlToken, this.secrets.password, ...Object.values(this.secrets.nodes).map(node => node.token)]) {
+        for (const secret of [
+            extraSecret,
+            this.controlToken,
+            this.secrets.password,
+            ...Object.values(this.secrets.nodes).map((node) => node.token),
+        ]) {
             if (secret) message = message.split(secret).join('[已隐藏]');
         }
         return message;
@@ -105,14 +133,31 @@ export class ConnectionController {
         if (this.logs.length > 80) this.logs.shift();
     }
 
-    private describe(error: unknown, fallback: string, extraSecret?: string): { message: string; issue?: ConnectionIssue } {
+    private describe(
+        error: unknown,
+        fallback: string,
+        extraSecret?: string,
+    ): { message: string; issue?: ConnectionIssue } {
         const problem = error instanceof NodeRegistrationError ? registrationIssue(error) : error;
-        const message = this.redact(problem instanceof Error ? problem.message : fallback, extraSecret);
+        const message = this.redact(
+            problem instanceof Error ? problem.message : fallback,
+            extraSecret,
+        );
         return problem instanceof ConnectionIssueError
-            ? { message, issue: { stage: problem.stage, code: problem.code, detail: problem.detail ? this.redact(problem.detail, extraSecret) : undefined,
-                registrationCompatibility: problem.registrationCompatibility,
-                blockers: problem.blockers?.map(({ detail, project, ...blocker }) => ({ ...blocker,
-                    project: project && this.redact(project, extraSecret), detail: detail && this.redact(detail, extraSecret) })) } }
+            ? {
+                  message,
+                  issue: {
+                      stage: problem.stage,
+                      code: problem.code,
+                      detail: problem.detail ? this.redact(problem.detail, extraSecret) : undefined,
+                      registrationCompatibility: problem.registrationCompatibility,
+                      blockers: problem.blockers?.map(({ detail, project, ...blocker }) => ({
+                          ...blocker,
+                          project: project && this.redact(project, extraSecret),
+                          detail: detail && this.redact(detail, extraSecret),
+                      })),
+                  },
+              }
             : { message };
     }
 
@@ -133,76 +178,169 @@ export class ConnectionController {
     }
 
     async init(): Promise<void> {
-        this.config = await readJson<ConnectionConfig>(path.join(this.options.directory, 'connection.json'));
-        this.secrets = await readJson<ConnectionSecrets>(path.join(this.options.directory, 'connection-secrets.json')) ?? this.secrets;
-        this.legacy = !this.config && existsSync(path.join(this.options.directory, 'managed-node.json'));
+        this.config = await readJson<ConnectionConfig>(
+            path.join(this.options.directory, 'connection.json'),
+        );
+        this.secrets =
+            (await readJson<ConnectionSecrets>(
+                path.join(this.options.directory, 'connection-secrets.json'),
+            )) ?? this.secrets;
+        this.legacy =
+            !this.config && existsSync(path.join(this.options.directory, 'managed-node.json'));
         if (this.legacy) {
-            const saved = await readJson<{ centerUrl?: unknown; nodeId?: unknown }>(path.join(this.options.directory, 'managed-node.json'));
+            const saved = await readJson<{ centerUrl?: unknown; nodeId?: unknown }>(
+                path.join(this.options.directory, 'managed-node.json'),
+            );
             try {
-                if (saved && typeof saved.nodeId === 'string') this.legacyConnection = { centerUrl: normalizeCenterUrl(saved.centerUrl), nodeId: saved.nodeId };
-            } catch { this.record('旧托管中央地址无效，请检查 managed-node.json'); }
+                if (saved && typeof saved.nodeId === 'string')
+                    this.legacyConnection = {
+                        centerUrl: normalizeCenterUrl(saved.centerUrl),
+                        nodeId: saved.nodeId,
+                    };
+            } catch {
+                this.record('旧托管中央地址无效，请检查 managed-node.json');
+            }
         }
-        if (this.config && (this.config.version !== 1 || !['local', 'external'].includes(this.config.mode) || !this.config.profiles)) {
+        if (
+            this.config &&
+            (this.config.version !== 1 ||
+                !['local', 'external'].includes(this.config.mode) ||
+                !this.config.profiles)
+        ) {
             throw new Error('中央连接配置格式不受支持，请检查 connection.json');
         }
-        if (this.config?.enabled) await this.run(() => this.withOwnership(async () => {
-            if (this.config?.enabled) await this.resume();
-        })).catch(error => {
-            this.phase = 'error';
-            this.fail(error, '恢复连接失败');
-        });
+        if (this.config?.enabled)
+            await this.run(() =>
+                this.withOwnership(async () => {
+                    if (this.config?.enabled) await this.resume();
+                }),
+            ).catch((error) => {
+                this.phase = 'error';
+                this.fail(error, '恢复连接失败');
+            });
     }
 
-    private async request(centerUrl: string, pathname: string, token?: string, payload?: unknown): Promise<any> {
+    private async request(
+        centerUrl: string,
+        pathname: string,
+        token?: string,
+        payload?: unknown,
+    ): Promise<any> {
         const response = await fetch(new URL(pathname.replace(/^\//, ''), centerUrl), {
-            method: payload === undefined ? 'GET' : 'POST', headers: {
+            method: payload === undefined ? 'GET' : 'POST',
+            headers: {
                 ...(token ? { authorization: `Bearer ${token}` } : {}),
                 ...(payload === undefined ? {} : { 'content-type': 'application/json' }),
-            }, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }), redirect: 'error', signal: AbortSignal.timeout(5000),
+            },
+            ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
+            redirect: 'error',
+            signal: AbortSignal.timeout(5000),
         });
         if (!response.ok) {
-            const value = await response.json().catch(() => null) as { error?: { message?: unknown; code?: unknown } } | null;
+            const value = (await response.json().catch(() => null)) as {
+                error?: { message?: unknown; code?: unknown };
+            } | null;
             const message = value?.error?.message;
-            throw new CentralRequestError(response.status, typeof message === 'string'
-                ? this.redact(message, token) : `中央请求失败（HTTP ${response.status}）`, typeof value?.error?.code === 'string' ? value.error.code : undefined);
+            throw new CentralRequestError(
+                response.status,
+                typeof message === 'string'
+                    ? this.redact(message, token)
+                    : `中央请求失败（HTTP ${response.status}）`,
+                typeof value?.error?.code === 'string' ? value.error.code : undefined,
+            );
         }
         return await response.json();
     }
 
     private address(value: unknown): string {
-        try { return normalizeCenterUrl(value); }
-        catch (error) {
-            throw new ConnectionIssueError('address', 'invalid_address', error instanceof TypeError
-                ? '中央地址格式无效，请填写完整的服务地址' : (error as Error).message);
+        try {
+            return normalizeCenterUrl(value);
+        } catch (error) {
+            throw new ConnectionIssueError(
+                'address',
+                'invalid_address',
+                error instanceof TypeError
+                    ? '中央地址格式无效，请填写完整的服务地址'
+                    : (error as Error).message,
+            );
         }
     }
 
     private async inspectCentral(centerUrl: string): Promise<CentralCheck> {
-        const info = await this.request(centerUrl, 'api/v1/info').catch(error => {
+        const info = await this.request(centerUrl, 'api/v1/info').catch((error) => {
             if (isCentralOffline(error)) throw new CentralOfflineError();
-            throw new ConnectionIssueError('server', 'server_unavailable', '无法读取中央服务器信息',
-                error instanceof CentralRequestError ? `HTTP ${error.status}` : undefined);
+            throw new ConnectionIssueError(
+                'server',
+                'server_unavailable',
+                '无法读取中央服务器信息',
+                error instanceof CentralRequestError ? `HTTP ${error.status}` : undefined,
+            );
         });
-        if (!info || typeof info.protocolVersion !== 'number' || typeof info.centralId !== 'string' || !/^[\w-]{16,128}$/.test(info.centralId)) {
-            throw new ConnectionIssueError('server', 'invalid_central_info', '此地址未返回有效的中央服务信息');
+        if (
+            !info ||
+            typeof info.protocolVersion !== 'number' ||
+            typeof info.centralId !== 'string' ||
+            !/^[\w-]{16,128}$/.test(info.centralId)
+        ) {
+            throw new ConnectionIssueError(
+                'server',
+                'invalid_central_info',
+                '此地址未返回有效的中央服务信息',
+            );
         }
-        if (info.protocolVersion !== PROTOCOL_VERSION) throw new ConnectionIssueError('server', 'protocol_mismatch', '中央协议版本不兼容',
-            `中央协议 ${info.protocolVersion} · 插件协议 ${PROTOCOL_VERSION}`);
+        if (info.protocolVersion !== PROTOCOL_VERSION)
+            throw new ConnectionIssueError(
+                'server',
+                'protocol_mismatch',
+                '中央协议版本不兼容',
+                `中央协议 ${info.protocolVersion} · 插件协议 ${PROTOCOL_VERSION}`,
+            );
         const support = info.registrationCapabilities?.executionConfigHash;
-        return { centralId: info.centralId, protocolVersion: info.protocolVersion,
-            registrationCompatibility: support === true ? 'supported' : support === false ? 'incompatible' : 'unknown' };
+        return {
+            centralId: info.centralId,
+            protocolVersion: info.protocolVersion,
+            registrationCompatibility:
+                support === true ? 'supported' : support === false ? 'incompatible' : 'unknown',
+        };
     }
 
-    private async verifyCredentials(centerUrl: string, info: CentralCheck, token: string, nodeId?: string): Promise<NodeStatus> {
-        const status = await this.request(centerUrl, 'node-api/v1/status', token, {}).catch(error => {
-            const httpStatus = error instanceof CentralRequestError ? error.status : undefined;
-            const rejected = httpStatus === 401 || httpStatus === 403;
-            throw new ConnectionIssueError('credentials', rejected ? 'credential_rejected' : 'credential_check_failed',
-                rejected ? '中央服务器拒绝了节点凭据' : '暂时无法验证节点凭据', httpStatus ? `HTTP ${httpStatus}` : undefined, info.registrationCompatibility);
-        });
-        if (status?.centralId !== info.centralId) throw new ConnectionIssueError('server', 'central_identity_changed', '中央身份发生变化，请重新核对地址');
-        if (typeof status.nodeId !== 'string' || !status.nodeId || (nodeId && status.nodeId !== nodeId)) {
-            throw new ConnectionIssueError('credentials', 'node_id_mismatch', '节点 ID 与接入凭据不匹配', undefined, info.registrationCompatibility);
+    private async verifyCredentials(
+        centerUrl: string,
+        info: CentralCheck,
+        token: string,
+        nodeId?: string,
+    ): Promise<NodeStatus> {
+        const status = await this.request(centerUrl, 'node-api/v1/status', token, {}).catch(
+            (error) => {
+                const httpStatus = error instanceof CentralRequestError ? error.status : undefined;
+                const rejected = httpStatus === 401 || httpStatus === 403;
+                throw new ConnectionIssueError(
+                    'credentials',
+                    rejected ? 'credential_rejected' : 'credential_check_failed',
+                    rejected ? '中央服务器拒绝了节点凭据' : '暂时无法验证节点凭据',
+                    httpStatus ? `HTTP ${httpStatus}` : undefined,
+                    info.registrationCompatibility,
+                );
+            },
+        );
+        if (status?.centralId !== info.centralId)
+            throw new ConnectionIssueError(
+                'server',
+                'central_identity_changed',
+                '中央身份发生变化，请重新核对地址',
+            );
+        if (
+            typeof status.nodeId !== 'string' ||
+            !status.nodeId ||
+            (nodeId && status.nodeId !== nodeId)
+        ) {
+            throw new ConnectionIssueError(
+                'credentials',
+                'node_id_mismatch',
+                '节点 ID 与接入凭据不匹配',
+                undefined,
+                info.registrationCompatibility,
+            );
         }
         return status;
     }
@@ -214,25 +352,41 @@ export class ConnectionController {
         const nodeId = typeof input.nodeId === 'string' ? input.nodeId.trim() : '';
         const saved = this.savedCredentials(info.centralId, centerUrl);
         const supplied = typeof input.token === 'string' ? input.token.trim() : '';
-        const token = supplied || (saved && (!nodeId || nodeId === saved.nodeId) ? saved.token : '');
-        if (token) await this.verifyCredentials(centerUrl, info, token, nodeId || (supplied ? undefined : saved?.nodeId));
+        const token =
+            supplied || (saved && (!nodeId || nodeId === saved.nodeId) ? saved.token : '');
+        if (token)
+            await this.verifyCredentials(
+                centerUrl,
+                info,
+                token,
+                nodeId || (supplied ? undefined : saved?.nodeId),
+            );
         return { ...info, authenticated: Boolean(token) };
     }
 
     private checkExpectedCentral(input: Record<string, unknown>, info: CentralCheck): void {
         if (input.expectedCentralId !== undefined && input.expectedCentralId !== info.centralId) {
-            throw new ConnectionIssueError('server', 'central_identity_changed', '此地址对应另一中央，请核对地址或添加为新连接');
+            throw new ConnectionIssueError(
+                'server',
+                'central_identity_changed',
+                '此地址对应另一中央，请核对地址或添加为新连接',
+            );
         }
     }
 
     private savedCredentials(centralId: string, centerUrl: string) {
-        return this.savedAddress(centralId) === centerUrl ? this.secrets.nodes[centralId] : undefined;
+        return this.savedAddress(centralId) === centerUrl
+            ? this.secrets.nodes[centralId]
+            : undefined;
     }
 
     private savedAddress(centralId: string): string | undefined {
-        if (!/^[\w-]{16,128}$/.test(centralId) || centralId === this.secrets.localCentralId) return undefined;
+        if (!/^[\w-]{16,128}$/.test(centralId) || centralId === this.secrets.localCentralId)
+            return undefined;
         const config = this.config;
-        return config?.mode === 'external' && config.centralId === centralId ? config.centerUrl : config?.profiles[centralId]?.centerUrl;
+        return config?.mode === 'external' && config.centralId === centralId
+            ? config.centerUrl
+            : config?.profiles[centralId]?.centerUrl;
     }
 
     private async acquire(): Promise<void> {
@@ -254,17 +408,29 @@ export class ConnectionController {
         try {
             if (this.disposed) throw new Error('插件正在停止');
             if (!owned) {
-                this.config = await readJson<ConnectionConfig>(path.join(this.options.directory, 'connection.json')) ?? this.config;
-                this.secrets = await readJson<ConnectionSecrets>(path.join(this.options.directory, 'connection-secrets.json')) ?? this.secrets;
+                this.config =
+                    (await readJson<ConnectionConfig>(
+                        path.join(this.options.directory, 'connection.json'),
+                    )) ?? this.config;
+                this.secrets =
+                    (await readJson<ConnectionSecrets>(
+                        path.join(this.options.directory, 'connection-secrets.json'),
+                    )) ?? this.secrets;
             }
             return await task();
         } finally {
-            if (!this.node && !this.local.running && this.phase !== 'ready' && this.phase !== 'starting') await this.release();
+            if (
+                !this.node &&
+                !this.local.running &&
+                this.phase !== 'ready' &&
+                this.phase !== 'starting'
+            )
+                await this.release();
         }
     }
 
     private async localEntry(verifyCache: boolean): Promise<URL | undefined> {
-        return await this.local.available() ? this.local.entry : this.runtime.cached(verifyCache);
+        return (await this.local.available()) ? this.local.entry : this.runtime.cached(verifyCache);
     }
 
     private async resume(entry?: URL): Promise<void> {
@@ -279,12 +445,30 @@ export class ConnectionController {
             this.clearRemoteStatusCache();
             if (config.mode === 'local') {
                 entry ??= await this.localEntry(true);
-                if (!entry && await this.runtime.offer()) throw new Error('缺少已校验的中央运行包，请在中央连接中启动并确认下载');
-                const ready = await this.local.start({ dataDir: path.join(this.options.directory, 'central'), reviewIdentity: config.reviewIdentity,
-                    password: this.secrets.password, ...(config.centralId && this.secrets.nodes[config.centralId] ? { node: this.secrets.nodes[config.centralId] } : {}) }, entry).catch(error => {
-                    throw new ConnectionIssueError('startup', 'local_start_failed', '本机中央启动失败', this.describe(error, '无法启动本机中央').message);
-                });
-                if (config.centralId && config.centralId !== ready.centralId) throw new Error('本机中央数据身份已变化，拒绝复用旧节点和执行记录');
+                if (!entry && (await this.runtime.offer()))
+                    throw new Error('缺少已校验的中央运行包，请在中央连接中启动并确认下载');
+                const ready = await this.local
+                    .start(
+                        {
+                            dataDir: path.join(this.options.directory, 'central'),
+                            reviewIdentity: config.reviewIdentity,
+                            password: this.secrets.password,
+                            ...(config.centralId && this.secrets.nodes[config.centralId]
+                                ? { node: this.secrets.nodes[config.centralId] }
+                                : {}),
+                        },
+                        entry,
+                    )
+                    .catch((error) => {
+                        throw new ConnectionIssueError(
+                            'startup',
+                            'local_start_failed',
+                            '本机中央启动失败',
+                            this.describe(error, '无法启动本机中央').message,
+                        );
+                    });
+                if (config.centralId && config.centralId !== ready.centralId)
+                    throw new Error('本机中央数据身份已变化，拒绝复用旧节点和执行记录');
                 this.localAccess = ready.localAccess === true;
                 config.centerUrl = normalizeCenterUrl(ready.centerUrl);
                 config.centralId = ready.centralId;
@@ -293,13 +477,32 @@ export class ConnectionController {
                 this.secrets.nodes[ready.centralId] = { nodeId: ready.nodeId, token: ready.token };
             }
             const credentials = this.secrets.nodes[config.centralId];
-            if (!credentials) throw new ConnectionIssueError('credentials', 'credentials_missing', '中央节点凭据缺失，请重新配置接入');
+            if (!credentials)
+                throw new ConnectionIssueError(
+                    'credentials',
+                    'credentials_missing',
+                    '中央节点凭据缺失，请重新配置接入',
+                );
             const verified = await this.inspectCentral(config.centerUrl);
-            if (verified.centralId !== config.centralId) throw new ConnectionIssueError('server', 'central_identity_changed', '该地址现在属于另一中央，请核对原中央地址');
-            await this.verifyCredentials(config.centerUrl, verified, credentials.token, credentials.nodeId);
+            if (verified.centralId !== config.centralId)
+                throw new ConnectionIssueError(
+                    'server',
+                    'central_identity_changed',
+                    '该地址现在属于另一中央，请核对原中央地址',
+                );
+            await this.verifyCredentials(
+                config.centerUrl,
+                verified,
+                credentials.token,
+                credentials.nodeId,
+            );
             this.requireRegistrationSupport(verified);
-            const profile = config.profiles[config.centralId] ??= { nodeId: credentials.nodeId, workspaces: [] };
-            if (profile.nodeId !== credentials.nodeId) throw new Error('节点身份不匹配，拒绝复用原工作副本绑定');
+            const profile = (config.profiles[config.centralId] ??= {
+                nodeId: credentials.nodeId,
+                workspaces: [],
+            });
+            if (profile.nodeId !== credentials.nodeId)
+                throw new Error('节点身份不匹配，拒绝复用原工作副本绑定');
             await this.persist();
             centralReady = true;
             await this.connectNode();
@@ -312,11 +515,16 @@ export class ConnectionController {
             this.connectGateway();
             this.phase = 'ready';
             this.generation++;
-            this.record(config.mode === 'local' ? '本机中央已就绪，节点已连接' : '已有中央已连接，节点已注册');
+            this.record(
+                config.mode === 'local'
+                    ? '本机中央已就绪，节点已连接'
+                    : '已有中央已连接，节点已注册',
+            );
             if (entry) {
                 const generation = this.generation;
-                void this.runtime.newerVersion(entry).then(update => {
-                    if (!this.disposed && this.phase === 'ready' && this.generation === generation) this.runtimeUpdate = update;
+                void this.runtime.newerVersion(entry).then((update) => {
+                    if (!this.disposed && this.phase === 'ready' && this.generation === generation)
+                        this.runtimeUpdate = update;
                 });
             }
         } catch (error) {
@@ -338,13 +546,31 @@ export class ConnectionController {
     private connectGateway(): void {
         const config = this.config!;
         // 已缓存的旧版运行包仍依赖网关代登录。
-        this.gateway.connect(config.centerUrl, config.centralId, config.mode === 'local' && !this.localAccess ? async () => {
-            const response = await fetch(new URL('api/v1/auth/login', config.centerUrl), { method: 'POST',
-                headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'local', password: this.secrets.password }),
-                redirect: 'error', signal: AbortSignal.timeout(5000) });
-            if (!response.ok) throw new Error('本机审核会话初始化失败');
-            return response.headers.getSetCookie().find(value => value.startsWith('dsh_review_session='))?.split(';')[0] ?? '';
-        } : undefined);
+        this.gateway.connect(
+            config.centerUrl,
+            config.centralId,
+            config.mode === 'local' && !this.localAccess
+                ? async () => {
+                      const response = await fetch(new URL('api/v1/auth/login', config.centerUrl), {
+                          method: 'POST',
+                          headers: { 'content-type': 'application/json' },
+                          body: JSON.stringify({
+                              username: 'local',
+                              password: this.secrets.password,
+                          }),
+                          redirect: 'error',
+                          signal: AbortSignal.timeout(5000),
+                      });
+                      if (!response.ok) throw new Error('本机审核会话初始化失败');
+                      return (
+                          response.headers
+                              .getSetCookie()
+                              .find((value) => value.startsWith('dsh_review_session='))
+                              ?.split(';')[0] ?? ''
+                      );
+                  }
+                : undefined,
+        );
     }
 
     auditStageApi(sessionId: string) {
@@ -355,55 +581,105 @@ export class ConnectionController {
         const config = this.config!;
         const credentials = this.secrets.nodes[config.centralId]!;
         const profile = config.profiles[config.centralId]!;
-        const state = await this.request(config.centerUrl, 'node-api/v1/status', credentials.token, {}) as NodeStatus;
-        if (state.centralId !== config.centralId || state.nodeId !== credentials.nodeId) throw new Error('中央或节点身份不匹配');
+        const state = (await this.request(
+            config.centerUrl,
+            'node-api/v1/status',
+            credentials.token,
+            {},
+        )) as NodeStatus;
+        if (state.centralId !== config.centralId || state.nodeId !== credentials.nodeId)
+            throw new Error('中央或节点身份不匹配');
         for (const workspace of profile.workspaces) {
-            const project = state.projects.find(project => project.workspaceId === workspace.workspaceId);
+            const project = state.projects.find(
+                (project) => project.workspaceId === workspace.workspaceId,
+            );
             if (project && change?.workspaceId !== workspace.workspaceId) {
                 workspace.label = project.name;
                 workspace.enabled = project.enabled;
                 workspace.projectId = project.projectId;
             }
         }
-        const active = profile.workspaces.filter(workspace => workspace.enabled);
-        this.node = await startManagedNode({ centerUrl: config.centerUrl, ...credentials, pauseAdmission: true,
-            workspaces: profile.workspaces.map(workspace => ({ ...workspace })), boundProjects: state.projects,
-            ...(this.options.auditSessions ? { auditSessions: this.options.auditSessions } : {}) }, path.join(this.options.directory, 'connections', config.centralId),
-            this.options.resolveCredential ?? (async () => undefined), error => {
+        const active = profile.workspaces.filter((workspace) => workspace.enabled);
+        this.node = await startManagedNode(
+            {
+                centerUrl: config.centerUrl,
+                ...credentials,
+                pauseAdmission: true,
+                workspaces: profile.workspaces.map((workspace) => ({ ...workspace })),
+                boundProjects: state.projects,
+                ...(this.options.auditSessions
+                    ? { auditSessions: this.options.auditSessions }
+                    : {}),
+            },
+            path.join(this.options.directory, 'connections', config.centralId),
+            this.options.resolveCredential ?? (async () => undefined),
+            (error) => {
                 if (this.phase === 'starting') return;
                 const failure = this.describe(error, '节点连接异常');
                 this.record(failure.message, failure.issue?.detail);
-            }).catch(error => { throw error instanceof NodeRegistrationError ? registrationIssue(error) : error; });
+            },
+        ).catch((error) => {
+            throw error instanceof NodeRegistrationError ? registrationIssue(error) : error;
+        });
         for (const workspace of active) {
             if (this.node.workspaceIssue(workspace.workspaceId)) continue;
-            let result = await this.request(config.centerUrl, 'node-api/v1/projects/ensure', credentials.token, {
-                instanceId: this.node.instanceId, workspaceId: workspace.workspaceId, name: workspace.label, enabled: workspace.enabled, restore: true,
-            });
-            if (change?.workspaceId === workspace.workspaceId && change.enabled !== result.project.enabled) {
-                result = await this.request(config.centerUrl, 'node-api/v1/projects/ensure', credentials.token, {
-                    instanceId: this.node.instanceId, workspaceId: workspace.workspaceId, name: result.project.name, enabled: change.enabled,
-                });
+            let result = await this.request(
+                config.centerUrl,
+                'node-api/v1/projects/ensure',
+                credentials.token,
+                {
+                    instanceId: this.node.instanceId,
+                    workspaceId: workspace.workspaceId,
+                    name: workspace.label,
+                    enabled: workspace.enabled,
+                    restore: true,
+                },
+            );
+            if (
+                change?.workspaceId === workspace.workspaceId &&
+                change.enabled !== result.project.enabled
+            ) {
+                result = await this.request(
+                    config.centerUrl,
+                    'node-api/v1/projects/ensure',
+                    credentials.token,
+                    {
+                        instanceId: this.node.instanceId,
+                        workspaceId: workspace.workspaceId,
+                        name: result.project.name,
+                        enabled: change.enabled,
+                    },
+                );
             }
             workspace.projectId = result.project.projectId;
             workspace.label = result.project.name;
             workspace.enabled = result.project.enabled;
         }
-        await this.request(config.centerUrl, 'node-api/v1/activate', credentials.token, { instanceId: this.node.instanceId });
+        await this.request(config.centerUrl, 'node-api/v1/activate', credentials.token, {
+            instanceId: this.node.instanceId,
+        });
         this.node.completeConfiguration();
     }
 
     private localBlockers(centralId: string): ConnectionIssueError | undefined {
-        const activeNode = this.node && this.config?.centralId === centralId ? this.node : undefined;
+        const activeNode =
+            this.node && this.config?.centralId === centralId ? this.node : undefined;
         const projects = this.config?.profiles[centralId]?.workspaces ?? [];
         return collectLocalBlockers(this.options.directory, centralId, activeNode, projects);
     }
 
-    private pendingIssue(status: NodeStatus, local?: ConnectionIssueError): ConnectionIssueError | undefined {
+    private pendingIssue(
+        status: NodeStatus,
+        local?: ConnectionIssueError,
+    ): ConnectionIssueError | undefined {
         return mergePendingIssue(status, local);
     }
 
     private async idle(includeCentral = false): Promise<NodeStatus | null> {
-        if (this.legacy) throw new Error('检测到旧 managed-node.json；请先在原中央处理未决任务，停用旧托管配置并重启插件，再应用新连接。旧执行记录不会自动迁移');
+        if (this.legacy)
+            throw new Error(
+                '检测到旧 managed-node.json；请先在原中央处理未决任务，停用旧托管配置并重启插件，再应用新连接。旧执行记录不会自动迁移',
+            );
         if (!this.config?.centralId) return null;
         const { centralId, centerUrl, enabled } = this.config;
         const local = this.localBlockers(centralId);
@@ -412,31 +688,50 @@ export class ConnectionController {
         const credentials = this.secrets.nodes[centralId];
         if (!credentials) throw local ?? new Error('无法核验原中央节点状态，请恢复原连接');
         const checkStatus = async (): Promise<NodeStatus> => {
-            const status = await this.request(centerUrl, 'node-api/v1/status', credentials.token, {}) as NodeStatus;
-            if (status.centralId !== centralId || status.nodeId !== credentials.nodeId) throw new Error('原中央或节点身份已变化，请核对原连接');
+            const status = (await this.request(
+                centerUrl,
+                'node-api/v1/status',
+                credentials.token,
+                {},
+            )) as NodeStatus;
+            if (status.centralId !== centralId || status.nodeId !== credentials.nodeId)
+                throw new Error('原中央或节点身份已变化，请核对原连接');
             return status;
         };
         let status: NodeStatus;
         try {
             const verified = await this.inspectCentral(centerUrl);
             if (verified.centralId !== centralId) {
-                throw new ConnectionIssueError('server', 'central_identity_changed', '该地址已属于另一中央，请核对原中央地址');
+                throw new ConnectionIssueError(
+                    'server',
+                    'central_identity_changed',
+                    '该地址已属于另一中央，请核对原中央地址',
+                );
             }
             status = await checkStatus();
-        } catch (error) { throw local ?? error; }
+        } catch (error) {
+            throw local ?? error;
+        }
         const issue = this.pendingIssue(status, this.localBlockers(centralId));
         if (issue) throw issue;
         if (!this.node) {
-            if (typeof status.activeInstance !== 'boolean' || typeof status.instanceId !== 'string') throw new Error('中央缺少实例恢复状态，请升级后重试');
+            if (typeof status.activeInstance !== 'boolean' || typeof status.instanceId !== 'string')
+                throw new Error('中央缺少实例恢复状态，请升级后重试');
             if (status.activeInstance) throw new Error('原节点仍有活动实例，请先确认旧节点已停止');
         }
         const instanceId = this.node?.instanceId ?? status.instanceId;
         if (instanceId) {
-            try { await this.request(centerUrl, 'node-api/v1/quiesce', credentials.token, { instanceId }); }
-            catch (error) {
-                if (!(error instanceof CentralRequestError) || error.code !== 'node_busy') throw error;
+            try {
+                await this.request(centerUrl, 'node-api/v1/quiesce', credentials.token, {
+                    instanceId,
+                });
+            } catch (error) {
+                if (!(error instanceof CentralRequestError) || error.code !== 'node_busy')
+                    throw error;
                 const updated = await checkStatus().catch(() => null);
-                throw (updated && this.pendingIssue(updated, this.localBlockers(centralId))) || error;
+                throw (
+                    (updated && this.pendingIssue(updated, this.localBlockers(centralId))) || error
+                );
             }
         }
         return status;
@@ -444,44 +739,75 @@ export class ConnectionController {
 
     private requireRegistrationSupport(info: CentralCheck): void {
         if (info.registrationCompatibility === 'incompatible') {
-            throw new ConnectionIssueError('registration', 'registration_incompatible', '中央服务器不支持工作副本执行配置摘要');
+            throw new ConnectionIssueError(
+                'registration',
+                'registration_incompatible',
+                '中央服务器不支持工作副本执行配置摘要',
+            );
         }
     }
 
     async apply(input: Record<string, unknown>): Promise<void> {
-        return this.run(() => this.withOwnership(async () => {
-            this.runtimeProgress = undefined;
-            try {
-                if (input.savedCentralId === undefined) await this.applyConnection(input);
-                else {
-                    const centralId = typeof input.savedCentralId === 'string' ? input.savedCentralId : '';
-                    const centerUrl = this.savedAddress(centralId);
-                    if (!centerUrl) throw new Error('已保存的连接不存在，请刷新连接列表');
-                    await this.applyConnection({ mode: 'external', centerUrl, expectedCentralId: centralId });
-                }
+        return this.run(() =>
+            this.withOwnership(async () => {
                 this.runtimeProgress = undefined;
-            } catch (error) {
-                const progress = this.runtimeProgress as RuntimeProgress | undefined;
-                if (progress) {
-                    this.runtimeProgress = { ...progress, error: this.describe(error, '本机中央启动失败', typeof input.token === 'string' ? input.token.trim() : undefined).message };
+                try {
+                    if (input.savedCentralId === undefined) await this.applyConnection(input);
+                    else {
+                        const centralId =
+                            typeof input.savedCentralId === 'string' ? input.savedCentralId : '';
+                        const centerUrl = this.savedAddress(centralId);
+                        if (!centerUrl) throw new Error('已保存的连接不存在，请刷新连接列表');
+                        await this.applyConnection({
+                            mode: 'external',
+                            centerUrl,
+                            expectedCentralId: centralId,
+                        });
+                    }
+                    this.runtimeProgress = undefined;
+                } catch (error) {
+                    const progress = this.runtimeProgress as RuntimeProgress | undefined;
+                    if (progress) {
+                        this.runtimeProgress = {
+                            ...progress,
+                            error: this.describe(
+                                error,
+                                '本机中央启动失败',
+                                typeof input.token === 'string' ? input.token.trim() : undefined,
+                            ).message,
+                        };
+                    }
+                    throw error;
                 }
-                throw error;
-            }
-        }));
+            }),
+        );
     }
 
     private async applyConnection(input: Record<string, unknown>): Promise<void> {
-        if (input.mode !== 'local' && input.mode !== 'external') throw new Error('请选择中央连接方式');
+        if (input.mode !== 'local' && input.mode !== 'external')
+            throw new Error('请选择中央连接方式');
         if (this.legacy) await this.idle();
         const mode = input.mode;
-        const reviewIdentity = typeof input.reviewIdentity === 'string' ? input.reviewIdentity.trim()
-            : this.secrets.localReviewIdentity ?? this.config?.reviewIdentity ?? '';
-        if (mode === 'local' && (!reviewIdentity || reviewIdentity.length > 160)) throw new Error('请填写有效的本机审核身份');
-        if (mode === 'local' && this.secrets.localReviewIdentity && reviewIdentity !== this.secrets.localReviewIdentity) {
+        const reviewIdentity =
+            typeof input.reviewIdentity === 'string'
+                ? input.reviewIdentity.trim()
+                : (this.secrets.localReviewIdentity ?? this.config?.reviewIdentity ?? '');
+        if (mode === 'local' && (!reviewIdentity || reviewIdentity.length > 160))
+            throw new Error('请填写有效的本机审核身份');
+        if (
+            mode === 'local' &&
+            this.secrets.localReviewIdentity &&
+            reviewIdentity !== this.secrets.localReviewIdentity
+        ) {
             throw new Error('本机审核身份已初始化，不能通过修改连接配置更换操作者');
         }
-        const centerUrl = mode === 'external' ? this.address(input.centerUrl ?? this.config?.centerUrl) : '';
-        let centralId = mode === 'local' ? this.secrets.localCentralId ?? (this.config?.mode === 'local' ? this.config.centralId : '') : '';
+        const centerUrl =
+            mode === 'external' ? this.address(input.centerUrl ?? this.config?.centerUrl) : '';
+        let centralId =
+            mode === 'local'
+                ? (this.secrets.localCentralId ??
+                  (this.config?.mode === 'local' ? this.config.centralId : ''))
+                : '';
         let credentials: { nodeId: string; token: string } | undefined;
         const label = typeof input.label === 'string' ? input.label.trim() : undefined;
         if (label && label.length > 80) throw new Error('连接名称不能超过 80 个字符');
@@ -491,42 +817,103 @@ export class ConnectionController {
             centralId = info.centralId;
             const previous = this.savedCredentials(centralId, centerUrl);
             const supplied = typeof input.token === 'string' ? input.token.trim() : '';
-            const nodeId = (typeof input.nodeId === 'string' ? input.nodeId.trim() : '') || previous?.nodeId || '';
+            const nodeId =
+                (typeof input.nodeId === 'string' ? input.nodeId.trim() : '') ||
+                previous?.nodeId ||
+                '';
             const token = supplied || (nodeId === previous?.nodeId ? previous.token : '');
-            if (!/^[\w-]{16,128}$/.test(nodeId)) throw new ConnectionIssueError('credentials', 'invalid_node_id', '请填写中央签发的节点 ID', undefined, info.registrationCompatibility);
-            if (!/^[\w-]{20,256}$/.test(token)) throw new ConnectionIssueError('credentials', 'invalid_token', '请填写中央签发的节点 Token', undefined, info.registrationCompatibility);
+            if (!/^[\w-]{16,128}$/.test(nodeId))
+                throw new ConnectionIssueError(
+                    'credentials',
+                    'invalid_node_id',
+                    '请填写中央签发的节点 ID',
+                    undefined,
+                    info.registrationCompatibility,
+                );
+            if (!/^[\w-]{20,256}$/.test(token))
+                throw new ConnectionIssueError(
+                    'credentials',
+                    'invalid_token',
+                    '请填写中央签发的节点 Token',
+                    undefined,
+                    info.registrationCompatibility,
+                );
             credentials = { nodeId, token };
             const target = await this.verifyCredentials(centerUrl, info, token, nodeId);
             this.requireRegistrationSupport(info);
             const saved = this.config?.profiles[centralId];
-            if (saved && saved.nodeId !== credentials.nodeId) throw new Error('该中央已有另一节点绑定，拒绝替换现有节点身份');
-            if (this.config?.enabled && this.config.centralId !== centralId && target.activeInstance === true) {
-                throw new ConnectionIssueError('registration', 'instance_conflict', '目标中央已连接相同节点的活动实例');
+            if (saved && saved.nodeId !== credentials.nodeId)
+                throw new Error('该中央已有另一节点绑定，拒绝替换现有节点身份');
+            if (
+                this.config?.enabled &&
+                this.config.centralId !== centralId &&
+                target.activeInstance === true
+            ) {
+                throw new ConnectionIssueError(
+                    'registration',
+                    'instance_conflict',
+                    '目标中央已连接相同节点的活动实例',
+                );
             }
         }
-        const same = Boolean(this.config && this.config.mode === mode && (mode === 'local' || this.config.centralId === centralId));
-        if (same && this.phase === 'ready' && (mode === 'local' || this.config!.centerUrl === centerUrl)) {
+        const same = Boolean(
+            this.config &&
+                this.config.mode === mode &&
+                (mode === 'local' || this.config.centralId === centralId),
+        );
+        if (
+            same &&
+            this.phase === 'ready' &&
+            (mode === 'local' || this.config!.centerUrl === centerUrl)
+        ) {
             const profile = this.config!.profiles[centralId];
-            if (mode === 'external' && profile && label !== undefined && profile.label !== (label || undefined)) {
+            if (
+                mode === 'external' &&
+                profile &&
+                label !== undefined &&
+                profile.label !== (label || undefined)
+            ) {
                 const previousLabel = profile.label;
                 profile.label = label || undefined;
-                try { await this.persist(); }
-                catch (error) { profile.label = previousLabel; throw error; }
+                try {
+                    await this.persist();
+                } catch (error) {
+                    profile.label = previousLabel;
+                    throw error;
+                }
             }
             return;
         }
-        if (this.config?.forcedStopped && (!same || (mode === 'external' && this.config.centerUrl !== centerUrl))) {
-            throw new ConnectionIssueError('startup', 'connection_busy', '请先恢复强制退出的原连接，再切换中央或修改地址');
+        if (
+            this.config?.forcedStopped &&
+            (!same || (mode === 'external' && this.config.centerUrl !== centerUrl))
+        ) {
+            throw new ConnectionIssueError(
+                'startup',
+                'connection_busy',
+                '请先恢复强制退出的原连接，再切换中央或修改地址',
+            );
         }
         if (mode === 'local') this.runtimeProgress = { stage: 'preparing' };
-        const entry = mode === 'local' ? await this.localEntry(true) ?? await this.runtime.download(input.confirmRuntimeDownload,
-            progress => { this.runtimeProgress = progress; }) : undefined;
+        const entry =
+            mode === 'local'
+                ? ((await this.localEntry(true)) ??
+                  (await this.runtime.download(input.confirmRuntimeDownload, (progress) => {
+                      this.runtimeProgress = progress;
+                  })))
+                : undefined;
         if (this.disposed) throw new Error('插件正在停止');
         if (mode === 'local') this.runtimeProgress = { stage: 'switching' };
         if (!same || this.phase === 'ready') {
-            try { await this.idle(); }
-            catch (error) {
-                if (mode !== 'local' || this.config?.mode !== 'external' || !isCentralOffline(error)) throw error;
+            try {
+                await this.idle();
+            } catch (error) {
+                if (
+                    mode !== 'local' ||
+                    this.config?.mode !== 'external' ||
+                    !isCentralOffline(error)
+                )
+                    throw error;
                 await this.shutdown(false, false);
                 try {
                     const issue = this.localBlockers(this.config.centralId);
@@ -543,19 +930,33 @@ export class ConnectionController {
         const prior = this.config;
         if (prior?.mode === 'external') {
             const priorNode = this.secrets.nodes[prior.centralId];
-            const priorProfile = profiles[prior.centralId] ?? (priorNode
-                ? profiles[prior.centralId] = { nodeId: priorNode.nodeId, workspaces: [] } : undefined);
+            const priorProfile =
+                profiles[prior.centralId] ??
+                (priorNode
+                    ? (profiles[prior.centralId] = { nodeId: priorNode.nodeId, workspaces: [] })
+                    : undefined);
             if (priorProfile) priorProfile.centerUrl = prior.centerUrl;
         }
         this.options.beforeConfigure?.();
         this.claimed = true;
         await this.shutdown(false);
         await this.runtime.discardReplaced();
-        this.config = { version: 1, enabled: true, mode, centerUrl, centralId, reviewIdentity: mode === 'local' ? reviewIdentity : '', profiles,
-            ...(prior?.forcedStopped ? { forcedStopped: true } : {}) };
+        this.config = {
+            version: 1,
+            enabled: true,
+            mode,
+            centerUrl,
+            centralId,
+            reviewIdentity: mode === 'local' ? reviewIdentity : '',
+            profiles,
+            ...(prior?.forcedStopped ? { forcedStopped: true } : {}),
+        };
         if (credentials) {
             this.secrets.nodes[centralId] = credentials;
-            const profile = profiles[centralId] ??= { nodeId: credentials.nodeId, workspaces: [] };
+            const profile = (profiles[centralId] ??= {
+                nodeId: credentials.nodeId,
+                workspaces: [],
+            });
             profile.centerUrl = centerUrl;
             if (label !== undefined) profile.label = label || undefined;
         } else {
@@ -566,130 +967,186 @@ export class ConnectionController {
     }
 
     async disable(forceCentralId?: string): Promise<void> {
-        return this.run(() => this.withOwnership(async () => {
-            if (!this.config) return;
-            if (forceCentralId !== undefined) {
-                if (this.legacy || !forceCentralId || this.config.centralId !== forceCentralId) throw new Error('当前连接已变化，请重新确认强制退出');
-                if (!this.config.enabled) return;
-                const stopped: ConnectionConfig = { ...this.config, enabled: false, forcedStopped: true };
-                await saveJson(path.join(this.options.directory, 'connection.json'), stopped);
-                this.config = stopped;
-                await this.shutdown(false);
-            } else {
-                if (!this.config.enabled && this.config.forcedStopped) return;
-                await this.idle(true);
-                await this.shutdown(false);
-                this.config.enabled = false;
-                await this.persist();
-            }
-            this.phase = 'stopped';
-            this.runtimeProgress = undefined;
-            this.error = '';
-            this.issue = undefined;
-            this.generation++;
-        }));
-    }
-
-    async forget(input: Record<string, unknown>): Promise<void> {
-        return this.run(() => this.withOwnership(async () => {
-            const centralId = typeof input.centralId === 'string' ? input.centralId : '';
-            const config = this.config;
-            if (!config || !this.savedAddress(centralId)) throw new Error('已保存的连接不存在，请刷新连接列表');
-            const configFile = path.join(this.options.directory, 'connection.json');
-            const current = config.mode === 'external' && config.centralId === centralId;
-            if (current) {
-                if (config.forcedStopped) throw new Error('请先恢复强制退出的原连接，再删除配置');
-                if (config.enabled && input.stopCurrent !== true) throw new Error('该连接正在使用，请刷新后确认停止并删除');
-                await this.idle();
-                await this.shutdown(false);
-                if (config.enabled) {
-                    const stopped = { ...config, enabled: false };
-                    await saveJson(configFile, stopped);
+        return this.run(() =>
+            this.withOwnership(async () => {
+                if (!this.config) return;
+                if (forceCentralId !== undefined) {
+                    if (this.legacy || !forceCentralId || this.config.centralId !== forceCentralId)
+                        throw new Error('当前连接已变化，请重新确认强制退出');
+                    if (!this.config.enabled) return;
+                    const stopped: ConnectionConfig = {
+                        ...this.config,
+                        enabled: false,
+                        forcedStopped: true,
+                    };
+                    await saveJson(path.join(this.options.directory, 'connection.json'), stopped);
                     this.config = stopped;
+                    await this.shutdown(false);
+                } else {
+                    if (!this.config.enabled && this.config.forcedStopped) return;
+                    await this.idle(true);
+                    await this.shutdown(false);
+                    this.config.enabled = false;
+                    await this.persist();
                 }
+                this.phase = 'stopped';
                 this.runtimeProgress = undefined;
                 this.error = '';
                 this.issue = undefined;
                 this.generation++;
-            } else {
-                // 删除非当前已保存外部连接前仍须核验该连接的本地未决日志，防止误删仍有未确认回报的凭据。
-                const local = this.localBlockers(centralId);
-                if (local) throw local;
-            }
+            }),
+        );
+    }
 
-            const next = structuredClone(config);
-            const profile = next.profiles[centralId];
-            if (profile) {
-                delete profile.centerUrl;
-                delete profile.label;
-            }
-            if (current) {
-                next.enabled = false;
-                next.centerUrl = '';
-                next.centralId = '';
-                next.reviewIdentity = '';
-            }
-            const nextSecrets = { ...this.secrets, nodes: { ...this.secrets.nodes } };
-            delete nextSecrets.nodes[centralId];
-            // 凭据移除后才隐藏配置，中断后仍可从列表继续删除。
-            await saveJson(path.join(this.options.directory, 'connection-secrets.json'), nextSecrets);
-            this.secrets = nextSecrets;
-            await saveJson(configFile, next);
-            this.config = next;
-        }));
+    async forget(input: Record<string, unknown>): Promise<void> {
+        return this.run(() =>
+            this.withOwnership(async () => {
+                const centralId = typeof input.centralId === 'string' ? input.centralId : '';
+                const config = this.config;
+                if (!config || !this.savedAddress(centralId))
+                    throw new Error('已保存的连接不存在，请刷新连接列表');
+                const configFile = path.join(this.options.directory, 'connection.json');
+                const current = config.mode === 'external' && config.centralId === centralId;
+                if (current) {
+                    if (config.forcedStopped)
+                        throw new Error('请先恢复强制退出的原连接，再删除配置');
+                    if (config.enabled && input.stopCurrent !== true)
+                        throw new Error('该连接正在使用，请刷新后确认停止并删除');
+                    await this.idle();
+                    await this.shutdown(false);
+                    if (config.enabled) {
+                        const stopped = { ...config, enabled: false };
+                        await saveJson(configFile, stopped);
+                        this.config = stopped;
+                    }
+                    this.runtimeProgress = undefined;
+                    this.error = '';
+                    this.issue = undefined;
+                    this.generation++;
+                } else {
+                    // 删除非当前已保存外部连接前仍须核验该连接的本地未决日志，防止误删仍有未确认回报的凭据。
+                    const local = this.localBlockers(centralId);
+                    if (local) throw local;
+                }
+
+                const next = structuredClone(config);
+                const profile = next.profiles[centralId];
+                if (profile) {
+                    delete profile.centerUrl;
+                    delete profile.label;
+                }
+                if (current) {
+                    next.enabled = false;
+                    next.centerUrl = '';
+                    next.centralId = '';
+                    next.reviewIdentity = '';
+                }
+                const nextSecrets = { ...this.secrets, nodes: { ...this.secrets.nodes } };
+                delete nextSecrets.nodes[centralId];
+                // 凭据移除后才隐藏配置，中断后仍可从列表继续删除。
+                await saveJson(
+                    path.join(this.options.directory, 'connection-secrets.json'),
+                    nextSecrets,
+                );
+                this.secrets = nextSecrets;
+                await saveJson(configFile, next);
+                this.config = next;
+            }),
+        );
     }
 
     async project(input: Record<string, unknown>, sessionId?: string): Promise<void> {
-        return this.run(() => this.withOwnership(async () => {
-            if (!this.config?.enabled || (this.phase !== 'ready' && !(this.phase === 'error' && input.enabled === false && typeof input.workspaceId === 'string'))) throw new Error('请先启用中央连接');
-            if (typeof input.enabled !== 'boolean') throw new Error('项目接入状态无效');
-            const profile = this.config.profiles[this.config.centralId]!;
-            const workspaces = structuredClone(profile.workspaces);
-            let workspace = workspaces.find(value => value.workspaceId === input.workspaceId);
-            if (!workspace && typeof input.candidateId === 'string') {
-                const candidate = (await this.options.candidates(sessionId)).find(value => value.id === input.candidateId);
-                if (!candidate || candidate.error || !candidate.vcsType || !candidate.target) throw new Error(candidate?.error ?? '项目候选已变化，请刷新后重新选择');
-                const normalizeRoot = (value: string): string => {
-                    const resolved = path.resolve(value);
-                    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-                };
-                workspace = workspaces.find(value => normalizeRoot(value.root) === normalizeRoot(candidate.root));
-                if (!workspace) {
-                    workspace = { workspaceId: `ws-${candidate.id}`, root: candidate.root, label: candidate.label,
-                        vcsType: candidate.vcsType, target: candidate.target, enabled: true };
-                    workspaces.push(workspace);
+        return this.run(() =>
+            this.withOwnership(async () => {
+                if (
+                    !this.config?.enabled ||
+                    (this.phase !== 'ready' &&
+                        !(
+                            this.phase === 'error' &&
+                            input.enabled === false &&
+                            typeof input.workspaceId === 'string'
+                        ))
+                )
+                    throw new Error('请先启用中央连接');
+                if (typeof input.enabled !== 'boolean') throw new Error('项目接入状态无效');
+                const profile = this.config.profiles[this.config.centralId]!;
+                const workspaces = structuredClone(profile.workspaces);
+                let workspace = workspaces.find((value) => value.workspaceId === input.workspaceId);
+                if (!workspace && typeof input.candidateId === 'string') {
+                    const candidate = (await this.options.candidates(sessionId)).find(
+                        (value) => value.id === input.candidateId,
+                    );
+                    if (!candidate || candidate.error || !candidate.vcsType || !candidate.target)
+                        throw new Error(candidate?.error ?? '项目候选已变化，请刷新后重新选择');
+                    const normalizeRoot = (value: string): string => {
+                        const resolved = path.resolve(value);
+                        return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+                    };
+                    workspace = workspaces.find(
+                        (value) => normalizeRoot(value.root) === normalizeRoot(candidate.root),
+                    );
+                    if (!workspace) {
+                        workspace = {
+                            workspaceId: `ws-${candidate.id}`,
+                            root: candidate.root,
+                            label: candidate.label,
+                            vcsType: candidate.vcsType,
+                            target: candidate.target,
+                            enabled: true,
+                        };
+                        workspaces.push(workspace);
+                    }
                 }
-            }
-            if (!workspace) throw new Error('项目接入记录不存在');
-            workspace.enabled = input.enabled;
-            const state = await this.idle();
-            this.clearRemoteStatusCache();
-            this.phase = 'starting';
-            try {
-                const project = state?.projects.find(project => project.workspaceId === workspace.workspaceId);
-                if (!input.enabled && project?.enabled) {
-                    await this.request(this.config.centerUrl, 'node-api/v1/projects/ensure', this.secrets.nodes[this.config.centralId]!.token, {
-                        instanceId: this.node?.instanceId ?? state!.instanceId, workspaceId: workspace.workspaceId, name: project.name, enabled: false,
+                if (!workspace) throw new Error('项目接入记录不存在');
+                workspace.enabled = input.enabled;
+                const state = await this.idle();
+                this.clearRemoteStatusCache();
+                this.phase = 'starting';
+                try {
+                    const project = state?.projects.find(
+                        (project) => project.workspaceId === workspace.workspaceId,
+                    );
+                    if (!input.enabled && project?.enabled) {
+                        await this.request(
+                            this.config.centerUrl,
+                            'node-api/v1/projects/ensure',
+                            this.secrets.nodes[this.config.centralId]!.token,
+                            {
+                                instanceId: this.node?.instanceId ?? state!.instanceId,
+                                workspaceId: workspace.workspaceId,
+                                name: project.name,
+                                enabled: false,
+                            },
+                        );
+                    }
+                    const node = this.node;
+                    this.node = null;
+                    if (node) await node.stop();
+                    else if (state?.instanceId)
+                        await this.request(
+                            this.config.centerUrl,
+                            'node-api/v1/disconnect',
+                            this.secrets.nodes[this.config.centralId]!.token,
+                            { instanceId: state.instanceId },
+                        );
+                    profile.workspaces = workspaces;
+                    await this.persist();
+                    await this.connectNode({
+                        workspaceId: workspace.workspaceId,
+                        enabled: input.enabled,
                     });
+                    await this.persist();
+                    this.connectGateway();
+                    this.phase = 'ready';
+                    this.error = '';
+                    this.issue = undefined;
+                } catch (error) {
+                    this.phase = 'error';
+                    this.fail(error, '项目接入失败');
+                    throw error;
                 }
-                const node = this.node;
-                this.node = null;
-                if (node) await node.stop();
-                else if (state?.instanceId) await this.request(this.config.centerUrl, 'node-api/v1/disconnect', this.secrets.nodes[this.config.centralId]!.token, { instanceId: state.instanceId });
-                profile.workspaces = workspaces;
-                await this.persist();
-                await this.connectNode({ workspaceId: workspace.workspaceId, enabled: input.enabled });
-                await this.persist();
-                this.connectGateway();
-                this.phase = 'ready';
-                this.error = '';
-                this.issue = undefined;
-            } catch (error) {
-                this.phase = 'error';
-                this.fail(error, '项目接入失败');
-                throw error;
-            }
-        }));
+            }),
+        );
     }
 
     private async fetchRemoteStatus(
@@ -702,11 +1159,11 @@ export class ConnectionController {
         if (allowCachedRemote) {
             const cached = this.remoteStatusCache;
             if (
-                cached
-                && cached.centralId === config.centralId
-                && cached.instanceId === instanceId
-                && cached.generation === generation
-                && Date.now() < cached.expiresAt
+                cached &&
+                cached.centralId === config.centralId &&
+                cached.instanceId === instanceId &&
+                cached.generation === generation &&
+                Date.now() < cached.expiresAt
             ) {
                 return { status: cached.status, reachable: cached.reachable };
             }
@@ -719,9 +1176,18 @@ export class ConnectionController {
         const seq = ++this.remoteStatusSeq;
         const probe = (async (): Promise<{ status: NodeStatus | null; reachable: boolean }> => {
             try {
-                const remote = await this.request(config.centerUrl, 'node-api/v1/status', token, {}) as NodeStatus;
+                const remote = (await this.request(
+                    config.centerUrl,
+                    'node-api/v1/status',
+                    token,
+                    {},
+                )) as NodeStatus;
                 const reachable = remote?.centralId === config.centralId;
-                if (seq === this.remoteStatusSeq && this.generation === generation && this.node?.instanceId === instanceId) {
+                if (
+                    seq === this.remoteStatusSeq &&
+                    this.generation === generation &&
+                    this.node?.instanceId === instanceId
+                ) {
                     this.remoteStatusCache = {
                         centralId: config.centralId,
                         instanceId,
@@ -747,7 +1213,10 @@ export class ConnectionController {
         }
     }
 
-    async status(sessionId?: string, options?: { allowCachedRemote?: boolean }): Promise<Record<string, unknown>> {
+    async status(
+        sessionId?: string,
+        options?: { allowCachedRemote?: boolean },
+    ): Promise<Record<string, unknown>> {
         const config = this.config;
         const profile = config?.profiles[config.centralId];
         const projects = structuredClone(profile?.workspaces ?? []);
@@ -765,40 +1234,77 @@ export class ConnectionController {
             serverReachable = remote.reachable;
             const status = remote.status;
             nodeOnline = Boolean(
-                status
-                && serverReachable
-                && status.nodeId === credentials?.nodeId
-                && status.online === true
-                && status.activeInstance === true
-                && this.node?.instanceId === instanceId
-                && status.instanceId === instanceId,
+                status &&
+                    serverReachable &&
+                    status.nodeId === credentials?.nodeId &&
+                    status.online === true &&
+                    status.activeInstance === true &&
+                    this.node?.instanceId === instanceId &&
+                    status.instanceId === instanceId,
             );
             if (nodeOnline && status && Array.isArray(status.projects)) {
                 for (const workspace of projects) {
-                    const project = status.projects.find((value: { workspaceId: string }) => value.workspaceId === workspace.workspaceId);
-                    if (project) { workspace.enabled = project.enabled; workspace.label = project.name; }
+                    const project = status.projects.find(
+                        (value: { workspaceId: string }) =>
+                            value.workspaceId === workspace.workspaceId,
+                    );
+                    if (project) {
+                        workspace.enabled = project.enabled;
+                        workspace.label = project.name;
+                    }
                 }
             }
         }
         const localAvailable = Boolean(await this.localEntry(false));
         const localRuntimeDownload = localAvailable ? undefined : await this.runtime.offer();
-        const localCentralId = this.secrets.localCentralId ?? (config?.mode === 'local' ? config.centralId : undefined);
-        const localReviewIdentity = this.secrets.localReviewIdentity ?? (config?.mode === 'local' && config.centralId ? config.reviewIdentity : undefined);
-        const savedConnections = Object.entries(config?.profiles ?? {}).flatMap(([centralId, profile]) => {
-            const centerUrl = config?.mode === 'external' && config.centralId === centralId ? config.centerUrl : profile.centerUrl;
-            return centralId !== localCentralId && centerUrl ? [{ centralId, centerUrl, label: profile.label, nodeId: profile.nodeId }] : [];
-        });
-        return { controlToken: this.controlToken, configured: this.configured, legacy: this.legacy,
-            enabled: config?.enabled ?? false, mode: config?.mode ?? (this.legacy ? 'external' : 'local'), centerUrl: config?.centerUrl ?? this.legacyConnection?.centerUrl ?? '',
-            centralId: config?.centralId ?? '', nodeId: profile?.nodeId ?? this.legacyConnection?.nodeId ?? '', reviewIdentity: config?.reviewIdentity ?? '',
-            phase: this.phase, serverReachable, nodeOnline, error: this.error, issue: this.issue, generation: this.generation,
-            candidates: await this.options.candidates(sessionId), projects: projects.map(workspace => {
+        const localCentralId =
+            this.secrets.localCentralId ??
+            (config?.mode === 'local' ? config.centralId : undefined);
+        const localReviewIdentity =
+            this.secrets.localReviewIdentity ??
+            (config?.mode === 'local' && config.centralId ? config.reviewIdentity : undefined);
+        const savedConnections = Object.entries(config?.profiles ?? {}).flatMap(
+            ([centralId, profile]) => {
+                const centerUrl =
+                    config?.mode === 'external' && config.centralId === centralId
+                        ? config.centerUrl
+                        : profile.centerUrl;
+                return centralId !== localCentralId && centerUrl
+                    ? [{ centralId, centerUrl, label: profile.label, nodeId: profile.nodeId }]
+                    : [];
+            },
+        );
+        return {
+            controlToken: this.controlToken,
+            configured: this.configured,
+            legacy: this.legacy,
+            enabled: config?.enabled ?? false,
+            mode: config?.mode ?? (this.legacy ? 'external' : 'local'),
+            centerUrl: config?.centerUrl ?? this.legacyConnection?.centerUrl ?? '',
+            centralId: config?.centralId ?? '',
+            nodeId: profile?.nodeId ?? this.legacyConnection?.nodeId ?? '',
+            reviewIdentity: config?.reviewIdentity ?? '',
+            phase: this.phase,
+            serverReachable,
+            nodeOnline,
+            error: this.error,
+            issue: this.issue,
+            generation: this.generation,
+            candidates: await this.options.candidates(sessionId),
+            projects: projects.map((workspace) => {
                 const workspaceIssue = this.node?.workspaceIssue(workspace.workspaceId);
                 return workspaceIssue ? { ...workspace, workspaceIssue } : workspace;
             }),
-            logs: [...this.logs], hasCredentials: Boolean(config && this.secrets.nodes[config.centralId]), localAvailable,
-            localRuntimeDownload, runtimeProgress: this.runtimeProgress, localReviewIdentity, savedConnections,
-            localRuntimeUpdate: config?.mode === 'local' && this.phase === 'ready' ? this.runtimeUpdate : undefined };
+            logs: [...this.logs],
+            hasCredentials: Boolean(config && this.secrets.nodes[config.centralId]),
+            localAvailable,
+            localRuntimeDownload,
+            runtimeProgress: this.runtimeProgress,
+            localReviewIdentity,
+            savedConnections,
+            localRuntimeUpdate:
+                config?.mode === 'local' && this.phase === 'ready' ? this.runtimeUpdate : undefined,
+        };
     }
 
     async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -812,7 +1318,10 @@ export class ConnectionController {
             }
             const endpoint = url.pathname.slice(CONNECTION_PREFIX.length).replace(/\/$/, '');
             if (req.method === 'GET' && endpoint === '/progress') {
-                res.writeHead(200, { 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8' });
+                res.writeHead(200, {
+                    'cache-control': 'no-store',
+                    'content-type': 'application/json; charset=utf-8',
+                });
                 res.end(JSON.stringify(this.runtimeProgress ?? null));
                 return;
             }
@@ -820,32 +1329,57 @@ export class ConnectionController {
                 res.setHeader('cache-control', 'no-store');
                 res.setHeader('content-type', 'application/json; charset=utf-8');
                 const allowCachedRemote = url.searchParams.get('poll') === '1';
-                res.end(JSON.stringify(await this.status(url.searchParams.get('sessionId') ?? undefined, { allowCachedRemote })));
+                res.end(
+                    JSON.stringify(
+                        await this.status(url.searchParams.get('sessionId') ?? undefined, {
+                            allowCachedRemote,
+                        }),
+                    ),
+                );
                 return;
             }
-            if (req.method !== 'POST' || req.headers['x-dsh-review-control'] !== this.controlToken) {
-                res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: '插件管理请求校验失败，请刷新页面' } })); return;
+            if (
+                req.method !== 'POST' ||
+                req.headers['x-dsh-review-control'] !== this.controlToken
+            ) {
+                res.writeHead(403, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({ error: { message: '插件管理请求校验失败，请刷新页面' } }));
+                return;
             }
-            const input = JSON.parse((await requestBody(req)).toString('utf8') || '{}') as Record<string, unknown>;
+            const input = JSON.parse((await requestBody(req)).toString('utf8') || '{}') as Record<
+                string,
+                unknown
+            >;
             draftToken = typeof input?.token === 'string' ? input.token.trim() : undefined;
             let result: unknown = { ok: true };
             if (endpoint === '/test') result = await this.test(input);
             else if (endpoint === '/apply') await this.apply(input);
             else if (endpoint === '/stop') await this.disable();
             else if (endpoint === '/force-stop') {
-                if (input.confirm !== true || typeof input.centralId !== 'string') throw new Error('请确认强制退出当前连接');
+                if (input.confirm !== true || typeof input.centralId !== 'string')
+                    throw new Error('请确认强制退出当前连接');
                 await this.disable(input.centralId);
+            } else if (endpoint === '/forget') await this.forget(input);
+            else if (endpoint === '/projects')
+                await this.project(input, url.searchParams.get('sessionId') ?? undefined);
+            else {
+                res.writeHead(404);
+                res.end();
+                return;
             }
-            else if (endpoint === '/forget') await this.forget(input);
-            else if (endpoint === '/projects') await this.project(input, url.searchParams.get('sessionId') ?? undefined);
-            else { res.writeHead(404); res.end(); return; }
             res.setHeader('content-type', 'application/json; charset=utf-8');
             res.end(JSON.stringify(result));
         } catch (error) {
-            if (res.headersSent) { res.end(); return; }
+            if (res.headersSent) {
+                res.end();
+                return;
+            }
             const { message, issue } = this.describe(error, '插件中央操作失败', draftToken);
             this.record(message, issue?.detail);
-            res.writeHead(409, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+            res.writeHead(409, {
+                'content-type': 'application/json; charset=utf-8',
+                'cache-control': 'no-store',
+            });
             res.end(JSON.stringify({ error: { message, ...issue } }));
         }
     }
@@ -857,8 +1391,12 @@ export class ConnectionController {
         this.gateway.close();
         const node = this.node;
         this.node = null;
-        try { await node?.stop(disconnectNode); }
-        finally { await this.local.stop(); if (releaseLock) await this.release(); }
+        try {
+            await node?.stop(disconnectNode);
+        } finally {
+            await this.local.stop();
+            if (releaseLock) await this.release();
+        }
     }
 
     async stop(): Promise<void> {

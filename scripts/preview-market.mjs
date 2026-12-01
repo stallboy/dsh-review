@@ -12,8 +12,12 @@ export async function servePreviewMarket(manifest, archive, central) {
 
     const origin = `http://127.0.0.1:${server.address().port}`;
     if (typeof archive === 'function') {
-        try { archive = await archive(origin); }
-        catch (error) { server.close(); throw error; }
+        try {
+            archive = await archive(origin);
+        } catch (error) {
+            server.close();
+            throw error;
+        }
     }
     const { name, version, description } = manifest;
     const tarballPath = `/${name}/-/${name}-${version}.tgz`;
@@ -21,16 +25,20 @@ export async function servePreviewMarket(manifest, archive, central) {
     const index = {
         format: 1,
         title: '代码评审开发预览',
-        plugins: [{
-            name,
-            title: '代码评审',
-            description,
-            versions: [{
-                version,
-                publishTimestamp: Math.floor(startedAt.getTime() / 1000),
-                source: { type: 'npm', registry: origin },
-            }],
-        }],
+        plugins: [
+            {
+                name,
+                title: '代码评审',
+                description,
+                versions: [
+                    {
+                        version,
+                        publishTimestamp: Math.floor(startedAt.getTime() / 1000),
+                        source: { type: 'npm', registry: origin },
+                    },
+                ],
+            },
+        ],
     };
     const dist = {
         tarball: `${origin}${tarballPath}`,
@@ -50,7 +58,10 @@ export async function servePreviewMarket(manifest, archive, central) {
     ]);
     if (central) {
         routes.set(CENTRAL_ARCHIVE_PATH, ['application/octet-stream', central.archive]);
-        routes.set(CENTRAL_VERSION_PATH, ['application/json', Buffer.from(JSON.stringify({ version: central.version }))]);
+        routes.set(CENTRAL_VERSION_PATH, [
+            'application/json',
+            Buffer.from(JSON.stringify({ version: central.version })),
+        ]);
     }
     server.on('request', (request, response) => {
         if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -63,7 +74,11 @@ export async function servePreviewMarket(manifest, archive, central) {
             return;
         }
         const [contentType, body] = route;
-        response.writeHead(200, { 'Content-Type': contentType, 'Content-Length': body.length, 'Cache-Control': 'no-store' });
+        response.writeHead(200, {
+            'Content-Type': contentType,
+            'Content-Length': body.length,
+            'Cache-Control': 'no-store',
+        });
         response.end(request.method === 'HEAD' ? undefined : body);
     });
     return { server, origin };

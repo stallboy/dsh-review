@@ -12,17 +12,21 @@ export async function stageCentralWeb({
 }
 
 const isDirectEntry = Boolean(
-    process.argv[1]
-    && (process.platform === 'win32'
-        ? path.resolve(process.argv[1]).toLowerCase() === path.resolve(fileURLToPath(import.meta.url)).toLowerCase()
-        : path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))),
+    process.argv[1] &&
+        (process.platform === 'win32'
+            ? path.resolve(process.argv[1]).toLowerCase() ===
+              path.resolve(fileURLToPath(import.meta.url)).toLowerCase()
+            : path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))),
 );
 if (isDirectEntry) {
     let source;
     let destination;
     for (let i = 2; i < process.argv.length; i += 1) {
-        if (process.argv[i] === '--source' && process.argv[i + 1]) { source = process.argv[++i]; }
-        else if (process.argv[i] === '--destination' && process.argv[i + 1]) { destination = process.argv[++i]; }
+        if (process.argv[i] === '--source' && process.argv[i + 1]) {
+            source = process.argv[++i];
+        } else if (process.argv[i] === '--destination' && process.argv[i + 1]) {
+            destination = process.argv[++i];
+        }
     }
     await stageCentralWeb({ source, destination });
 }

@@ -47,13 +47,23 @@ export async function fixture(t) {
     t.after(async () => {
         for (const { child, target } of processes.get(t) ?? []) {
             let record;
-            try { record = JSON.parse(await readFile(path.join(target, '.running.json'), 'utf8')); } catch {}
+            try {
+                record = JSON.parse(await readFile(path.join(target, '.running.json'), 'utf8'));
+            } catch {}
             if (record?.childPid) {
-                try { process.kill(record.childPid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+                try {
+                    process.kill(record.childPid, 'SIGTERM');
+                } catch (error) {
+                    if (error.code !== 'ESRCH') throw error;
+                }
             }
             if (child.exitCode === null && child.signalCode === null) {
                 const timer = setTimeout(() => child.kill(), 5000);
-                try { await once(child, 'exit'); } finally { clearTimeout(timer); }
+                try {
+                    await once(child, 'exit');
+                } finally {
+                    clearTimeout(timer);
+                }
             }
         }
         assert.ok(path.resolve(directory).startsWith(temporaryRoot + path.sep));
@@ -88,31 +98,64 @@ export async function deployCentral(t, extra = []) {
     const directory = await fixture(t);
     const target = path.join(directory, '部署 & space');
     const archive = (await packages()).central;
-    successful(run(deploy, ['--role', 'central', '--target', target, '--package', archive, '--port', '0', ...extra]));
+    successful(
+        run(deploy, [
+            '--role',
+            'central',
+            '--target',
+            target,
+            '--package',
+            archive,
+            '--port',
+            '0',
+            ...extra,
+        ]),
+    );
     return { directory, target, archive };
 }
 
 export async function launch(t, target) {
     const command = process.platform === 'win32' ? 'cmd.exe' : path.join(target, 'start.sh');
-    const args = process.platform === 'win32' ? ['/d', '/s', '/c', `""${path.join(target, 'start.cmd')}""`] : [];
-    const child = spawn(command, args, { cwd: os.tmpdir(), stdio: ['ignore', 'pipe', 'pipe'], windowsVerbatimArguments: process.platform === 'win32' });
+    const args =
+        process.platform === 'win32'
+            ? ['/d', '/s', '/c', `""${path.join(target, 'start.cmd')}""`]
+            : [];
+    const child = spawn(command, args, {
+        cwd: os.tmpdir(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsVerbatimArguments: process.platform === 'win32',
+    });
     processes.set(t, [...(processes.get(t) ?? []), { child, target }]);
     const listening = await new Promise((resolve, reject) => {
-        let stderr = '', stdout = '';
+        let stderr = '',
+            stdout = '';
         const timer = setTimeout(() => reject(new Error('启动超时')), 30000);
         child.once('error', reject);
-        child.stderr.on('data', data => { stderr += data; });
-        child.stdout.on('data', data => {
-            stdout += data;
-            const match = /(?:http:\/\/|监听地址：)(127\.0\.0\.1|0\.0\.0\.0):(\d+)\r?\n/.exec(stdout);
-            if (match) { clearTimeout(timer); resolve({ child, host: match[1], url: `http://127.0.0.1:${match[2]}` }); }
+        child.stderr.on('data', (data) => {
+            stderr += data;
         });
-        child.once('exit', code => { clearTimeout(timer); reject(new Error(`启动提前结束：${code}\n${stderr}`)); });
+        child.stdout.on('data', (data) => {
+            stdout += data;
+            const match = /(?:http:\/\/|监听地址：)(127\.0\.0\.1|0\.0\.0\.0):(\d+)\r?\n/.exec(
+                stdout,
+            );
+            if (match) {
+                clearTimeout(timer);
+                resolve({ child, host: match[1], url: `http://127.0.0.1:${match[2]}` });
+            }
+        });
+        child.once('exit', (code) => {
+            clearTimeout(timer);
+            reject(new Error(`启动提前结束：${code}\n${stderr}`));
+        });
     });
     const marker = path.join(target, '.running.json');
     const deadline = Date.now() + 15000;
     while (!existsSync(marker)) {
-        assert.ok(Date.now() < deadline && child.exitCode === null && child.signalCode === null, '启动脚本未发布运行标记');
+        assert.ok(
+            Date.now() < deadline && child.exitCode === null && child.signalCode === null,
+            '启动脚本未发布运行标记',
+        );
         await delay(25);
     }
     return listening;

@@ -40,8 +40,13 @@ const removeTree = { recursive: true, force: true, maxRetries: 5, retryDelay: 10
 function sourceUrl(value: unknown): URL {
     if (typeof value !== 'string') throw new Error('中央运行包来源必须是 URL');
     const url = new URL(value);
-    if (url.username || url.password || url.hash || (url.protocol !== 'https:'
-        && !(url.protocol === 'http:' && url.hostname === '127.0.0.1'))) throw new Error('中央运行包来源不受支持');
+    if (
+        url.username ||
+        url.password ||
+        url.hash ||
+        (url.protocol !== 'https:' && !(url.protocol === 'http:' && url.hostname === '127.0.0.1'))
+    )
+        throw new Error('中央运行包来源不受支持');
     return url;
 }
 
@@ -49,16 +54,35 @@ async function loadSource(file: URL): Promise<RuntimeSource | null> {
     try {
         const value = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
         const { version, size, sha256 } = value;
-        if (typeof version !== 'string' || !officialVersion.test(version)
-            || typeof size !== 'number' || !Number.isSafeInteger(size) || size <= 0 || size > 32 * 1024 * 1024
-            || typeof sha256 !== 'string' || !sha256Hex.test(sha256)) return null;
-        return { version, size, sha256, url: sourceUrl(value.url).href, versionUrl: sourceUrl(value.versionUrl).href };
+        if (
+            typeof version !== 'string' ||
+            !officialVersion.test(version) ||
+            typeof size !== 'number' ||
+            !Number.isSafeInteger(size) ||
+            size <= 0 ||
+            size > 32 * 1024 * 1024 ||
+            typeof sha256 !== 'string' ||
+            !sha256Hex.test(sha256)
+        )
+            return null;
+        return {
+            version,
+            size,
+            sha256,
+            url: sourceUrl(value.url).href,
+            versionUrl: sourceUrl(value.versionUrl).href,
+        };
     } catch {
         return null;
     }
 }
 
-async function fetchBytes(url: URL, limit: number, signal: AbortSignal, onBytes?: (length: number) => void): Promise<Buffer> {
+async function fetchBytes(
+    url: URL,
+    limit: number,
+    signal: AbortSignal,
+    onBytes?: (length: number) => void,
+): Promise<Buffer> {
     for (let redirects = 0; redirects <= 4; redirects++) {
         const response = await fetch(url, { signal, redirect: 'manual' });
         if ([301, 302, 303, 307, 308].includes(response.status)) {
@@ -66,7 +90,10 @@ async function fetchBytes(url: URL, limit: number, signal: AbortSignal, onBytes?
             const location = response.headers.get('location');
             if (!location) throw new Error('中央运行包来源返回了无效的重定向');
             const next = sourceUrl(new URL(location, url).href);
-            if (next.protocol !== url.protocol || (url.protocol === 'http:' && next.origin !== url.origin)) {
+            if (
+                next.protocol !== url.protocol ||
+                (url.protocol === 'http:' && next.origin !== url.origin)
+            ) {
                 throw new Error('中央运行包来源重定向到了不受支持的地址');
             }
             url = next;
@@ -99,16 +126,24 @@ async function fetchBytes(url: URL, limit: number, signal: AbortSignal, onBytes?
 async function runtimeVersion(entry: URL): Promise<string | undefined> {
     try {
         const manifest = JSON.parse(await readFile(new URL('../package.json', entry), 'utf8'));
-        if (manifest.name === '@dsh-review/server' && typeof manifest.version === 'string'
-            && officialVersion.test(manifest.version)) return manifest.version;
+        if (
+            manifest.name === '@dsh-review/server' &&
+            typeof manifest.version === 'string' &&
+            officialVersion.test(manifest.version)
+        )
+            return manifest.version;
     } catch {}
 }
 
 async function validatedEntry(directory: string, version: string): Promise<URL | undefined> {
     const entry = pathToFileURL(path.join(directory, entryPath));
     try {
-        if ((await stat(entry)).isFile() && (await stat(new URL('./public/index.html', entry))).isFile()
-            && await runtimeVersion(entry) === version) return entry;
+        if (
+            (await stat(entry)).isFile() &&
+            (await stat(new URL('./public/index.html', entry))).isFile() &&
+            (await runtimeVersion(entry)) === version
+        )
+            return entry;
     } catch {}
 }
 
@@ -117,12 +152,20 @@ async function contentsSha256(root: string): Promise<string> {
     const digest = createHash('sha256');
     async function visit(directory: string, prefix: string): Promise<void> {
         const entries = await readdir(directory, { withFileTypes: true });
-        entries.sort((a, b) => a.name < b.name ? -1 : a.name === b.name ? 0 : 1);
+        entries.sort((a, b) => (a.name < b.name ? -1 : a.name === b.name ? 0 : 1));
         for (const entry of entries) {
             const file = path.join(directory, entry.name);
             const relative = prefix + entry.name;
             if (entry.isDirectory()) await visit(file, relative + '/');
-            else if (entry.isFile()) digest.update(JSON.stringify([relative, createHash('sha256').update(await readFile(file)).digest('hex')]));
+            else if (entry.isFile())
+                digest.update(
+                    JSON.stringify([
+                        relative,
+                        createHash('sha256')
+                            .update(await readFile(file))
+                            .digest('hex'),
+                    ]),
+                );
             else throw new Error('中央运行包缓存含有不支持的文件类型');
         }
     }
@@ -141,47 +184,77 @@ export class LocalCentralRuntime {
     constructor(directory: string) {
         this.directory = path.join(directory, 'central-runtimes');
         this.installedFile = path.join(this.directory, 'installed.json');
-        this.source = loadSource(new URL('../../assets/central-runtime-source.json', import.meta.url));
+        this.source = loadSource(
+            new URL('../../assets/central-runtime-source.json', import.meta.url),
+        );
     }
 
     private async installed(): Promise<CachedRuntime | undefined> {
         const record = await readJson<CachedRuntime>(this.installedFile).catch(() => null);
-        if (!record || typeof record.folder !== 'string' || !/^cache-[A-Za-z\d_-]{6,}$/.test(record.folder)
-            || typeof record.contentsSha256 !== 'string' || !sha256Hex.test(record.contentsSha256)
-            || typeof record.version !== 'string' || !officialVersion.test(record.version)) return;
+        if (
+            !record ||
+            typeof record.folder !== 'string' ||
+            !/^cache-[A-Za-z\d_-]{6,}$/.test(record.folder) ||
+            typeof record.contentsSha256 !== 'string' ||
+            !sha256Hex.test(record.contentsSha256) ||
+            typeof record.version !== 'string' ||
+            !officialVersion.test(record.version)
+        )
+            return;
         return record;
     }
 
     async cached(verify: boolean): Promise<URL | undefined> {
         const record = await this.installed();
-        if (!record || record.protocolVersion !== PROTOCOL_VERSION || record.folder === this.invalidated) return;
+        if (
+            !record ||
+            record.protocolVersion !== PROTOCOL_VERSION ||
+            record.folder === this.invalidated
+        )
+            return;
         const directory = path.join(this.directory, record.folder, 'package');
         const entry = await validatedEntry(directory, record.version);
         if (!entry || !verify) return entry;
-        if (await contentsSha256(directory).catch(() => '') === record.contentsSha256) return entry;
+        if ((await contentsSha256(directory).catch(() => '')) === record.contentsSha256)
+            return entry;
         this.invalidated = record.folder;
     }
 
     async offer(): Promise<RuntimeDownload | undefined> {
         const source = await this.source;
-        if (source) return { version: source.version, size: source.size, sha256: source.sha256, url: source.url };
+        if (source)
+            return {
+                version: source.version,
+                size: source.size,
+                sha256: source.sha256,
+                url: source.url,
+            };
     }
 
-    async download(confirmation: unknown, report: (progress: RuntimeProgress) => void): Promise<URL> {
+    async download(
+        confirmation: unknown,
+        report: (progress: RuntimeProgress) => void,
+    ): Promise<URL> {
         report({ stage: 'requesting' });
         const source = await this.source;
-        if (!source) throw new Error('当前插件未包含中央运行包，请安装本机整合插件包，或连接已有中央');
-        if (confirmation !== source.sha256) throw new Error('请确认下载当前提供的中央运行包后再启动');
+        if (!source)
+            throw new Error('当前插件未包含中央运行包，请安装本机整合插件包，或连接已有中央');
+        if (confirmation !== source.sha256)
+            throw new Error('请确认下载当前提供的中央运行包后再启动');
         await mkdir(this.directory, { recursive: true, mode: 0o700 });
         const previous = await this.installed();
         const staging = await mkdtemp(path.join(this.directory, 'cache-'));
         let published = false;
         try {
             const signal = AbortSignal.any([this.abort.signal, AbortSignal.timeout(60000)]);
-            const data = await fetchBytes(new URL(source.url), source.size, signal,
-                received => report({ stage: 'downloading', received, total: source.size }));
+            const data = await fetchBytes(new URL(source.url), source.size, signal, (received) =>
+                report({ stage: 'downloading', received, total: source.size }),
+            );
             report({ stage: 'verifying' });
-            if (data.length !== source.size || createHash('sha256').update(data).digest('hex') !== source.sha256) {
+            if (
+                data.length !== source.size ||
+                createHash('sha256').update(data).digest('hex') !== source.sha256
+            ) {
                 throw new Error('中央运行包大小或 SHA-256 校验失败');
             }
             report({ stage: 'unpacking' });
@@ -196,9 +269,12 @@ export class LocalCentralRuntime {
                 strip: 1,
                 strict: true,
                 filter(name, entry) {
-                    const safe = name.startsWith('package/') && !name.includes('\\')
-                        && !name.split('/').some(part => part === '..' || part.includes(':'))
-                        && 'type' in entry && (entry.type === 'File' || entry.type === 'Directory');
+                    const safe =
+                        name.startsWith('package/') &&
+                        !name.includes('\\') &&
+                        !name.split('/').some((part) => part === '..' || part.includes(':')) &&
+                        'type' in entry &&
+                        (entry.type === 'File' || entry.type === 'Directory');
                     if (!safe) unsupportedEntry = true;
                     return safe;
                 },
@@ -209,12 +285,19 @@ export class LocalCentralRuntime {
             await rm(archive, { force: true }).catch(() => {});
             this.abort.signal.throwIfAborted();
             // 原子替换安装记录，避免移动可能被 Windows 扫描程序暂时锁定的解包目录。
-            await saveJson(this.installedFile, { version: source.version, folder: path.basename(staging), contentsSha256: contents, protocolVersion: PROTOCOL_VERSION });
+            await saveJson(this.installedFile, {
+                version: source.version,
+                folder: path.basename(staging),
+                contentsSha256: contents,
+                protocolVersion: PROTOCOL_VERSION,
+            });
             published = true;
             this.replaced = previous?.folder;
             return entry;
         } catch (error) {
-            throw new Error(`无法获取中央运行包：${error instanceof Error ? error.message : String(error)}`);
+            throw new Error(
+                `无法获取中央运行包：${error instanceof Error ? error.message : String(error)}`,
+            );
         } finally {
             if (!published) await rm(staging, removeTree).catch(() => {});
         }
@@ -227,19 +310,24 @@ export class LocalCentralRuntime {
         }
     }
 
-    async newerVersion(entry: URL): Promise<{ currentVersion: string; latestVersion: string } | undefined> {
+    async newerVersion(
+        entry: URL,
+    ): Promise<{ currentVersion: string; latestVersion: string } | undefined> {
         try {
             const source = await this.source;
             if (!source) return;
             const currentVersion = await runtimeVersion(entry);
             if (!currentVersion) return;
             const signal = AbortSignal.any([this.abort.signal, AbortSignal.timeout(5000)]);
-            const { version: latestVersion } = JSON.parse((await fetchBytes(new URL(source.versionUrl), 4096, signal)).toString('utf8'));
+            const { version: latestVersion } = JSON.parse(
+                (await fetchBytes(new URL(source.versionUrl), 4096, signal)).toString('utf8'),
+            );
             if (typeof latestVersion !== 'string' || !officialVersion.test(latestVersion)) return;
             const current = currentVersion.split('.').map(Number);
             const latest = latestVersion.split('.').map(Number);
             const different = latest.findIndex((part, index) => part !== current[index]);
-            if (different >= 0 && latest[different]! > current[different]!) return { currentVersion, latestVersion };
+            if (different >= 0 && latest[different]! > current[different]!)
+                return { currentVersion, latestVersion };
         } catch {}
     }
 

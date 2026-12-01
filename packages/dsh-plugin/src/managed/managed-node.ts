@@ -15,10 +15,16 @@ import {
 } from '@dsh-review/protocol';
 import { ManagedJournal } from './managed-journal.js';
 
-export type SnapshotPayload = Pick<ProjectSnapshot, 'vcsSnapshot' | 'queue' | 'findings' | 'audits' | 'errors'> &
+export type SnapshotPayload = Pick<
+    ProjectSnapshot,
+    'vcsSnapshot' | 'queue' | 'findings' | 'audits' | 'errors'
+> &
     Partial<Pick<ProjectSnapshot, 'currentBase' | 'counts' | 'auditLease'>>;
 
-export type ProgressEmitter = (line: string, stageMeta?: { stage?: ApprovalStage; stages?: ApprovalStageEntry[] }) => void;
+export type ProgressEmitter = (
+    line: string,
+    stageMeta?: { stage?: ApprovalStage; stages?: ApprovalStageEntry[] },
+) => void;
 
 export interface ManagedNodeOptions {
     config: {
@@ -42,7 +48,11 @@ export interface ManagedNodeOptions {
     ): Promise<ManagedResult>;
     read(query: ManagedQuery, project: ProjectRecord): Promise<ManagedQueryResult>;
     snapshot?: (project: ProjectRecord) => Promise<SnapshotPayload>;
-    recover?: (command: ManagedCommand, previous: ManagedResult | undefined, project: ProjectRecord) => Promise<ManagedResult>;
+    recover?: (
+        command: ManagedCommand,
+        previous: ManagedResult | undefined,
+        project: ProjectRecord,
+    ) => Promise<ManagedResult>;
     initializeWorkspaces?: () => Promise<void>;
     workspaceIssues?: () => { workspaceId: string; message: string }[];
     refreshWorkspaceIssues?: (projects: ProjectRecord[]) => Promise<void>;
@@ -85,26 +95,44 @@ const registrationFields = [
 ];
 
 export class NodeRegistrationError extends Error {
-    readonly code: keyof typeof registrationFailures | 'registration_rejected' | 'workspace_rejected' | 'registration_field_invalid';
+    readonly code:
+        | keyof typeof registrationFailures
+        | 'registration_rejected'
+        | 'workspace_rejected'
+        | 'registration_field_invalid';
 
-    constructor(readonly status?: number, rejection?: keyof typeof registrationFailures, readonly protocolField?: string) {
+    constructor(
+        readonly status?: number,
+        rejection?: keyof typeof registrationFailures,
+        readonly protocolField?: string,
+    ) {
         super(
             protocolField
                 ? `无效协议字段：${protocolField}`
                 : rejection
-                    ? registrationFailures[rejection]
-                    : status
-                        ? '中央服务器拒绝注册节点'
-                        : '节点注册请求失败',
+                  ? registrationFailures[rejection]
+                  : status
+                    ? '中央服务器拒绝注册节点'
+                    : '节点注册请求失败',
         );
-        this.code = rejection ?? (protocolField === 'workspace' ? 'workspace_rejected' : protocolField ? 'registration_field_invalid' : 'registration_rejected');
+        this.code =
+            rejection ??
+            (protocolField === 'workspace'
+                ? 'workspace_rejected'
+                : protocolField
+                  ? 'registration_field_invalid'
+                  : 'registration_rejected');
     }
 }
 
 export function managedCenterUrl(value: string): URL {
     const url = new URL(value.replace(/\/?$/, '/'));
-    if (url.username || url.password || url.search || url.hash) throw new Error('中央地址不能包含凭据、查询参数或片段');
-    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname))) {
+    if (url.username || url.password || url.search || url.hash)
+        throw new Error('中央地址不能包含凭据、查询参数或片段');
+    if (
+        url.protocol !== 'https:' &&
+        !(url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname))
+    ) {
         throw new Error('跨机器节点通信必须使用 HTTPS');
     }
     return url;
@@ -116,13 +144,20 @@ export class ManagedNode {
     private readonly transport: typeof globalThis.fetch;
     private readonly clock: () => Date;
     private readonly shutdown = new AbortController();
-    private readonly active = new Map<string, { projectId: string; controller: AbortController; promise: Promise<void> }>();
+    private readonly active = new Map<
+        string,
+        { projectId: string; controller: AbortController; promise: Promise<void> }
+    >();
     private readonly background = new Map<string, { projectId: string; promise: Promise<void> }>();
     private readonly lastSync = new Map<string, number>();
     private timer: ReturnType<typeof setInterval> | null = null;
     private registered = false;
     private registrationKey = '';
-    private capabilities?: { executionConfigHash: boolean; workspaceIssues: boolean; auditSelfTest: boolean };
+    private capabilities?: {
+        executionConfigHash: boolean;
+        workspaceIssues: boolean;
+        auditSelfTest: boolean;
+    };
     private nextCapabilityCheck = 0;
     private workspaceCheck: Promise<void> | undefined;
     private initialized = false;
@@ -143,19 +178,32 @@ export class ManagedNode {
             headers: {
                 authorization: `Bearer ${this.options.config.token}`,
                 'content-type': 'application/json',
-                ...(pathname === '/node-api/v1/register' && this.options.config.pauseAdmission ? { 'x-dsh-review-admission': 'paused' } : {}),
+                ...(pathname === '/node-api/v1/register' && this.options.config.pauseAdmission
+                    ? { 'x-dsh-review-admission': 'paused' }
+                    : {}),
             },
             body: JSON.stringify(payload),
             signal: AbortSignal.timeout(10000),
         });
         if (!response.ok) {
             if (response.status === 401 || response.status === 409) this.registered = false;
-            const result = await response.json().catch(() => null) as { error?: { code?: unknown; message?: string } } | null;
+            const result = (await response.json().catch(() => null)) as {
+                error?: { code?: unknown; message?: string };
+            } | null;
             if (pathname === '/node-api/v1/register') {
                 const code = result?.error?.code;
-                const field = response.status === 422 ? registrationFields.find(field => `无效协议字段：${field}` === result?.error?.message) : undefined;
-                const rejection = response.status === 409 && typeof code === 'string' && Object.hasOwn(registrationFailures, code)
-                    ? code as keyof typeof registrationFailures : undefined;
+                const field =
+                    response.status === 422
+                        ? registrationFields.find(
+                              (field) => `无效协议字段：${field}` === result?.error?.message,
+                          )
+                        : undefined;
+                const rejection =
+                    response.status === 409 &&
+                    typeof code === 'string' &&
+                    Object.hasOwn(registrationFailures, code)
+                        ? (code as keyof typeof registrationFailures)
+                        : undefined;
                 throw new NodeRegistrationError(response.status, rejection, field);
             }
             const message = result?.error?.message;
@@ -165,15 +213,19 @@ export class ManagedNode {
                     : `中央通信失败（${response.status}）`,
             );
         }
-        return await response.json() as T;
+        return (await response.json()) as T;
     }
 
     async start(): Promise<void> {
         this.timer = setInterval(() => {
-            void this.tick().catch(error => this.options.onError?.(error instanceof Error ? error : new Error(String(error))));
+            void this.tick().catch((error) =>
+                this.options.onError?.(error instanceof Error ? error : new Error(String(error))),
+            );
         }, 2000);
         this.timer.unref?.();
-        void this.tick().catch(error => this.options.onError?.(error instanceof Error ? error : new Error(String(error))));
+        void this.tick().catch((error) =>
+            this.options.onError?.(error instanceof Error ? error : new Error(String(error))),
+        );
     }
 
     completeConfiguration(): void {
@@ -185,28 +237,38 @@ export class ManagedNode {
         if (this.ticking) return this.ticking;
         const task = this.cycle();
         this.ticking = task;
-        try { await task; }
-        finally { this.ticking = null; }
+        try {
+            await task;
+        } finally {
+            this.ticking = null;
+        }
     }
 
     private async refreshCapabilities(): Promise<void> {
-        if (!this.options.workspaceIssues || (this.registered && this.clock().getTime() < this.nextCapabilityCheck)) return;
+        if (
+            !this.options.workspaceIssues ||
+            (this.registered && this.clock().getTime() < this.nextCapabilityCheck)
+        )
+            return;
         const url = new URL('api/v1/info', this.centerUrl);
-        const info = await this.transport(url, { signal: AbortSignal.timeout(3000) }).then(async response => {
-            if (!response.ok) throw new Error('无法读取中央服务器协议能力');
-            const data = await response.json() as {
-                protocolVersion?: number;
-                registrationCapabilities?: {
-                    executionConfigHash?: boolean;
-                    workspaceIssues?: boolean;
-                    auditSelfTest?: boolean;
+        const info = await this.transport(url, { signal: AbortSignal.timeout(3000) })
+            .then(async (response) => {
+                if (!response.ok) throw new Error('无法读取中央服务器协议能力');
+                const data = (await response.json()) as {
+                    protocolVersion?: number;
+                    registrationCapabilities?: {
+                        executionConfigHash?: boolean;
+                        workspaceIssues?: boolean;
+                        auditSelfTest?: boolean;
+                    };
                 };
-            };
-            if (typeof data?.protocolVersion !== 'number') throw new Error('中央服务器协议能力响应无效');
-            return data;
-        }).catch(error => {
-            if (!this.capabilities) throw error;
-        });
+                if (typeof data?.protocolVersion !== 'number')
+                    throw new Error('中央服务器协议能力响应无效');
+                return data;
+            })
+            .catch((error) => {
+                if (!this.capabilities) throw error;
+            });
         this.nextCapabilityCheck = this.clock().getTime() + 10000;
         if (!info) return;
         if (info.protocolVersion !== PROTOCOL_VERSION) {
@@ -232,7 +294,7 @@ export class ManagedNode {
                         saved.command.commandId,
                         'result',
                         undefined,
-                        checkpoint?.result as ManagedResult | undefined ?? {
+                        (checkpoint?.result as ManagedResult | undefined) ?? {
                             outcome: {
                                 status: 'ABORTED',
                                 reason: 'NODE_RESTARTED',
@@ -245,7 +307,9 @@ export class ManagedNode {
                     continue;
                 }
                 if (checkpoint?.timeoutStopping === true) {
-                    journal.emit(saved.command.commandId, 'progress', ['节点重启，尚无本轮主会话和进程树的停止证据，保留执行中与审查占用。']);
+                    journal.emit(saved.command.commandId, 'progress', [
+                        '节点重启，尚无本轮主会话和进程树的停止证据，保留执行中与审查占用。',
+                    ]);
                     continue;
                 }
                 const { sessionId, auditId } = checkpoint ?? {};
@@ -254,7 +318,9 @@ export class ManagedNode {
                         status: 'RECOVERY_REQUIRED',
                         reason: 'NODE_RESTARTED',
                         detail: '节点中断过执行，必须核验 VCS 与工作副本，不能直接重跑',
-                        ...(typeof sessionId === 'string' && typeof auditId === 'string' ? { sessionId, auditId } : {}),
+                        ...(typeof sessionId === 'string' && typeof auditId === 'string'
+                            ? { sessionId, auditId }
+                            : {}),
                     },
                     delivery: { state: 'unknown' },
                 });
@@ -264,14 +330,27 @@ export class ManagedNode {
         await this.refreshCapabilities();
         const { workspaces } = config;
         const workspaceIssues = this.options.workspaceIssues?.() ?? [];
-        const unavailable = new Map(workspaceIssues.map(issue => [issue.workspaceId, issue.message]));
+        const unavailable = new Map(
+            workspaceIssues.map((issue) => [issue.workspaceId, issue.message]),
+        );
         const declaredWorkspaces = workspaces
-            .filter(workspace => !unavailable.has(workspace.workspaceId))
-            .map(({ supportsScheduledAudit: _scheduled, executionConfigHash, auditSelfTest, ...workspace }) => ({
-                ...workspace,
-                ...(this.capabilities?.executionConfigHash === false ? {} : { executionConfigHash }),
-                ...(this.capabilities?.auditSelfTest !== false && auditSelfTest ? { auditSelfTest: true } : {}),
-            }));
+            .filter((workspace) => !unavailable.has(workspace.workspaceId))
+            .map(
+                ({
+                    supportsScheduledAudit: _scheduled,
+                    executionConfigHash,
+                    auditSelfTest,
+                    ...workspace
+                }) => ({
+                    ...workspace,
+                    ...(this.capabilities?.executionConfigHash === false
+                        ? {}
+                        : { executionConfigHash }),
+                    ...(this.capabilities?.auditSelfTest !== false && auditSelfTest
+                        ? { auditSelfTest: true }
+                        : {}),
+                }),
+            );
         const registrationKey = JSON.stringify(declaredWorkspaces);
         if (!this.registered || this.registrationKey !== registrationKey) {
             await this.request('/node-api/v1/register', {
@@ -282,15 +361,22 @@ export class ManagedNode {
                 platform: process.platform,
                 workspaces: declaredWorkspaces,
                 ...(this.capabilities?.workspaceIssues ? { workspaceIssues } : {}),
-            }).catch(error => {
+            }).catch((error) => {
                 throw error instanceof NodeRegistrationError ? error : new NodeRegistrationError();
             });
             this.registered = true;
             this.registrationKey = registrationKey;
         }
-        const scheduledAuditWorkspaces = this.active.size || this.background.size || config.pauseAdmission
-            ? []
-            : workspaces.filter(workspace => workspace.supportsScheduledAudit && !unavailable.has(workspace.workspaceId)).map(workspace => workspace.workspaceId);
+        const scheduledAuditWorkspaces =
+            this.active.size || this.background.size || config.pauseAdmission
+                ? []
+                : workspaces
+                      .filter(
+                          (workspace) =>
+                              workspace.supportsScheduledAudit &&
+                              !unavailable.has(workspace.workspaceId),
+                      )
+                      .map((workspace) => workspace.workspaceId);
         const poll = await this.request<PollResult>('/node-api/v1/commands/poll', {
             instanceId: this.instanceId,
             scheduledAuditWorkspaces,
@@ -299,27 +385,44 @@ export class ManagedNode {
         });
         if (this.stopping) return;
         if (this.options.refreshWorkspaceIssues && !this.workspaceCheck) {
-            this.workspaceCheck = this.options.refreshWorkspaceIssues(poll.projects).finally(() => { this.workspaceCheck = undefined; });
+            this.workspaceCheck = this.options.refreshWorkspaceIssues(poll.projects).finally(() => {
+                this.workspaceCheck = undefined;
+            });
         }
         for (const commandId of poll.cancellations) this.active.get(commandId)?.controller.abort();
-        const unconfirmed = journal.awaitingAcknowledgement().filter(command => !poll.commands.some(value => value.commandId === command.commandId));
+        const unconfirmed = journal
+            .awaitingAcknowledgement()
+            .filter(
+                (command) => !poll.commands.some((value) => value.commandId === command.commandId),
+            );
         for (const value of [...poll.commands, ...unconfirmed]) {
             const command = validateCommand(value);
             if (command.nodeId !== config.nodeId) throw new Error('拒绝不属于本节点的指令');
             if (this.active.has(command.commandId)) continue;
             if (this.active.size > 0) break;
-            if ([...this.background.values()].some(task => task.projectId === command.projectId)) continue;
+            if ([...this.background.values()].some((task) => task.projectId === command.projectId))
+                continue;
             const saved = journal.accept(command);
             if (saved.record.phase !== 'accepted') continue;
-            const project = poll.projects.find(p => p.projectId === command.projectId);
-            const workspace = project && workspaces.find(w => w.workspaceId === project.workspaceId);
-            const valid = project && project.nodeId === config.nodeId && workspace && project.bindingGeneration === command.bindingGeneration
-                && project.projectConfigRevision === command.projectConfigRevision && workspace.vcsType === project.vcsType && workspace.target === project.target
-                && (!command.scheduledAudit || workspace.supportsScheduledAudit)
-                && (command.operation !== 'audit-self-test' || workspace.auditSelfTest);
+            const project = poll.projects.find((p) => p.projectId === command.projectId);
+            const workspace =
+                project && workspaces.find((w) => w.workspaceId === project.workspaceId);
+            const valid =
+                project &&
+                project.nodeId === config.nodeId &&
+                workspace &&
+                project.bindingGeneration === command.bindingGeneration &&
+                project.projectConfigRevision === command.projectConfigRevision &&
+                workspace.vcsType === project.vcsType &&
+                workspace.target === project.target &&
+                (!command.scheduledAudit || workspace.supportsScheduledAudit) &&
+                (command.operation !== 'audit-self-test' || workspace.auditSelfTest);
             const { command: acknowledged } = await this.request<{ command?: CommandRecord }>(
                 `/node-api/v1/commands/${command.commandId}/ack`,
-                { instanceId: this.instanceId, ...(command.scheduledAudit && { supportsScheduledAuditNotes: true }) },
+                {
+                    instanceId: this.instanceId,
+                    ...(command.scheduledAudit && { supportsScheduledAuditNotes: true }),
+                },
             );
             if (acknowledged?.state === 'completed' && acknowledged.result) {
                 journal.settleBeforeExecution(command.commandId, acknowledged.result);
@@ -352,66 +455,114 @@ export class ManagedNode {
                 });
                 continue;
             }
-            this.launch(command, acknowledged?.cancelRequested === true || poll.cancellations.includes(command.commandId), project);
+            this.launch(
+                command,
+                acknowledged?.cancelRequested === true ||
+                    poll.cancellations.includes(command.commandId),
+                project,
+            );
         }
         for (const id of poll.recoveries) {
             const saved = journal.get(id);
             if (!saved || this.active.size > 0 || !this.options.recover) continue;
-            const project = poll.projects.find(p => p.projectId === saved.command.projectId);
+            const project = poll.projects.find((p) => p.projectId === saved.command.projectId);
             if (!project) continue;
-            if ([...this.background.values()].some(task => task.projectId === project.projectId)) continue;
+            if ([...this.background.values()].some((task) => task.projectId === project.projectId))
+                continue;
             const controller = new AbortController();
-            const promise = Promise.resolve().then(async () => {
-                let result: ManagedResult;
-                try { result = await this.options.recover!(saved.command, saved.result, project); }
-                catch (error) {
-                    result = {
-                        outcome: saved.result?.outcome ?? { status: 'RECOVERY_REQUIRED', reason: 'RECOVERY_EXCEPTION' },
-                        delivery: { ...saved.result?.delivery, state: 'unknown', reason: error instanceof Error ? error.message : '核验失败' },
-                    };
-                }
-                journal.emit(id, 'result', undefined, result);
-                this.lastSync.delete(saved.command.projectId);
-            }).finally(() => this.active.delete(id));
+            const promise = Promise.resolve()
+                .then(async () => {
+                    let result: ManagedResult;
+                    try {
+                        result = await this.options.recover!(saved.command, saved.result, project);
+                    } catch (error) {
+                        result = {
+                            outcome: saved.result?.outcome ?? {
+                                status: 'RECOVERY_REQUIRED',
+                                reason: 'RECOVERY_EXCEPTION',
+                            },
+                            delivery: {
+                                ...saved.result?.delivery,
+                                state: 'unknown',
+                                reason: error instanceof Error ? error.message : '核验失败',
+                            },
+                        };
+                    }
+                    journal.emit(id, 'result', undefined, result);
+                    this.lastSync.delete(saved.command.projectId);
+                })
+                .finally(() => this.active.delete(id));
             this.active.set(id, { projectId: project.projectId, controller, promise });
         }
         for (const query of poll.queries) {
-            if (poll.commands.some(command => command.projectId === query.projectId)) continue;
-            if ([...this.active.values()].some(task => task.projectId === query.projectId)) continue;
-            const project = poll.projects.find(p => p.projectId === query.projectId);
+            if (poll.commands.some((command) => command.projectId === query.projectId)) continue;
+            if ([...this.active.values()].some((task) => task.projectId === query.projectId))
+                continue;
+            const project = poll.projects.find((p) => p.projectId === query.projectId);
             if (!project) continue;
             this.track(query.projectId, `query:${query.queryId}`, async () => {
                 let result: ManagedQueryResult;
                 try {
-                    if (unavailable.has(project.workspaceId)) throw new Error(unavailable.get(project.workspaceId));
+                    if (unavailable.has(project.workspaceId))
+                        throw new Error(unavailable.get(project.workspaceId));
                     result = await this.options.read(query, project);
                 } catch (error) {
-                    result = { queryId: query.queryId, vcsSnapshot: query.vcsSnapshot, status: 'error', error: error instanceof Error ? error.message : '查询失败' };
+                    result = {
+                        queryId: query.queryId,
+                        vcsSnapshot: query.vcsSnapshot,
+                        status: 'error',
+                        error: error instanceof Error ? error.message : '查询失败',
+                    };
                 }
                 if (result.status === 'ready') {
                     const bytes = Buffer.from(JSON.stringify(result.data ?? null), 'utf8');
                     if (bytes.length > 8 * 1024 * 1024) {
-                        result = { queryId: query.queryId, vcsSnapshot: query.vcsSnapshot, status: 'error', error: '详情超过 8 MiB，请缩小评审范围或拆分候选' };
+                        result = {
+                            queryId: query.queryId,
+                            vcsSnapshot: query.vcsSnapshot,
+                            status: 'error',
+                            error: '详情超过 8 MiB，请缩小评审范围或拆分候选',
+                        };
                     } else if (bytes.length > 256 * 1024) {
                         const hash = createHash('sha256').update(bytes).digest('hex');
-                        const response = await this.transport(new URL(`node-api/v1/artifacts/${hash}`, config.centerUrl.replace(/\/?$/, '/')), {
-                            method: 'PUT',
-                            headers: { authorization: `Bearer ${config.token}`, 'content-type': 'application/octet-stream' },
-                            body: bytes,
-                            signal: AbortSignal.timeout(30000),
-                        });
+                        const response = await this.transport(
+                            new URL(
+                                `node-api/v1/artifacts/${hash}`,
+                                config.centerUrl.replace(/\/?$/, '/'),
+                            ),
+                            {
+                                method: 'PUT',
+                                headers: {
+                                    authorization: `Bearer ${config.token}`,
+                                    'content-type': 'application/octet-stream',
+                                },
+                                body: bytes,
+                                signal: AbortSignal.timeout(30000),
+                            },
+                        );
                         if (!response.ok) throw new Error(`详情附件上传失败（${response.status}）`);
-                        result = { ...result, data: { type: 'central-artifact', hash, size: bytes.length } };
+                        result = {
+                            ...result,
+                            data: { type: 'central-artifact', hash, size: bytes.length },
+                        };
                     }
                 }
-                await this.request('/node-api/v1/queries/results', { instanceId: this.instanceId, results: [result] });
+                await this.request('/node-api/v1/queries/results', {
+                    instanceId: this.instanceId,
+                    results: [result],
+                });
             });
         }
         if (this.options.snapshot) {
-            for (const project of poll.projects.filter(p => p.enabled && !unavailable.has(p.workspaceId))) {
-                if (poll.commands.some(command => command.projectId === project.projectId)) continue;
-                if ([...this.active.values()].some(task => task.projectId === project.projectId)) continue;
-                if (this.clock().getTime() - (this.lastSync.get(project.projectId) ?? 0) < 10000) continue;
+            for (const project of poll.projects.filter(
+                (p) => p.enabled && !unavailable.has(p.workspaceId),
+            )) {
+                if (poll.commands.some((command) => command.projectId === project.projectId))
+                    continue;
+                if ([...this.active.values()].some((task) => task.projectId === project.projectId))
+                    continue;
+                if (this.clock().getTime() - (this.lastSync.get(project.projectId) ?? 0) < 10000)
+                    continue;
                 this.track(project.projectId, `snapshot:${project.projectId}`, async () => {
                     const content = await this.options.snapshot!(project);
                     const snapshot: ProjectSnapshot = {
@@ -424,7 +575,10 @@ export class ManagedNode {
                         snapshotSequence: journal.nextSnapshotSequence(project.projectId),
                         collectedAt: this.clock().toISOString(),
                     };
-                    await this.request('/node-api/v1/snapshots', { instanceId: this.instanceId, snapshot });
+                    await this.request('/node-api/v1/snapshots', {
+                        instanceId: this.instanceId,
+                        snapshot,
+                    });
                     this.lastSync.set(project.projectId, this.clock().getTime());
                 });
             }
@@ -438,82 +592,130 @@ export class ManagedNode {
         if (cancelled) controller.abort();
         this.options.journal.markExecuting(command.commandId);
         this.options.journal.emit(command.commandId, 'progress');
-        const promise = Promise.resolve().then(async () => {
-            let result: ManagedResult;
-            try {
-                if (controller.signal.aborted) {
-                    result = {
-                        outcome: {
-                            status: 'ABORTED',
-                            reason: command.operation === 'approve' ? 'COMMIT_FAILED' : 'CANCELLED',
-                            message: '执行前已取消，没有产生副作用',
-                            ...(command.operation === 'audit-self-test' ? { step: 'coordinator' } : {}),
-                        },
-                        delivery: { state: 'not_required' },
-                    };
-                } else {
-                    result = await this.options.execute(
-                        command,
-                        controller.signal,
-                        (line, stageMeta) => {
-                            this.options.journal.emit(command.commandId, 'progress', line ? [line] : undefined, undefined, undefined, stageMeta);
-                        },
-                        project,
-                        async line => {
-                            this.options.journal.checkpoint(command.commandId, { ...this.options.journal.recoveryData(command.commandId), timeoutStopping: true });
-                            const { sequence } = this.options.journal.emit(command.commandId, 'progress', [line], undefined, true);
-                            while (this.options.journal.hasPendingEvent(command.commandId, sequence)) {
-                                this.shutdown.signal.throwIfAborted();
-                                await new Promise(resolve => setTimeout(resolve, 100));
-                            }
-                        },
-                        this.shutdown.signal,
-                    );
-                }
-            } catch (error) {
-                if (this.shutdown.signal.aborted && error === this.shutdown.signal.reason) return;
-                result = command.operation === 'audit-self-test'
-                    ? {
-                        outcome: {
-                            status: 'ABORTED',
-                            reason: 'SELF_TEST_FAILED',
-                            step: this.options.journal.recoveryData(command.commandId)?.step ?? 'workspace',
-                            message: error instanceof Error ? error.message : '自检执行器异常',
-                        },
-                        delivery: { state: 'not_required' },
+        const promise = Promise.resolve()
+            .then(async () => {
+                let result: ManagedResult;
+                try {
+                    if (controller.signal.aborted) {
+                        result = {
+                            outcome: {
+                                status: 'ABORTED',
+                                reason:
+                                    command.operation === 'approve' ? 'COMMIT_FAILED' : 'CANCELLED',
+                                message: '执行前已取消，没有产生副作用',
+                                ...(command.operation === 'audit-self-test'
+                                    ? { step: 'coordinator' }
+                                    : {}),
+                            },
+                            delivery: { state: 'not_required' },
+                        };
+                    } else {
+                        result = await this.options.execute(
+                            command,
+                            controller.signal,
+                            (line, stageMeta) => {
+                                this.options.journal.emit(
+                                    command.commandId,
+                                    'progress',
+                                    line ? [line] : undefined,
+                                    undefined,
+                                    undefined,
+                                    stageMeta,
+                                );
+                            },
+                            project,
+                            async (line) => {
+                                this.options.journal.checkpoint(command.commandId, {
+                                    ...this.options.journal.recoveryData(command.commandId),
+                                    timeoutStopping: true,
+                                });
+                                const { sequence } = this.options.journal.emit(
+                                    command.commandId,
+                                    'progress',
+                                    [line],
+                                    undefined,
+                                    true,
+                                );
+                                while (
+                                    this.options.journal.hasPendingEvent(
+                                        command.commandId,
+                                        sequence,
+                                    )
+                                ) {
+                                    this.shutdown.signal.throwIfAborted();
+                                    await new Promise((resolve) => setTimeout(resolve, 100));
+                                }
+                            },
+                            this.shutdown.signal,
+                        );
                     }
-                    : {
-                        outcome: {
-                            status: 'RECOVERY_REQUIRED',
-                            reason: 'EXECUTION_EXCEPTION',
-                            detail: error instanceof Error ? error.message : '执行器异常，需要核验现场',
-                        },
-                        delivery: { state: 'unknown' },
-                    };
-            }
-            this.options.journal.emit(command.commandId, 'result', undefined, result);
-            this.lastSync.delete(command.projectId);
-        }).finally(() => { this.active.delete(command.commandId); });
+                } catch (error) {
+                    if (this.shutdown.signal.aborted && error === this.shutdown.signal.reason)
+                        return;
+                    result =
+                        command.operation === 'audit-self-test'
+                            ? {
+                                  outcome: {
+                                      status: 'ABORTED',
+                                      reason: 'SELF_TEST_FAILED',
+                                      step:
+                                          this.options.journal.recoveryData(command.commandId)
+                                              ?.step ?? 'workspace',
+                                      message:
+                                          error instanceof Error ? error.message : '自检执行器异常',
+                                  },
+                                  delivery: { state: 'not_required' },
+                              }
+                            : {
+                                  outcome: {
+                                      status: 'RECOVERY_REQUIRED',
+                                      reason: 'EXECUTION_EXCEPTION',
+                                      detail:
+                                          error instanceof Error
+                                              ? error.message
+                                              : '执行器异常，需要核验现场',
+                                  },
+                                  delivery: { state: 'unknown' },
+                              };
+                }
+                this.options.journal.emit(command.commandId, 'result', undefined, result);
+                this.lastSync.delete(command.projectId);
+            })
+            .finally(() => {
+                this.active.delete(command.commandId);
+            });
         this.active.set(command.commandId, { projectId: command.projectId, controller, promise });
     }
 
     private track(projectId: string, key: string, task: () => Promise<void>): void {
         if (this.background.has(key)) return;
-        const promise = Promise.resolve().then(task).catch(error => {
-            this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
-        }).finally(() => { this.background.delete(key); });
+        const promise = Promise.resolve()
+            .then(task)
+            .catch((error) => {
+                this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
+            })
+            .finally(() => {
+                this.background.delete(key);
+            });
         this.background.set(key, { projectId, promise });
     }
 
     private async flush(): Promise<void> {
         const events = this.options.journal.pending();
         if (!events.length) return;
-        const result = await this.request<{ acks: Record<string, number> }>('/node-api/v1/events', { instanceId: this.instanceId, events });
-        for (const [id, sequence] of Object.entries(result.acks)) this.options.journal.acknowledge(id, sequence);
+        const result = await this.request<{ acks: Record<string, number> }>('/node-api/v1/events', {
+            instanceId: this.instanceId,
+            events,
+        });
+        for (const [id, sequence] of Object.entries(result.acks))
+            this.options.journal.acknowledge(id, sequence);
     }
 
     async drain(): Promise<void> {
-        await Promise.all([this.workspaceCheck, ...[...this.active.values(), ...this.background.values()].map(value => value.promise)]);
+        await Promise.all([
+            this.workspaceCheck,
+            ...[...this.active.values(), ...this.background.values()].map((value) => value.promise),
+        ]);
     }
 
     async stop(flushPending = true): Promise<void> {

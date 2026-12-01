@@ -6,8 +6,9 @@ import path from 'node:path';
 let prompt = '';
 for await (const chunk of process.stdin) prompt += chunk;
 
-const reportMatch = /审查报告文件（相对仓库根目录）[:：]\s*(\S+)/.exec(prompt)
-  ?? /"reportPath"\s*:\s*"([^"]+)"/.exec(prompt);
+const reportMatch =
+    /审查报告文件（相对仓库根目录）[:：]\s*(\S+)/.exec(prompt) ??
+    /"reportPath"\s*:\s*"([^"]+)"/.exec(prompt);
 const reportPath = reportMatch ? reportMatch[1] : '.ai-review/audits/20261031-130000-repo/audit.md';
 const trigger = /"trigger"\s*:\s*"scheduled"/.test(prompt) ? 'scheduled' : 'manual';
 const base = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
@@ -22,8 +23,8 @@ const candidateDir = path.join(process.cwd(), '.ai-review', '2026-10', '20261031
 mkdirSync(candidateDir, { recursive: true });
 writeFileSync(path.join(candidateDir, '001.patch'), patch, 'utf8');
 writeFileSync(
-  path.join(candidateDir, 'review.md'),
-  `---
+    path.join(candidateDir, 'review.md'),
+    `---
 schema_version: 1
 finding_id: "addition-operator"
 title: "math: 修复加法实现"
@@ -89,7 +90,7 @@ commit_message: "math: 修复加法实现"
 ### 方案说明
 修正运算符。
 `,
-  'utf8',
+    'utf8',
 );
 execFileSync('git', ['checkout', '--', 'src/math.js']);
 
@@ -98,32 +99,32 @@ mkdirSync(path.dirname(reportFile), { recursive: true });
 const auditDirName = path.basename(path.dirname(reportFile));
 const tsMatch = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-/.exec(auditDirName);
 const createdAtUtc = tsMatch
-  ? `${tsMatch[1]}-${tsMatch[2]}-${tsMatch[3]}T${tsMatch[4]}:${tsMatch[5]}:${tsMatch[6]}.000Z`
-  : '2026-10-31T13:00:00.000Z';
+    ? `${tsMatch[1]}-${tsMatch[2]}-${tsMatch[3]}T${tsMatch[4]}:${tsMatch[5]}:${tsMatch[6]}.000Z`
+    : '2026-10-31T13:00:00.000Z';
 writeFileSync(
-  reportFile,
-  [
-    '---',
-    'schema_version: 1',
-    `audit_id: "${auditDirName}"`,
-    `created_at: "${createdAtUtc}"`,
-    `base_revision: "${base}"`,
-    'scope: "."',
-    `trigger: ${trigger}`,
-    'previous_audit: null',
-    'issues:',
-    `  - "${candidateId}"`,
-    '---',
-    '',
-    '# 仓库审查报告',
-    '',
-    '## 优先级总览',
-    '| 优先级 | 问题 | 处置 |',
-    '| --- | --- | --- |',
-    `| P2 | math: 修复加法实现 | repair (${candidateId}) |`,
-    '',
-  ].join('\n'),
-  'utf8',
+    reportFile,
+    [
+        '---',
+        'schema_version: 1',
+        `audit_id: "${auditDirName}"`,
+        `created_at: "${createdAtUtc}"`,
+        `base_revision: "${base}"`,
+        'scope: "."',
+        `trigger: ${trigger}`,
+        'previous_audit: null',
+        'issues:',
+        `  - "${candidateId}"`,
+        '---',
+        '',
+        '# 仓库审查报告',
+        '',
+        '## 优先级总览',
+        '| 优先级 | 问题 | 处置 |',
+        '| --- | --- | --- |',
+        `| P2 | math: 修复加法实现 | repair (${candidateId}) |`,
+        '',
+    ].join('\n'),
+    'utf8',
 );
 
 console.log(JSON.stringify({ type: 'status', phase: 'done' }));

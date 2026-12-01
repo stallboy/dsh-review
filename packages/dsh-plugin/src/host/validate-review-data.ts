@@ -24,7 +24,7 @@ if (args.length === 1 && ['-h', '--help'].includes(args[0] ?? '')) {
     const cwd = process.env['INIT_CWD'] || process.cwd();
     const files = [];
     for (const file of args) files.push(await validate(path.resolve(cwd, file)));
-    const ok = files.every(file => file.errors.length === 0);
+    const ok = files.every((file) => file.errors.length === 0);
     console.log(JSON.stringify({ ok, files }, null, 2));
     if (!ok) process.exitCode = 1;
 }

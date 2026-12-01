@@ -5,10 +5,21 @@ let prompt = '';
 for await (const chunk of process.stdin) prompt += chunk;
 const mode = process.argv[2];
 if (prompt.includes('DSH_AUDIT_RECHECK=')) {
-    const findings = mode === 'legacy-central-with-v2-history' ? [{
-        id: 'v2-takeover', status: 'resolved',
-        evidence: { file: 'src/math.js', line: 1, excerpt: 'a - b', reason: '核验回归夹具的基线' },
-    }] : [];
+    const findings =
+        mode === 'legacy-central-with-v2-history'
+            ? [
+                  {
+                      id: 'v2-takeover',
+                      status: 'resolved',
+                      evidence: {
+                          file: 'src/math.js',
+                          line: 1,
+                          excerpt: 'a - b',
+                          reason: '核验回归夹具的基线',
+                      },
+                  },
+              ]
+            : [];
     console.log(`DSH_AUDIT_RECHECK=${JSON.stringify({ findings, candidates: [] })}`);
     process.exit(0);
 }

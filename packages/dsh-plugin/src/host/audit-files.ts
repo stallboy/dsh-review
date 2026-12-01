@@ -25,7 +25,16 @@ export class AuditFilesRollbackError extends Error {
 }
 
 export interface AuditFilesRequest {
-    op: 'read' | 'list' | 'write' | 'snapshot' | 'remove' | 'mkdir' | 'publishStage' | 'rollbackStage' | 'assertStage';
+    op:
+        | 'read'
+        | 'list'
+        | 'write'
+        | 'snapshot'
+        | 'remove'
+        | 'mkdir'
+        | 'publishStage'
+        | 'rollbackStage'
+        | 'assertStage';
     paths: string[];
     text?: string;
     expectedText?: string | null;
@@ -59,17 +68,26 @@ export interface AuditFilesResult {
     createdDirs?: string[];
 }
 
-export async function auditFiles(root: string, request: AuditFilesRequest): Promise<AuditFilesResult> {
+export async function auditFiles(
+    root: string,
+    request: AuditFilesRequest,
+): Promise<AuditFilesResult> {
     const cwd = await realpath(root);
     const requiresRollbackSafety = request.op === 'publishStage' || request.op === 'rollbackStage';
-    const failUnverified = (message: string): Error => (
-        requiresRollbackSafety ? new AuditFilesRollbackError(message) : new Error(message)
-    );
+    const failUnverified = (message: string): Error =>
+        requiresRollbackSafety ? new AuditFilesRollbackError(message) : new Error(message);
     return new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [fileURLToPath(new URL('./audit-files-worker.js', import.meta.url))], {
-            cwd, windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-            stdio: ['ignore', 'ignore', 'ignore', 'ipc'], serialization: 'advanced',
-        });
+        const child = spawn(
+            process.execPath,
+            [fileURLToPath(new URL('./audit-files-worker.js', import.meta.url))],
+            {
+                cwd,
+                windowsHide: true,
+                env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+                stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+                serialization: 'advanced',
+            },
+        );
         let timedOut = false;
         let settled = false;
         const timer = setTimeout(() => {
@@ -89,19 +107,29 @@ export async function auditFiles(root: string, request: AuditFilesRequest): Prom
             clearTimeout(timer);
             reject(error);
         };
-        child.once('message', (message: { result?: AuditFilesResult; error?: string; rollbackFailed?: boolean }) => {
-            if (timedOut) return;
-            if (message.result) settleResolve(message.result);
-            else if (message.rollbackFailed) settleReject(new AuditFilesRollbackError(message.error ?? '评审产物发布失败且无法确认清理'));
-            else settleReject(new Error(message.error ?? '评审文件操作未返回结果'));
-        });
+        child.once(
+            'message',
+            (message: { result?: AuditFilesResult; error?: string; rollbackFailed?: boolean }) => {
+                if (timedOut) return;
+                if (message.result) settleResolve(message.result);
+                else if (message.rollbackFailed)
+                    settleReject(
+                        new AuditFilesRollbackError(
+                            message.error ?? '评审产物发布失败且无法确认清理',
+                        ),
+                    );
+                else settleReject(new Error(message.error ?? '评审文件操作未返回结果'));
+            },
+        );
         child.once('error', (error) => {
             settleReject(failUnverified(error.message));
         });
         child.once('close', () => {
-            settleReject(failUnverified(timedOut ? '核验或写入评审产物超时' : '评审文件操作未完成'));
+            settleReject(
+                failUnverified(timedOut ? '核验或写入评审产物超时' : '评审文件操作未完成'),
+            );
         });
-        child.send({ ...request, root: cwd }, error => {
+        child.send({ ...request, root: cwd }, (error) => {
             if (error) {
                 if (!child.killed) child.kill('SIGKILL');
                 settleReject(failUnverified(error.message));

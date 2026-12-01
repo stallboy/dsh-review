@@ -63,10 +63,14 @@ function defaultConcurrency(fileCount) {
     if (Number.isInteger(envValue) && envValue > 0) {
         return Math.min(envValue, Math.max(1, fileCount));
     }
-    const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
-    const cap = process.platform === 'win32'
-        ? Math.min(10, Math.max(4, Math.floor(cpus / 2)))
-        : Math.min(12, Math.max(4, cpus - 1));
+    const cpus =
+        typeof os.availableParallelism === 'function'
+            ? os.availableParallelism()
+            : os.cpus().length;
+    const cap =
+        process.platform === 'win32'
+            ? Math.min(10, Math.max(4, Math.floor(cpus / 2)))
+            : Math.min(12, Math.max(4, cpus - 1));
     return Math.min(cap, Math.max(1, fileCount));
 }
 
@@ -113,15 +117,15 @@ function resolveReporter(name) {
 
 function discoverTestFiles(targetFiles) {
     if (targetFiles.length > 0) {
-        return targetFiles.map(file => path.resolve(ROOT, file));
+        return targetFiles.map((file) => path.resolve(ROOT, file));
     }
     return readdirSync(TESTS_DIR)
-        .filter(name => name.endsWith('.test.mjs'))
+        .filter((name) => name.endsWith('.test.mjs'))
         .sort((left, right) => {
             const diff = (HEAVY_PRIORITY.get(right) ?? 0) - (HEAVY_PRIORITY.get(left) ?? 0);
             return diff !== 0 ? diff : left.localeCompare(right);
         })
-        .map(name => path.join(TESTS_DIR, name));
+        .map((name) => path.join(TESTS_DIR, name));
 }
 
 function prebuildDeployArchives(packDir) {
@@ -130,7 +134,16 @@ function prebuildDeployArchives(packDir) {
     for (const role of ['central', 'plugin']) {
         const result = spawnSync(
             process.execPath,
-            [PACK_SCRIPT, '--out-dir', packDir, '--cache-dir', cacheDir, '--stage-root', stageRoot, role],
+            [
+                PACK_SCRIPT,
+                '--out-dir',
+                packDir,
+                '--cache-dir',
+                cacheDir,
+                '--stage-root',
+                stageRoot,
+                role,
+            ],
             {
                 cwd: ROOT,
                 encoding: 'utf8',
@@ -153,9 +166,10 @@ async function main() {
         process.exit(1);
     }
 
-    const concurrency = Number.isInteger(parsed.concurrency) && parsed.concurrency > 0
-        ? Math.min(parsed.concurrency, files.length)
-        : defaultConcurrency(files.length);
+    const concurrency =
+        Number.isInteger(parsed.concurrency) && parsed.concurrency > 0
+            ? Math.min(parsed.concurrency, files.length)
+            : defaultConcurrency(files.length);
 
     const runRoot = await mkdtemp(path.join(os.tmpdir(), 'dsh-test-run-'));
     const prevRunRoot = process.env.DSH_TEST_RUN_ROOT;
@@ -171,7 +185,9 @@ async function main() {
     let totalTests = 0;
 
     try {
-        const deployTests = files.filter(file => /^deployment(?:-[^\\/]+)?\.test\.mjs$/.test(path.basename(file)));
+        const deployTests = files.filter((file) =>
+            /^deployment(?:-[^\\/]+)?\.test\.mjs$/.test(path.basename(file)),
+        );
         if (deployTests.length >= 2) {
             const packDir = path.join(runRoot, 'prebuilt-packs');
             await mkdir(packDir, { recursive: true });
@@ -185,7 +201,9 @@ async function main() {
             isolation: 'process',
             execArgv: ['--import', SETUP_HOOK],
             signal: controller.signal,
-            ...(Number.isInteger(parsed.timeout) && parsed.timeout > 0 ? { timeout: parsed.timeout } : {}),
+            ...(Number.isInteger(parsed.timeout) && parsed.timeout > 0
+                ? { timeout: parsed.timeout }
+                : {}),
         });
 
         stream.on('test:fail', () => {
@@ -214,7 +232,9 @@ async function main() {
         else process.env.DSH_TEST_RUN_ROOT = prevRunRoot;
         if (prevPackDir === undefined) delete process.env.DSH_TEST_PACK_DIR;
         else process.env.DSH_TEST_PACK_DIR = prevPackDir;
-        await rm(runRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 }).catch(() => undefined);
+        await rm(runRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 }).catch(
+            () => undefined,
+        );
     }
 }
 

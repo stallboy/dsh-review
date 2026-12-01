@@ -1,7 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-    closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
-    realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, type BigIntStats,
+    closeSync,
+    constants,
+    fstatSync,
+    linkSync,
+    lstatSync,
+    mkdirSync,
+    openSync,
+    readdirSync,
+    readFileSync,
+    realpathSync,
+    renameSync,
+    rmdirSync,
+    statSync,
+    unlinkSync,
+    writeFileSync,
+    type BigIntStats,
 } from 'node:fs';
 import path from 'node:path';
 import type { AuditFilesRequest, AuditFilesResult, StageWrittenFile } from './audit-files.js';
@@ -32,7 +46,12 @@ function redirected(file: string): never {
 
 function parts(file: string): string[] {
     const components = file.split('/');
-    if (components.some(part => !part || part === '.' || part === '..' || /[\\:\r\n\0]/.test(part))) redirected(file);
+    if (
+        components.some(
+            (part) => !part || part === '.' || part === '..' || /[\\:\r\n\0]/.test(part),
+        )
+    )
+        redirected(file);
     return components;
 }
 
@@ -57,7 +76,8 @@ function enter(
     process.chdir(root);
     assertDirectory(root);
     const currentRoot = statSync('.', { bigint: true });
-    if (currentRoot.dev !== rootIdentity.dev || currentRoot.ino !== rootIdentity.ino) redirected(root);
+    if (currentRoot.dev !== rootIdentity.dev || currentRoot.ino !== rootIdentity.ino)
+        redirected(root);
     let directory = root;
     let relPath = '';
     for (const [index, part] of components.entries()) {
@@ -68,7 +88,8 @@ function enter(
                 createdDirs?.push(relPath);
             } catch (error) {
                 if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-                if (createOnly && index === components.length - 1) throw new Error(`审查目录已存在：${part}`);
+                if (createOnly && index === components.length - 1)
+                    throw new Error(`审查目录已存在：${part}`);
             }
         }
         const expected = lstatSync(part, { bigint: true });
@@ -89,7 +110,13 @@ function readLeaf(file: string, directory: string): Buffer | null {
     const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
         const opened = fstatSync(fd, { bigint: true });
-        if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.nlink !== 1n) redirected(file);
+        if (
+            !opened.isFile() ||
+            opened.dev !== info.dev ||
+            opened.ino !== info.ino ||
+            opened.nlink !== 1n
+        )
+            redirected(file);
         const bytes = readFileSync(fd);
         assertDirectory(directory);
         return bytes;
@@ -98,14 +125,22 @@ function readLeaf(file: string, directory: string): Buffer | null {
     }
 }
 
-function writeLeaf(file: string, directory: string, content: string | Buffer, createExclusive = false): void {
+function writeLeaf(
+    file: string,
+    directory: string,
+    content: string | Buffer,
+    createExclusive = false,
+): void {
     const info = inspect(file);
     if (createExclusive) {
         if (info) {
             if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n) redirected(file);
             throw Object.assign(new Error(`评审产物已存在：${file}`), { code: 'EEXIST' });
         }
-        const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0));
+        const fd = openSync(
+            file,
+            constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+        );
         let created: BigIntStats | undefined;
         let closed = false;
         try {
@@ -113,25 +148,45 @@ function writeLeaf(file: string, directory: string, content: string | Buffer, cr
             if (!created.isFile() || created.nlink !== 1n) redirected(file);
             writeFileSync(fd, content);
             const afterWrite = fstatSync(fd, { bigint: true });
-            if (!afterWrite.isFile() || afterWrite.dev !== created.dev || afterWrite.ino !== created.ino || afterWrite.nlink !== 1n) {
+            if (
+                !afterWrite.isFile() ||
+                afterWrite.dev !== created.dev ||
+                afterWrite.ino !== created.ino ||
+                afterWrite.nlink !== 1n
+            ) {
                 redirected(file);
             }
             closeSync(fd);
             closed = true;
             const written = inspect(file);
-            if (!written?.isFile() || written.isSymbolicLink() || written.dev !== created.dev || written.ino !== created.ino || written.nlink !== 1n) {
+            if (
+                !written?.isFile() ||
+                written.isSymbolicLink() ||
+                written.dev !== created.dev ||
+                written.ino !== created.ino ||
+                written.nlink !== 1n
+            ) {
                 redirected(file);
             }
             assertDirectory(directory);
         } catch (error) {
             if (!closed) {
-                try { closeSync(fd); } catch {}
+                try {
+                    closeSync(fd);
+                } catch {}
             }
             if (created) {
                 const leftover = inspect(file);
-                if (leftover?.isFile() && !leftover.isSymbolicLink()
-                    && leftover.dev === created.dev && leftover.ino === created.ino && leftover.nlink === 1n) {
-                    try { unlinkSync(file); } catch {}
+                if (
+                    leftover?.isFile() &&
+                    !leftover.isSymbolicLink() &&
+                    leftover.dev === created.dev &&
+                    leftover.ino === created.ino &&
+                    leftover.nlink === 1n
+                ) {
+                    try {
+                        unlinkSync(file);
+                    } catch {}
                 }
             }
             throw error;
@@ -152,7 +207,14 @@ function writeLeaf(file: string, directory: string, content: string | Buffer, cr
         assertDirectory(directory);
         renameSync(temp, file);
         const written = inspect(file);
-        if (!written?.isFile() || written.isSymbolicLink() || written.dev !== created.dev || written.ino !== created.ino || written.nlink !== 1n) redirected(file);
+        if (
+            !written?.isFile() ||
+            written.isSymbolicLink() ||
+            written.dev !== created.dev ||
+            written.ino !== created.ino ||
+            written.nlink !== 1n
+        )
+            redirected(file);
         assertDirectory(directory);
     } catch (error) {
         if (inspect(temp)) unlinkSync(temp);
@@ -161,10 +223,16 @@ function writeLeaf(file: string, directory: string, content: string | Buffer, cr
 }
 
 function blobHash(bytes: Buffer): string {
-    return createHash('sha1').update(`blob ${String(bytes.length)}\0`).update(bytes).digest('hex');
+    return createHash('sha1')
+        .update(`blob ${String(bytes.length)}\0`)
+        .update(bytes)
+        .digest('hex');
 }
 
-function snapshot(root: string, paths: string[]): Required<Pick<AuditFilesResult, 'entries' | 'missing'>> {
+function snapshot(
+    root: string,
+    paths: string[],
+): Required<Pick<AuditFilesResult, 'entries' | 'missing'>> {
     const entries = new Map<string, ExpectedCommitEntry>();
     const missing: string[] = [];
     const visit = (file: string): void => {
@@ -185,7 +253,11 @@ function snapshot(root: string, paths: string[]): Required<Pick<AuditFilesResult
                 missing.push(file);
                 return;
             }
-            entries.set(file, { path: file, blobHash: blobHash(bytes), mode: (info!.mode & 0o111n) !== 0n ? '100755' : '100644' });
+            entries.set(file, {
+                path: file,
+                blobHash: blobHash(bytes),
+                mode: (info!.mode & 0o111n) !== 0n ? '100755' : '100644',
+            });
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
             missing.push(file);
@@ -195,7 +267,11 @@ function snapshot(root: string, paths: string[]): Required<Pick<AuditFilesResult
     return { entries: [...entries.values()], missing };
 }
 
-function rollbackStageFiles(root: string, writtenFiles: StageWrittenFile[], createdDirs: string[]): string[] {
+function rollbackStageFiles(
+    root: string,
+    writtenFiles: StageWrittenFile[],
+    createdDirs: string[],
+): string[] {
     const failures: string[] = [];
     for (const item of [...writtenFiles].reverse()) {
         try {
@@ -225,7 +301,9 @@ function rollbackStageFiles(root: string, writtenFiles: StageWrittenFile[], crea
                         linkSync(isolated, leaf);
                         unlinkSync(isolated);
                     } catch {
-                        throw new Error(`本轮产物无法安全复原，已保存在 ${path.join(directory, isolated)}`);
+                        throw new Error(
+                            `本轮产物无法安全复原，已保存在 ${path.join(directory, isolated)}`,
+                        );
                     }
                     throw verifyError;
                 }
@@ -250,11 +328,16 @@ function rollbackStageFiles(root: string, writtenFiles: StageWrittenFile[], crea
             }
         }
     }
-    try { process.chdir(root); } catch {}
+    try {
+        process.chdir(root);
+    } catch {}
     return failures;
 }
 
-function publishStage(root: string, payload: NonNullable<AuditFilesRequest['stagePublish']>): AuditFilesResult {
+function publishStage(
+    root: string,
+    payload: NonNullable<AuditFilesRequest['stagePublish']>,
+): AuditFilesResult {
     const writtenFiles: StageWrittenFile[] = [];
     const createdDirs: string[] = [];
     const manifest: Record<string, string> = {};
@@ -271,7 +354,11 @@ function publishStage(root: string, payload: NonNullable<AuditFilesRequest['stag
                     throw new Error('问题记录已变化，不能覆盖发布');
                 }
                 writeLeaf(leaf, directory, contentBytes, false);
-                writtenFiles.push({ path: file.path, expectedHash, previousText: file.expectedText });
+                writtenFiles.push({
+                    path: file.path,
+                    expectedHash,
+                    previousText: file.expectedText,
+                });
             } else {
                 writeLeaf(leaf, directory, contentBytes, true);
                 writtenFiles.push({ path: file.path, expectedHash });
@@ -397,7 +484,11 @@ function run(request: AuditFilesRequest & { root: string }): AuditFilesResult {
     }
     if (request.op === 'rollbackStage') {
         if (!request.stageRollback) throw new Error('缺少阶段回滚参数');
-        const failures = rollbackStageFiles(root, request.stageRollback.writtenFiles, request.stageRollback.createdDirs);
+        const failures = rollbackStageFiles(
+            root,
+            request.stageRollback.writtenFiles,
+            request.stageRollback.createdDirs,
+        );
         if (failures.length > 0) {
             throw new WorkerRollbackError(`评审产物发布失败且无法确认清理：${failures.join('；')}`);
         }
@@ -409,7 +500,8 @@ function run(request: AuditFilesRequest & { root: string }): AuditFilesResult {
     }
     if (request.op === 'remove') {
         const before = snapshot(root, paths);
-        if (JSON.stringify(before.entries) !== JSON.stringify(request.entries)) throw new Error('本轮产物已变化');
+        if (JSON.stringify(before.entries) !== JSON.stringify(request.entries))
+            throw new Error('本轮产物已变化');
         for (const entry of before.entries) {
             const components = parts(entry.path);
             const leaf = components.pop()!;
@@ -418,13 +510,16 @@ function run(request: AuditFilesRequest & { root: string }): AuditFilesResult {
             renameSync(leaf, isolated);
             try {
                 const bytes = readLeaf(isolated, directory);
-                if (!bytes || blobHash(bytes) !== entry.blobHash) throw new Error(`本轮产物已变化：${entry.path}`);
+                if (!bytes || blobHash(bytes) !== entry.blobHash)
+                    throw new Error(`本轮产物已变化：${entry.path}`);
             } catch (error) {
                 try {
                     linkSync(isolated, leaf);
                     unlinkSync(isolated);
                 } catch {
-                    throw new Error(`本轮产物无法安全复原，已保存在 ${path.join(directory, isolated)}`);
+                    throw new Error(
+                        `本轮产物无法安全复原，已保存在 ${path.join(directory, isolated)}`,
+                    );
                 }
                 throw error;
             }
@@ -446,21 +541,26 @@ function run(request: AuditFilesRequest & { root: string }): AuditFilesResult {
     try {
         if (request.op === 'list') {
             const folder = enter(root, components);
-            const names = readdirSync('.', { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name);
+            const names = readdirSync('.', { withFileTypes: true })
+                .filter((entry) => entry.isDirectory())
+                .map((entry) => entry.name);
             assertDirectory(folder);
             return { names };
         }
         const leaf = components.pop()!;
         const directory = enter(root, components, request.op === 'write', request.createOnly);
         if (request.op === 'read') return { bytes: readLeaf(leaf, directory) };
-        if (request.expectedText !== undefined
-            && (readLeaf(leaf, directory)?.toString('utf8') ?? null) !== request.expectedText) {
+        if (
+            request.expectedText !== undefined &&
+            (readLeaf(leaf, directory)?.toString('utf8') ?? null) !== request.expectedText
+        ) {
             throw new Error('评审产物在写入前已更新');
         }
         writeLeaf(leaf, directory, request.text ?? '', request.createExclusive === true);
         return {};
     } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || request.op === 'write') throw error;
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || request.op === 'write')
+            throw error;
         return request.op === 'list' ? { names: [] } : { bytes: null };
     }
 }

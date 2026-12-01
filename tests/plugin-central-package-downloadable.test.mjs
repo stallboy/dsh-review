@@ -19,23 +19,50 @@ async function install(t, archivePath) {
 }
 
 async function startOwned(t, entry, directory) {
-    const child = fork(entry, [], { cwd: directory, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-        env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '', ELECTRON_RUN_AS_NODE: '1' } });
+    const child = fork(entry, [], {
+        cwd: directory,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+        env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '', ELECTRON_RUN_AS_NODE: '1' },
+    });
     let output = '';
-    child.stdout.on('data', bytes => { output += bytes; });
-    child.stderr.on('data', bytes => { output += bytes; });
-    const exit = new Promise(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
+    child.stdout.on('data', (bytes) => {
+        output += bytes;
+    });
+    child.stderr.on('data', (bytes) => {
+        output += bytes;
+    });
+    const exit = new Promise((resolve) =>
+        child.once('exit', (code, signal) => resolve({ code, signal })),
+    );
     t.after(async () => {
         if (child.exitCode === null && child.signalCode === null) child.kill();
         await exit;
     });
     const ready = new Promise((resolve, reject) => {
-        const timer = setTimeout(() => { child.kill(); reject(new Error(`安装包中央未通过 IPC 就绪：${output}`)); }, 10000);
-        child.once('message', value => { clearTimeout(timer); resolve(value); });
-        child.once('error', error => { clearTimeout(timer); reject(error); });
-        child.once('exit', code => { clearTimeout(timer); reject(new Error(`安装包中央就绪前退出（${code}）：${output}`)); });
+        const timer = setTimeout(() => {
+            child.kill();
+            reject(new Error(`安装包中央未通过 IPC 就绪：${output}`));
+        }, 10000);
+        child.once('message', (value) => {
+            clearTimeout(timer);
+            resolve(value);
+        });
+        child.once('error', (error) => {
+            clearTimeout(timer);
+            reject(error);
+        });
+        child.once('exit', (code) => {
+            clearTimeout(timer);
+            reject(new Error(`安装包中央就绪前退出（${code}）：${output}`));
+        });
     });
-    child.send({ type: 'start', dataDir: path.join(directory, 'data'), reviewIdentity: '整合包审核者', password: 'isolated-local-package-password' });
+    child.send({
+        type: 'start',
+        dataDir: path.join(directory, 'data'),
+        reviewIdentity: '整合包审核者',
+        password: 'isolated-local-package-password',
+    });
     const value = await ready;
     assert.equal(value.type, 'ready', JSON.stringify(value));
     assert.match(value.centerUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
@@ -48,14 +75,22 @@ async function startOwned(t, entry, directory) {
 async function stopped(owned, reason) {
     let timer;
     try {
-        const result = await Promise.race([owned.exit, new Promise((_, reject) => {
-            timer = setTimeout(() => { owned.child.kill(); reject(new Error(`安装包中央${reason}后仍有进程残留`)); }, 7000);
-        })]);
+        const result = await Promise.race([
+            owned.exit,
+            new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                    owned.child.kill();
+                    reject(new Error(`安装包中央${reason}后仍有进程残留`));
+                }, 7000);
+            }),
+        ]);
         assert.equal(result.code, 0);
-    } finally { clearTimeout(timer); }
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
-test('可下载插件隔离安装后须明确确认，校验失败保留原连接，成功后可离线恢复', async t => {
+test('可下载插件隔离安装后须明确确认，校验失败保留原连接，成功后可离线恢复', async (t) => {
     const packDir = await createPackDir(t, 'plugin-pack-downloadable-');
     runPackIsolated('plugin-downloadable', packDir, [
         'https://example.test/releases/download/v0.1.0',
@@ -64,15 +99,26 @@ test('可下载插件隔离安装后须明确确认，校验失败保留原连�
     let controller;
     let repair;
     let offline;
-    t.after(async () => { await offline?.stop(); await repair?.stop(); await controller?.stop(); });
-    const directory = await install(t, path.join(packDir, 'dsh-code-review-downloadable-0.3.0.tgz'));
+    t.after(async () => {
+        await offline?.stop();
+        await repair?.stop();
+        await controller?.stop();
+    });
+    const directory = await install(
+        t,
+        path.join(packDir, 'dsh-code-review-downloadable-0.3.0.tgz'),
+    );
     const runtimeArchive = await readFile(path.join(packDir, 'dsh-review-server-0.1.0.tgz'));
-    const versionFile = JSON.parse(await readFile(path.join(packDir, 'dsh-review-central-version.json'), 'utf8'));
+    const versionFile = JSON.parse(
+        await readFile(path.join(packDir, 'dsh-review-central-version.json'), 'utf8'),
+    );
     const pluginRoot = path.join(directory, 'node_modules', 'dsh-code-review');
     const sourceFile = path.join(pluginRoot, 'assets/central-runtime-source.json');
     const source = JSON.parse(await readFile(sourceFile, 'utf8'));
     assert.deepEqual(source, {
-        version: versionFile.version, size: runtimeArchive.length, sha256: createHash('sha256').update(runtimeArchive).digest('hex'),
+        version: versionFile.version,
+        size: runtimeArchive.length,
+        sha256: createHash('sha256').update(runtimeArchive).digest('hex'),
         url: 'https://example.test/releases/download/v0.1.0/dsh-review-server-0.1.0.tgz',
         versionUrl: 'https://example.test/releases/latest/download/dsh-review-central-version.json',
     });
@@ -106,16 +152,27 @@ test('可下载插件隔离安装后须明确确认，校验失败保留原连�
     const closeSource = async () => {
         if (!server.listening) return;
         server.closeAllConnections();
-        await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+        await new Promise((resolve, reject) =>
+            server.close((error) => (error ? reject(error) : resolve())),
+        );
     };
     t.after(closeSource);
     const origin = `http://127.0.0.1:${server.address().port}`;
-    await writeFile(sourceFile, JSON.stringify({ ...source, url: `${origin}/central.tgz`, versionUrl: `${origin}/latest.json` }));
+    await writeFile(
+        sourceFile,
+        JSON.stringify({
+            ...source,
+            url: `${origin}/central.tgz`,
+            versionUrl: `${origin}/latest.json`,
+        }),
+    );
 
     const { app } = await setupCentral(t);
     const centerUrl = await app.listen({ host: '127.0.0.1', port: 0 });
     const node = app.database.createNode('安装包下载测试');
-    const { ConnectionController } = await import(pathToFileURL(path.join(pluginRoot, 'dist/connection/controller.js')).href);
+    const { ConnectionController } = await import(
+        pathToFileURL(path.join(pluginRoot, 'dist/connection/controller.js')).href
+    );
     const data = path.join(directory, 'dsh-state');
     controller = new ConnectionController({ directory: data, candidates: async () => [] });
     await controller.init();
@@ -127,7 +184,10 @@ test('可下载插件隔离安装后须明确确认，校验失败保留原连�
     const previous = await readFile(configFile, 'utf8');
     const local = { mode: 'local', reviewIdentity: '按需启动审核者' };
     await assert.rejects(controller.apply(local), /确认下载/);
-    await assert.rejects(controller.apply({ ...local, confirmRuntimeDownload: '0'.repeat(64) }), /确认下载/);
+    await assert.rejects(
+        controller.apply({ ...local, confirmRuntimeDownload: '0'.repeat(64) }),
+        /确认下载/,
+    );
     assert.equal(count, 0);
     const confirmed = { ...local, confirmRuntimeDownload: source.sha256 };
     await assert.rejects(controller.apply(confirmed), /SHA-256 校验失败/);
@@ -149,10 +209,18 @@ test('可下载插件隔离安装后须明确确认，校验失败保留原连�
         for (let attempt = 0; attempt < 80; attempt++) {
             const response = await fetch(`${origin}/dsh-code-review/connection/progress`);
             progress = await response.json();
-            if (progress?.stage === 'downloading' && progress.received === Math.floor(runtimeArchive.length / 2)) break;
+            if (
+                progress?.stage === 'downloading' &&
+                progress.received === Math.floor(runtimeArchive.length / 2)
+            )
+                break;
             await delay(25);
         }
-        assert.deepEqual(progress, { stage: 'downloading', received: Math.floor(runtimeArchive.length / 2), total: runtimeArchive.length });
+        assert.deepEqual(progress, {
+            stage: 'downloading',
+            received: Math.floor(runtimeArchive.length / 2),
+            total: runtimeArchive.length,
+        });
         assert.equal((await controller.status()).mode, 'external');
     } finally {
         pauseDownload = false;
@@ -181,7 +249,10 @@ test('可下载插件隔离安装后须明确确认，校验失败保留原连�
     await controller.stop();
     const cacheRoot = path.join(data, 'central-runtimes');
     const { folder } = JSON.parse(await readFile(path.join(cacheRoot, 'installed.json'), 'utf8'));
-    await writeFile(path.join(cacheRoot, folder, 'package/node_modules/fastify/package.json'), '{}');
+    await writeFile(
+        path.join(cacheRoot, folder, 'package/node_modules/fastify/package.json'),
+        '{}',
+    );
     repair = new ConnectionController({ directory: data, candidates: async () => [] });
     await repair.init();
     const damaged = await repair.status();
@@ -195,9 +266,16 @@ test('可下载插件隔离安装后须明确确认，校验失败保留原连�
     await repair.stop();
 
     await closeSource();
-    await writeFile(sourceFile, JSON.stringify({
-        ...source, version: '0.2.0', sha256: '0'.repeat(64), url: `${origin}/new-central.tgz`, versionUrl: `${origin}/latest.json`,
-    }));
+    await writeFile(
+        sourceFile,
+        JSON.stringify({
+            ...source,
+            version: '0.2.0',
+            sha256: '0'.repeat(64),
+            url: `${origin}/new-central.tgz`,
+            versionUrl: `${origin}/latest.json`,
+        }),
+    );
     offline = new ConnectionController({ directory: data, candidates: async () => [] });
     await offline.init();
     const restored = await offline.status();

@@ -8,7 +8,12 @@ for await (const chunk of process.stdin) prompt += chunk;
 const base = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
 const source = path.join(process.cwd(), 'src', 'math.js');
-writeFileSync(source, '// reviewed by audit\n' + execFileSync('git', ['show', `HEAD:src/math.js`], { encoding: 'utf8' }), 'utf8');
+writeFileSync(
+    source,
+    '// reviewed by audit\n' +
+        execFileSync('git', ['show', `HEAD:src/math.js`], { encoding: 'utf8' }),
+    'utf8',
+);
 const patch = execFileSync('git', ['diff', '--binary'], { encoding: 'utf8' });
 const patchSha = createHash('sha256').update(Buffer.from(patch, 'utf8')).digest('hex');
 
@@ -16,8 +21,8 @@ const candidateDir = path.join(process.cwd(), '.ai-review', '2026-10', '20261031
 mkdirSync(candidateDir, { recursive: true });
 writeFileSync(path.join(candidateDir, '001.patch'), patch, 'utf8');
 writeFileSync(
-  path.join(candidateDir, 'review.md'),
-  `---
+    path.join(candidateDir, 'review.md'),
+    `---
 schema_version: 1
 finding_id: "invalid-candidate"
 title: "math: 无效候选"
@@ -75,7 +80,7 @@ commit_message: "math: 无效候选"
 # 审核记录
 无。
 `,
-  'utf8',
+    'utf8',
 );
 execFileSync('git', ['checkout', '--', 'src/math.js']);
 console.log('DONE');

@@ -21,14 +21,25 @@ import {
     type ScheduledAudit,
 } from '@dsh-review/protocol';
 import { digest, stableJson } from './auth.js';
-import { CentralDatabase, CentralError, rowNum, rowOptStr, rowStr, type Row, type User } from './database.js';
+import {
+    CentralDatabase,
+    CentralError,
+    rowNum,
+    rowOptStr,
+    rowStr,
+    type Row,
+    type User,
+} from './database.js';
 import { AuditSchedules } from './audit-schedule.js';
 
 const APPROVAL_STAGE_SET = new Set<string>(APPROVAL_STAGE_ORDER);
 const STAGE_STATUS_SET = new Set<string>(['pending', 'running', 'completed', 'skipped', 'failed']);
 
 function validateStageProgress(event: JsonRecord): void {
-    if (event.stage !== undefined && (typeof event.stage !== 'string' || !APPROVAL_STAGE_SET.has(event.stage))) {
+    if (
+        event.stage !== undefined &&
+        (typeof event.stage !== 'string' || !APPROVAL_STAGE_SET.has(event.stage))
+    ) {
         throw new CentralError(422, 'bad_request', '审批阶段标识无效');
     }
     if (event.stages === undefined) return;
@@ -43,13 +54,22 @@ function validateStageProgress(event: JsonRecord): void {
         if (typeof item.status !== 'string' || !STAGE_STATUS_SET.has(item.status)) {
             throw new CentralError(422, 'bad_request', '审批阶段状态无效');
         }
-        if (item.startedAt !== undefined && (typeof item.startedAt !== 'string' || item.startedAt.length > 64)) {
+        if (
+            item.startedAt !== undefined &&
+            (typeof item.startedAt !== 'string' || item.startedAt.length > 64)
+        ) {
             throw new CentralError(422, 'bad_request', '审批阶段开始时间无效');
         }
-        if (item.finishedAt !== undefined && (typeof item.finishedAt !== 'string' || item.finishedAt.length > 64)) {
+        if (
+            item.finishedAt !== undefined &&
+            (typeof item.finishedAt !== 'string' || item.finishedAt.length > 64)
+        ) {
             throw new CentralError(422, 'bad_request', '审批阶段结束时间无效');
         }
-        if (item.detail !== undefined && (typeof item.detail !== 'string' || item.detail.length > 1000)) {
+        if (
+            item.detail !== undefined &&
+            (typeof item.detail !== 'string' || item.detail.length > 1000)
+        ) {
             throw new CentralError(422, 'bad_request', '审批阶段详情无效');
         }
     }
@@ -60,10 +80,15 @@ function requiresAuditNotes(command: CommandRecord): boolean {
 }
 
 export class Commands {
-    constructor(private readonly database: CentralDatabase, private readonly schedules: AuditSchedules) {}
+    constructor(
+        private readonly database: CentralDatabase,
+        private readonly schedules: AuditSchedules,
+    ) {}
 
     get(commandId: string): CommandRecord {
-        const row = this.database.sql.prepare('SELECT * FROM commands WHERE command_id=?').get(commandId) as Row | undefined;
+        const row = this.database.sql
+            .prepare('SELECT * FROM commands WHERE command_id=?')
+            .get(commandId) as Row | undefined;
         if (!row) throw new CentralError(404, 'not_found', '任务不存在');
         const resultRaw = rowOptStr(row, 'result');
         const stageRaw = rowOptStr(row, 'stage');
@@ -81,15 +106,24 @@ export class Commands {
 
     list(projectId?: string): CommandRecord[] {
         const rows = projectId
-            ? this.database.sql.prepare('SELECT command_id FROM commands WHERE project_id=? ORDER BY created_at DESC LIMIT 200').all(projectId)
-            : this.database.sql.prepare('SELECT command_id FROM commands ORDER BY created_at DESC LIMIT 200').all();
-        return (rows as Row[]).map(row => this.get(rowStr(row, 'command_id')));
+            ? this.database.sql
+                  .prepare(
+                      'SELECT command_id FROM commands WHERE project_id=? ORDER BY created_at DESC LIMIT 200',
+                  )
+                  .all(projectId)
+            : this.database.sql
+                  .prepare('SELECT command_id FROM commands ORDER BY created_at DESC LIMIT 200')
+                  .all();
+        return (rows as Row[]).map((row) => this.get(rowStr(row, 'command_id')));
     }
 
     private supportsSelfTest(project: ProjectRecord): boolean {
-        return this.database.getNode(project.nodeId).workspaces.some(
-            workspace => workspace.workspaceId === project.workspaceId && workspace.auditSelfTest,
-        );
+        return this.database
+            .getNode(project.nodeId)
+            .workspaces.some(
+                (workspace) =>
+                    workspace.workspaceId === project.workspaceId && workspace.auditSelfTest,
+            );
     }
 
     private finishUnsupportedSelfTest(commandId: string): CommandRecord {
@@ -103,55 +137,97 @@ export class Commands {
             delivery: { state: 'not_required' },
         };
         this.database.sql
-            .prepare("UPDATE commands SET state='completed',result=?,updated_at=? WHERE command_id=?")
+            .prepare(
+                "UPDATE commands SET state='completed',result=?,updated_at=? WHERE command_id=?",
+            )
             .run(JSON.stringify(result), this.database.now(), commandId);
         return this.get(commandId);
     }
 
     create(projectId: string, input: JsonRecord, user: User, selfTest = false): CommandRecord {
-        if (input.operation === 'audit-self-test' && !selfTest) throw new ProtocolError('operation');
+        if (input.operation === 'audit-self-test' && !selfTest)
+            throw new ProtocolError('operation');
         const db = this.database;
         const project = db.getProject(projectId);
         const key = entityId(input.idempotencyKey, 'idempotencyKey');
-        if ('scheduledAudit' in input) throw new CentralError(422, 'bad_request', '定时审查标识由中央生成');
-        const requestHash = digest(stableJson({ operation: input.operation, payload: input.payload, guard: input.guard, actor: user.userId }));
+        if ('scheduledAudit' in input)
+            throw new CentralError(422, 'bad_request', '定时审查标识由中央生成');
+        const requestHash = digest(
+            stableJson({
+                operation: input.operation,
+                payload: input.payload,
+                guard: input.guard,
+                actor: user.userId,
+            }),
+        );
         return db.transaction(() => {
             const now = db.now();
             this.schedules.expire(now);
             const existing = db.sql
-                .prepare('SELECT command_id,request_hash FROM commands WHERE project_id=? AND idempotency_key=?')
+                .prepare(
+                    'SELECT command_id,request_hash FROM commands WHERE project_id=? AND idempotency_key=?',
+                )
                 .get(projectId, key) as Row | undefined;
             if (existing) {
-                if (rowStr(existing, 'request_hash') !== requestHash) throw new CentralError(409, 'idempotency_conflict', '同一幂等键已用于不同操作');
+                if (rowStr(existing, 'request_hash') !== requestHash)
+                    throw new CentralError(409, 'idempotency_conflict', '同一幂等键已用于不同操作');
                 return this.get(rowStr(existing, 'command_id'));
             }
-            if (this.schedules.blocksManual(projectId, input.operation === 'recovery-clear')) throw new CentralError(409, 'project_busy', '项目有未决操作');
+            if (this.schedules.blocksManual(projectId, input.operation === 'recovery-clear'))
+                throw new CentralError(409, 'project_busy', '项目有未决操作');
             const node = db.getNode(project.nodeId);
-            if (!project.enabled || !node.online || !node.compatible) throw new CentralError(503, 'node_unavailable', '执行节点离线、停用或协议不兼容');
+            if (!project.enabled || !node.online || !node.compatible)
+                throw new CentralError(503, 'node_unavailable', '执行节点离线、停用或协议不兼容');
             const payload = record(input.payload, 'payload');
             const issues = db.workspaceIssues(node.nodeId);
-            if (Object.hasOwn(issues, project.workspaceId)) throw new CentralError(503, 'workspace_unavailable', issues[project.workspaceId]!);
+            if (Object.hasOwn(issues, project.workspaceId))
+                throw new CentralError(503, 'workspace_unavailable', issues[project.workspaceId]!);
             if (input.operation === 'audit-self-test' && !this.supportsSelfTest(project)) {
                 throw new CentralError(409, 'conflict', '节点尚未声明审查流程自检能力');
             }
-            if (input.operation === 'takeover' && 'owner' in payload && payload.owner !== undefined) {
+            if (
+                input.operation === 'takeover' &&
+                'owner' in payload &&
+                payload.owner !== undefined
+            ) {
                 if (typeof payload.owner !== 'string' || !payload.owner.trim()) {
-                    throw new CentralError(422, 'bad_request', '转派目标负责人 owner 必须是非空字符串');
+                    throw new CentralError(
+                        422,
+                        'bad_request',
+                        '转派目标负责人 owner 必须是非空字符串',
+                    );
                 }
                 const targetOwner = payload.owner.trim();
                 const found = db.sql
                     .prepare('SELECT 1 FROM users WHERE review_identity=? LIMIT 1')
                     .get(targetOwner);
                 if (!found) {
-                    throw new CentralError(422, 'bad_request', `转派目标负责人 ${targetOwner} 不是有效的评审用户`);
+                    throw new CentralError(
+                        422,
+                        'bad_request',
+                        `转派目标负责人 ${targetOwner} 不是有效的评审用户`,
+                    );
                 }
             }
             this.schedules.yieldToManual(projectId, now);
-            return this.insert(project, key, input, { userId: user.userId, reviewIdentity: user.reviewIdentity }, requestHash);
+            return this.insert(
+                project,
+                key,
+                input,
+                { userId: user.userId, reviewIdentity: user.reviewIdentity },
+                requestHash,
+            );
         });
     }
 
-    private insert(project: ProjectRecord, key: string, input: JsonRecord, actor: Actor, requestHash: string, scheduledAudit?: ScheduledAudit): CommandRecord {
+    private insert(
+        project: ProjectRecord,
+        key: string,
+        input: JsonRecord,
+        actor: Actor,
+        requestHash: string,
+        scheduledAudit?: ScheduledAudit,
+    ): CommandRecord {
         const db = this.database;
         const createdAt = db.now();
         const command = validateCommand({
@@ -185,7 +261,11 @@ export class Commands {
         return this.get(command.commandId);
     }
 
-    poll(nodeId: string, scheduledAuditWorkspaces: ReadonlySet<string>, supportsScheduledAuditNotes: boolean): {
+    poll(
+        nodeId: string,
+        scheduledAuditWorkspaces: ReadonlySet<string>,
+        supportsScheduledAuditNotes: boolean,
+    ): {
         commands: CommandRecord[];
         cancellations: string[];
         recoveries: string[];
@@ -197,13 +277,21 @@ export class Commands {
             db.setNodeScheduledAuditNotesSupport(nodeId, supportsScheduledAuditNotes);
             this.schedules.expire();
             const issues = db.workspaceIssues(nodeId);
-            const unavailable = (command: CommandRecord) => Object.hasOwn(issues, db.getProject(command.projectId).workspaceId);
-            const all = (db.sql.prepare("SELECT command_id FROM commands WHERE node_id=? AND state!='completed' ORDER BY created_at").all(nodeId) as Row[])
-                .map(row => this.get(rowStr(row, 'command_id')));
+            const unavailable = (command: CommandRecord) =>
+                Object.hasOwn(issues, db.getProject(command.projectId).workspaceId);
+            const all = (
+                db.sql
+                    .prepare(
+                        "SELECT command_id FROM commands WHERE node_id=? AND state!='completed' ORDER BY created_at",
+                    )
+                    .all(nodeId) as Row[]
+            ).map((row) => this.get(rowStr(row, 'command_id')));
             // recovery_required 严格按项目隔离，绝不连坐同节点其他正常项目的手动写与定时审查；节点级串行仅约束活跃执行态。
-            const recoveryProjects = new Set(all.filter(c => c.state === 'recovery_required').map(c => c.projectId));
-            const busyProjects = new Set(all.map(c => c.projectId));
-            const relevant = all.filter(command => {
+            const recoveryProjects = new Set(
+                all.filter((c) => c.state === 'recovery_required').map((c) => c.projectId),
+            );
+            const busyProjects = new Set(all.map((c) => c.projectId));
+            const relevant = all.filter((command) => {
                 if (command.state === 'recovery_required') return false;
                 if (command.state !== 'queued' && command.state !== 'dispatched') {
                     return command.state === 'accepted' || command.state === 'executing';
@@ -213,65 +301,115 @@ export class Commands {
                     this.schedules.skipUnsupportedNotes(command.commandId);
                     return false;
                 }
-                if (command.operation === 'audit-self-test' && !this.supportsSelfTest(db.getProject(command.projectId))) {
+                if (
+                    command.operation === 'audit-self-test' &&
+                    !this.supportsSelfTest(db.getProject(command.projectId))
+                ) {
                     this.finishUnsupportedSelfTest(command.commandId);
                     return false;
                 }
-                if (recoveryProjects.has(command.projectId) && command.operation !== 'recovery-clear') {
+                if (
+                    recoveryProjects.has(command.projectId) &&
+                    command.operation !== 'recovery-clear'
+                ) {
                     return false;
                 }
                 return !unavailable(command);
             });
             if (!relevant.length && node.online) {
                 const nodeProjects = db.listProjects(nodeId);
-                const ready = new Set([...scheduledAuditWorkspaces].filter(workspaceId => {
-                    if (Object.hasOwn(issues, workspaceId)) return false;
-                    const bound = nodeProjects.find(project => project.workspaceId === workspaceId);
-                    return !bound || !busyProjects.has(bound.projectId);
-                }));
+                const ready = new Set(
+                    [...scheduledAuditWorkspaces].filter((workspaceId) => {
+                        if (Object.hasOwn(issues, workspaceId)) return false;
+                        const bound = nodeProjects.find(
+                            (project) => project.workspaceId === workspaceId,
+                        );
+                        return !bound || !busyProjects.has(bound.projectId);
+                    }),
+                );
                 const due = this.schedules.due(nodeId, ready, supportsScheduledAuditNotes)[0];
                 if (due) {
                     const { key, ...schedule } = due.slot;
-                    const input = { operation: 'audit', payload: { targetPath: '.', note: due.note } };
-                    const actor = { userId: SCHEDULED_AUDIT_ACTOR, reviewIdentity: due.reviewIdentity };
-                    relevant.push(this.insert(due.project, key, input, actor, digest(stableJson({ ...input, actor, schedule })), schedule));
+                    const input = {
+                        operation: 'audit',
+                        payload: { targetPath: '.', note: due.note },
+                    };
+                    const actor = {
+                        userId: SCHEDULED_AUDIT_ACTOR,
+                        reviewIdentity: due.reviewIdentity,
+                    };
+                    relevant.push(
+                        this.insert(
+                            due.project,
+                            key,
+                            input,
+                            actor,
+                            digest(stableJson({ ...input, actor, schedule })),
+                            schedule,
+                        ),
+                    );
                 }
             }
-            const running = all.some(c => c.state === 'accepted' || c.state === 'executing');
+            const running = all.some((c) => c.state === 'accepted' || c.state === 'executing');
             const dispatchable = relevant.filter(
-                c => !c.scheduledAudit || (scheduledAuditWorkspaces.has(db.getProject(c.projectId).workspaceId)
-                    && (supportsScheduledAuditNotes || !requiresAuditNotes(c))),
+                (c) =>
+                    !c.scheduledAudit ||
+                    (scheduledAuditWorkspaces.has(db.getProject(c.projectId).workspaceId) &&
+                        (supportsScheduledAuditNotes || !requiresAuditNotes(c))),
             );
-            const accepted = dispatchable.filter(c => c.state === 'accepted');
-            const waiting = dispatchable.filter(c => c.state === 'queued' || c.state === 'dispatched');
-            const next = waiting.find(c => !c.scheduledAudit) ?? waiting[0];
+            const accepted = dispatchable.filter((c) => c.state === 'accepted');
+            const waiting = dispatchable.filter(
+                (c) => c.state === 'queued' || c.state === 'dispatched',
+            );
+            const next = waiting.find((c) => !c.scheduledAudit) ?? waiting[0];
             const commands = accepted.length ? accepted : !running && next ? [next] : [];
             for (const command of commands) {
                 if (command.state === 'accepted') continue;
-                db.sql.prepare("UPDATE commands SET state='dispatched',updated_at=? WHERE command_id=?").run(db.now(), command.commandId);
+                db.sql
+                    .prepare(
+                        "UPDATE commands SET state='dispatched',updated_at=? WHERE command_id=?",
+                    )
+                    .run(db.now(), command.commandId);
                 command.state = 'dispatched';
             }
             const recoveries = db.sql
-                .prepare("SELECT command_id FROM commands WHERE node_id=? AND state='recovery_required' AND recovery_requested=1")
+                .prepare(
+                    "SELECT command_id FROM commands WHERE node_id=? AND state='recovery_required' AND recovery_requested=1",
+                )
                 .all(nodeId) as Row[];
             return {
                 commands,
-                cancellations: all.filter(c => c.cancelRequested).map(c => c.commandId),
-                recoveries: recoveries.map(row => rowStr(row, 'command_id')),
+                cancellations: all.filter((c) => c.cancelRequested).map((c) => c.commandId),
+                recoveries: recoveries.map((row) => rowStr(row, 'command_id')),
             };
         });
     }
 
-    acknowledge(nodeId: string, commandId: string, supportsScheduledAuditNotes: boolean): CommandRecord {
+    acknowledge(
+        nodeId: string,
+        commandId: string,
+        supportsScheduledAuditNotes: boolean,
+    ): CommandRecord {
         const db = this.database;
         return db.transaction(() => {
             const now = db.now();
             this.schedules.expire(now);
             const command = this.get(commandId);
-            this.authorize(nodeId, command, !(command.state === 'completed' && (command.scheduledAudit || command.operation === 'audit-self-test')));
+            this.authorize(
+                nodeId,
+                command,
+                !(
+                    command.state === 'completed' &&
+                    (command.scheduledAudit || command.operation === 'audit-self-test')
+                ),
+            );
             if (!supportsScheduledAuditNotes && requiresAuditNotes(command)) {
                 if (command.state === 'accepted') {
-                    throw new CentralError(409, 'audit_notes_unsupported', '此任务已受理，请使用支持定时审查要求的节点继续处理');
+                    throw new CentralError(
+                        409,
+                        'audit_notes_unsupported',
+                        '此任务已受理，请使用支持定时审查要求的节点继续处理',
+                    );
                 }
                 if (command.state === 'queued' || command.state === 'dispatched') {
                     this.schedules.skipUnsupportedNotes(commandId);
@@ -279,32 +417,52 @@ export class Commands {
                 }
             }
             if (command.state === 'queued' || command.state === 'dispatched') {
-                if (!db.getNode(nodeId).compatible) throw new CentralError(409, 'protocol_incompatible', '节点协议不兼容，不能受理写指令');
+                if (!db.getNode(nodeId).compatible)
+                    throw new CentralError(
+                        409,
+                        'protocol_incompatible',
+                        '节点协议不兼容，不能受理写指令',
+                    );
                 const issues = db.workspaceIssues(nodeId);
                 const project = db.getProject(command.projectId);
                 if (Object.hasOwn(issues, project.workspaceId)) return command;
-                if (command.operation === 'audit-self-test' && !this.supportsSelfTest(project)) return this.finishUnsupportedSelfTest(commandId);
+                if (command.operation === 'audit-self-test' && !this.supportsSelfTest(project))
+                    return this.finishUnsupportedSelfTest(commandId);
                 // 节点级串行二次核验：若同节点已有其他活跃执行指令，拒绝迟到 ack 抢入并发执行。
-                if (db.sql
-                    .prepare("SELECT 1 FROM commands WHERE node_id=? AND command_id!=? AND state IN ('accepted','executing') LIMIT 1")
-                    .get(nodeId, commandId)) {
+                if (
+                    db.sql
+                        .prepare(
+                            "SELECT 1 FROM commands WHERE node_id=? AND command_id!=? AND state IN ('accepted','executing') LIMIT 1",
+                        )
+                        .get(nodeId, commandId)
+                ) {
                     return command;
                 }
-                if (command.scheduledAudit && db.sql
-                    .prepare(`SELECT projects.workspace_id,commands.state,commands.project_id FROM commands JOIN projects USING(project_id)
+                if (
+                    command.scheduledAudit &&
+                    db.sql
+                        .prepare(`SELECT projects.workspace_id,commands.state,commands.project_id FROM commands JOIN projects USING(project_id)
                         WHERE commands.node_id=? AND commands.state!='completed'
                         AND json_extract(envelope,'$.scheduledAudit') IS NULL`)
-                    .all(nodeId)
-                    .some(raw => {
-                        const row = raw as Row;
-                        const state = rowStr(row, 'state');
-                        // 其他项目的 recovery_required 不抢占健康项目的定时审查；仅本项目的 recovery_required 或节点上活跃手动任务会阻止受理。
-                        if (state === 'recovery_required') return rowStr(row, 'project_id') === command.projectId;
-                        return state === 'accepted' || state === 'executing' || !Object.hasOwn(issues, rowStr(row, 'workspace_id'));
-                    })) {
+                        .all(nodeId)
+                        .some((raw) => {
+                            const row = raw as Row;
+                            const state = rowStr(row, 'state');
+                            // 其他项目的 recovery_required 不抢占健康项目的定时审查；仅本项目的 recovery_required 或节点上活跃手动任务会阻止受理。
+                            if (state === 'recovery_required')
+                                return rowStr(row, 'project_id') === command.projectId;
+                            return (
+                                state === 'accepted' ||
+                                state === 'executing' ||
+                                !Object.hasOwn(issues, rowStr(row, 'workspace_id'))
+                            );
+                        })
+                ) {
                     return command;
                 }
-                db.sql.prepare("UPDATE commands SET state='accepted',updated_at=? WHERE command_id=?").run(now, commandId);
+                db.sql
+                    .prepare("UPDATE commands SET state='accepted',updated_at=? WHERE command_id=?")
+                    .run(now, commandId);
             }
             return this.get(commandId);
         });
@@ -313,7 +471,9 @@ export class Commands {
     cancel(commandId: string): CommandRecord {
         const command = this.get(commandId);
         if (command.state !== 'completed') {
-            this.database.sql.prepare('UPDATE commands SET cancel_requested=1,updated_at=? WHERE command_id=?').run(this.database.now(), commandId);
+            this.database.sql
+                .prepare('UPDATE commands SET cancel_requested=1,updated_at=? WHERE command_id=?')
+                .run(this.database.now(), commandId);
         }
         return this.get(commandId);
     }
@@ -321,9 +481,15 @@ export class Commands {
     requestRecovery(commandId: string, confirmStopped: unknown): CommandRecord {
         const command = this.get(commandId);
         if (confirmStopped !== true || command.state !== 'recovery_required') {
-            throw new CentralError(409, 'recovery_confirmation_required', '仅在确认执行器已停止后请求核验恢复');
+            throw new CentralError(
+                409,
+                'recovery_confirmation_required',
+                '仅在确认执行器已停止后请求核验恢复',
+            );
         }
-        this.database.sql.prepare('UPDATE commands SET recovery_requested=1,updated_at=? WHERE command_id=?').run(this.database.now(), commandId);
+        this.database.sql
+            .prepare('UPDATE commands SET recovery_requested=1,updated_at=? WHERE command_id=?')
+            .run(this.database.now(), commandId);
         return command;
     }
 
@@ -331,7 +497,10 @@ export class Commands {
         if (command.nodeId !== nodeId) throw new CentralError(403, 'forbidden', '任务不属于该节点');
         if (!verifyBinding) return;
         const project = this.database.assertNodeProject(nodeId, command.projectId);
-        if (project.bindingGeneration !== command.bindingGeneration || project.projectConfigRevision !== command.projectConfigRevision) {
+        if (
+            project.bindingGeneration !== command.bindingGeneration ||
+            project.projectConfigRevision !== command.projectConfigRevision
+        ) {
             throw new CentralError(409, 'binding_mismatch', '任务绑定或配置已变化');
         }
     }
@@ -343,7 +512,12 @@ export class Commands {
         if (!['accepted', 'progress', 'result', 'recovery_required'].includes(String(event.type))) {
             throw new CentralError(422, 'bad_request', '事件类型无效');
         }
-        if (event.logs !== undefined && (!Array.isArray(event.logs) || event.logs.length > 400 || event.logs.some(line => typeof line !== 'string' || line.length > 4000))) {
+        if (
+            event.logs !== undefined &&
+            (!Array.isArray(event.logs) ||
+                event.logs.length > 400 ||
+                event.logs.some((line) => typeof line !== 'string' || line.length > 4000))
+        ) {
             throw new CentralError(422, 'bad_request', '日志批次无效');
         }
         validateStageProgress(event);
@@ -352,40 +526,77 @@ export class Commands {
             const command = this.get(commandId);
             this.authorize(nodeId, command);
             if (event.type === 'result') {
-                if (event.result === undefined) throw new CentralError(422, 'bad_request', 'result 事件必须提供 result');
+                if (event.result === undefined)
+                    throw new CentralError(422, 'bad_request', 'result 事件必须提供 result');
                 validateManagedResult(command.operation, event.result);
             } else if (event.type === 'recovery_required') {
                 // 节点重启恢复握手会通过 recovery_required 事件携带 NODE_RESTARTED 诊断结果，但严禁借此夹带非 RECOVERY_REQUIRED 终态。
                 if (event.result !== undefined) {
                     const validated = validateManagedResult(command.operation, event.result);
                     if (validated.outcome.status !== 'RECOVERY_REQUIRED') {
-                        throw new CentralError(422, 'bad_request', 'recovery_required 事件携带的 result 状态必须为 RECOVERY_REQUIRED');
+                        throw new CentralError(
+                            422,
+                            'bad_request',
+                            'recovery_required 事件携带的 result 状态必须为 RECOVERY_REQUIRED',
+                        );
                     }
                 }
             } else if (event.result !== undefined) {
-                throw new CentralError(422, 'bad_request', `${String(event.type)} 事件不允许携带 result`);
+                throw new CentralError(
+                    422,
+                    'bad_request',
+                    `${String(event.type)} 事件不允许携带 result`,
+                );
             }
-            if (event.auditTimeoutStopping !== undefined && (event.auditTimeoutStopping !== true
-                || event.type !== 'progress' || event.result !== undefined || !Array.isArray(event.logs) || !event.logs.length
-                || command.operation !== 'audit' || command.scheduledAudit)) {
+            if (
+                event.auditTimeoutStopping !== undefined &&
+                (event.auditTimeoutStopping !== true ||
+                    event.type !== 'progress' ||
+                    event.result !== undefined ||
+                    !Array.isArray(event.logs) ||
+                    !event.logs.length ||
+                    command.operation !== 'audit' ||
+                    command.scheduledAudit)
+            ) {
                 throw new CentralError(422, 'bad_request', '审查超时停止标记无效');
             }
-            const current = db.sql.prepare('SELECT last_event FROM commands WHERE command_id=?').get(commandId) as Row;
+            const current = db.sql
+                .prepare('SELECT last_event FROM commands WHERE command_id=?')
+                .get(commandId) as Row;
             const lastEvent = rowNum(current, 'last_event');
             const hash = digest(stableJson(event));
-            const previous = db.sql.prepare('SELECT payload FROM events WHERE command_id=? AND sequence=?').get(commandId, sequence) as Row | undefined;
-            if (previous && (JSON.parse(rowStr(previous, 'payload')) as { hash: string }).hash !== hash) throw new CentralError(409, 'event_conflict', '相同事件序号内容不一致');
-            if (sequence > lastEvent + 256) throw new CentralError(409, 'event_gap', '事件缺口过大，请按确认序号重传');
-            if (!previous) db.sql.prepare('INSERT INTO events VALUES (?,?,?)').run(commandId, sequence, JSON.stringify({ hash, event }));
+            const previous = db.sql
+                .prepare('SELECT payload FROM events WHERE command_id=? AND sequence=?')
+                .get(commandId, sequence) as Row | undefined;
+            if (
+                previous &&
+                (JSON.parse(rowStr(previous, 'payload')) as { hash: string }).hash !== hash
+            )
+                throw new CentralError(409, 'event_conflict', '相同事件序号内容不一致');
+            if (sequence > lastEvent + 256)
+                throw new CentralError(409, 'event_gap', '事件缺口过大，请按确认序号重传');
+            if (!previous)
+                db.sql
+                    .prepare('INSERT INTO events VALUES (?,?,?)')
+                    .run(commandId, sequence, JSON.stringify({ hash, event }));
             let next = lastEvent + 1;
             while (true) {
-                const row = db.sql.prepare('SELECT payload FROM events WHERE command_id=? AND sequence=?').get(commandId, next) as Row | undefined;
+                const row = db.sql
+                    .prepare('SELECT payload FROM events WHERE command_id=? AND sequence=?')
+                    .get(commandId, next) as Row | undefined;
                 if (!row) break;
-                const saved = JSON.parse(rowStr(row, 'payload')) as { hash: string; event: NodeEvent };
+                const saved = JSON.parse(rowStr(row, 'payload')) as {
+                    hash: string;
+                    event: NodeEvent;
+                };
                 this.applyEvent(commandId, saved.event);
                 delete saved.event.logs;
-                db.sql.prepare('UPDATE events SET payload=? WHERE command_id=? AND sequence=?').run(JSON.stringify(saved), commandId, next);
-                db.sql.prepare('UPDATE commands SET last_event=? WHERE command_id=?').run(next, commandId);
+                db.sql
+                    .prepare('UPDATE events SET payload=? WHERE command_id=? AND sequence=?')
+                    .run(JSON.stringify(saved), commandId, next);
+                db.sql
+                    .prepare('UPDATE commands SET last_event=? WHERE command_id=?')
+                    .run(next, commandId);
                 next++;
             }
             return { commandId, acknowledged: next - 1 };
@@ -396,77 +607,139 @@ export class Commands {
         const db = this.database;
         const command = this.get(commandId);
         if (event.logs?.length) {
-            const row = db.sql.prepare('SELECT logs_total FROM commands WHERE command_id=?').get(commandId) as Row;
+            const row = db.sql
+                .prepare('SELECT logs_total FROM commands WHERE command_id=?')
+                .get(commandId) as Row;
             let total = rowNum(row, 'logs_total');
-            for (const line of event.logs) db.sql.prepare('INSERT INTO logs VALUES (?,?,?)').run(commandId, total++, line);
-            db.sql.prepare('UPDATE commands SET logs_total=? WHERE command_id=?').run(total, commandId);
-            db.sql.prepare('DELETE FROM logs WHERE command_id=? AND offset<?').run(commandId, Math.max(0, total - 4000));
+            for (const line of event.logs)
+                db.sql.prepare('INSERT INTO logs VALUES (?,?,?)').run(commandId, total++, line);
+            db.sql
+                .prepare('UPDATE commands SET logs_total=? WHERE command_id=?')
+                .run(total, commandId);
+            db.sql
+                .prepare('DELETE FROM logs WHERE command_id=? AND offset<?')
+                .run(commandId, Math.max(0, total - 4000));
         }
         // SPEC §9.6：终态任务的阶段投影、结果与状态不可被迟到进度回写；日志与事件序号确认已在上方与调用方保留。
         if (command.state === 'completed') return;
         const updateStage = () => {
             if (event.stage === undefined && event.stages === undefined) return;
             db.sql
-                .prepare('UPDATE commands SET stage=COALESCE(?,stage),stages=COALESCE(?,stages),updated_at=? WHERE command_id=?')
-                .run(event.stage ?? null, event.stages ? JSON.stringify(event.stages) : null, db.now(), commandId);
+                .prepare(
+                    'UPDATE commands SET stage=COALESCE(?,stage),stages=COALESCE(?,stages),updated_at=? WHERE command_id=?',
+                )
+                .run(
+                    event.stage ?? null,
+                    event.stages ? JSON.stringify(event.stages) : null,
+                    db.now(),
+                    commandId,
+                );
         };
         if (event.result) {
             const before = command.result?.outcome.commitRevision;
-            if (before && event.result.outcome.commitRevision !== before) throw new CentralError(409, 'commit_mismatch', '不能用另一提交替换原执行结果');
-            const proven = command.result && (command.result.outcome.status === 'COMMITTED'
-                || (before && command.result.outcome.status !== 'RECOVERY_REQUIRED'));
-            if (proven && stableJson(command.result!.outcome) !== stableJson(event.result.outcome)) {
-                throw new CentralError(409, 'outcome_mismatch', '已确认的业务提交结果不可被恢复回报覆盖');
+            if (before && event.result.outcome.commitRevision !== before)
+                throw new CentralError(409, 'commit_mismatch', '不能用另一提交替换原执行结果');
+            const proven =
+                command.result &&
+                (command.result.outcome.status === 'COMMITTED' ||
+                    (before && command.result.outcome.status !== 'RECOVERY_REQUIRED'));
+            if (
+                proven &&
+                stableJson(command.result!.outcome) !== stableJson(event.result.outcome)
+            ) {
+                throw new CentralError(
+                    409,
+                    'outcome_mismatch',
+                    '已确认的业务提交结果不可被恢复回报覆盖',
+                );
             }
-            if (proven && command.result!.delivery.state !== 'not_required' && event.result.delivery.state === 'not_required') {
-                throw new CentralError(409, 'delivery_mismatch', '已提交内容的远端交付义务不能被清除');
+            if (
+                proven &&
+                command.result!.delivery.state !== 'not_required' &&
+                event.result.delivery.state === 'not_required'
+            ) {
+                throw new CentralError(
+                    409,
+                    'delivery_mismatch',
+                    '已提交内容的远端交付义务不能被清除',
+                );
             }
             updateStage();
-            const unresolved = event.result.outcome.status === 'RECOVERY_REQUIRED' || ['pending', 'conflict', 'unknown'].includes(event.result.delivery.state);
+            const unresolved =
+                event.result.outcome.status === 'RECOVERY_REQUIRED' ||
+                ['pending', 'conflict', 'unknown'].includes(event.result.delivery.state);
             db.sql
-                .prepare('UPDATE commands SET state=?,result=?,updated_at=?,recovery_requested=0 WHERE command_id=?')
-                .run(unresolved ? 'recovery_required' : 'completed', JSON.stringify(event.result), db.now(), commandId);
+                .prepare(
+                    'UPDATE commands SET state=?,result=?,updated_at=?,recovery_requested=0 WHERE command_id=?',
+                )
+                .run(
+                    unresolved ? 'recovery_required' : 'completed',
+                    JSON.stringify(event.result),
+                    db.now(),
+                    commandId,
+                );
             // recovery-clear 经节点核验工作区干净并解除恢复阻塞后，仅收束有明确结果且无未完成/未证实远端交付提交的原 recovery_required 指令。
-            if (command.operation === 'recovery-clear' && !unresolved
-                && event.result.outcome.status === 'SUCCEEDED' && event.result.outcome.cleared === true) {
+            if (
+                command.operation === 'recovery-clear' &&
+                !unresolved &&
+                event.result.outcome.status === 'SUCCEEDED' &&
+                event.result.outcome.cleared === true
+            ) {
                 const stuck = db.sql
-                    .prepare("SELECT command_id,result FROM commands WHERE project_id=? AND state='recovery_required' AND command_id!=?")
+                    .prepare(
+                        "SELECT command_id,result FROM commands WHERE project_id=? AND state='recovery_required' AND command_id!=?",
+                    )
                     .all(command.projectId, commandId) as Row[];
                 for (const item of stuck) {
                     const prevRaw = rowOptStr(item, 'result');
-                    const prevResult = prevRaw ? JSON.parse(prevRaw) as ManagedResult : undefined;
+                    const prevResult = prevRaw ? (JSON.parse(prevRaw) as ManagedResult) : undefined;
                     if (!canClearRecoveryResult(prevResult)) continue;
                     db.sql
-                        .prepare("UPDATE commands SET state='completed',updated_at=?,recovery_requested=0 WHERE command_id=?")
+                        .prepare(
+                            "UPDATE commands SET state='completed',updated_at=?,recovery_requested=0 WHERE command_id=?",
+                        )
                         .run(db.now(), rowStr(item, 'command_id'));
                 }
             }
         } else {
             if (command.state === 'recovery_required') {
                 // 恢复态下普通迟到进度不得回退已落盘的阶段投影，仅远端交付重试（deliver 阶段）允许推进阶段显示。
-                const isDeliverStageUpdate = event.stage === 'deliver'
-                    || (event.stage === undefined && Boolean(event.stages?.some(entry => entry.stage === 'deliver')));
+                const isDeliverStageUpdate =
+                    event.stage === 'deliver' ||
+                    (event.stage === undefined &&
+                        Boolean(event.stages?.some((entry) => entry.stage === 'deliver')));
                 if (isDeliverStageUpdate) updateStage();
                 return;
             }
             updateStage();
-            const state = event.type === 'recovery_required' ? 'recovery_required' : event.type === 'accepted' ? 'accepted' : 'executing';
-            db.sql.prepare('UPDATE commands SET state=?,updated_at=? WHERE command_id=?').run(state, db.now(), commandId);
+            const state =
+                event.type === 'recovery_required'
+                    ? 'recovery_required'
+                    : event.type === 'accepted'
+                      ? 'accepted'
+                      : 'executing';
+            db.sql
+                .prepare('UPDATE commands SET state=?,updated_at=? WHERE command_id=?')
+                .run(state, db.now(), commandId);
         }
     }
 
     /** 增量日志偏移口径与插件 /jobs/:id（SPEC §6.2）保持完全一致。 */
     logs(commandId: string, since = 0): JsonRecord {
         this.get(commandId);
-        if (!Number.isSafeInteger(since) || since < 0) throw new CentralError(422, 'bad_request', '日志偏移无效');
-        const row = this.database.sql.prepare('SELECT logs_total FROM commands WHERE command_id=?').get(commandId) as Row;
-        const end = rowNum(row, 'logs_total'), start = Math.max(0, end - 4000);
+        if (!Number.isSafeInteger(since) || since < 0)
+            throw new CentralError(422, 'bad_request', '日志偏移无效');
+        const row = this.database.sql
+            .prepare('SELECT logs_total FROM commands WHERE command_id=?')
+            .get(commandId) as Row;
+        const end = rowNum(row, 'logs_total'),
+            start = Math.max(0, end - 4000);
         const reset = since < start || since > end;
         const lines = this.database.sql
             .prepare('SELECT line FROM logs WHERE command_id=? AND offset>=? ORDER BY offset')
             .all(commandId, reset ? start : since) as Row[];
         return {
-            log: lines.map(item => rowStr(item, 'line')),
+            log: lines.map((item) => rowStr(item, 'line')),
             logOffset: end,
             totalLogLines: end,
             earliestLogOffset: start,

@@ -20,7 +20,17 @@ export function runPackIsolated(mode, outDir, extraArgs = []) {
     const stageRoot = path.join(outDir, '.pack-stage');
     const result = spawnSync(
         process.execPath,
-        [PACK_SCRIPT, '--out-dir', outDir, '--cache-dir', cacheDir, '--stage-root', stageRoot, mode, ...extraArgs],
+        [
+            PACK_SCRIPT,
+            '--out-dir',
+            outDir,
+            '--cache-dir',
+            cacheDir,
+            '--stage-root',
+            stageRoot,
+            mode,
+            ...extraArgs,
+        ],
         {
             cwd: REPO_ROOT,
             encoding: 'utf8',
@@ -82,6 +92,9 @@ export async function installArchiveIsolated(t, archivePath, prefix = 'dsh-pkg-i
     });
     await writeFile(path.join(directory, 'package.json'), '{"private":true,"type":"module"}\n');
     await copyFile(archivePath, path.join(directory, 'artifact.tgz'));
-    runNpm('npm install ./artifact.tgz --offline --omit=dev --ignore-scripts --no-audit --no-fund --cache ./cache', directory);
+    runNpm(
+        'npm install ./artifact.tgz --offline --omit=dev --ignore-scripts --no-audit --no-fund --cache ./cache',
+        directory,
+    );
     return directory;
 }

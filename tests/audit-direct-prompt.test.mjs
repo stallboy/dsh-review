@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { renderAuditTemplate, renderPromptText } from '../packages/dsh-plugin/dist/host/audit-prompts.js';
+import {
+    renderAuditTemplate,
+    renderPromptText,
+} from '../packages/dsh-plugin/dist/host/audit-prompts.js';
 
 test('总调度与阶段提示词保留作为数据输入的模板语法且展开生效契约', async () => {
     const note = '变量 {{taskJson}} 与 {{contractText}}\n保留第二行。';
@@ -36,7 +39,18 @@ test('总调度与阶段提示词保留作为数据输入的模板语法且展�
         executionMode: 'headless',
         availableRunners: ['codex', 'dsh-subagent'],
         ownerRouting: { defaultOwner: 'tester' },
-        history: { counts: { open: 1, awaitingVerification: 1, dueDeferred: 0, humanTakeover: 0, acceptedAsIs: 0, blockingRejections: 0 }, knownModules: ['math'], windowDays: 30 },
+        history: {
+            counts: {
+                open: 1,
+                awaitingVerification: 1,
+                dueDeferred: 0,
+                humanTakeover: 0,
+                acceptedAsIs: 0,
+                blockingRejections: 0,
+            },
+            knownModules: ['math'],
+            windowDays: 30,
+        },
         focus: ['正确性'],
         extraRequirements: [],
     });
@@ -58,7 +72,10 @@ test('总调度与阶段提示词保留作为数据输入的模板语法且展�
         acceptance: ['add(1, 2) === 3'],
         gateCommands: ['node --version'],
         ownerRouting: { defaultOwner: 'tester' },
-        candidate: { optionId: 'opt-a', artifactDir: '.ai-review/audits/20261111-120000-src/stage-artifacts/patch-1' },
+        candidate: {
+            optionId: 'opt-a',
+            artifactDir: '.ai-review/audits/20261111-120000-src/stage-artifacts/patch-1',
+        },
         existingIssue: { id: '2026-11/local-fix', note },
     });
     assert.ok(patchPrompt.includes(JSON.stringify(note)));
@@ -68,10 +85,18 @@ test('总调度与阶段提示词保留作为数据输入的模板语法且展�
 test('提示词渲染拒绝越界占位符和变量，并且只替换一遍', () => {
     const fields = ['baseRevision', 'note'];
     const values = { baseRevision: 'abc', note: '{{baseRevision}} 和 {{taskJson}}' };
-    assert.equal(renderPromptText('{{baseRevision}} {{note}} {{baseRevision}}', fields, values),
-        'abc {{baseRevision}} 和 {{taskJson}} abc');
-    assert.throws(() => renderPromptText('{{baseRevision}} {{note}}', fields, { note: '' }), /缺失或越界/);
-    assert.throws(() => renderPromptText('{{baseRevision}} {{note}}', fields, { ...values, extra: '' }), /缺失或越界/);
+    assert.equal(
+        renderPromptText('{{baseRevision}} {{note}} {{baseRevision}}', fields, values),
+        'abc {{baseRevision}} 和 {{taskJson}} abc',
+    );
+    assert.throws(
+        () => renderPromptText('{{baseRevision}} {{note}}', fields, { note: '' }),
+        /缺失或越界/,
+    );
+    assert.throws(
+        () => renderPromptText('{{baseRevision}} {{note}}', fields, { ...values, extra: '' }),
+        /缺失或越界/,
+    );
     assert.throws(() => renderPromptText('{{baseRevision}} {{extra}}', fields, values), /占位符/);
     assert.throws(() => renderPromptText('{{baseRevision}}', fields, values), /占位符/);
 });
@@ -79,6 +104,8 @@ test('提示词渲染拒绝越界占位符和变量，并且只替换一遍', ()
 test('提示词模板的 CRLF 换行统一为 LF，保留输入值中的换行', () => {
     const template = '## 任务数据\r\n{{taskJson}}\r\n\r\n从实际入口';
     const taskJson = '{\r\n  "question": "复核问题"\r\n}';
-    assert.equal(renderPromptText(template, ['taskJson'], { taskJson }),
-        '## 任务数据\n' + taskJson + '\n\n从实际入口');
+    assert.equal(
+        renderPromptText(template, ['taskJson'], { taskJson }),
+        '## 任务数据\n' + taskJson + '\n\n从实际入口',
+    );
 });

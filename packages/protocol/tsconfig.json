@@ -1,8 +1,15 @@
 {
     "compilerOptions": {
-        "target": "ES2022", "module": "NodeNext", "moduleResolution": "NodeNext",
-        "strict": true, "noUncheckedIndexedAccess": true, "skipLibCheck": true,
-        "rootDir": "src", "outDir": "dist", "declaration": true, "types": []
+        "target": "ES2022",
+        "module": "NodeNext",
+        "moduleResolution": "NodeNext",
+        "strict": true,
+        "noUncheckedIndexedAccess": true,
+        "skipLibCheck": true,
+        "rootDir": "src",
+        "outDir": "dist",
+        "declaration": true,
+        "types": []
     },
     "include": ["src/**/*.ts"]
 }
