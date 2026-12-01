@@ -1603,7 +1603,9 @@ test('P2-20C 与 P2-22：渲染 human_decisions[].note，且已有未解决评�
         app.requests.some((r) => r.method === 'GET' && r.path === '/fix-prompt'),
         true,
     );
-    assert.match(app.text(), /MODE-B-PROMPT-TEXT/);
+    const promptArea = app.nodes().find((n) => n.type === 'textarea' && n.props?.readOnly === true);
+    assert.ok(promptArea, '应渲染只读提示词 textarea');
+    assert.match(String(promptArea.props.value ?? ''), /MODE-B-PROMPT-TEXT/);
     app.unmount();
 });
 
