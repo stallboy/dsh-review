@@ -29,6 +29,7 @@ async function startApi(root, dependencies = {}) {
         settings,
         saveSettings: async (next) => next,
         statePath: path.join(stateDir, 'runtime-state.json'),
+        createAuditSession: async () => ({ sessionId: 'sess-finalize-test' }),
         ...dependencies,
     });
     await api.init();
@@ -95,7 +96,7 @@ test('G20/G1：手动租约 → 阻塞共享写 → finalize 生成纯索引目�
     const { base } = await startApi(root);
 
     const manual = await (
-        await fetch(`${base}/audit/manual`, {
+        await fetch(`${base}/audit/session`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ targetPath: '', note: '' }),
@@ -166,7 +167,7 @@ test('I12：收尾在读取草稿或创建正式档案前拒绝重定向的祖�
                 body: JSON.stringify(body),
             })
         ).json();
-    const { auditId, reportPath } = await post('/audit/manual', { targetPath: '' });
+    const { auditId, reportPath } = await post('/audit/session', { targetPath: '' });
     const parent = path.join(root, '.ai-review', 'audits');
     const redirected = path.join(outside, auditId);
     await mkdir(redirected, { recursive: true });
@@ -231,7 +232,7 @@ test('提交钩子拒绝收尾时返回 ABORTED 并保留租约', async () => {
                 body: JSON.stringify(body),
             })
         ).json();
-    const { auditId } = await post('/audit/manual', { targetPath: '' });
+    const { auditId } = await post('/audit/session', { targetPath: '' });
     const { jobId } = await post('/audit/finalize', { auditId });
     const job = await waitForJob(base, jobId);
     assert.equal(job.result.status, 'ABORTED', JSON.stringify(job.result));
@@ -312,7 +313,7 @@ test('AC-RECOVERY-01：自动收尾提交结果不明时阻断 /audit/finalize �
 test('G20：未配置 reviewers.yml 启动手动审查返回 412；配置后重复 finalize 拒绝、release 需显式确认停止', async () => {
     const root = await createGitFixture();
     const { base } = await startApi(root);
-    const precheck = await fetch(`${base}/audit/manual`, {
+    const precheck = await fetch(`${base}/audit/session`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ targetPath: '', note: '' }),
@@ -321,7 +322,7 @@ test('G20：未配置 reviewers.yml 启动手动审查返回 412；配置后重�
 
     await ensureReviewers(root);
     const manual = await (
-        await fetch(`${base}/audit/manual`, {
+        await fetch(`${base}/audit/session`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ targetPath: '', note: '' }),
@@ -389,7 +390,7 @@ test('G3：owner 填错的候选不进入共享提交（VALIDATION_FAILED + 目�
     await ensureReviewers(root);
     const { base } = await startApi(root);
     const manual = await (
-        await fetch(`${base}/audit/manual`, {
+        await fetch(`${base}/audit/session`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ targetPath: '', note: '' }),
@@ -421,7 +422,7 @@ test('收尾拒绝重复键和缺失字段，Job 保留原始格式错误', asyn
                 body: JSON.stringify(data),
             })
         ).json();
-    const { auditId } = await post('/audit/manual', { targetPath: '', note: '' });
+    const { auditId } = await post('/audit/session', { targetPath: '', note: '' });
     const duplicate = '20261109-duplicate-owner';
     const missing = '20261109-missing-owner';
     const valid = '20261109-valid-owner';
@@ -464,7 +465,7 @@ test('草稿 audit.md 缺失必填字段时收尾返回 ABORTED 且保留现场'
                 body: JSON.stringify(data),
             })
         ).json();
-    const { auditId, reportPath } = await post('/audit/manual', { targetPath: '', note: '' });
+    const { auditId, reportPath } = await post('/audit/session', { targetPath: '', note: '' });
     const head = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
     const auditAbs = path.join(root, reportPath);
     await mkdir(path.dirname(auditAbs), { recursive: true });

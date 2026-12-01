@@ -3,7 +3,13 @@ import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { PROTOCOL_VERSION } from '@dsh-review/protocol';
-import { inspectVcsDirectory } from '../host/settings.js';
+import {
+    inspectVcsDirectory,
+    normalizeNodeExecutionSettings,
+    normalizePartialNodeExecutionSettings,
+    validateNodeExecutionSettings,
+} from '../host/settings.js';
+import type { NodeExecutionSettings } from '../host/types.js';
 import {
     startManagedNode,
     type ManagedHandle,
@@ -46,7 +52,6 @@ interface ControllerOptions {
     resolveCredential?: (reference: string) => Promise<string | undefined>;
     auditSessions?: ManagedConfiguration['auditSessions'];
     localEntry?: URL;
-    beforeConfigure?: () => void;
 }
 
 export class ConnectionController {
@@ -80,8 +85,8 @@ export class ConnectionController {
         reachable: boolean;
     };
     private inflightPollStatus?: Promise<{ status: NodeStatus | null; reachable: boolean }>;
-    private legacy = false;
-    private legacyConnection: { centerUrl: string; nodeId: string } | null = null;
+    private staticManaged = false;
+    private staticManagedConnection: { centerUrl: string; nodeId: string } | null = null;
     private claimed = false;
     private readonly logs: string[] = [];
 
@@ -187,20 +192,20 @@ export class ConnectionController {
             (await readJson<ConnectionSecrets>(
                 path.join(this.options.directory, 'connection-secrets.json'),
             )) ?? this.secrets;
-        this.legacy =
+        this.staticManaged =
             !this.config && existsSync(path.join(this.options.directory, 'managed-node.json'));
-        if (this.legacy) {
+        if (this.staticManaged) {
             const saved = await readJson<{ centerUrl?: unknown; nodeId?: unknown }>(
                 path.join(this.options.directory, 'managed-node.json'),
             );
             try {
                 if (saved && typeof saved.nodeId === 'string')
-                    this.legacyConnection = {
+                    this.staticManagedConnection = {
                         centerUrl: normalizeCenterUrl(saved.centerUrl),
                         nodeId: saved.nodeId,
                     };
             } catch {
-                this.record('旧托管中央地址无效，请检查 managed-node.json');
+                this.record('静态托管节点中央地址无效，请检查 managed-node.json');
             }
         }
         if (
@@ -602,12 +607,19 @@ export class ConnectionController {
             }
         }
         const active = profile.workspaces.filter((workspace) => workspace.enabled);
+        const nodeDefaults = normalizeNodeExecutionSettings(config.executionSettings);
         this.node = await startManagedNode(
             {
                 centerUrl: config.centerUrl,
                 ...credentials,
                 pauseAdmission: true,
-                workspaces: profile.workspaces.map((workspace) => ({ ...workspace })),
+                workspaces: profile.workspaces.map((workspace) => ({
+                    ...workspace,
+                    settings: {
+                        ...nodeDefaults,
+                        ...normalizePartialNodeExecutionSettings(workspace.settings),
+                    },
+                })),
                 boundProjects: state.projects,
                 ...(this.options.auditSessions
                     ? { auditSessions: this.options.auditSessions }
@@ -678,9 +690,9 @@ export class ConnectionController {
     }
 
     private async idle(includeCentral = false): Promise<NodeStatus | null> {
-        if (this.legacy)
+        if (this.staticManaged)
             throw new Error(
-                '检测到旧 managed-node.json；请先在原中央处理未决任务，停用旧托管配置并重启插件，再应用新连接。旧执行记录不会自动迁移',
+                '当前节点处于静态托管模式（managed-node.json）；请先在原中央处理未决任务，停用静态托管配置并重启插件，再应用新的交互连接。静态托管执行记录不会自动迁移',
             );
         if (!this.config?.centralId) return null;
         const { centralId, centerUrl, enabled } = this.config;
@@ -788,7 +800,7 @@ export class ConnectionController {
     private async applyConnection(input: Record<string, unknown>): Promise<void> {
         if (input.mode !== 'local' && input.mode !== 'external')
             throw new Error('请选择中央连接方式');
-        if (this.legacy) await this.idle();
+        if (this.staticManaged) await this.idle();
         const mode = input.mode;
         const reviewIdentity =
             typeof input.reviewIdentity === 'string'
@@ -939,7 +951,6 @@ export class ConnectionController {
                     : undefined);
             if (priorProfile) priorProfile.centerUrl = prior.centerUrl;
         }
-        this.options.beforeConfigure?.();
         this.claimed = true;
         await this.shutdown(false);
         await this.runtime.discardReplaced();
@@ -950,6 +961,7 @@ export class ConnectionController {
             centerUrl,
             centralId,
             reviewIdentity: mode === 'local' ? reviewIdentity : '',
+            ...(prior?.executionSettings ? { executionSettings: prior.executionSettings } : {}),
             profiles,
             ...(prior?.forcedStopped ? { forcedStopped: true } : {}),
         };
@@ -973,7 +985,11 @@ export class ConnectionController {
             this.withOwnership(async () => {
                 if (!this.config) return;
                 if (forceCentralId !== undefined) {
-                    if (this.legacy || !forceCentralId || this.config.centralId !== forceCentralId)
+                    if (
+                        this.staticManaged ||
+                        !forceCentralId ||
+                        this.config.centralId !== forceCentralId
+                    )
                         throw new Error('当前连接已变化，请重新确认强制退出');
                     if (!this.config.enabled) return;
                     const stopped: ConnectionConfig = {
@@ -1223,6 +1239,106 @@ export class ConnectionController {
         );
     }
 
+    /** 更新节点默认执行配置或单工作副本覆盖配置（SPEC §6.4 / AC-SETTINGS-01），不经中央下发。 */
+    async updateSettings(input: Record<string, unknown>): Promise<void> {
+        return this.run(() =>
+            this.withOwnership(async () => {
+                if (this.staticManaged) await this.idle();
+                if (!this.config) throw new Error('请先保存或启用中央连接后再配置节点执行参数');
+                const scope = input.scope === 'workspace' ? 'workspace' : 'node';
+                const currentDefaults = normalizeNodeExecutionSettings(
+                    this.config.executionSettings,
+                );
+                const profile = this.config.profiles[this.config.centralId];
+
+                let nextDefaults = currentDefaults;
+                let nextWorkspaces = profile ? structuredClone(profile.workspaces) : undefined;
+
+                if (scope === 'node') {
+                    if (!input.settings || typeof input.settings !== 'object') {
+                        throw new Error('节点执行配置格式无效');
+                    }
+                    nextDefaults = normalizeNodeExecutionSettings(
+                        input.settings as Partial<NodeExecutionSettings>,
+                        currentDefaults,
+                    );
+                    const allRoots = Object.values(this.config.profiles).flatMap((p) =>
+                        p.workspaces.filter((w) => !w.settings?.shadowGitRoot).map((w) => w.root),
+                    );
+                    const errors = await validateNodeExecutionSettings(nextDefaults, allRoots);
+                    if (errors.length > 0) throw new Error(errors.join('；'));
+                } else {
+                    const workspaceId =
+                        typeof input.workspaceId === 'string' ? input.workspaceId.trim() : '';
+                    if (!workspaceId || !nextWorkspaces) throw new Error('目标工作副本不存在');
+                    const target = nextWorkspaces.find((w) => w.workspaceId === workspaceId);
+                    if (!target) throw new Error('目标工作副本不存在');
+                    if (input.settings === null) {
+                        delete target.settings;
+                    } else if (input.settings && typeof input.settings === 'object') {
+                        const partial = normalizePartialNodeExecutionSettings(
+                            input.settings as Partial<NodeExecutionSettings>,
+                        );
+                        const effective = { ...currentDefaults, ...partial };
+                        const errors = await validateNodeExecutionSettings(effective, [
+                            target.root,
+                        ]);
+                        if (errors.length > 0) throw new Error(errors.join('；'));
+                        target.settings = Object.keys(partial).length > 0 ? partial : undefined;
+                    } else {
+                        throw new Error('工作副本执行配置格式无效');
+                    }
+                }
+
+                const shouldReconnect = Boolean(this.config.enabled && this.phase === 'ready');
+                let state: NodeStatus | null = null;
+                if (shouldReconnect) {
+                    state = await this.idle();
+                    this.clearRemoteStatusCache();
+                    this.phase = 'starting';
+                }
+
+                const previousDefaults = this.config.executionSettings;
+                const previousWorkspaces = profile?.workspaces;
+                try {
+                    if (shouldReconnect) {
+                        const node = this.node;
+                        this.node = null;
+                        if (node) await node.stop();
+                        else if (state?.instanceId) {
+                            await this.request(
+                                this.config.centerUrl,
+                                'node-api/v1/disconnect',
+                                this.secrets.nodes[this.config.centralId]!.token,
+                                { instanceId: state.instanceId },
+                            );
+                        }
+                    }
+                    this.config.executionSettings = nextDefaults;
+                    if (profile && nextWorkspaces) profile.workspaces = nextWorkspaces;
+                    await this.persist();
+                    if (shouldReconnect) {
+                        await this.connectNode();
+                        await this.persist();
+                        this.connectGateway();
+                        this.phase = 'ready';
+                        this.error = '';
+                        this.issue = undefined;
+                    }
+                } catch (error) {
+                    if (!shouldReconnect) {
+                        this.config.executionSettings = previousDefaults;
+                        if (profile && previousWorkspaces) profile.workspaces = previousWorkspaces;
+                    } else {
+                        this.phase = 'error';
+                        this.fail(error, '应用节点执行配置失败');
+                    }
+                    throw error;
+                }
+            }),
+        );
+    }
+
     private async fetchRemoteStatus(
         config: ConnectionConfig,
         token: string | undefined,
@@ -1348,16 +1464,18 @@ export class ConnectionController {
                     : [];
             },
         );
+        const executionSettings = normalizeNodeExecutionSettings(config?.executionSettings);
         return {
             controlToken: this.controlToken,
             configured: this.configured,
-            legacy: this.legacy,
+            staticManaged: this.staticManaged,
             enabled: config?.enabled ?? false,
-            mode: config?.mode ?? (this.legacy ? 'external' : 'local'),
-            centerUrl: config?.centerUrl ?? this.legacyConnection?.centerUrl ?? '',
+            mode: config?.mode ?? (this.staticManaged ? 'external' : 'local'),
+            centerUrl: config?.centerUrl ?? this.staticManagedConnection?.centerUrl ?? '',
             centralId: config?.centralId ?? '',
-            nodeId: profile?.nodeId ?? this.legacyConnection?.nodeId ?? '',
+            nodeId: profile?.nodeId ?? this.staticManagedConnection?.nodeId ?? '',
             reviewIdentity: config?.reviewIdentity ?? '',
+            executionSettings,
             phase: this.phase,
             serverReachable,
             nodeOnline,
@@ -1367,7 +1485,15 @@ export class ConnectionController {
             candidates: await this.options.candidates(sessionId),
             projects: projects.map((workspace) => {
                 const workspaceIssue = this.node?.workspaceIssue(workspace.workspaceId);
-                return workspaceIssue ? { ...workspace, workspaceIssue } : workspace;
+                const effectiveSettings = {
+                    ...executionSettings,
+                    ...normalizePartialNodeExecutionSettings(workspace.settings),
+                };
+                return {
+                    ...workspace,
+                    effectiveSettings,
+                    ...(workspaceIssue ? { workspaceIssue } : {}),
+                };
             }),
             logs: [...this.logs],
             hasCredentials: Boolean(config && this.secrets.nodes[config.centralId]),
@@ -1436,6 +1562,7 @@ export class ConnectionController {
             } else if (endpoint === '/forget') await this.forget(input);
             else if (endpoint === '/projects')
                 await this.project(input, url.searchParams.get('sessionId') ?? undefined);
+            else if (endpoint === '/settings') await this.updateSettings(input);
             else {
                 res.writeHead(404);
                 res.end();

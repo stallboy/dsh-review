@@ -486,31 +486,85 @@ test('缺失工作副本时连接和其他项目继续运行，故障项目仍�
     }
 });
 
-test('旧托管状态只返回安全中央地址与节点标识而不暴露凭据引用', async (t) => {
+test('静态托管状态只返回安全中央地址与节点标识而不暴露凭据引用', async (t) => {
     const { value, directory, ConnectionController } = await controller(t);
     await value.stop();
     await writeFile(
         path.join(directory, 'managed-node.json'),
         JSON.stringify({
-            centerUrl: 'https://legacy.example.test/',
-            nodeId: 'legacy-node',
-            tokenReference: 'LEGACY_PRIVATE_REFERENCE',
+            centerUrl: 'https://static.example.test/',
+            nodeId: 'static-node',
+            tokenReference: 'STATIC_PRIVATE_REFERENCE',
             workspaces: [],
         }),
     );
-    const legacy = new ConnectionController({ directory, candidates: async () => [] });
-    t.after(() => legacy.stop());
-    await legacy.init();
-    const status = await legacy.status();
-    assert.equal(status.legacy, true);
+    const staticCtrl = new ConnectionController({ directory, candidates: async () => [] });
+    t.after(() => staticCtrl.stop());
+    await staticCtrl.init();
+    const status = await staticCtrl.status();
+    assert.equal(status.staticManaged, true);
     assert.equal(status.phase, 'stopped');
-    assert.equal(status.centerUrl, 'https://legacy.example.test/');
-    assert.equal(status.nodeId, 'legacy-node');
-    assert.equal(JSON.stringify(status).includes('LEGACY_PRIVATE_REFERENCE'), false);
+    assert.equal(status.centerUrl, 'https://static.example.test/');
+    assert.equal(status.nodeId, 'static-node');
+    assert.equal(JSON.stringify(status).includes('STATIC_PRIVATE_REFERENCE'), false);
     await assert.rejects(
-        legacy.apply({ mode: 'local', reviewIdentity: '新身份' }),
-        /旧 managed-node/,
+        staticCtrl.apply({ mode: 'local', reviewIdentity: '新身份' }),
+        /静态托管模式/,
     );
+});
+
+test('AC-SETTINGS-01：节点默认执行配置与单工作副本覆盖持久化、校验 shadowGitRoot 边界并更新执行哈希', async (t) => {
+    const root = await createGitFixture();
+    const { discoverCandidates } = await import('../packages/dsh-plugin/dist/connection/config.js');
+    const candidates = () => discoverCandidates([{ root }]);
+    const { value } = await controller(t, { candidates });
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await value.apply({ mode: 'local', reviewIdentity: '配置审核者' });
+    await value.project({ candidateId: (await candidates())[0].id, enabled: true });
+
+    const before = await value.status();
+    const workspaceId = before.projects[0].workspaceId;
+    assert.deepEqual(before.executionSettings.stageExecutors, ['codex', 'claude']);
+
+    await value.updateSettings({
+        scope: 'node',
+        settings: {
+            stageExecutors: ['claude-code'],
+            gateTimeoutMs: 120_000,
+            syncBeforeApprove: false,
+        },
+    });
+    const afterNode = await value.status();
+    assert.deepEqual(afterNode.executionSettings.stageExecutors, ['claude']);
+    assert.equal(afterNode.executionSettings.gateTimeoutMs, 120_000);
+    assert.equal(afterNode.executionSettings.syncBeforeApprove, false);
+    assert.equal(afterNode.projects[0].effectiveSettings.gateTimeoutMs, 120_000);
+
+    // 禁止将 shadowGitRoot 放在工作副本目录内部
+    await assert.rejects(
+        value.updateSettings({
+            scope: 'workspace',
+            workspaceId,
+            settings: { shadowGitRoot: path.join(root, '.shadow') },
+        }),
+        /shadowGitRoot 不能位于仓库工作副本内部/,
+    );
+
+    // 单工作副本覆盖 + 恢复继承节点默认
+    await value.updateSettings({
+        scope: 'workspace',
+        workspaceId,
+        settings: { gateTimeoutMs: 300_000, stageExecutors: [] },
+    });
+    const afterWs = await value.status();
+    assert.equal(afterWs.projects[0].effectiveSettings.gateTimeoutMs, 300_000);
+    assert.deepEqual(afterWs.projects[0].effectiveSettings.stageExecutors, []);
+    assert.equal(afterWs.executionSettings.gateTimeoutMs, 120_000);
+
+    await value.updateSettings({ scope: 'workspace', workspaceId, settings: null });
+    const afterReset = await value.status();
+    assert.equal(afterReset.projects[0].effectiveSettings.gateTimeoutMs, 120_000);
+    assert.deepEqual(afterReset.projects[0].effectiveSettings.stageExecutors, ['claude']);
 });
 
 test('故障修复不能停用或接管仍有活动执行实例的项目', async (t) => {

@@ -25,8 +25,6 @@ import {
 } from './api-context.js';
 import {
     handleAuditFinalize,
-    handleAuditManual,
-    handleAuditPrompt,
     handleAuditRelease,
     handleAuditSession,
     handleAuditStart,
@@ -36,17 +34,10 @@ import {
     runAuditStageForSession,
 } from './api-audit.js';
 import {
-    FixSessionRegistry,
-    handleCreateFixSession,
-    handleReleaseFixSession,
-} from './api-fix-session.js';
-import {
     handleAudits,
     handleCandidate,
     handleDiff,
     handleFindings,
-    handleFixPrompt,
-    handleGetSettings,
     handleHealth,
     handlePatch,
     handleQueue,
@@ -61,7 +52,6 @@ import {
     handleCommentsBatch,
     handleCommentStatus,
     handleFindingDecision,
-    handlePutSettings,
     handleRebase,
     handleResume,
     handleReviewersInit,
@@ -138,7 +128,6 @@ export class ReviewApi implements ApiHost {
     readonly recoveryStore: RepoRecoveryStore;
     readonly auditJobFinishes = new Map<string, (result?: unknown) => void>();
     readonly auditJobLeases = new Map<string, string>();
-    readonly fixSessionRegistry: FixSessionRegistry;
     private readonly repoLock = new RepoLock();
     private readonly caches = new ReadModelCaches();
     private readonly runtimeCache = new Map<string, Runtime>();
@@ -172,11 +161,9 @@ export class ReviewApi implements ApiHost {
               );
         this.auditLifecycle = new AuditLifecycle(new FileLeaseStore(stateFile));
         this.recoveryStore = new RepoRecoveryStore(recoveryFile);
-        this.fixSessionRegistry = new FixSessionRegistry(stateFile, this.recoveryStore);
         this.initPromise = Promise.all([
             this.auditLifecycle.load(),
             this.recoveryStore.load(),
-            this.fixSessionRegistry.load(),
         ]).then(() => undefined);
     }
 
@@ -196,12 +183,6 @@ export class ReviewApi implements ApiHost {
         this.settings = { ...next };
         this.runtimeCache.clear();
     }
-
-    readonly fixSessionGuard = {
-        activeFor: (root: string) => this.fixSessionRegistry.activeFor(root),
-        releaseVerified: (root: string, runtime: Runtime) =>
-            this.fixSessionRegistry.releaseVerified(root, runtime, this.deps.stopAuditSession),
-    };
 
     async ready(): Promise<void> {
         await this.initPromise;
@@ -264,17 +245,6 @@ export class ReviewApi implements ApiHost {
                 'conflict',
                 `仓库存在未释放的审查租约（${lease.auditId}，状态 ${lease.state}），请先完成收尾或确认停止后释放`,
                 { auditId: lease.auditId, leaseState: lease.state },
-            );
-        }
-        const fix = root
-            ? this.fixSessionRegistry.activeFor(root)
-            : this.fixSessionRegistry.anyActive();
-        if (fix) {
-            throw new ApiError(
-                409,
-                'conflict',
-                `工作副本正被交互式提案会话占用（${fix.candidateId} / session ${fix.sessionId || '启动中'}），请先收尾或停止会话`,
-                { fixSession: fix },
             );
         }
     }
@@ -487,10 +457,6 @@ export class ReviewApi implements ApiHost {
                 switch (`${route.method} ${route.path}`) {
                     case 'GET /health':
                         return handleHealth(this, req, res, url);
-                    case 'GET /settings':
-                        return handleGetSettings(this, req, res, url);
-                    case 'PUT /settings':
-                        return handlePutSettings(this, req, res);
                     case 'GET /queue':
                         return handleQueue(this, req, res, url, this.caches);
                     case 'GET /candidate':
@@ -499,10 +465,6 @@ export class ReviewApi implements ApiHost {
                         return handlePatch(this, req, res, url);
                     case 'GET /diff':
                         return handleDiff(this, req, res, url);
-                    case 'GET /fix-prompt':
-                        return handleFixPrompt(this, req, res, url);
-                    case 'GET /audit/prompt':
-                        return handleAuditPrompt(this, req, res, url);
                     case 'GET /jobs':
                         return sendJson(res, 200, { jobs: this.jobManager.list() });
                     case 'GET /jobs/:id': {
@@ -529,8 +491,6 @@ export class ReviewApi implements ApiHost {
                         return handleAudits(this, req, res, url);
                     case 'GET /findings':
                         return handleFindings(this, req, res, url);
-                    case 'GET /client-entry':
-                        return sendJson(res, 200, { entry: this.deps.clientEntry?.() ?? null });
 
                     case 'POST /reviewers/init':
                         return handleReviewersInit(this, req, res, url);
@@ -552,16 +512,6 @@ export class ReviewApi implements ApiHost {
                         return handleAiFix(this, req, res, url);
                     case 'POST /rebase':
                         return handleRebase(this, req, res, url);
-                    case 'POST /fix-session':
-                        return handleCreateFixSession(this, req, res, url, this.fixSessionRegistry);
-                    case 'POST /fix-session/release':
-                        return handleReleaseFixSession(
-                            this,
-                            req,
-                            res,
-                            url,
-                            this.fixSessionRegistry,
-                        );
                     case 'POST /candidate/finalize':
                         return handleCandidateFinalize(this, req, res, url);
                     case 'POST /sync':
@@ -571,8 +521,6 @@ export class ReviewApi implements ApiHost {
                         return handleAuditSession(this, req, res, url);
                     case 'POST /audit':
                         return handleAuditStart(this, req, res, url);
-                    case 'POST /audit/manual':
-                        return handleAuditManual(this, req, res, url);
                     case 'POST /audit/finalize':
                         return handleAuditFinalize(this, req, res, url);
                     case 'POST /audit/release':

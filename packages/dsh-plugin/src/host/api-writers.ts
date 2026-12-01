@@ -41,7 +41,6 @@ import {
 } from './types.js';
 
 export {
-    handlePutSettings,
     handleReviewersInit,
     handleComment,
     handleCommentsBatch,
@@ -763,21 +762,12 @@ export async function handleCandidateFinalize(
     const selection = requireSelectionFrom(body);
 
     const runtime = await host.runtimeFor(url);
-    // 允许在提案会话占用期间收尾当前修订，但存在活动审查租约或其他问题的提案占用时必须互斥阻塞
     const blockingAudit = host.auditLifecycle.blockingLeaseFor(runtime.root);
     if (blockingAudit) {
         throw new ApiError(
             409,
             'conflict',
             `仓库审查进行中（${blockingAudit.auditId}），禁止并发执行提案收尾`,
-        );
-    }
-    const activeFix = host.fixSessionGuard.activeFor(runtime.root);
-    if (activeFix && activeFix.candidateId !== id) {
-        throw new ApiError(
-            409,
-            'conflict',
-            `当前工作副本被问题 ${activeFix.candidateId} 的提案会话占用，禁止收尾其他问题 ${id}`,
         );
     }
     const actor = await host.ownerFor(runtime.root);
@@ -815,39 +805,8 @@ export async function handleCandidateFinalize(
                     message: `仓库审查进行中（${blockingAuditNow.auditId}），禁止并发执行提案收尾`,
                 };
             }
-            const currentFix = host.fixSessionGuard.activeFor(runtime.root);
-            if (currentFix && currentFix.candidateId !== id) {
-                return {
-                    status: 'ABORTED',
-                    reason: 'STATE_CONFLICT',
-                    message: `当前工作副本被问题 ${currentFix.candidateId} 的提案会话占用，禁止收尾 ${id}`,
-                };
-            }
-            if (currentFix?.sessionId && host.deps.stopAuditSession) {
-                const stopped = await host.deps
-                    .stopAuditSession(currentFix.sessionId, ctx.signal, Promise.resolve(true))
-                    .catch(() => false);
-                if (!stopped) {
-                    const detail = `无法确认提案会话 ${currentFix.sessionId} 已完全停止`;
-                    // AC-RECOVERY-01：会话停止不明进入 RECOVERY_REQUIRED 前必须持久化恢复阻塞标记。
-                    await host.recoveryStore
-                        .markRecoveryRequired(runtime.root, {
-                            kind: 'commit',
-                            reason: 'SYNC_STATE_UNKNOWN',
-                            detail,
-                            candidateId: id,
-                        })
-                        .catch(() => undefined);
-                    return {
-                        status: 'RECOVERY_REQUIRED',
-                        reason: 'SYNC_STATE_UNKNOWN',
-                        detail,
-                        message: '提案会话未能确认停止，暂不收尾提交',
-                    };
-                }
-            }
             const currentBase = (await runtime.vcs.getCurrentBase()) ?? '';
-            const outcome = await verifyAndCommitModeBProposal({
+            return verifyAndCommitModeBProposal({
                 host,
                 runtime,
                 id,
@@ -859,10 +818,6 @@ export async function handleCandidateFinalize(
                 revertBusinessBeforeVerify: false,
                 log: ctx.log,
             });
-            if (outcome.status === 'COMMITTED') {
-                await host.fixSessionGuard.releaseVerified(runtime.root, runtime);
-            }
-            return outcome;
         });
     });
 

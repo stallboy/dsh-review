@@ -1,16 +1,16 @@
-/** 声明式 HTTP 路由表（SPEC §6.2–§6.3）。单一归属控制互斥、恢复阻塞、锁类别与路由分派，废弃旧端点不再注册。 */
+/** 声明式内部引擎路由表（SPEC §6.2–§6.3）。仅供节点进程内 ManagedOperations 调用；废止的纯本地端点与旧端点不再注册。 */
 
-export type RouteCategory = 'read' | 'config_write' | 'repo_write' | 'audit_control';
+export type RouteCategory = 'read' | 'repo_write' | 'audit_control';
 
 export interface RouteDefinition {
-    method: 'GET' | 'POST' | 'PUT';
+    method: 'GET' | 'POST';
     path: string;
     /** 路径前缀匹配，用于带参数段（如 /jobs/:id）。 */
     pattern?: RegExp;
     category: RouteCategory;
-    /** 是否在存在活动审查租约或提案会话占用时阻塞。 */
+    /** 是否在存在活动审查租约时阻塞。 */
     blockedByActiveAudit: boolean;
-    /** 是否在仓库处于持久化 RECOVERY_REQUIRED 态时阻塞（仅 /recovery/clear 与 /fix-session/release 豁免，对齐 AC-RECOVERY-01）。 */
+    /** 是否在仓库处于持久化 RECOVERY_REQUIRED 态时阻塞（仅 /recovery/clear 豁免，对齐 AC-RECOVERY-01）。 */
     blockedByRecovery: boolean;
     /** 是否需要在进程内 repo 锁中执行。 */
     requiresRepoLock: boolean;
@@ -21,14 +21,6 @@ export const ROUTES: readonly RouteDefinition[] = [
     {
         method: 'GET',
         path: '/health',
-        category: 'read',
-        blockedByActiveAudit: false,
-        blockedByRecovery: false,
-        requiresRepoLock: false,
-    },
-    {
-        method: 'GET',
-        path: '/settings',
         category: 'read',
         blockedByActiveAudit: false,
         blockedByRecovery: false,
@@ -61,22 +53,6 @@ export const ROUTES: readonly RouteDefinition[] = [
     {
         method: 'GET',
         path: '/diff',
-        category: 'read',
-        blockedByActiveAudit: false,
-        blockedByRecovery: false,
-        requiresRepoLock: false,
-    },
-    {
-        method: 'GET',
-        path: '/fix-prompt',
-        category: 'read',
-        blockedByActiveAudit: false,
-        blockedByRecovery: false,
-        requiresRepoLock: false,
-    },
-    {
-        method: 'GET',
-        path: '/audit/prompt',
         category: 'read',
         blockedByActiveAudit: false,
         blockedByRecovery: false,
@@ -123,24 +99,8 @@ export const ROUTES: readonly RouteDefinition[] = [
         blockedByRecovery: false,
         requiresRepoLock: false,
     },
-    {
-        method: 'GET',
-        path: '/client-entry',
-        category: 'read',
-        blockedByActiveAudit: false,
-        blockedByRecovery: false,
-        requiresRepoLock: false,
-    },
 
-    // 配置与工作区初始化
-    {
-        method: 'PUT',
-        path: '/settings',
-        category: 'config_write',
-        blockedByActiveAudit: false,
-        blockedByRecovery: false,
-        requiresRepoLock: false,
-    },
+    // 工作区初始化
     {
         method: 'POST',
         path: '/reviewers/init',
@@ -150,7 +110,7 @@ export const ROUTES: readonly RouteDefinition[] = [
         requiresRepoLock: true,
     },
 
-    // 审查编排与租约控制（RECOVERY_REQUIRED 期间阻断全部 /audit*，仅 /recovery/clear 与 /fix-session/release 豁免，对齐 AC-RECOVERY-01）
+    // 审查编排与租约控制（RECOVERY_REQUIRED 期间阻断全部 /audit*，仅 /recovery/clear 豁免，对齐 AC-RECOVERY-01）
     {
         method: 'POST',
         path: '/audit/session',
@@ -162,14 +122,6 @@ export const ROUTES: readonly RouteDefinition[] = [
     {
         method: 'POST',
         path: '/audit',
-        category: 'audit_control',
-        blockedByActiveAudit: false,
-        blockedByRecovery: true,
-        requiresRepoLock: false,
-    },
-    {
-        method: 'POST',
-        path: '/audit/manual',
         category: 'audit_control',
         blockedByActiveAudit: false,
         blockedByRecovery: true,
@@ -209,7 +161,7 @@ export const ROUTES: readonly RouteDefinition[] = [
         requiresRepoLock: false,
     },
 
-    // 11 个问题共享写端点 + sync（统一 {id, ...guard}）
+    // 11 个问题共享写操作 + candidate/finalize + sync（统一 {id, ...guard}）
     {
         method: 'POST',
         path: '/comments',
@@ -280,22 +232,6 @@ export const ROUTES: readonly RouteDefinition[] = [
         category: 'repo_write',
         blockedByActiveAudit: true,
         blockedByRecovery: true,
-        requiresRepoLock: true,
-    },
-    {
-        method: 'POST',
-        path: '/fix-session',
-        category: 'repo_write',
-        blockedByActiveAudit: true,
-        blockedByRecovery: true,
-        requiresRepoLock: false,
-    },
-    {
-        method: 'POST',
-        path: '/fix-session/release',
-        category: 'audit_control',
-        blockedByActiveAudit: false,
-        blockedByRecovery: false,
         requiresRepoLock: true,
     },
     {

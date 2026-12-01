@@ -343,28 +343,19 @@ test('§11/AC-PROMPT-01：系统提示词与审查提示词包含完整 9 种 au
     }
 });
 
-test('§10/AC-UI-01：Client 包含统一入口且不包含已移除的历史遗留入口', async () => {
+test('§10/AC-PLUGIN-CENTRAL-08：插件前端包含中央连接与工作台入口，且不含已移除的纯本地与历史遗留入口', async () => {
     const source = await readFile(
         new URL('../packages/dsh-plugin/dist/client.js', import.meta.url),
         'utf8',
     );
-    for (const endpoint of [
-        '/audit/manual',
-        '/audit/finalize',
-        '/audit/release',
-        '/fix-session',
-        '/fix-prompt',
-        '/finding/decision',
-        '/reviewers/init',
-    ]) {
-        assert.ok(
-            source.includes(`'${endpoint}'`) ||
-                source.includes(`"${endpoint}"`) ||
-                source.includes(`${endpoint}?`),
-            `Client 缺少 ${endpoint}`,
-        );
+    for (const endpoint of ['/dsh-code-review/connection', '/dsh-code-review/central/']) {
+        assert.ok(source.includes(endpoint), `Client 缺少 ${endpoint}`);
     }
     for (const removed of [
+        '/dsh-code-review/api',
+        '/audit/manual',
+        '/fix-session',
+        '/fix-prompt',
         '/manual-revision',
         '/archive-stale',
         '/reopen',
@@ -521,7 +512,7 @@ test('§7.1/§7.6：未提交共享 reviewers.yml 时启动手动审查前置 41
         'default_owner: tester\n',
         'utf8',
     );
-    const res = await post(base, '/audit/manual', { targetPath: '', note: '' });
+    const res = await post(base, '/audit', { targetPath: '', note: '' });
     assert.equal(res.status, 412);
 });
 
@@ -608,31 +599,6 @@ test('I4/I14：提交前校验拒绝篡改创建时间、重排补丁历史与�
     );
 });
 
-test('AC-UI-01：本地详情页不含已移除的上传人工补丁、超时归档与重开按钮且含服务端筛选参数', async () => {
-    const source = await readFile(
-        new URL('../packages/dsh-plugin/dist/client.js', import.meta.url),
-        'utf8',
-    );
-    for (const label of ['上传人工补丁', '超时归档', '从重开来源恢复']) {
-        assert.ok(!source.includes(label), `详情页不应再出现按钮「${label}」`);
-    }
-    for (const filter of ['statuses', 'tag', 'dir', 'text', 'createdAfter', 'createdBefore']) {
-        assert.ok(source.includes(filter), `Client 缺少服务端筛选 ${filter}`);
-    }
-    assert.match(source, /\/jobs\/\$\{encodeURIComponent\(job\.id\)\}\/cancel/);
-});
-
-test('AC-UI-01：审查跟踪 Job 运行中面板内收尾按钮不被 busy 死锁', async () => {
-    const source = await readFile(
-        new URL('../packages/dsh-plugin/dist/client.js', import.meta.url),
-        'utf8',
-    );
-    assert.match(
-        source,
-        /disabled:\s*auditLaunching\s*\|\|\s*recoveryBlocked,\s*title:\s*recoveryBlockTitle,\s*onClick:\s*\(\)\s*=>\s*onFinalizeAudit\(auditLeaseId\)/,
-    );
-});
-
 test('AC-APPROVE-01：门禁期间候选本地 review.md 被修改时必须中止批准并保留现场', async () => {
     const root = await createGitFixture();
     await seedReviewers(root);
@@ -689,6 +655,7 @@ test('AC-AUDIT-01：finalize 只读预检期间取消不得提交档案或释放
         root,
         {},
         {
+            createAuditSession: async () => ({ sessionId: 'sess-cancel-check' }),
             decorateVcs(vcs) {
                 const check = vcs.checkPatch.bind(vcs);
                 vcs.checkPatch = async (...args) => {
@@ -703,7 +670,7 @@ test('AC-AUDIT-01：finalize 只读预检期间取消不得提交档案或释放
             },
         },
     );
-    const manual = await post(base, '/audit/manual', { targetPath: '', note: '' });
+    const manual = await post(base, '/audit/session', { targetPath: '', note: '' });
     assert.equal(manual.status, 202);
     const { auditId } = await manual.json();
     const cancelBaseRev = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();

@@ -2,10 +2,10 @@
 
 DeepSeek Harness（DSH）代码评审插件与中央托管工作台，遵循单一正式数据契约 `schema_version: 1`（权威规范见 [SPEC.md](SPEC.md)，协作与验证纪律见 [AGENTS.md](AGENTS.md)）。
 
-- **纯本地工作台**：插件在当前 Git/SVN 工作副本上直接提供评审 UI 与本地 HTTP API。
-- **中央托管模式**：TypeScript / Node.js 24 中央服务统一管理多个 DSH 插件节点，React Web 提供跨项目队列、差异、审批与任务管控；SQLite 仅存平台状态与查询投影，**仓库 `.ai-review/` 仍是唯一共享评审事实源**。
+- **本机托管中央**：单机场景由插件自动拉起仅监听 `127.0.0.1` 的本机中央进程，统一通过中央 Web 工作台管理一个或多个本地工作副本。
+- **已有独立中央**：TypeScript / Node.js 24 中央服务统一管理多个 DSH 插件节点，React Web 提供跨项目队列、差异、审批与任务管控；SQLite 仅存平台状态与查询投影，**仓库 `.ai-review/` 仍是唯一共享评审事实源**。
 
-日常操作见 [团队说明](SPEC_for_human.md)、[本地插件指南](docs/dsh-code-review-guide.md) 与 [中央使用手册](docs/central-user-guide.md)；部署与运维见 [中央部署说明](docs/central-deployment.md) 与 [一键部署与启动](docs/oneclick-deployment.md)。
+日常操作见 [团队说明](SPEC_for_human.md) 与 [中央使用手册](docs/central-user-guide.md)；部署与运维见 [中央部署说明](docs/central-deployment.md)。
 
 ## 核心工作流
 
@@ -43,7 +43,7 @@ DeepSeek Harness（DSH）代码评审插件与中央托管工作台，遵循单�
 
 - 每个问题拥有跨轮稳定的 `finding_id` 与唯一目录 `YYYY-MM/<slug>/`。
 - 共享读取严格从已提交的 Git `HEAD` / SVN Base 快照读取，未提交本地改动仅作诊断视图（`local: true`）且禁止作为共享写入基线。
-- 写操作在本地模式默认只 `commit` 不 `push`；中央托管模式的 Git 推送由 `managed-delivery` 独立交付并跟踪远端状态。
+- 节点原子提交后，Git 推送由 `managed-delivery` 独立交付并跟踪远端状态；SVN 提交即远端交付。
 
 ### 只读数据校验
 
@@ -69,13 +69,11 @@ npm run build
 - **本机整合包预览**：运行 `npm run preview:market`，在独立 `DSH_HOME` 中添加输出的本机索引地址。
 - **三平台独立部署与打包**：`npm run pack:plugin` / `npm run pack:central` / `npm run pack:local` 生成 `dist/` 安装包；三平台一键部署与独立启动脚本（`deploy.cmd` / `start.cmd`、`deploy.sh` / `start.sh`、`deploy.command` / `start.command`）见 [一键部署与启动](docs/oneclick-deployment.md)。
 
-## 本地 HTTP API（`/dsh-code-review/api`）
+## 外部接口概览
 
-- **健康与配置**：`GET /health`、`GET/PUT /settings`、`GET /reviewers`、`POST /reviewers/init`、`GET /client-entry`
-- **共享只读视图**：`GET /queue`、`GET /candidate?id=`、`GET /patch?id=&name=`、`GET /diff?id=&optionId=&patchId=&from=&to=`、`GET /audits`、`GET /findings`
-- **问题协作与处置**：`POST /comments`、`POST /comments/batch`、`POST /comment-status`、`POST /takeover`、`POST /resume`、`POST /finding/decision`、`POST /sync`、`POST /recovery/clear`
-- **审批与 Mode B 修订**：`POST /approve`、`POST /ai-fix`、`POST /rebase`、`POST /fix-session`、`POST /fix-session/release`、`GET /fix-prompt`、`POST /candidate/finalize`
-- **审查编排与作业**：`POST /audit`、`POST /audit/manual`、`POST /audit/session`、`GET /audit/prompt`、`POST /audit/finalize`、`POST /audit/release`、`GET /jobs`、`GET /jobs/:id`、`POST /jobs/:id/cancel`
+- **中央用户 API（`/api/v1`）**：项目只读视图（`queue`、`candidate`、`patch`、`diff`、`audits`、`findings`、`reviewers`）、统一项目写指令信封 `POST /api/v1/projects/:projectId/commands`（`reviewers-init`、`audit`、`audit-finalize`、`audit-release`、`recovery-clear`、`candidate-finalize`、`comments`、`comments-batch`、`comment-status`、`takeover`、`resume`、`finding-decision`、`approve`、`ai-fix`、`rebase`、`sync`）、定时审查计划 `/api/v1/projects/:projectId/audit-plans` 与节点自检 `POST /api/v1/test`。
+- **节点协议（`/node-api/v1`）**：节点注册、心跳、快照上报、按需回源查询与指令执行回报。
+- **插件本地管理与网关**：`/dsh-code-review/connection`（中央连接、项目接入与节点本地执行配置）与 `/dsh-code-review/central`（同源内嵌中央工作台网关）；原纯本地 `/dsh-code-review/api` 已废止。
 
 ## 端到端验证与测试
 

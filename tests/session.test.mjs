@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createDshAuditSession, createDshFixSession } from '../packages/dsh-plugin/dist/index.js';
+import { createDshAuditSession } from '../packages/dsh-plugin/dist/index.js';
 
 const CWD = process.cwd();
 
@@ -228,50 +228,6 @@ test('审查不继承所有者完整权限预设，按 SPEC 软引导 + Host 强
     assert.deepEqual(inherited, []);
     assert.deepEqual(order, ['prompt']);
     assert.equal(calls.prompt.length, 1);
-});
-
-test('修复会话在所有者使用自定义权限时仍继承审批覆盖策略', async () => {
-    const ownerSession = { header: {} };
-    const fixSession = { header: {} };
-    const { host, order } = createHost({
-        registry: registryWith(undefined),
-        services: {
-            sessions: {
-                get(id) {
-                    if (id === 'owner-session') return ownerSession;
-                    if (id === 'session-audit') return fixSession;
-                    return undefined;
-                },
-            },
-            permissionPresets: {
-                current() {
-                    order.push('current');
-                    return 'custom';
-                },
-                set() {
-                    order.push('preset-set');
-                },
-            },
-            approval: {
-                overrideOf() {
-                    return 'never';
-                },
-                setPolicy(agent, policy) {
-                    order.push(`policy:${agent.id}:${policy}`);
-                },
-            },
-            agents: { get: () => ({ id: 'session-audit' }) },
-        },
-    });
-
-    await createDshFixSession(host, {
-        cwd: CWD,
-        title: '提案修订',
-        prompt: '任务',
-        ownerSessionId: 'owner-session',
-    });
-
-    assert.deepEqual(order, ['current', 'policy:session-audit:never', 'prompt']);
 });
 
 test('审查工作区路径与 cwd 不一致时不绑定错位工作区，回退按 cwd 创建', async () => {

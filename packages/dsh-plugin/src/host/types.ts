@@ -85,12 +85,9 @@ export type {
 export type VcsType = 'git' | 'svn';
 export type RunnerType = 'dsh' | 'manual' | 'external';
 
-export interface AppSettings {
-    repoRoot: string;
-    owner: string;
-    vcsType: 'auto' | VcsType;
-    shadowGitRoot?: string;
-    baseBranch: string;
+/** 节点本地维护的执行参数（SPEC §6.4 / AC-SETTINGS-01），严禁由中央下发本机路径或 shell 命令。 */
+export interface NodeExecutionSettings {
+    shadowGitRoot: string;
     runner: RunnerType;
     dshCommand: string;
     externalCommand: string;
@@ -100,6 +97,14 @@ export interface AppSettings {
     autoFixOnFailure: boolean;
     gateTimeoutMs: number;
     syncBeforeApprove: boolean;
+}
+
+/** 单工作副本内部执行引擎配置（由托管节点按工作副本绑定元数据 + 节点执行配置拼装）。 */
+export interface AppSettings extends NodeExecutionSettings {
+    repoRoot: string;
+    owner: string;
+    vcsType: 'auto' | VcsType;
+    baseBranch: string;
 }
 
 export interface ReviewFilter {

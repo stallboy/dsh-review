@@ -107,10 +107,7 @@ test('切换本地评审仓库后，旧页面无法写入含同一候选的工�
         query: { id: guardOf(slug).id, expectedRepoRoot: first },
     });
     assert.equal(opened.status, 200);
-    assert.equal(
-        (await api.invoke({ method: 'PUT', path: '/settings', body: { repoRoot: second } })).status,
-        200,
-    );
+    api.updateSettings({ ...api.currentSettings(), repoRoot: second });
     const staleQueue = await api.invoke({
         method: 'GET',
         path: '/queue',

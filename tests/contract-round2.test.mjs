@@ -18,7 +18,7 @@ after(async () => {
     await Promise.all(servers.map((server) => server.close()));
 });
 
-async function startApi(root) {
+async function startApi(root, extraDeps = {}) {
     const settings = {
         ...DEFAULT_SETTINGS,
         repoRoot: root,
@@ -31,6 +31,7 @@ async function startApi(root) {
         settings,
         saveSettings: async (n) => n,
         statePath: path.join(root, '.tmp', 'state.json'),
+        ...extraDeps,
     });
     await api.init();
     const server = createServer((req, res) => {
@@ -258,9 +259,11 @@ test('AC-AUDIT-NO-APPLY：审查收尾绝不应用待审补丁或执行修复门
     );
     runCommand('git', ['add', '.ai-review'], root);
     runCommand('git', ['commit', '-q', '-m', 'reviewers'], root);
-    const { base } = await startApi(root);
+    const { base } = await startApi(root, {
+        createAuditSession: async () => ({ sessionId: 'sess-no-apply' }),
+    });
     const manual = await (
-        await fetch(`${base}/audit/manual`, {
+        await fetch(`${base}/audit/session`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ targetPath: '', note: '' }),

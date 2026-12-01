@@ -745,7 +745,7 @@ test('Phase 3 (I4 / I15 / I20): 仅本轮新补丁跑预检、仅本轮观察验
     assert.equal(afterReview.meta.status, 'resolved');
 });
 
-test('Phase 3 (AC-RUNNER-01 / AC-API-01): AuditStopUnknown 不清 stageProcessActive、auditSessionTools=false 返回 412、/fix-session/release 缺 stopSession fail-closed 与 local 拒绝 Mode B', async (t) => {
+test('Phase 3 (AC-RUNNER-01 / AC-API-01): AuditStopUnknown 不清 stageProcessActive、auditSessionTools=false 返回 412、废止 /fix-session 返回 404 与 local 拒绝 Mode B', async (t) => {
     const { root, base } = await seedRepo(t);
     const vcs = createVcs('git', root);
     const store = new ReviewStore(root);
@@ -830,7 +830,7 @@ test('Phase 3 (AC-RUNNER-01 / AC-API-01): AuditStopUnknown 不清 stageProcessAc
     });
     assert.equal(noToolsRes.status, 412);
 
-    // 3) /fix-session/release 缺 stopAuditSession 时 fail-closed（409 保留占用）
+    // 3) 废止的 /fix-session 端点返回 404
     const cid = await writeSharedIssue(root, 'fix-failclosed', {
         findingId: 'fix-failclosed',
         baseRevision: JSON.stringify(base),
@@ -840,6 +840,7 @@ test('Phase 3 (AC-RUNNER-01 / AC-API-01): AuditStopUnknown 不清 stageProcessAc
     const detail = (
         await apiNoTools.invoke({ method: 'GET', path: '/candidate', query: { id: cid } })
     ).body.candidate.meta;
+    // 3) 废止的 /fix-session 端点返回 404
     const startFix = await apiNoTools.invoke({
         method: 'POST',
         path: '/fix-session',
@@ -852,13 +853,7 @@ test('Phase 3 (AC-RUNNER-01 / AC-API-01): AuditStopUnknown 不清 stageProcessAc
             patchId: 1,
         },
     });
-    assert.equal(startFix.status, 202);
-    const relFail = await apiNoTools.invoke({
-        method: 'POST',
-        path: '/fix-session/release',
-        body: { confirmStopped: true },
-    });
-    assert.equal(relFail.status, 409, '缺失 stopAuditSession 时必须 fail-closed 保留占用');
+    assert.equal(startFix.status, 404);
 
     // 4) 本地未提交修改的候选（detail.local === true）必须被 Mode B 入口拒绝（409）
     const cleanStateDir = await mkdtemp(path.join(os.tmpdir(), 'dcr-phase3-state2-'));
@@ -867,7 +862,6 @@ test('Phase 3 (AC-RUNNER-01 / AC-API-01): AuditStopUnknown 不清 stageProcessAc
         settings: { ...DEFAULT_SETTINGS, repoRoot: root, owner: 'tester', vcsType: 'git' },
         saveSettings: async (s) => s,
         statePath: path.join(cleanStateDir, 'state.json'),
-        createFixSession: async () => ({ sessionId: 'f2' }),
     });
     await apiClean.init();
     await writeFile(

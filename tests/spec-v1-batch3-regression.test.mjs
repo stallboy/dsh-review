@@ -493,6 +493,7 @@ test('Batch 3: GET /findings 支持 awaiting_verification，全部初审失败�
             })
         ).body.candidate.meta;
 
+        // 原纯本地 /fix-session 已废止，不可达
         const fixRes = await api.invoke({
             method: 'POST',
             path: '/fix-session',
@@ -505,21 +506,7 @@ test('Batch 3: GET /findings 支持 awaiting_verification，全部初审失败�
                 patchId: 1,
             },
         });
-        assert.equal(fixRes.status, 202, JSON.stringify(fixRes.body));
-
-        const wrongFinalize = await api.invoke({
-            method: 'POST',
-            path: '/candidate/finalize',
-            body: {
-                id: '2026-11/issue-b',
-                expectedRevision: issueB.recordRevision,
-                expectedOwner: issueB.owner,
-                expectedUpdatedAt: issueB.updatedAt,
-                optionId: 'opt-a',
-                patchId: 1,
-            },
-        });
-        assert.equal(wrongFinalize.status, 409);
+        assert.equal(fixRes.status, 404);
 
         await api.closeAudit();
     } finally {

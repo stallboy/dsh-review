@@ -3,6 +3,7 @@ import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { inspectVcsDirectory } from '../host/settings.js';
 import { runProcess } from '../host/shell.js';
+import type { NodeExecutionSettings } from '../host/types.js';
 
 export const AMBIGUOUS_VCS_ERROR =
     '工作副本目录同时存在 .svn 与 .git，请在设置/节点配置中显式指定 vcsType 为 "svn" 或 "git"';
@@ -25,6 +26,8 @@ export interface SelectedWorkspace {
     vcsType: 'git' | 'svn';
     target: string;
     projectId?: string;
+    /** 按工作副本覆盖节点默认执行配置（SPEC §6.4 / AC-SETTINGS-01）。 */
+    settings?: Partial<NodeExecutionSettings>;
 }
 
 export interface ConnectionProfile {
@@ -42,6 +45,8 @@ export interface ConnectionConfig {
     centerUrl: string;
     centralId: string;
     reviewIdentity: string;
+    /** 节点默认本地执行配置（SPEC §6.4 / AC-SETTINGS-01）。 */
+    executionSettings?: NodeExecutionSettings;
     profiles: Record<string, ConnectionProfile>;
 }
 

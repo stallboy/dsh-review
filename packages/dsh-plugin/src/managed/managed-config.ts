@@ -5,7 +5,12 @@ import type { ManagedJournal } from './managed-journal.js';
 import type { ManagedWorkspace } from './managed-operations.js';
 import type { ApiDeps } from '../host/api-context.js';
 import type { ReviewApi } from '../host/api.js';
-import { dshHome } from '../host/settings.js';
+import {
+    dshHome,
+    normalizeNodeExecutionSettings,
+    normalizePartialNodeExecutionSettings,
+} from '../host/settings.js';
+import type { NodeExecutionSettings } from '../host/types.js';
 
 export type ManagedAuditSessions = Pick<
     ApiDeps,
@@ -171,12 +176,22 @@ export async function loadManagedNode(
     const token =
         process.env[input.tokenReference] ?? (await resolveCredential(input.tokenReference));
     if (!token) throw new Error('托管节点凭据引用无法解析');
+    const nodeDefaults =
+        input.settings && typeof input.settings === 'object'
+            ? normalizeNodeExecutionSettings(input.settings as Partial<NodeExecutionSettings>)
+            : undefined;
+    const workspaces = (input.workspaces as ManagedWorkspace[]).map((workspace) => {
+        if (!nodeDefaults && !workspace.settings) return workspace;
+        const base = nodeDefaults ?? normalizeNodeExecutionSettings(undefined);
+        const override = normalizePartialNodeExecutionSettings(workspace.settings);
+        return { ...workspace, settings: { ...base, ...override } };
+    });
     return startManagedNode(
         {
             centerUrl: input.centerUrl,
             nodeId: input.nodeId,
             token,
-            workspaces: input.workspaces as ManagedWorkspace[],
+            workspaces,
             ...(stageCapabilities ? { auditSessions: stageCapabilities } : {}),
         },
         path.join(directory, 'managed'),

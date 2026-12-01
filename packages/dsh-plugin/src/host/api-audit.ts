@@ -29,7 +29,6 @@ import type { AuditExecutor } from './audit-stage-runner.js';
 import { AuditStageSession } from './audit-stages.js';
 import {
     openProductionAuditStageChannel,
-    previewAuditPrompt,
     resolveAuditTarget,
     runHeadlessPhasedAudit,
 } from './auditor.js';
@@ -332,95 +331,6 @@ async function openManualStageChannel(params: {
         await host.leaseTransition(auditId, 'released').catch(() => undefined);
         throw error;
     }
-}
-
-export async function handleAuditPrompt(
-    host: ApiHost,
-    _req: ApiRequest,
-    res: ApiResponse,
-    url: URL,
-): Promise<void> {
-    const runtime = await host.runtimeFor(url);
-    const owner = await host.ownerFor(runtime.root);
-    const source = await sharedSourceFor(runtime);
-    await requireValidReviewers(runtime.root, source);
-
-    const targetPath = url.searchParams.get('targetPath') ?? '.';
-    const note = url.searchParams.get('note') ?? '';
-    const mode = url.searchParams.get('mode') === 'session' ? 'session' : 'headless';
-
-    const preview = await previewAuditPrompt({
-        store: runtime.store,
-        vcs: runtime.vcs,
-        settings: host.currentSettings(),
-        owner,
-        targetPath,
-        note,
-        mode,
-        ...(source ? { source } : {}),
-    });
-    sendJson(res, 200, preview);
-}
-
-/** POST /audit/manual — 预检 reviewers.yml，建立持久化租约，返回 auditId 与展开提示词。 */
-export async function handleAuditManual(
-    host: ApiHost,
-    req: ApiRequest,
-    res: ApiResponse,
-    url: URL,
-): Promise<void> {
-    const body = await readJson(req);
-    const rawTarget = stringField(body, 'targetPath') || '.';
-    const note = stringField(body, 'note');
-    const runtime = await host.runtimeFor(url);
-
-    const result = await host.withWriteLock(runtime.root, async () => {
-        const { lease, target, owner, source, now } = await prepareAuditRun({
-            host,
-            runtime,
-            rawTarget,
-            trigger: 'manual',
-        });
-        const { auditId, baseRevision: base } = lease;
-
-        const fullPrompt = await openManualStageChannel({
-            host,
-            runtime,
-            lease,
-            note,
-            ...(source ? { source } : {}),
-            now,
-        });
-
-        const job = host.jobManager.start('audit', async () => ({
-            manual: true,
-            status: 'MANUAL_REQUIRED',
-            auditId,
-            prompt: fullPrompt,
-            created: [],
-            issues: [],
-            report: null,
-            commitRevision: null,
-            baseRevision: base,
-            targetPath: target.targetPath,
-            warnings: [],
-            message: '已创建持久化手动审查租约，外部执行完成后请调用 /audit/finalize 收尾',
-        }));
-        host.auditJobLeases.set(job.id, auditId);
-
-        return {
-            jobId: job.id,
-            job,
-            auditId,
-            baseRevision: base,
-            targetPath: target.targetPath,
-            reportPath: `.ai-review/audits/${auditId}/audit.md`,
-            owner,
-            prompt: fullPrompt,
-        };
-    });
-
-    sendJson(res, 202, result);
 }
 
 /** POST /audit — Headless 分阶段审查（手动触发与中央定时触发共用统一流水线）。 */

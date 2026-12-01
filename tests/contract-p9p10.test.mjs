@@ -61,13 +61,25 @@ test('P9: 审查提示词包含 reviewers.yml 路由解析结果', async () => {
     );
     runCommand('git', ['add', '.ai-review'], root);
     runCommand('git', ['commit', '-q', '-m', 'fixture'], root);
-    const { base } = await startApi(root);
-    const response = await (await fetch(`${base}/audit/prompt?mode=session`)).json();
-    assert.match(response.prompt, /"defaultOwner":\s*"zhangsan"/);
-    assert.match(response.prompt, /"ruleCount":\s*1/);
+    const created = [];
+    const { base } = await startApi(root, {
+        createAuditSession: async (request) => {
+            created.push(request);
+            return { sessionId: 'route-1' };
+        },
+    });
+    const started = await fetch(`${base}/audit/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ targetPath: '', note: '' }),
+    });
+    assert.equal(started.status, 202);
+    assert.equal(created.length, 1);
+    assert.match(created[0].prompt, /"defaultOwner":\s*"zhangsan"/);
+    assert.match(created[0].prompt, /"ruleCount":\s*1/);
 });
 
-test('P9: 旧定时配置键被忽略，手动审查会话仍通过 reviewers 校验并注入路由', async () => {
+test('P9: 手动审查会话通过 reviewers 校验并注入路由，且废止的 PUT /settings 返回 404', async () => {
     const root = await createGitFixture();
     await mkdir(path.join(root, '.ai-review'), { recursive: true });
     await writeFile(
@@ -89,7 +101,7 @@ test('P9: 旧定时配置键被忽略，手动审查会话仍通过 reviewers �
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ scheduleIntervalMinutes: 0.001 }),
     });
-    assert.equal(updated.status, 200);
+    assert.equal(updated.status, 404);
     const started = await fetch(`${base}/audit/session`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
