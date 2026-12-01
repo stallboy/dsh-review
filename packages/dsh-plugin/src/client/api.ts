@@ -1,5 +1,10 @@
 import { commentStatusLabel, reviewStatusLabel } from '@dsh-review/protocol';
-import type { ConnectionIssue, PatchStats } from './types.js';
+import type {
+    ClearRecoveryRequest,
+    ClearRecoveryResponse,
+    ConnectionIssue,
+    PatchStats,
+} from './types.js';
 
 export const API_ROOT = '/dsh-code-review/api';
 
@@ -7,6 +12,7 @@ export interface ApiClient {
     get<T>(path: string): Promise<T>;
     post<T>(path: string, body?: unknown): Promise<T>;
     put<T>(path: string, body?: unknown): Promise<T>;
+    clearRecovery(input: ClearRecoveryRequest): Promise<ClearRecoveryResponse>;
     dispose(): void;
 }
 
@@ -80,6 +86,11 @@ export function createApi(
         get: <T>(path: string): Promise<T> => request<T>(path, 'GET', undefined),
         post: <T>(path: string, body?: unknown): Promise<T> => request<T>(path, 'POST', body),
         put: <T>(path: string, body?: unknown): Promise<T> => request<T>(path, 'PUT', body),
+        clearRecovery: (input: ClearRecoveryRequest): Promise<ClearRecoveryResponse> =>
+            request<ClearRecoveryResponse>('/recovery/clear', 'POST', {
+                confirmWorkspaceChecked: input.confirmWorkspaceChecked,
+                ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+            }),
         dispose: (): void => {
             disposed = true;
             for (const controller of inflight) controller.abort();

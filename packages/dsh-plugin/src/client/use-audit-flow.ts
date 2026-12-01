@@ -3,6 +3,19 @@
 import type { ApiClient } from './api.js';
 import type { Health, Job, Queue, ReactLike } from './types.js';
 
+/** 将「补充关注点」与「额外要求」合并为契约字段 note，避免发送后端忽略的非契约字段。 */
+export function composeAuditNote(note: string, extra: string): string {
+    const trimmedNote = note.trim();
+    const extraLines = extra
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+    if (extraLines.length === 0) return trimmedNote;
+    const formattedExtra = `额外要求：\n${extraLines.map((line) => `- ${line}`).join('\n')}`;
+    if (!trimmedNote) return formattedExtra;
+    return `${trimmedNote}\n\n${formattedExtra}`;
+}
+
 export function useAuditFlow(
     React: ReactLike,
     params: {
@@ -67,14 +80,9 @@ export function useAuditFlow(
         setError('');
     };
 
-    const buildAuditPayload = () => ({
+    const buildAuditPayload = (): { targetPath: string; note: string } => ({
         targetPath: auditTarget,
-        note: auditNote,
-        focus: auditNote.trim() ? [auditNote.trim()] : [],
-        extraRequirements: auditExtra
-            .split(/\r?\n/)
-            .map((text) => text.trim())
-            .filter(Boolean),
+        note: composeAuditNote(auditNote, auditExtra),
     });
 
     const exportAuditPrompt = async (): Promise<void> => {
@@ -86,8 +94,6 @@ export function useAuditFlow(
                 targetPath: payload.targetPath,
                 note: payload.note,
                 mode: 'session',
-                focus: JSON.stringify(payload.focus),
-                extraRequirements: JSON.stringify(payload.extraRequirements),
             });
             const value = await api.get<{ prompt: string }>(`/audit/prompt?${query.toString()}`);
             setAuditPrompt(value.prompt);
@@ -127,6 +133,7 @@ export function useAuditFlow(
             setAuditCopied(false);
         } catch (e) {
             setError(e instanceof Error ? e.message : String(e));
+            void refreshHealth();
         } finally {
             setAuditLaunching(false);
         }
@@ -147,6 +154,7 @@ export function useAuditFlow(
             setBusy(value.job.status === 'running');
         } catch (e) {
             setError(e instanceof Error ? e.message : String(e));
+            void refreshHealth();
         } finally {
             setAuditLaunching(false);
         }

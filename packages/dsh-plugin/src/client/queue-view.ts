@@ -135,6 +135,10 @@ export function createQueueView(
         const missingReviewers = (health?.diagnostics ?? []).some((d) =>
             d.includes('reviewers.yml'),
         );
+        const recoveryBlocked = Boolean(health?.recoveryBlocker);
+        const recoveryBlockTitle = recoveryBlocked
+            ? '仓库处于待恢复阻塞态，请先在顶部解除恢复阻塞'
+            : undefined;
         const counts = queue?.counts ?? health?.counts ?? {};
 
         return h(
@@ -161,7 +165,8 @@ export function createQueueView(
                                   'button',
                                   {
                                       className: 'dcr-btn p',
-                                      disabled: busy,
+                                      disabled: busy || recoveryBlocked,
+                                      title: recoveryBlockTitle,
                                       onClick: onInitReviewers,
                                   },
                                   '一键初始化 reviewers.yml',
@@ -359,7 +364,7 @@ export function createQueueView(
                           h(
                               'div',
                               { className: 'dcr-field' },
-                              h('label', null, '额外要求（可选）'),
+                              h('label', null, '额外要求（可选，提交时并入审查说明 note）'),
                               h('textarea', {
                                   className: 'dcr-textarea',
                                   value: auditExtra,
@@ -379,7 +384,9 @@ export function createQueueView(
                                           busy ||
                                           auditLaunching ||
                                           auditPromptLoading ||
-                                          !auditReady,
+                                          !auditReady ||
+                                          recoveryBlocked,
+                                      title: recoveryBlockTitle,
                                       onClick: onLaunchAuditSession,
                                   },
                                   auditLaunching ? '正在创建会话…' : '启动审查会话',
@@ -397,7 +404,8 @@ export function createQueueView(
                                   'button',
                                   {
                                       className: 'dcr-btn',
-                                      disabled: auditLaunching || !auditReady,
+                                      disabled: auditLaunching || !auditReady || recoveryBlocked,
+                                      title: recoveryBlockTitle,
                                       onClick: onStartManualAudit,
                                   },
                                   '创建外部执行租约',
@@ -407,7 +415,8 @@ export function createQueueView(
                                         'button',
                                         {
                                             className: 'dcr-btn',
-                                            disabled: auditLaunching,
+                                            disabled: auditLaunching || recoveryBlocked,
+                                            title: recoveryBlockTitle,
                                             onClick: () => onFinalizeAudit(auditLeaseId),
                                         },
                                         '收尾并提交',
