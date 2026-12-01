@@ -13,6 +13,8 @@
         "build:central": "npm run build:protocol && npm run build --workspace @dsh-review/web && npm run build --workspace @dsh-review/server && node scripts/stage-central-web.mjs",
         "typecheck": "npm run build:protocol && npm run typecheck --workspaces --if-present",
         "typecheck:plugin": "npm run build:protocol && npm run typecheck --workspace dsh-code-review",
+        "format": "biome format --write .",
+        "format:check": "biome format .",
         "test": "npm run build && node scripts/run-tests.mjs",
         "test:only": "node scripts/run-tests.mjs",
         "pack:plugin": "npm run build:plugin && node scripts/pack.mjs plugin",
@@ -27,6 +29,7 @@
         "verify:audit": "node scripts/verify-audit-session.mjs"
     },
     "devDependencies": {
+        "@biomejs/biome": "2.6.9",
         "@types/node": "^24.19.2",
         "esbuild": "^0.28.2",
         "typescript": "^5.9.3"
