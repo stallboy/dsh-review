@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
     record,
@@ -14,11 +14,58 @@ import { digest, stableJson } from './auth.js';
 import { CentralDatabase, CentralError, rowNum, rowOptStr, rowStr, type Row } from './database.js';
 import type { AuditSchedules } from './audit-schedule.js';
 
+const MAX_RETIRED_QUERIES_PER_PROJECT = 16;
+const MAX_CACHED_QUERIES_PER_PROJECT = 256;
+const ARTIFACT_RENAME_RETRY_DELAYS_MS = [15, 40, 100, 200] as const;
+
+const QUERY_PARAM_WHITELIST: Record<QueryKind, readonly string[]> = {
+    candidate: ['id', 'optionId', 'patchId'],
+    patch: ['id', 'name'],
+    diff: ['id', 'from', 'to', 'optionId', 'patchId'],
+    audit: ['id'],
+    reviewers: [],
+    findings: ['scope', 'dispositions', 'owner', 'text', 'findingId'],
+};
+
+/** AC-CENTRAL-05：按 QueryKind 白名单过滤查询参数，避免无关参数放大缓存键。 */
+export function filterQueryParams(kind: QueryKind, raw: unknown): JsonRecord {
+    const allowed = QUERY_PARAM_WHITELIST[kind];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const source = raw as Record<string, unknown>;
+    const filtered: JsonRecord = {};
+    for (const key of allowed) {
+        const value = source[key];
+        if (typeof value === 'string') {
+            if (value !== '') filtered[key] = value;
+        } else if (typeof value === 'number' || typeof value === 'boolean') {
+            filtered[key] = String(value);
+        } else if (Array.isArray(value)) {
+            const first = value.find((item) => typeof item === 'string' && item !== '');
+            if (typeof first === 'string') filtered[key] = first;
+        }
+    }
+    return filtered;
+}
+
+export interface ArtifactFs {
+    mkdir: typeof mkdir;
+    readFile: typeof readFile;
+    rename: typeof rename;
+    stat: typeof stat;
+    unlink: typeof unlink;
+    writeFile: typeof writeFile;
+}
+
 export class Snapshots {
+    private readonly fs: ArtifactFs;
+
     constructor(
         private readonly database: CentralDatabase,
         private readonly schedules: AuditSchedules,
-    ) {}
+        fs: Partial<ArtifactFs> = {},
+    ) {
+        this.fs = { mkdir, readFile, rename, stat, unlink, writeFile, ...fs };
+    }
 
     get(projectId: string): ProjectSnapshot | null {
         this.database.getProject(projectId);
@@ -64,8 +111,94 @@ export class Snapshots {
                     JSON.stringify(snapshot),
                     db.now(),
                 );
+            this.pruneProjectQueries(snapshot.projectId, snapshot, {
+                configChanged: Boolean(
+                    old && old.projectConfigRevision !== snapshot.projectConfigRevision,
+                ),
+                dropAllRetired: true,
+            });
             return snapshot;
         });
+    }
+
+    /** AC-CENTRAL-05：淘汰过期快照版本查询及多余的 retired/缓存记录，防止 queries 表无限膨胀。 */
+    private pruneProjectQueries(
+        projectId: string,
+        snapshot: Pick<ProjectSnapshot, 'bindingGeneration' | 'vcsSnapshot'>,
+        options: {
+            configChanged?: boolean;
+            dropAllRetired?: boolean;
+            preserveRetiredId?: string;
+            preserveQueryId?: string;
+        } = {},
+    ): void {
+        const sql = this.database.sql;
+        if (options.configChanged) {
+            sql.prepare('DELETE FROM queries WHERE project_id=?').run(projectId);
+            return;
+        }
+        sql.prepare(`DELETE FROM queries
+            WHERE project_id=?
+            AND (
+                json_extract(envelope,'$.bindingGeneration') IS NOT ?
+                OR json_extract(envelope,'$.vcsSnapshot') IS NOT ?
+            )`).run(projectId, snapshot.bindingGeneration, snapshot.vcsSnapshot);
+
+        if (options.dropAllRetired) {
+            sql.prepare("DELETE FROM queries WHERE project_id=? AND state='retired'").run(
+                projectId,
+            );
+        } else if (options.preserveRetiredId) {
+            const keepOthers = Math.max(0, MAX_RETIRED_QUERIES_PER_PROJECT - 1);
+            sql.prepare(`DELETE FROM queries
+                WHERE project_id=? AND state='retired' AND query_id!=?
+                AND rowid NOT IN (
+                    SELECT rowid FROM queries
+                    WHERE project_id=? AND state='retired' AND query_id!=?
+                    ORDER BY rowid DESC LIMIT ?
+                )`).run(
+                projectId,
+                options.preserveRetiredId,
+                projectId,
+                options.preserveRetiredId,
+                keepOthers,
+            );
+        } else {
+            sql.prepare(`DELETE FROM queries
+                WHERE project_id=? AND state='retired'
+                AND rowid NOT IN (
+                    SELECT rowid FROM queries
+                    WHERE project_id=? AND state='retired'
+                    ORDER BY rowid DESC LIMIT ?
+                )`).run(projectId, projectId, MAX_RETIRED_QUERIES_PER_PROJECT);
+        }
+
+        const keepCache = options.preserveQueryId
+            ? Math.max(0, MAX_CACHED_QUERIES_PER_PROJECT - 1)
+            : MAX_CACHED_QUERIES_PER_PROJECT;
+        if (options.preserveQueryId) {
+            sql.prepare(`DELETE FROM queries
+                WHERE project_id=? AND state IN ('ready','error','snapshot_moved') AND query_id!=?
+                AND rowid NOT IN (
+                    SELECT rowid FROM queries
+                    WHERE project_id=? AND state IN ('ready','error','snapshot_moved') AND query_id!=?
+                    ORDER BY rowid DESC LIMIT ?
+                )`).run(
+                projectId,
+                options.preserveQueryId,
+                projectId,
+                options.preserveQueryId,
+                keepCache,
+            );
+        } else {
+            sql.prepare(`DELETE FROM queries
+                WHERE project_id=? AND state IN ('ready','error','snapshot_moved')
+                AND rowid NOT IN (
+                    SELECT rowid FROM queries
+                    WHERE project_id=? AND state IN ('ready','error','snapshot_moved')
+                    ORDER BY rowid DESC LIMIT ?
+                )`).run(projectId, projectId, keepCache);
+        }
     }
 
     view(projectId: string) {
@@ -126,6 +259,7 @@ export class Snapshots {
             snapshot.projectConfigRevision !== project.projectConfigRevision
         )
             throw new CentralError(503, 'not_synced', '项目配置尚未同步');
+        const normalizedParams = filterQueryParams(kind, params);
         const cacheKey = digest(
             stableJson({
                 projectId,
@@ -133,10 +267,10 @@ export class Snapshots {
                 configRevision: project.projectConfigRevision,
                 snapshot: snapshot.vcsSnapshot,
                 kind,
-                params,
+                params: normalizedParams,
             }),
         );
-        let row = this.database.sql
+        const row = this.database.sql
             .prepare('SELECT query_id,state,result FROM queries WHERE cache_key=?')
             .get(cacheKey) as Row | undefined;
         if (row && rowStr(row, 'state') === 'ready')
@@ -145,29 +279,47 @@ export class Snapshots {
             throw new CentralError(503, 'node_offline', '节点离线且该版本详情尚未缓存');
         if (view.workspaceIssue)
             throw new CentralError(503, 'workspace_unavailable', view.workspaceIssue);
-        if (
-            row &&
-            (rowStr(row, 'state') === 'error' || rowStr(row, 'state') === 'snapshot_moved')
-        ) {
-            const oldId = rowStr(row, 'query_id');
-            this.database.sql
-                .prepare("UPDATE queries SET state='retired',cache_key=? WHERE query_id=?")
-                .run(`retired:${oldId}`, oldId);
-            row = undefined;
-        }
-        const queryId = row ? rowStr(row, 'query_id') : randomUUID();
-        if (!row) {
+        const queryId = this.database.transaction(() => {
+            let current = this.database.sql
+                .prepare('SELECT query_id,state FROM queries WHERE cache_key=?')
+                .get(cacheKey) as Row | undefined;
+            if (current && rowStr(current, 'state') === 'ready') return null;
+            let retiredId: string | undefined;
+            if (
+                current &&
+                (rowStr(current, 'state') === 'error' ||
+                    rowStr(current, 'state') === 'snapshot_moved')
+            ) {
+                retiredId = rowStr(current, 'query_id');
+                this.database.sql
+                    .prepare("UPDATE queries SET state='retired',cache_key=? WHERE query_id=?")
+                    .run(`retired:${retiredId}`, retiredId);
+                current = undefined;
+            }
+            if (current) return rowStr(current, 'query_id');
+            const nextId = randomUUID();
             const query: ManagedQuery = {
-                queryId,
+                queryId: nextId,
                 projectId,
                 bindingGeneration: project.bindingGeneration,
                 vcsSnapshot: snapshot.vcsSnapshot,
                 kind,
-                params,
+                params: normalizedParams,
             };
             this.database.sql
                 .prepare("INSERT INTO queries VALUES (?,?,?,?,'pending',NULL)")
-                .run(queryId, projectId, cacheKey, JSON.stringify(query));
+                .run(nextId, projectId, cacheKey, JSON.stringify(query));
+            this.pruneProjectQueries(projectId, snapshot, {
+                ...(retiredId ? { preserveRetiredId: retiredId } : {}),
+                preserveQueryId: nextId,
+            });
+            return nextId;
+        });
+        if (queryId === null) {
+            const ready = this.database.sql
+                .prepare('SELECT result FROM queries WHERE cache_key=?')
+                .get(cacheKey) as Row;
+            return { status: 200, body: { ...view, data: JSON.parse(rowStr(ready, 'result')) } };
         }
         return { status: 202, body: { ...view, queryId, pollUrl: `/api/v1/queries/${queryId}` } };
     }
@@ -244,10 +396,58 @@ export class Snapshots {
         if (createHash('sha256').update(bytes).digest('hex') !== hash)
             throw new CentralError(422, 'hash_mismatch', '附件摘要不匹配');
         const directory = path.join(this.database.dataDir, 'artifacts');
-        await mkdir(directory, { recursive: true, mode: 0o700 });
-        const temporary = path.join(directory, `${hash}.${randomUUID()}.tmp`);
-        await writeFile(temporary, bytes, { mode: 0o600 });
-        await rename(temporary, path.join(directory, hash));
+        await this.fs.mkdir(directory, { recursive: true, mode: 0o700 });
+        const target = path.join(directory, hash);
+        const hasValidTarget = async (): Promise<boolean> => {
+            try {
+                const info = await this.fs.stat(target);
+                return info.isFile() && info.size === bytes.length;
+            } catch {
+                return false;
+            }
+        };
+        // AC-CENTRAL-05：内容寻址附件已完整落盘时幂等跳过覆盖写，避免 Windows 并发读写触发 EPERM/EBUSY。
+        if (!(await hasValidTarget())) {
+            const temporary = path.join(directory, `${hash}.${randomUUID()}.tmp`);
+            let moved = false;
+            try {
+                await this.fs.writeFile(temporary, bytes, { mode: 0o600 });
+                for (let attempt = 0; ; attempt++) {
+                    try {
+                        await this.fs.rename(temporary, target);
+                        moved = true;
+                        break;
+                    } catch (error) {
+                        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+                        if (
+                            code &&
+                            ['EPERM', 'EBUSY', 'EEXIST'].includes(code) &&
+                            (await hasValidTarget())
+                        ) {
+                            break;
+                        }
+                        if (
+                            !code ||
+                            !['EPERM', 'EBUSY'].includes(code) ||
+                            attempt >= ARTIFACT_RENAME_RETRY_DELAYS_MS.length
+                        ) {
+                            throw error;
+                        }
+                        await new Promise((resolve) =>
+                            setTimeout(resolve, ARTIFACT_RENAME_RETRY_DELAYS_MS[attempt]),
+                        );
+                    }
+                }
+            } finally {
+                if (!moved) {
+                    try {
+                        await this.fs.unlink(temporary);
+                    } catch {
+                        // 临时文件可能未创建或已被移除，忽略清理异常。
+                    }
+                }
+            }
+        }
         this.database.sql
             .prepare('INSERT OR REPLACE INTO artifacts VALUES (?,?)')
             .run(hash, bytes.length);
@@ -259,6 +459,6 @@ export class Snapshots {
             !this.database.sql.prepare('SELECT 1 FROM artifacts WHERE hash=?').get(hash)
         )
             throw new CentralError(404, 'not_found', '附件不存在');
-        return readFile(path.join(this.database.dataDir, 'artifacts', hash));
+        return this.fs.readFile(path.join(this.database.dataDir, 'artifacts', hash));
     }
 }

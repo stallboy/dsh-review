@@ -291,6 +291,10 @@ export class Commands {
                 all.filter((c) => c.state === 'recovery_required').map((c) => c.projectId),
             );
             const busyProjects = new Set(all.map((c) => c.projectId));
+            const canDispatchScheduled = (command: CommandRecord): boolean =>
+                !command.scheduledAudit ||
+                (scheduledAuditWorkspaces.has(db.getProject(command.projectId).workspaceId) &&
+                    (supportsScheduledAuditNotes || !requiresAuditNotes(command)));
             const relevant = all.filter((command) => {
                 if (command.state === 'recovery_required') return false;
                 if (command.state !== 'queued' && command.state !== 'dispatched') {
@@ -314,6 +318,8 @@ export class Commands {
                 ) {
                     return false;
                 }
+                // AC-CENTRAL-02 / AC-CENTRAL-SCHEDULE-01：工作区尚未声明支持定时审查时，暂不可派发的未受理定时指令不得阻塞同节点其他健康项目的到期定时派发。
+                if (!canDispatchScheduled(command)) return false;
                 return !unavailable(command);
             });
             if (!relevant.length && node.online) {
@@ -351,12 +357,7 @@ export class Commands {
                 }
             }
             const running = all.some((c) => c.state === 'accepted' || c.state === 'executing');
-            const dispatchable = relevant.filter(
-                (c) =>
-                    !c.scheduledAudit ||
-                    (scheduledAuditWorkspaces.has(db.getProject(c.projectId).workspaceId) &&
-                        (supportsScheduledAuditNotes || !requiresAuditNotes(c))),
-            );
+            const dispatchable = relevant.filter(canDispatchScheduled);
             const accepted = dispatchable.filter((c) => c.state === 'accepted');
             const waiting = dispatchable.filter(
                 (c) => c.state === 'queued' || c.state === 'dispatched',

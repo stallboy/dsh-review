@@ -16,7 +16,7 @@ import {
 } from '@dsh-review/protocol';
 import { CentralDatabase, CentralError, type User } from './database.js';
 import { Commands } from './commands.js';
-import { Snapshots } from './snapshots.js';
+import { filterQueryParams, Snapshots } from './snapshots.js';
 import { AuditSchedules } from './audit-schedule.js';
 import { secret, tokenEquals } from './auth.js';
 
@@ -394,7 +394,11 @@ async function buildCentralApp(
     app.get('/api/v1/queries/:queryId', async (req) => snapshots.queryStatus(params(req).queryId!));
     for (const kind of ['candidate', 'patch', 'diff', 'audit', 'reviewers'] as QueryKind[]) {
         app.get(`/api/v1/projects/:projectId/${kind}`, async (req, reply) => {
-            const result = snapshots.query(params(req).projectId!, kind, req.query as JsonRecord);
+            const result = snapshots.query(
+                params(req).projectId!,
+                kind,
+                filterQueryParams(kind, req.query),
+            );
             return reply.status(result.status).send(result.body);
         });
     }
