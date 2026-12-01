@@ -157,6 +157,25 @@ export async function finalizeIssueAudit(
 
     if (deps.signal?.aborted) return aborted('审查收尾已取消');
 
+    // AC-RECOVERY-01：在还原业务工作区之前复查持久化恢复阻塞，严禁破坏待排查现场。
+    if (deps.recoveryStore) {
+        try {
+            deps.recoveryStore.assertNotBlocked(store.repoRoot);
+        } catch {
+            const blocker = deps.recoveryStore.blockerFor(store.repoRoot);
+            const reason: AuditOutcome['reason'] =
+                blocker?.reason === 'COMMIT_OUTCOME_UNKNOWN' ||
+                blocker?.reason === 'SYNC_STATE_UNKNOWN' ||
+                blocker?.reason === 'RESTORE_INCOMPLETE'
+                    ? blocker.reason
+                    : 'SYNC_STATE_UNKNOWN';
+            return recovery(
+                reason,
+                blocker?.detail ?? '仓库处于待恢复态，禁止在收尾前还原业务工作区',
+            );
+        }
+    }
+
     // I18：强制还原非 .ai-review/ 改动并清空 .tmp/，然后确认业务工作区彻底干净。
     await vcs.revertBusinessWorkspace().catch((error: unknown) => {
         warnings.push(
@@ -388,8 +407,35 @@ export async function finalizeIssueAudit(
                 if (roundEvidencePaths.length > 0 && !scopeCovers(scope, roundEvidencePaths)) {
                     result.errors.push(`问题 ${id} 本轮观察证据路径超出审查范围 ${scope}`);
                 }
-                // 无 stageSeal 的手动收尾路径，在固定基线上补齐本轮观察证据行号与原文核验。
+                // I15：无 stageSeal 的手动收尾路径，强制要求 confirm/repair 问题具备本轮有效基线代码证据，并在固定基线上补齐行号与原文核验。
                 if (!input.stageSeal) {
+                    if (meta.issueKind === 'confirm' || meta.issueKind === 'repair') {
+                        const isNewIssue = !priorAny;
+                        const isExistingUnverifiedRecordOnly =
+                            Boolean(priorAny && !priorAny.parseError) &&
+                            observationsForRound.length > 0 &&
+                            observationsForRound.every((o) => o.verdict === 'unverified') &&
+                            meta.status === priorAny!.meta.status;
+                        const hasConfirmedEvidence = observationsForRound.some(
+                            (o) => o.verdict === 'confirmed' && o.evidence.length > 0,
+                        );
+                        if (
+                            isNewIssue &&
+                            (!hasConfirmedEvidence || roundEvidencePaths.length === 0)
+                        ) {
+                            result.errors.push(
+                                `问题 ${id} 缺少本轮经核验的基线代码证据（confirmed + evidence），禁止绕过范围与基线校验发布`,
+                            );
+                        } else if (
+                            !isNewIssue &&
+                            !isExistingUnverifiedRecordOnly &&
+                            roundEvidencePaths.length === 0
+                        ) {
+                            result.errors.push(
+                                `问题 ${id} 缺少本轮有效基线代码证据路径，禁止绕过范围与基线校验发布`,
+                            );
+                        }
+                    }
                     for (const obs of observationsForRound) {
                         for (const ev of obs.evidence) {
                             const content = await vcs

@@ -34,6 +34,7 @@ import {
     runHeadlessPhasedAudit,
 } from './auditor.js';
 import { finalizeIssueAudit } from './issue-finalize.js';
+import { sameRepoRoot } from './recovery-store.js';
 import { requireValidReviewers } from './reviewers.js';
 import {
     assertScheduledCheckout,
@@ -198,6 +199,8 @@ async function prepareAuditRun(params: {
     now: Date;
 }> {
     const { host, runtime, rawTarget, trigger, scheduled, commandId } = params;
+    // AC-RECOVERY-01：进入 repo 写锁后必须复查持久化恢复阻塞，杜绝锁外预检到取锁间隙的 TOCTOU 穿透。
+    host.recoveryStore.assertNotBlocked(runtime.root);
     host.ensureNoAuditRunning(runtime.root);
     if (host.jobManager.list().some((j) => j.status === 'running')) {
         throw new ApiError(409, 'conflict', '当前有正在执行的后台任务，不能启动新审查');
@@ -222,12 +225,18 @@ async function prepareAuditRun(params: {
             });
         }
         await assertScheduledCheckout(runtime);
-        if (!(await scheduledReviewDataClean(runtime))) {
+        if (!(await scheduledReviewDataClean(runtime, host.recoveryStore))) {
             throw new ApiError(409, 'conflict', '.ai-review/ 存在未提交改动，已跳过定时审查', {
                 reason: 'SCHEDULE_WORKSPACE_DIRTY',
             });
         }
-        base = await syncScheduledAudit(runtime, scheduled.target, base, scheduled.signal);
+        base = await syncScheduledAudit(
+            runtime,
+            scheduled.target,
+            base,
+            scheduled.signal,
+            host.recoveryStore,
+        );
         source = await sharedSourceFor(runtime);
         await requireValidReviewers(runtime.root, source);
         target = await resolveAuditTarget(runtime.root, rawTarget);
@@ -907,7 +916,7 @@ export async function handleAuditFinalize(
     if (!auditId) throw new ApiError(400, 'bad_request', '缺少 auditId');
     const runtime = await host.runtimeFor(url);
     const lease = host.leaseLookup(auditId);
-    if (!lease || lease.root !== runtime.root) {
+    if (!lease || !sameRepoRoot(lease.root, runtime.root)) {
         throw new ApiError(404, 'not_found', `审查租约不存在：${auditId}`);
     }
     if (lease.state === 'released') {
@@ -926,6 +935,27 @@ export async function handleAuditFinalize(
 
     const job = host.jobManager.start('audit', async (ctx) => {
         return host.withWriteLock(runtime.root, async () => {
+            // AC-RECOVERY-01：后台收尾 Job 获取 repo 写锁后必须先复查恢复阻塞，严禁破坏恢复现场。
+            try {
+                host.recoveryStore.assertNotBlocked(runtime.root);
+            } catch {
+                const blocker = host.recoveryStore.blockerFor(runtime.root);
+                return {
+                    manual: false,
+                    status: 'RECOVERY_REQUIRED',
+                    reason: blocker?.reason ?? 'SYNC_STATE_UNKNOWN',
+                    detail: blocker?.detail ?? '仓库处于待恢复态，禁止执行审查收尾',
+                    auditId,
+                    created: [],
+                    issues: [],
+                    report: null,
+                    commitRevision: null,
+                    baseRevision: lease.baseRevision,
+                    targetPath: lease.targetPath,
+                    warnings: [],
+                    message: '仓库处于待恢复态，已阻止审查收尾并保留现场',
+                };
+            }
             if (lease.sessionId && host.deps.stopAuditSession) {
                 const stopped = await host.deps
                     .stopAuditSession(lease.sessionId, ctx.signal, Promise.resolve(true))
@@ -1017,9 +1047,11 @@ export async function handleAuditRelease(
     const auditId = stringField(body, 'auditId').trim();
     if (!auditId) throw new ApiError(400, 'bad_request', '缺少 auditId');
     const runtime = await host.runtimeFor(url);
+    // AC-RECOVERY-01：RECOVERY_REQUIRED 期间阻断 /audit/release，避免无条件还原破坏待排查现场。
+    host.recoveryStore.assertNotBlocked(runtime.root);
     await host.auditLifecycle.expireOverdue();
     const lease = host.leaseLookup(auditId);
-    if (!lease || lease.root !== runtime.root) {
+    if (!lease || !sameRepoRoot(lease.root, runtime.root)) {
         throw new ApiError(404, 'not_found', `审查租约不存在：${auditId}`);
     }
     if (lease.state === 'released') {

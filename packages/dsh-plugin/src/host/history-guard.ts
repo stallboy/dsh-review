@@ -123,24 +123,36 @@ export function assertAppendOnlyHistory(
         }
     }
 
-    // comments[] 不可删减，原文/作者/定位/锚点/扩展键不可改（Mode B 仅允许更新 status）
+    // I14 / I11：comments[] 不可删减也不可由 AI 新增伪造人类评论；原文/作者/定位/锚点/扩展键不可改；
+    // audit 模式禁止改任何评论状态；mode_b 仅允许更新总体评论与目标方案行内评论的 status。
     if (newMeta.comments.length < oldMeta.comments.length) {
         errors.push('历史人类评论 comments[] 不得删减');
-    } else {
-        const nextById = new Map(newMeta.comments.map((c) => [c.id, c]));
-        for (const oldC of oldMeta.comments) {
-            const nextC = nextById.get(oldC.id);
-            if (!nextC) {
-                errors.push(`历史人类评论 ${oldC.id} 被删除`);
-                continue;
-            }
-            const { status: _oldStatus, ...oldImmutable } = oldC;
-            const { status: _nextStatus, ...nextImmutable } = nextC;
-            if (!sameValue(oldImmutable, nextImmutable)) {
-                errors.push(`历史人类评论 ${oldC.id} 原文或元数据被篡改`);
-            }
-            if (options.mode === 'audit' && oldC.status !== nextC.status) {
-                errors.push(`审查合并不得修改既有评论 ${oldC.id} 的状态`);
+    } else if (newMeta.comments.length > oldMeta.comments.length) {
+        errors.push('禁止在审查合并或 Mode B 修订中新增伪造人类评论 comments[]');
+    }
+    const nextById = new Map(newMeta.comments.map((c) => [c.id, c]));
+    for (const oldC of oldMeta.comments) {
+        const nextC = nextById.get(oldC.id);
+        if (!nextC) {
+            errors.push(`历史人类评论 ${oldC.id} 被删除`);
+            continue;
+        }
+        const { status: _oldStatus, ...oldImmutable } = oldC;
+        const { status: _nextStatus, ...nextImmutable } = nextC;
+        if (!sameValue(oldImmutable, nextImmutable)) {
+            errors.push(`历史人类评论 ${oldC.id} 原文或元数据被篡改`);
+        }
+        if (options.mode === 'audit' && oldC.status !== nextC.status) {
+            errors.push(`审查合并不得修改既有评论 ${oldC.id} 的状态`);
+        }
+        if (options.mode === 'mode_b' && oldC.status !== nextC.status) {
+            const isGeneral = oldC.file === '' && oldC.line === 0 && oldC.optionId === undefined;
+            const belongsToTarget =
+                options.targetOptionId !== undefined && oldC.optionId === options.targetOptionId;
+            if (!isGeneral && !belongsToTarget) {
+                errors.push(
+                    `Mode B 修订目标方案 ${options.targetOptionId ?? '(未指定)'} 不得修改非目标方案评论 ${oldC.id} 的状态`,
+                );
             }
         }
     }
@@ -170,7 +182,18 @@ export function assertAppendOnlyHistory(
             errors.push('Mode B 不得新增 decisions[]');
         }
 
-        // 非目标方案必须完全原样保留
+        // I11 / I6：Mode B 仅允许修订目标方案，禁止增删方案或复活历史旧方案，非目标方案必须完全原样保留。
+        if (newMeta.options.length !== oldMeta.options.length) {
+            errors.push(
+                `Mode B 不得增删方案 options[]（原 ${String(oldMeta.options.length)} 项，现 ${String(newMeta.options.length)} 项）`,
+            );
+        }
+        const oldOptionIds = new Set(oldMeta.options.map((o) => o.id));
+        for (const nextOpt of newMeta.options) {
+            if (!oldOptionIds.has(nextOpt.id)) {
+                errors.push(`Mode B 禁止新增或复活既有活跃方案外的方案 ${nextOpt.id}`);
+            }
+        }
         for (const oldOpt of oldMeta.options) {
             if (oldOpt.id === options.targetOptionId) continue;
             const nextOpt = newMeta.options.find((o) => o.id === oldOpt.id);

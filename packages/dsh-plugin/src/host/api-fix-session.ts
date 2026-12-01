@@ -22,6 +22,7 @@ import {
     type Runtime,
 } from './api-context.js';
 import { COMMENTABLE_STATUSES, requireExplicitSelection } from './issue-review.js';
+import { canonicalRepoKey, type RepoRecoveryStore } from './recovery-store.js';
 import {
     buildModeBPrompt,
     loadProposalSystemPrompt,
@@ -33,14 +34,16 @@ import { ApiError } from './types.js';
 
 export class FixSessionRegistry {
     private readonly filePath: string;
+    private readonly recoveryStore?: RepoRecoveryStore;
     private entries = new Map<string, FixSessionOccupancy>();
     private inFlightCreations = new Map<string, string>();
     private unsubscribes = new Map<string, () => void>();
     private loaded = false;
 
-    constructor(statePath?: string) {
+    constructor(statePath?: string, recoveryStore?: RepoRecoveryStore) {
         const dir = statePath ? path.dirname(statePath) : path.join(dshHome(), 'dsh-code-review');
         this.filePath = path.join(dir, 'fix-sessions.json');
+        if (recoveryStore) this.recoveryStore = recoveryStore;
     }
 
     async load(): Promise<void> {
@@ -66,7 +69,7 @@ export class FixSessionRegistry {
                 typeof (item as FixSessionOccupancy).root === 'string'
             ) {
                 const entry = item as FixSessionOccupancy;
-                this.entries.set(entry.root, entry);
+                this.entries.set(canonicalRepoKey(entry.root), entry);
             }
         }
         this.loaded = true;
@@ -77,7 +80,7 @@ export class FixSessionRegistry {
     }
 
     activeFor(root: string): FixSessionOccupancy | undefined {
-        return this.entries.get(root);
+        return this.entries.get(canonicalRepoKey(root));
     }
 
     anyActive(): FixSessionOccupancy | undefined {
@@ -86,8 +89,9 @@ export class FixSessionRegistry {
 
     async acquire(entry: FixSessionOccupancy): Promise<string> {
         await this.load();
-        if (this.entries.has(entry.root)) {
-            const current = this.entries.get(entry.root)!;
+        const key = canonicalRepoKey(entry.root);
+        if (this.entries.has(key)) {
+            const current = this.entries.get(key)!;
             throw new ApiError(
                 409,
                 'conflict',
@@ -96,14 +100,14 @@ export class FixSessionRegistry {
         }
         const token = entry.occupancyToken || randomUUID();
         const stored: FixSessionOccupancy = { ...entry, occupancyToken: token };
-        this.entries.set(stored.root, stored);
+        this.entries.set(key, stored);
         if (stored.state === 'creating') {
-            this.inFlightCreations.set(stored.root, token);
+            this.inFlightCreations.set(key, token);
         }
         try {
             await this.persist();
         } catch (error) {
-            this.entries.delete(stored.root);
+            this.entries.delete(key);
             this.finishCreation(stored.root, token);
             throw error;
         }
@@ -111,13 +115,14 @@ export class FixSessionRegistry {
     }
 
     finishCreation(root: string, token: string): void {
-        if (this.inFlightCreations.get(root) === token) {
-            this.inFlightCreations.delete(root);
+        const key = canonicalRepoKey(root);
+        if (this.inFlightCreations.get(key) === token) {
+            this.inFlightCreations.delete(key);
         }
     }
 
     async updateSessionId(root: string, token: string, sessionId: string): Promise<boolean> {
-        const entry = this.entries.get(root);
+        const entry = this.entries.get(canonicalRepoKey(root));
         if (!entry) return false;
         if (entry.occupancyToken && entry.occupancyToken !== token) return false;
         entry.sessionId = sessionId;
@@ -127,14 +132,16 @@ export class FixSessionRegistry {
     }
 
     attachTurnListener(root: string, unsubscribe: () => void): void {
-        this.unsubscribes.get(root)?.();
-        this.unsubscribes.set(root, unsubscribe);
+        const key = canonicalRepoKey(root);
+        this.unsubscribes.get(key)?.();
+        this.unsubscribes.set(key, unsubscribe);
     }
 
     /**
      * 仅当无本进程创建中会话、根会话已确认停止（宿主提供 stopSession 并返回 true，或由宿主维护窗口
-     * withAuditSessionIdle 确认空闲）且业务工作区经还原后确认干净时，才释放持久化占用。
-     * 创建中或缺失停止核验能力时 fail-closed 保留占用。
+     * withAuditSessionIdle 确认空闲）且业务工作区经核验确认干净时，才释放持久化占用。
+     * 创建中或缺失停止核验能力时 fail-closed 保留占用；处于 RECOVERY_REQUIRED 态时严禁调用
+     * revertBusinessWorkspace() 破坏待排查现场，仅做只读洁净校验（AC-RECOVERY-01）。
      */
     async releaseVerified(
         root: string,
@@ -144,13 +151,14 @@ export class FixSessionRegistry {
             signal: AbortSignal,
             processStopped: Promise<boolean>,
         ) => Promise<boolean>,
-        options?: { sessionIdleConfirmed?: boolean },
+        options?: { sessionIdleConfirmed?: boolean; recoveryBlocked?: boolean },
     ): Promise<boolean> {
         await this.load();
-        const entry = this.entries.get(root);
+        const key = canonicalRepoKey(root);
+        const entry = this.entries.get(key);
         if (!entry) return true;
         // 本进程仍在执行 createFixSession（含尚未拿到 sessionId 与正在投递提示词）时严禁释放，防止新会话失去互斥保护。
-        if (this.inFlightCreations.has(root)) return false;
+        if (this.inFlightCreations.has(key)) return false;
 
         if (!options?.sessionIdleConfirmed) {
             // 未经宿主维护窗口确认空闲时，缺失 stopSession 能力必须 fail-closed，空 sessionId 同样不得绕过核验。
@@ -170,21 +178,27 @@ export class FixSessionRegistry {
             await this.persist().catch(() => undefined);
         }
 
-        await runtime.vcs.revertBusinessWorkspace().catch(() => undefined);
+        const recoveryBlocked = Boolean(
+            options?.recoveryBlocked || this.recoveryStore?.blockerFor(root),
+        );
+        if (!recoveryBlocked) {
+            await runtime.vcs.revertBusinessWorkspace().catch(() => undefined);
+        }
         const clean = await runtime.vcs.ensureCleanWorkspace().catch(() => null);
         if (!clean?.clean) return false;
 
-        if (this.entries.get(root) !== entry || this.inFlightCreations.has(root)) return false;
-        this.unsubscribes.get(root)?.();
-        this.unsubscribes.delete(root);
-        this.entries.delete(root);
+        if (this.entries.get(key) !== entry || this.inFlightCreations.has(key)) return false;
+        this.unsubscribes.get(key)?.();
+        this.unsubscribes.delete(key);
+        this.entries.delete(key);
         await this.persist();
         return true;
     }
 
     /** 仅在 createFixSession 尚未创建出任何会话且工作区未动时，按 occupancyToken 精确回滚对应占位。 */
     async abortUncreated(root: string, token: string): Promise<void> {
-        const entry = this.entries.get(root);
+        const key = canonicalRepoKey(root);
+        const entry = this.entries.get(key);
         if (!entry) {
             this.finishCreation(root, token);
             return;
@@ -192,9 +206,9 @@ export class FixSessionRegistry {
         if (entry.occupancyToken && entry.occupancyToken !== token) return;
         if (entry.sessionId) return;
         this.finishCreation(root, token);
-        this.unsubscribes.get(root)?.();
-        this.unsubscribes.delete(root);
-        this.entries.delete(root);
+        this.unsubscribes.get(key)?.();
+        this.unsubscribes.delete(key);
+        this.entries.delete(key);
         await this.persist().catch(() => undefined);
     }
 }
@@ -225,6 +239,7 @@ export async function handleCreateFixSession(
 
     // 在 repo 锁内完成前置核验与持久占用登记，不在等待会话投递期间长期占用 repo 锁。
     const prepared = await host.withWriteLock(runtime.root, async () => {
+        host.recoveryStore.assertNotBlocked(runtime.root);
         host.ensureNoAuditRunning(runtime.root);
         const source = await sharedSourceFor(runtime);
         const base = await runtime.vcs.getCurrentBase();
@@ -351,6 +366,7 @@ export async function handleCreateFixSession(
             await host.withWriteLock(runtime.root, async () => {
                 await registry.releaseVerified(runtime.root, runtime, host.deps.stopAuditSession, {
                     sessionIdleConfirmed,
+                    recoveryBlocked: Boolean(host.recoveryStore.blockerFor(runtime.root)),
                 });
             });
         } finally {
@@ -415,6 +431,7 @@ export async function handleReleaseFixSession(
         runtime.root,
         runtime,
         host.deps.stopAuditSession,
+        { recoveryBlocked: Boolean(host.recoveryStore.blockerFor(runtime.root)) },
     );
     if (!released) {
         throw new ApiError(

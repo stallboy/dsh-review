@@ -461,7 +461,22 @@ test('§5.6：finalize 提交报错后完整内容不符必须 RECOVERY_REQUIRED
     await seedReviewers(root);
     const baseRevision = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
     const candidate = await commitCandidate(root, '20261111-finalize-tampered-commit', {
-        review: { baseRevision: JSON.stringify(baseRevision) },
+        review: {
+            baseRevision: JSON.stringify(baseRevision),
+            observations: [
+                '',
+                '  - audit_id: 20261111-000000-tampered',
+                `    base_revision: ${JSON.stringify(baseRevision)}`,
+                '    at: "2026-11-11T00:00:00Z"',
+                '    verdict: confirmed',
+                '    reason: "src/math.js 存在减法运算符错误"',
+                '    evidence:',
+                '      - path: src/math.js',
+                '        line: 1',
+                '        excerpt: "export const add = (a, b) => a - b;"',
+                '        reason: "add 函数错误使用减法"',
+            ].join('\n'),
+        },
         commit: false,
     });
     const store = new ReviewStore(root);
@@ -691,11 +706,23 @@ test('AC-AUDIT-01：finalize 只读预检期间取消不得提交档案或释放
     const manual = await post(base, '/audit/manual', { targetPath: '', note: '' });
     assert.equal(manual.status, 202);
     const { auditId } = await manual.json();
+    const cancelBaseRev = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
     await commitCandidate(root, '20261111-finalize-cancel', {
         review: {
-            baseRevision: JSON.stringify(
-                runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim(),
-            ),
+            baseRevision: JSON.stringify(cancelBaseRev),
+            observations: [
+                '',
+                `  - audit_id: ${auditId}`,
+                `    base_revision: ${JSON.stringify(cancelBaseRev)}`,
+                '    at: "2026-11-11T00:00:00Z"',
+                '    verdict: confirmed',
+                '    reason: "src/math.js 存在减法运算符错误"',
+                '    evidence:',
+                '      - path: src/math.js',
+                '        line: 1',
+                '        excerpt: "export const add = (a, b) => a - b;"',
+                '        reason: "add 函数错误使用减法"',
+            ].join('\n'),
         },
         commit: false,
     });

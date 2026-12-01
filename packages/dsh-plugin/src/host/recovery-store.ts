@@ -56,9 +56,13 @@ interface PersistedRecoveryFile {
     records: RepoRecoveryRecord[];
 }
 
-function canonicalRepoKey(repoRoot: string): string {
+export function canonicalRepoKey(repoRoot: string): string {
     const resolved = path.resolve(repoRoot);
     return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function sameRepoRoot(left: string, right: string): boolean {
+    return canonicalRepoKey(left) === canonicalRepoKey(right);
 }
 
 export class RepoRecoveryStore {

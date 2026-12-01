@@ -79,14 +79,23 @@ async function verifyAndCommitModeBProposal(params: {
     } = params;
 
     if (revertBusinessBeforeVerify) {
-        // I18：自动化 Mode B 在干净工作区启动后，退出前强制还原非 .ai-review/ 临时改动并清空 .tmp/
+        // I18 / AC-RECOVERY-01：自动化 Mode B 在干净工作区启动后，退出前强制还原非 .ai-review/ 临时改动并清空 .tmp/，还原不完整时必须持久化 RECOVERY_REQUIRED
         await runtime.vcs.revertBusinessWorkspace().catch(() => undefined);
-        const clean = await runtime.vcs.ensureCleanWorkspace();
-        if (!clean.clean) {
+        const clean = await runtime.vcs.ensureCleanWorkspace().catch(() => null);
+        if (!clean?.clean) {
+            const detail = `Mode B 收尾后业务工作区未完全还原：${clean?.dirtyPaths.join(', ') || clean?.message || '状态不可读'}`;
+            await host.recoveryStore
+                .markRecoveryRequired(runtime.root, {
+                    kind: 'commit',
+                    reason: 'RESTORE_INCOMPLETE',
+                    detail,
+                    candidateId: id,
+                })
+                .catch(() => undefined);
             return {
                 status: 'RECOVERY_REQUIRED',
                 reason: 'RESTORE_INCOMPLETE',
-                detail: `Mode B 收尾后业务工作区未完全还原：${clean.dirtyPaths.join(', ')}`,
+                detail,
                 message: '业务工作区未能还原干净，已中止提交',
             };
         }
@@ -708,10 +717,20 @@ export async function handleCandidateFinalize(
                     .stopAuditSession(currentFix.sessionId, ctx.signal, Promise.resolve(true))
                     .catch(() => false);
                 if (!stopped) {
+                    const detail = `无法确认提案会话 ${currentFix.sessionId} 已完全停止`;
+                    // AC-RECOVERY-01：会话停止不明进入 RECOVERY_REQUIRED 前必须持久化恢复阻塞标记。
+                    await host.recoveryStore
+                        .markRecoveryRequired(runtime.root, {
+                            kind: 'commit',
+                            reason: 'SYNC_STATE_UNKNOWN',
+                            detail,
+                            candidateId: id,
+                        })
+                        .catch(() => undefined);
                     return {
                         status: 'RECOVERY_REQUIRED',
                         reason: 'SYNC_STATE_UNKNOWN',
-                        detail: `无法确认提案会话 ${currentFix.sessionId} 已完全停止`,
+                        detail,
                         message: '提案会话未能确认停止，暂不收尾提交',
                     };
                 }

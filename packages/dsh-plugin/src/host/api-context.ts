@@ -17,7 +17,7 @@ import {
 import type { JobManager } from './jobs.js';
 import type { AuditLifecycle, AuditLeaseRecord } from './audit-lifecycle.js';
 import type { DesktopAuditSessionCoordinator } from './desktop-audit-coordinator.js';
-import type { RepoRecoveryStore } from './recovery-store.js';
+import { canonicalRepoKey, sameRepoRoot, type RepoRecoveryStore } from './recovery-store.js';
 import type { ReviewStore } from './store.js';
 import type { SharedCandidateSource } from './shared-facts.js';
 import { GitHeadCandidateSource, SvnBaseCandidateSource } from './shared-facts.js';
@@ -162,7 +162,7 @@ export interface SharedView {
 
 export async function sharedViewFor(runtime: Runtime): Promise<SharedView | undefined> {
     const managed = sharedContext.getStore();
-    if (managed?.root === runtime.root) return managed.view;
+    if (managed && sameRepoRoot(managed.root, runtime.root)) return managed.view;
     if (runtime.vcsType === 'git') {
         const source = await GitHeadCandidateSource.create(runtime.root).catch(() => null);
         return source ? { source, snapshot: await source.snapshotId() } : undefined;
@@ -312,10 +312,11 @@ export class RepoLock {
     private readonly lockContext = new AsyncLocalStorage<string>();
 
     withWriteLock<T>(repoRoot: string, fn: () => Promise<T>): Promise<T> {
-        const previous = this.writeLocks.get(repoRoot) ?? Promise.resolve();
+        const key = canonicalRepoKey(repoRoot);
+        const previous = this.writeLocks.get(key) ?? Promise.resolve();
         const next = previous.then(fn, fn);
         this.writeLocks.set(
-            repoRoot,
+            key,
             next.catch(() => undefined),
         );
         return next;
@@ -328,16 +329,15 @@ export class RepoLock {
     ): Promise<T> {
         return runtimeFor(url).then(
             (runtime) => {
-                if (this.lockContext.getStore() === runtime.root) {
+                const key = canonicalRepoKey(runtime.root);
+                if (this.lockContext.getStore() === key) {
                     throw new ApiError(
                         500,
                         'internal',
                         'repo 锁重入：该路由已在锁定临界区内再次取锁',
                     );
                 }
-                return this.lockContext.run(runtime.root, () =>
-                    this.withWriteLock(runtime.root, fn),
-                );
+                return this.lockContext.run(key, () => this.withWriteLock(runtime.root, fn));
             },
             (error) => {
                 if (url.searchParams.has('expectedRepoRoot')) throw error;
