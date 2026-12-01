@@ -41,13 +41,15 @@ const COMMITTED_ONLY = new Set<string>(['COMMITTED']);
 const APPROVE_COMMIT_REQUIRED = new Set<string>(['COMMITTED', 'REPAIR_FAILED']);
 const NO_COMMIT_REQUIRED = new Set<string>();
 const APPROVAL_FORBIDDEN_ABORT_REASONS = new Set<string>(['REBASE_CONFLICT', 'BASE_UNCHANGED']);
+const APPROVE_REPAIR_FAILED_REASONS = new Set<string>(['GATE_CHECK_FAILED']);
+const APPROVE_FALLBACK_REASONS = new Set<string>(['PATCH_CONFLICT', 'MATERIAL_CHANGE']);
 
 interface OperationResultRule {
     readonly allowedStatuses: ReadonlySet<string>;
     readonly requireCommitStatuses: ReadonlySet<string>;
     readonly allowsCommit: boolean;
     readonly forbiddenAbortReasons?: ReadonlySet<string>;
-    readonly requiredReasonByStatus?: Readonly<Record<string, string>>;
+    readonly requiredReasonByStatus?: Readonly<Record<string, ReadonlySet<string>>>;
 }
 
 const AI_FIX_RULE: OperationResultRule = {
@@ -74,7 +76,10 @@ const OPERATION_RESULT_RULES: Readonly<Record<Operation, OperationResultRule>> =
         requireCommitStatuses: APPROVE_COMMIT_REQUIRED,
         allowsCommit: true,
         forbiddenAbortReasons: APPROVAL_FORBIDDEN_ABORT_REASONS,
-        requiredReasonByStatus: { REPAIR_FAILED: 'GATE_CHECK_FAILED' },
+        requiredReasonByStatus: {
+            REPAIR_FAILED: APPROVE_REPAIR_FAILED_REASONS,
+            FALLBACK_TO_PENDING: APPROVE_FALLBACK_REASONS,
+        },
     },
     'ai-fix': AI_FIX_RULE,
     rebase: AI_FIX_RULE,
@@ -127,12 +132,14 @@ export function validateManagedResult(operation: Operation, value: unknown): Man
         }
     }
 
-    const expectedReason = rule.requiredReasonByStatus?.[status];
-    if (expectedReason && outcome.reason !== undefined && outcome.reason !== expectedReason) {
-        throw new ProtocolError(
-            'bad_request',
-            `操作 ${operation} 的 ${status} 原因必须为 ${expectedReason}`,
-        );
+    const expectedReasons = rule.requiredReasonByStatus?.[status];
+    if (expectedReasons) {
+        if (typeof outcome.reason !== 'string' || !expectedReasons.has(outcome.reason)) {
+            throw new ProtocolError(
+                'bad_request',
+                `操作 ${operation} 的 ${status} 原因必须为 ${[...expectedReasons].join(' / ')}`,
+            );
+        }
     }
 
     const outcomeCommit =

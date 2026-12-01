@@ -555,6 +555,7 @@ export async function buildIssuePublication(
                     author: 'ai',
                     sha256: sha256Hex(proposal.patchBytes),
                 });
+                const existingOpt = existingOptIndex >= 0 ? options[existingOptIndex] : undefined;
                 const nextOpt: RepairOption = {
                     id: proposal.optionId,
                     title: proposal.title,
@@ -562,6 +563,8 @@ export async function buildIssuePublication(
                     confidence: proposal.confidence,
                     currentPatch: patchId,
                     gateChecks: [...proposal.gateChecks],
+                    // I14：跨轮更新既有 option_id 时保留原方案的未知扩展字段 extra。
+                    ...(existingOpt?.extra ? { extra: { ...existingOpt.extra } } : {}),
                 };
                 if (existingOptIndex >= 0) options[existingOptIndex] = nextOpt;
                 else options.push(nextOpt);

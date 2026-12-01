@@ -3,6 +3,7 @@
  * 同步写端点委托给 api-sync-writers.ts，审批事务委托给 api-approve.ts，本模块承载 Mode B 修订/Rebase/收尾并保持统一导出。
  */
 
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import {
     guardFrom,
@@ -52,6 +53,58 @@ export {
 } from './api-sync-writers.js';
 export { handleApprove } from './api-approve.js';
 
+/**
+ * I18 / AC-RECOVERY-01：自动化 Mode B 退出（完成、取消或失败）时强制还原业务工作区并核验洁净；
+ * 还原异常或工作区仍残留脏文件时持久化 RECOVERY_REQUIRED / RESTORE_INCOMPLETE 并返回恢复终态。
+ */
+async function revertAndVerifyModeBWorkspace(params: {
+    host: ApiHost;
+    runtime: Runtime;
+    candidateId: string;
+    contextLabel: string;
+}): Promise<Extract<AiFixOutcome, { status: 'RECOVERY_REQUIRED' }> | null> {
+    const { host, runtime, candidateId, contextLabel } = params;
+    let revertError: string | null = null;
+    try {
+        await runtime.vcs.revertBusinessWorkspace();
+    } catch (error) {
+        revertError = error instanceof Error ? error.message : String(error);
+    }
+    let cleanError: string | null = null;
+    let clean: Awaited<ReturnType<Runtime['vcs']['ensureCleanWorkspace']>> | null = null;
+    try {
+        clean = await runtime.vcs.ensureCleanWorkspace();
+    } catch (error) {
+        cleanError = error instanceof Error ? error.message : String(error);
+    }
+    if (revertError !== null || !clean?.clean) {
+        const parts: string[] = [];
+        if (revertError) parts.push(`还原异常：${revertError}`);
+        if (cleanError) parts.push(`洁净校验异常：${cleanError}`);
+        else if (clean && !clean.clean) {
+            parts.push(
+                `残留路径：${clean.dirtyPaths.join(', ') || clean.message || '工作区不干净'}`,
+            );
+        }
+        const detail = `${contextLabel}后业务工作区未完全还原：${parts.join('；')}`;
+        await host.recoveryStore
+            .markRecoveryRequired(runtime.root, {
+                kind: 'commit',
+                reason: 'RESTORE_INCOMPLETE',
+                detail,
+                candidateId,
+            })
+            .catch(() => undefined);
+        return {
+            status: 'RECOVERY_REQUIRED',
+            reason: 'RESTORE_INCOMPLETE',
+            detail,
+            message: '业务工作区未能还原干净，已进入恢复态',
+        };
+    }
+    return null;
+}
+
 /** 校验并提交 Mode B 提案修订产物（用于 /ai-fix、/rebase 与 /candidate/finalize）。 */
 async function verifyAndCommitModeBProposal(params: {
     host: ApiHost;
@@ -79,26 +132,13 @@ async function verifyAndCommitModeBProposal(params: {
     } = params;
 
     if (revertBusinessBeforeVerify) {
-        // I18 / AC-RECOVERY-01：自动化 Mode B 在干净工作区启动后，退出前强制还原非 .ai-review/ 临时改动并清空 .tmp/，还原不完整时必须持久化 RECOVERY_REQUIRED
-        await runtime.vcs.revertBusinessWorkspace().catch(() => undefined);
-        const clean = await runtime.vcs.ensureCleanWorkspace().catch(() => null);
-        if (!clean?.clean) {
-            const detail = `Mode B 收尾后业务工作区未完全还原：${clean?.dirtyPaths.join(', ') || clean?.message || '状态不可读'}`;
-            await host.recoveryStore
-                .markRecoveryRequired(runtime.root, {
-                    kind: 'commit',
-                    reason: 'RESTORE_INCOMPLETE',
-                    detail,
-                    candidateId: id,
-                })
-                .catch(() => undefined);
-            return {
-                status: 'RECOVERY_REQUIRED',
-                reason: 'RESTORE_INCOMPLETE',
-                detail,
-                message: '业务工作区未能还原干净，已中止提交',
-            };
-        }
+        const recoveryOutcome = await revertAndVerifyModeBWorkspace({
+            host,
+            runtime,
+            candidateId: id,
+            contextLabel: 'Mode B 收尾',
+        });
+        if (recoveryOutcome) return recoveryOutcome;
     } else {
         // 手动/外部 /candidate/finalize 不得删除用户的业务改动，遇到脏工作区立即中止并保留用户内容
         const clean = await runtime.vcs.ensureCleanWorkspace();
@@ -262,6 +302,12 @@ async function verifyAndCommitModeBProposal(params: {
     }
     const reviewBlob = gitBlobHash(reviewRead.bytes);
     const patchBlob = gitBlobHash(patchReadFinal.bytes);
+    const sharedReviewBackup = revertBusinessBeforeVerify
+        ? ((await sharedSource?.readReviewText(
+              sharedBefore.candidate.month,
+              sharedBefore.candidate.slug,
+          )) ?? (await runtime.vcs.readFileAt(targetBase, relReview).catch(() => null)))
+        : null;
     log(`Mode B 校验通过，提交 ${relReview} 与 ${relPatch}`);
 
     const probePaths = [relReview, relPatch];
@@ -284,13 +330,66 @@ async function verifyAndCommitModeBProposal(params: {
                     { path: relPatch, blobHash: patchBlob },
                 ],
             },
+            // AC-RECOVERY-01：探针推进时同步核验 review.md 与新补丁文件两者的精确 blob 哈希。
             verifyOnProbeChange: async (probeAfter) => {
                 const committedReview = await runtime.vcs
                     .readFileAt(probeAfter, relReview)
                     .catch(() => null);
-                return committedReview !== null && gitBlobHash(committedReview) === reviewBlob;
+                const committedPatch = await runtime.vcs
+                    .readFileAt(probeAfter, relPatch)
+                    .catch(() => null);
+                return (
+                    committedReview !== null &&
+                    committedPatch !== null &&
+                    gitBlobHash(committedReview) === reviewBlob &&
+                    gitBlobHash(committedPatch) === patchBlob
+                );
             },
-            restoreOnProvenNotCommitted: async () => undefined,
+            // I18：自动化 Mode B（/ai-fix、/rebase）证明未提交时还原 review.md 并清理未提交补丁；仅 /candidate/finalize 保留本地草稿。
+            restoreOnProvenNotCommitted: async () => {
+                if (!revertBusinessBeforeVerify) return;
+                if (sharedReviewBackup === null) {
+                    throw new Error(`无法读取提交前的共享 ${relReview} 备份以还原`);
+                }
+                await auditFiles(runtime.root, {
+                    op: 'write',
+                    paths: [relReview],
+                    text: sharedReviewBackup,
+                });
+                await rm(newPatchAbs, { force: true });
+            },
+            ...(revertBusinessBeforeVerify
+                ? {
+                      verifyRestored: async () => {
+                          if (sharedReviewBackup === null) {
+                              return `缺少共享 ${relReview} 备份`;
+                          }
+                          const afterReview = await auditFiles(runtime.root, {
+                              op: 'read',
+                              paths: [relReview],
+                          }).catch(() => null);
+                          if (
+                              !afterReview?.bytes ||
+                              gitBlobHash(afterReview.bytes) !== gitBlobHash(sharedReviewBackup)
+                          ) {
+                              return `提交失败后 ${relReview} 未能还原至提交前共享内容`;
+                          }
+                          const afterPatch = await auditFiles(runtime.root, {
+                              op: 'read',
+                              paths: [relPatch],
+                          }).catch(() => null);
+                          if (afterPatch?.bytes) {
+                              return `提交失败后未提交补丁 ${relPatch} 仍残留`;
+                          }
+                          return null;
+                      },
+                  }
+                : {}),
+            probeExpectation: {
+                expectedReviewPath: relReview,
+                expectedReviewBlob: reviewBlob,
+                expectedExtraEntries: [{ path: relPatch, blobHash: patchBlob }],
+            },
             recoveryStore: host.recoveryStore,
             recoveryContext: { repoRoot: runtime.root, kind: 'commit', candidateId: id },
         });
@@ -524,15 +623,27 @@ export async function runModeBJob(params: {
                 };
             }
             if (ctx.signal.aborted || runResult.aborted) {
-                await runtime.vcs.revertBusinessWorkspace().catch(() => undefined);
+                const recoveryOutcome = await revertAndVerifyModeBWorkspace({
+                    host,
+                    runtime,
+                    candidateId: id,
+                    contextLabel: 'Mode B 任务取消',
+                });
+                if (recoveryOutcome) return recoveryOutcome;
                 return {
                     status: 'ABORTED',
                     reason: 'CANCELLED',
-                    message: '任务已取消并已尝试还原业务工作区',
+                    message: '任务已取消并已还原业务工作区',
                 };
             }
             if (!runResult.ok) {
-                await runtime.vcs.revertBusinessWorkspace().catch(() => undefined);
+                const recoveryOutcome = await revertAndVerifyModeBWorkspace({
+                    host,
+                    runtime,
+                    candidateId: id,
+                    contextLabel: 'Mode B 执行失败',
+                });
+                if (recoveryOutcome) return recoveryOutcome;
                 return {
                     status: 'ABORTED',
                     reason: intent === 'rebase' ? 'REBASE_CONFLICT' : 'RUNNER_FAILED',
