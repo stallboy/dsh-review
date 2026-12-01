@@ -16,7 +16,7 @@ test('部署和启动是不同入口，启动拒绝 Git 更新参数，Node 低�
     successful(run(deploy, ['--help']));
     successful(run(start, ['--help']));
     assert.notEqual(run(start, ['--git']).status, 0);
-    const { assertNodeVersion } = await import('../scripts/deployment-common.mjs');
+    const { assertNodeVersion } = await import('../scripts/deployment-common.ts');
     assert.throws(() => assertNodeVersion('22.15.0'), /24/);
     assert.doesNotThrow(() => assertNodeVersion('24.15.0'));
 });
@@ -32,7 +32,7 @@ test('程序目录短暂占用结束后仍可完成替换', async (t) => {
     const stopped = once(child, 'exit');
     try {
         await once(child.stdout, 'data');
-        const { moveDirectory } = await import('../scripts/deployment-common.mjs');
+        const { moveDirectory } = await import('../scripts/deployment-common.ts');
         await moveDirectory(source, target);
         assert.equal(existsSync(source), false);
         assert.ok(existsSync(target));
@@ -149,7 +149,7 @@ test('节点覆盖部署保留连接与执行记录，独立启动传递 DSH_HOM
         '持久执行记录',
     );
     successful(
-        run(path.join(target, 'scripts/start.mjs'), [], {
+        run(path.join(target, 'scripts/start.ts'), [], {
             cwd: os.tmpdir(),
             env: { DSH_REVIEW_NODE_TOKEN: 'test-node-token' },
         }),
@@ -213,12 +213,12 @@ test('--git 每次获取仓库最新提交并部署新产物', async (t) => {
         'start.cmd',
         'start.sh',
         'start.command',
-        'scripts/start.mjs',
-        'scripts/deployment-common.mjs',
+        'scripts/start.ts',
+        'scripts/deployment-common.ts',
     ]) {
         await copyFile(path.join(root, name), path.join(repository, name));
     }
-    const remoteStart = path.join(repository, 'scripts/start.mjs'),
+    const remoteStart = path.join(repository, 'scripts/start.ts'),
         launcher = await readFile(remoteStart, 'utf8');
     await writeFile(remoteStart, `${launcher}\nexport const launcherGeneration = '0.1.1';\n`);
     await copyFile((await packages()).central, path.join(repository, 'payload.tgz'));
@@ -256,7 +256,7 @@ test('--git 每次获取仓库最新提交并部署新产物', async (t) => {
     const generation = path.join(target, 'app/node_modules/@dsh-review/server/dist/generation.txt');
     assert.equal(await readFile(generation, 'utf8'), '0.1.1');
     assert.match(
-        await readFile(path.join(target, 'scripts/start.mjs'), 'utf8'),
+        await readFile(path.join(target, 'scripts/start.ts'), 'utf8'),
         /launcherGeneration = '0.1.1'/,
     );
     await writeFile(
@@ -274,7 +274,7 @@ test('--git 每次获取仓库最新提交并部署新产物', async (t) => {
     );
     assert.equal(await readFile(generation, 'utf8'), '0.1.2');
     assert.match(
-        await readFile(path.join(target, 'scripts/start.mjs'), 'utf8'),
+        await readFile(path.join(target, 'scripts/start.ts'), 'utf8'),
         /launcherGeneration = '0.1.2'/,
     );
     assert.equal(

@@ -34,8 +34,8 @@ test('安装失败不破坏旧部署，数据目录与程序重叠时拒绝', as
 test('发布配置失败时恢复旧程序和全部启动文件', async (t) => {
     const { target, directory, archive } = await deployCentral(t);
     const files = [
-        'scripts/start.mjs',
-        'scripts/deployment-common.mjs',
+        'scripts/start.ts',
+        'scripts/deployment-common.ts',
         'start.cmd',
         'start.sh',
         'start.command',

@@ -1,3 +1,3 @@
 @echo off
-node "%~dp0scripts\start.mjs" %*
+node "%~dp0scripts\start.ts" %*
 exit /b %errorlevel%

@@ -1,24 +1,29 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
-import { pathToFileURL, fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
-import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { type ParseArgsOptionsConfig, parseArgs } from 'node:util';
 import {
     ask,
     assertNodeVersion,
     assertStopped,
+    type CentralDeploymentConfig,
     canonical,
     contains,
+    type DeploymentConfig,
+    type DeployRole,
     defaultTarget,
     execute,
+    getErrorMessage,
     moveDirectory,
+    type NodeDeploymentConfig,
     npm,
     operationLock,
     readJson,
     writeJson,
-} from './deployment-common.mjs';
+} from './deployment-common.ts';
 
 const scriptRoot = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
 const stringOptions = [
@@ -41,9 +46,77 @@ const stringOptions = [
     'workspace',
     'workspace-id',
     'token-reference',
-];
+] as const;
 
-function independentData(target, directory) {
+type StringOptionKey = (typeof stringOptions)[number];
+
+interface DeployCliValues extends Partial<Record<StringOptionKey, string>> {
+    git?: boolean;
+    help?: boolean;
+}
+
+interface ManagedWorkspace {
+    workspaceId: string;
+    label: string;
+    root: string;
+    settings?: { runner: string; [key: string]: unknown };
+}
+
+interface ManagedNodeConfig {
+    centerUrl: string;
+    nodeId: string;
+    tokenReference: string;
+    workspaces: ManagedWorkspace[];
+}
+
+interface NodeConfigResult {
+    config: NodeDeploymentConfig;
+    managed: ManagedNodeConfig;
+    managedFile: string;
+    existing: ManagedNodeConfig | null;
+}
+
+interface SourcePackageResult {
+    archive: string;
+    launcherRoot: string;
+    sourceRevision?: string | null;
+    cleanup: () => Promise<void>;
+}
+
+interface LauncherEntry {
+    file: string;
+    next: string;
+    previous: string;
+    existed: boolean;
+    changed: boolean;
+}
+
+interface PreparedLaunchers {
+    publish: () => Promise<void>;
+    restore: () => Promise<void>;
+    cleanup: () => Promise<void>;
+}
+
+interface PackageManifestSummary {
+    name: string;
+    version: string;
+}
+
+interface CentralDatabaseInstance {
+    sql: { prepare: (query: string) => { get: () => unknown } };
+    createUser: (input: { username: string; reviewIdentity: string; password: string }) => void;
+    close: () => void;
+}
+
+interface CentralDatabaseModule {
+    CentralDatabase: new (dataDir: string) => CentralDatabaseInstance;
+}
+
+function isDeployRole(value: string): value is DeployRole {
+    return value === 'central' || value === 'node';
+}
+
+function independentData(target: string, directory: string): string {
     const app = canonical(path.join(target, 'app'));
     const data = canonical(directory);
     if (contains(app, data) || contains(data, app))
@@ -51,7 +124,11 @@ function independentData(target, directory) {
     return data;
 }
 
-async function centralConfig(values, previous, target) {
+async function centralConfig(
+    values: DeployCliValues,
+    previous: CentralDeploymentConfig | null,
+    target: string,
+): Promise<CentralDeploymentConfig> {
     const port = Number(values.port ?? previous?.port ?? 3081);
     if (!Number.isInteger(port) || port < 0 || port > 65535)
         throw new Error('端口须为 0～65535 的整数');
@@ -74,7 +151,11 @@ async function centralConfig(values, previous, target) {
     };
 }
 
-async function nodeConfig(values, previous, target) {
+async function nodeConfig(
+    values: DeployCliValues,
+    previous: NodeDeploymentConfig | null,
+    target: string,
+): Promise<NodeConfigResult> {
     const dshHome = independentData(
         target,
         values['dsh-home'] ??
@@ -83,7 +164,7 @@ async function nodeConfig(values, previous, target) {
             path.join(os.homedir(), '.dsh'),
     );
     const managedFile = path.join(dshHome, 'dsh-code-review/managed-node.json');
-    const existing = await readJson(managedFile);
+    const existing = await readJson<ManagedNodeConfig>(managedFile);
     const centerUrl = values['center-url'] ?? existing?.centerUrl ?? (await ask('中央服务地址'));
     const url = new URL(centerUrl);
     if (
@@ -103,7 +184,7 @@ async function nodeConfig(values, previous, target) {
     if (!/^[\w-]+$/.test(nodeId)) throw new Error('节点 ID 无效');
     if (existing && (existing.nodeId !== nodeId || new URL(existing.centerUrl).href !== url.href))
         throw new Error('不能在覆盖部署时替换既有节点身份，请先处理原执行记录并使用独立 DSH_HOME');
-    const managed = structuredClone(
+    const managed: ManagedNodeConfig = structuredClone(
         existing ?? { centerUrl, nodeId, tokenReference: 'DSH_REVIEW_NODE_TOKEN', workspaces: [] },
     );
     if (values['token-reference']) managed.tokenReference = values['token-reference'];
@@ -128,12 +209,15 @@ async function nodeConfig(values, previous, target) {
     for (const workspace of managed.workspaces) independentData(target, workspace.root);
     const dshCommand =
         values.dsh ?? previous?.dshCommand ?? (await ask('DSH 原生启动程序或 Node.js CLI 路径'));
-    const dshArgs = values['dsh-args'] ? JSON.parse(values['dsh-args']) : (previous?.dshArgs ?? []);
-    if (!Array.isArray(dshArgs) || dshArgs.some((value) => typeof value !== 'string'))
+    const parsedArgs: unknown = values['dsh-args']
+        ? JSON.parse(values['dsh-args'])
+        : (previous?.dshArgs ?? []);
+    if (!Array.isArray(parsedArgs) || parsedArgs.some((value) => typeof value !== 'string'))
         throw new Error('dsh-args 须为 JSON 字符串数组');
+    const dshArgs = parsedArgs as string[];
     if (process.platform === 'win32' && /\.(cmd|bat|ps1)$/i.test(dshCommand))
         throw new Error('DSH 须使用原生 .exe 或 Node.js .js 入口');
-    const config = {
+    const config: NodeDeploymentConfig = {
         schemaVersion: 1,
         role: 'node',
         dshHome,
@@ -144,10 +228,14 @@ async function nodeConfig(values, previous, target) {
     return { config, managed, managedFile, existing };
 }
 
-async function bootstrap(app, config, values) {
-    const { CentralDatabase } = await import(
+async function bootstrap(
+    app: string,
+    config: CentralDeploymentConfig,
+    values: DeployCliValues,
+): Promise<void> {
+    const { CentralDatabase } = (await import(
         pathToFileURL(path.join(app, 'node_modules/@dsh-review/server/dist/database.js')).href
-    );
+    )) as CentralDatabaseModule;
     const database = new CentralDatabase(config.dataDir);
     try {
         if (database.sql.prepare('SELECT 1 FROM users LIMIT 1').get()) return;
@@ -165,9 +253,12 @@ async function bootstrap(app, config, values) {
     }
 }
 
-async function sourcePackage(values, role) {
-    let source = scriptRoot,
-        temporary;
+async function sourcePackage(
+    values: DeployCliValues,
+    role: DeployRole,
+): Promise<SourcePackageResult> {
+    let source = scriptRoot;
+    let temporary: string | undefined;
     try {
         if (values.git) {
             const repository = values.repository ?? 'https://github.com/stallboy/dsh-review.git';
@@ -203,7 +294,7 @@ async function sourcePackage(values, role) {
         console.log('正在安装构建依赖并构建部署包…');
         npm(['ci', '--no-audit', '--no-fund', '--cache', '.npm-cache'], source);
         npm(['run', role === 'central' ? 'pack:central' : 'pack:plugin'], source);
-        const manifest = await readJson(
+        const manifest = await readJson<PackageManifestSummary>(
             path.join(
                 source,
                 role === 'central'
@@ -211,6 +302,7 @@ async function sourcePackage(values, role) {
                     : 'packages/dsh-plugin/package.json',
             ),
         );
+        if (!manifest) throw new Error('未能读取构建后的 package.json');
         const name = `${manifest.name.replace('@', '').replaceAll('/', '-')}-${manifest.version}.tgz`;
         const sourceRevision = values.git
             ? execute('git', ['rev-parse', 'HEAD'], source).trim()
@@ -229,21 +321,21 @@ async function sourcePackage(values, role) {
     }
 }
 
-async function prepareLaunchers(source, target) {
+async function prepareLaunchers(source: string, target: string): Promise<PreparedLaunchers> {
     const directory = await mkdtemp(path.join(target, '.launchers-stage-'));
-    const entries = [];
+    const entries: LauncherEntry[] = [];
     let preserve = false;
     try {
         for (const name of [
-            'scripts/start.mjs',
-            'scripts/deployment-common.mjs',
+            'scripts/start.ts',
+            'scripts/deployment-common.ts',
             'start.cmd',
             'start.sh',
             'start.command',
         ]) {
-            const file = path.join(target, name),
-                next = path.join(directory, 'new', name),
-                previous = path.join(directory, 'old', name);
+            const file = path.join(target, name);
+            const next = path.join(directory, 'new', name);
+            const previous = path.join(directory, 'old', name);
             const existed = existsSync(file);
             if (existed && !(await stat(file)).isFile())
                 throw new Error(`启动文件不是普通文件：${file}`);
@@ -277,11 +369,13 @@ async function prepareLaunchers(source, target) {
                             : rm(entry.file, { force: true }),
                     ),
             );
-            const failures = results.filter((result) => result.status === 'rejected');
+            const failures = results.filter(
+                (result): result is PromiseRejectedResult => result.status === 'rejected',
+            );
             if (failures.length) {
                 preserve = true;
                 throw new Error(
-                    `启动文件恢复不完整，备份保留在 ${directory}：${failures.map((result) => result.reason.message).join('；')}`,
+                    `启动文件恢复不完整，备份保留在 ${directory}：${failures.map((result) => getErrorMessage(result.reason)).join('；')}`,
                 );
             }
         },
@@ -291,12 +385,15 @@ async function prepareLaunchers(source, target) {
     };
 }
 
-async function main() {
+async function main(): Promise<void> {
     assertNodeVersion();
-    const options = Object.fromEntries(stringOptions.map((name) => [name, { type: 'string' }]));
-    const { values } = parseArgs({
-        options: { ...options, git: { type: 'boolean' }, help: { type: 'boolean' } },
-    });
+    const options: ParseArgsOptionsConfig = {
+        ...Object.fromEntries(stringOptions.map((name) => [name, { type: 'string' as const }])),
+        git: { type: 'boolean' },
+        help: { type: 'boolean' },
+    };
+    const { values: rawValues } = parseArgs({ options });
+    const values = rawValues as DeployCliValues;
     if (values.help) {
         console.log(
             '部署：deploy --role central|node [--target <目录>] [--git [--repository <仓库> --branch <分支>] | --package <tgz>]',
@@ -315,15 +412,16 @@ async function main() {
         throw new Error('--repository/--branch 只能与 --git 一起使用');
     const guessedTarget = values.target ? canonical(values.target) : null;
     const previous = guessedTarget
-        ? await readJson(path.join(guessedTarget, 'deployment.json'))
+        ? await readJson<DeploymentConfig>(path.join(guessedTarget, 'deployment.json'))
         : null;
-    const role =
+    const roleInput =
         values.role ??
         previous?.role ??
         (process.stdin.isTTY ? await ask('部署类型 central/node', 'central') : 'central');
-    if (!['central', 'node'].includes(role)) throw new Error('role 须为 central 或 node');
+    if (!isDeployRole(roleInput)) throw new Error('role 须为 central 或 node');
+    const role: DeployRole = roleInput;
     const target = guessedTarget ?? canonical(defaultTarget(role));
-    let old = previous ?? (await readJson(path.join(target, 'deployment.json')));
+    let old = previous ?? (await readJson<DeploymentConfig>(path.join(target, 'deployment.json')));
     if (
         path.dirname(target) === target ||
         contains(scriptRoot, target) ||
@@ -335,22 +433,25 @@ async function main() {
     if (!old && existsSync(path.join(target, 'app')))
         throw new Error('目标含有未识别的 app 目录，不能覆盖');
     const release = await operationLock(target);
-    let source,
-        stage,
-        backup,
-        launchers,
-        published = false,
-        node;
+    let source: SourcePackageResult | undefined;
+    let stage: string | null = null;
+    let backup: string | null = null;
+    let launchers: PreparedLaunchers | undefined;
+    let published = false;
+    let node: NodeConfigResult | undefined;
     const app = path.join(target, 'app');
     try {
         await assertStopped(target);
-        old = await readJson(path.join(target, 'deployment.json'));
+        old = await readJson<DeploymentConfig>(path.join(target, 'deployment.json'));
         if (old && (old.schemaVersion !== 1 || old.role !== role))
             throw new Error('已有部署的角色或配置版本不兼容');
-        const config =
-            role === 'central'
-                ? await centralConfig(values, old, target)
-                : (node = await nodeConfig(values, old, target)).config;
+        let config: DeploymentConfig;
+        if (role === 'central') {
+            config = await centralConfig(values, old?.role === 'central' ? old : null, target);
+        } else {
+            node = await nodeConfig(values, old?.role === 'node' ? old : null, target);
+            config = node.config;
+        }
         source = await sourcePackage(values, role);
         if (!(await stat(source.archive)).isFile()) throw new Error('安装包不存在或不是文件');
         stage = await mkdtemp(path.join(target, '.deploy-stage-'));
@@ -370,12 +471,12 @@ async function main() {
             stage,
         );
         const installed = role === 'central' ? '@dsh-review/server' : 'dsh-code-review';
-        const manifest = await readJson(
+        const manifest = await readJson<PackageManifestSummary>(
             path.join(stage, 'node_modules', installed, 'package.json'),
         );
         if (!manifest || manifest.name !== installed) throw new Error('安装包与所选部署角色不匹配');
         launchers = await prepareLaunchers(source.launcherRoot, target);
-        if (role === 'central') await bootstrap(stage, config, values);
+        if (config.role === 'central') await bootstrap(stage, config, values);
         await rm(path.join(stage, '.npm-cache'), { recursive: true, force: true });
         if (existsSync(app)) {
             backup = path.join(target, `.app-previous-${randomUUID()}`);
@@ -416,7 +517,7 @@ async function main() {
                 }
             } catch (recoveryError) {
                 throw new Error(
-                    `部署发布失败：${error.message}；恢复未完成：${recoveryError.message}；请保留备份 ${backup ?? target}`,
+                    `部署发布失败：${getErrorMessage(error)}；恢复未完成：${getErrorMessage(recoveryError)}；请保留备份 ${backup ?? target}`,
                 );
             }
             throw error;
@@ -439,7 +540,9 @@ async function main() {
                 launchers?.cleanup(),
                 source?.cleanup(),
             ]);
-            const failure = results.find((result) => result.status === 'rejected');
+            const failure = results.find(
+                (result): result is PromiseRejectedResult => result.status === 'rejected',
+            );
             if (failure) throw failure.reason;
         } finally {
             await release();
@@ -447,7 +550,7 @@ async function main() {
     }
 }
 
-main().catch((error) => {
-    console.error(`部署失败：${error.message}`);
+main().catch((error: unknown) => {
+    console.error(`部署失败：${getErrorMessage(error)}`);
     process.exitCode = 1;
 });

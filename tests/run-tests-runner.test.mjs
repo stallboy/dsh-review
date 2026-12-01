@@ -3,10 +3,10 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { discoverTestFiles, isDeployTestFile, parseCliArgs } from '../scripts/run-tests.mjs';
+import { discoverTestFiles, isDeployTestFile, parseCliArgs } from '../scripts/run-tests.ts';
 
 const ROOT = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
-const RUNNER = path.join(ROOT, 'scripts/run-tests.mjs');
+const RUNNER = path.join(ROOT, 'scripts/run-tests.ts');
 
 test('parseCliArgs 正确解析 --suite 与 --list，并拒绝未知套件名', () => {
     assert.equal(parseCliArgs([]).suite, 'all');

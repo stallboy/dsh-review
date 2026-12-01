@@ -1301,7 +1301,7 @@ Host 进程崩溃不承诺自动还原未知工作区；重启后若检测到未
 ```bash
 npm run typecheck
 npm run build
-node scripts/run-tests.mjs
+node scripts/run-tests.ts
 ```
 
 以下 `AC-*` 为关键风险最小覆盖集；每项契约实现必须有可复现的自动化测试或明确真机验收证据，测试名称或注释引用对应 `AC-*` / `I*`：

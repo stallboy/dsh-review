@@ -16,15 +16,30 @@ import { run } from 'node:test';
 import * as reporters from 'node:test/reporters';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+export type TestSuite = 'all' | 'fast' | 'deploy';
+
+export interface ParsedCliArgs {
+    concurrency: number | null;
+    reporter: string;
+    timeout: number | null;
+    suite: TestSuite;
+    listOnly: boolean;
+    targetFiles: string[];
+}
+
 const ROOT = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
 const TESTS_DIR = path.join(ROOT, 'tests');
 const SETUP_HOOK = pathToFileURL(path.join(TESTS_DIR, 'test-env-setup.mjs')).href;
-const PACK_SCRIPT = path.join(ROOT, 'scripts/pack.mjs');
+const PACK_SCRIPT = path.join(ROOT, 'scripts/pack.ts');
 
-const VALID_SUITES = new Set(['all', 'fast', 'deploy']);
+const VALID_SUITES = new Set<string>(['all', 'fast', 'deploy']);
+
+function isTestSuite(value: string): value is TestSuite {
+    return VALID_SUITES.has(value);
+}
 
 /** 打包、安装与部署 E2E 测试集：由 `--suite deploy` 专项执行，由 `--suite fast` 排除。 */
-const DEPLOY_SUITE_FILES = new Set([
+const DEPLOY_SUITE_FILES = new Set<string>([
     'deployment.test.mjs',
     'deployment-central.test.mjs',
     'deployment-central-recovery.test.mjs',
@@ -33,7 +48,7 @@ const DEPLOY_SUITE_FILES = new Set([
     'plugin-central-package-downloadable.test.mjs',
 ]);
 
-export function isDeployTestFile(file) {
+export function isDeployTestFile(file: string): boolean {
     const name = path.basename(file);
     return DEPLOY_SUITE_FILES.has(name) || /^deployment(?:-[^\\/]+)?\.test\.mjs$/.test(name);
 }
@@ -42,7 +57,7 @@ export function isDeployTestFile(file) {
  * 重型测试文件优先权重（值越大越早调度）。
  * 配合 node:test 编程式 run() 保证最重文件在 t=0 即占满并发槽，彻底消除尾部空闲核干等。
  */
-const HEAVY_PRIORITY = new Map([
+const HEAVY_PRIORITY = new Map<string, number>([
     ['deployment-central.test.mjs', 100],
     ['deployment-central-recovery.test.mjs', 100],
     ['deployment.test.mjs', 98],
@@ -75,7 +90,7 @@ const HEAVY_PRIORITY = new Map([
     ['plugin-central-workspaces.test.mjs', 50],
 ]);
 
-function defaultConcurrency(fileCount) {
+function defaultConcurrency(fileCount: number): number {
     const envValue = Number.parseInt(process.env.TEST_CONCURRENCY ?? '', 10);
     if (Number.isInteger(envValue) && envValue > 0) {
         return Math.min(envValue, Math.max(1, fileCount));
@@ -91,39 +106,45 @@ function defaultConcurrency(fileCount) {
     return Math.min(cap, Math.max(1, fileCount));
 }
 
-export function parseCliArgs(argv) {
-    let concurrency = null;
+export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
+    let concurrency: number | null = null;
     let reporter = 'tap';
-    let timeout = null;
+    let timeout: number | null = null;
     let suite = 'all';
     let listOnly = false;
-    const targetFiles = [];
+    const targetFiles: string[] = [];
 
     for (let i = 0; i < argv.length; i += 1) {
         const arg = argv[i];
-        if (arg === '--concurrency' && argv[i + 1]) {
-            concurrency = Number.parseInt(argv[++i], 10);
+        if (arg === undefined) continue;
+        const next = argv[i + 1];
+        if (arg === '--concurrency' && next) {
+            concurrency = Number.parseInt(next, 10);
+            i += 1;
         } else if (arg.startsWith('--concurrency=')) {
             concurrency = Number.parseInt(arg.slice('--concurrency='.length), 10);
         } else if (arg.startsWith('--test-concurrency=')) {
             concurrency = Number.parseInt(arg.slice('--test-concurrency='.length), 10);
-        } else if (arg === '--reporter' && argv[i + 1]) {
-            reporter = argv[++i];
+        } else if (arg === '--reporter' && next) {
+            reporter = next;
+            i += 1;
         } else if (arg.startsWith('--reporter=')) {
             reporter = arg.slice('--reporter='.length);
         } else if (arg.startsWith('--test-reporter=')) {
             reporter = arg.slice('--test-reporter='.length);
-        } else if (arg === '--timeout' && argv[i + 1]) {
-            timeout = Number.parseInt(argv[++i], 10);
+        } else if (arg === '--timeout' && next) {
+            timeout = Number.parseInt(next, 10);
+            i += 1;
         } else if (arg.startsWith('--timeout=')) {
             timeout = Number.parseInt(arg.slice('--timeout='.length), 10);
         } else if (arg.startsWith('--test-timeout=')) {
             timeout = Number.parseInt(arg.slice('--test-timeout='.length), 10);
         } else if (arg === '--suite') {
-            if (!argv[i + 1]) {
+            if (!next) {
                 throw new Error('缺少 --suite 参数值，可选：all | fast | deploy');
             }
-            suite = argv[++i];
+            suite = next;
+            i += 1;
         } else if (arg.startsWith('--suite=')) {
             suite = arg.slice('--suite='.length);
         } else if (arg === '--list') {
@@ -133,28 +154,28 @@ export function parseCliArgs(argv) {
         }
     }
 
-    if (!VALID_SUITES.has(suite)) {
+    if (!isTestSuite(suite)) {
         throw new Error(`未知测试套件 "${suite}"，可选：all | fast | deploy`);
     }
 
     return { concurrency, reporter, timeout, suite, listOnly, targetFiles };
 }
 
-function resolveReporter(name) {
+function resolveReporter(name: string) {
     if (name === 'spec') return new reporters.spec();
     if (name === 'dot') return reporters.dot;
     if (name === 'junit') return reporters.junit;
     return reporters.tap;
 }
 
-function matchesSuite(file, suite) {
+function matchesSuite(file: string, suite: TestSuite): boolean {
     if (suite === 'fast') return !isDeployTestFile(file);
     if (suite === 'deploy') return isDeployTestFile(file);
     return true;
 }
 
-export function discoverTestFiles(targetFiles, suite = 'all') {
-    if (!VALID_SUITES.has(suite)) {
+export function discoverTestFiles(targetFiles: readonly string[], suite: string = 'all'): string[] {
+    if (!isTestSuite(suite)) {
         throw new Error(`未知测试套件 "${suite}"，可选：all | fast | deploy`);
     }
     if (targetFiles.length > 0) {
@@ -171,10 +192,10 @@ export function discoverTestFiles(targetFiles, suite = 'all') {
         .map((name) => path.join(TESTS_DIR, name));
 }
 
-function prebuildDeployArchives(packDir) {
+function prebuildDeployArchives(packDir: string): void {
     const cacheDir = path.join(packDir, '.npm-cache');
     const stageRoot = path.join(packDir, '.pack-stage');
-    for (const role of ['central', 'plugin']) {
+    for (const role of ['central', 'plugin'] as const) {
         const result = spawnSync(
             process.execPath,
             [
@@ -201,8 +222,8 @@ function prebuildDeployArchives(packDir) {
     }
 }
 
-async function main() {
-    let parsed;
+async function main(): Promise<void> {
+    let parsed: ParsedCliArgs;
     try {
         parsed = parseCliArgs(process.argv.slice(2));
     } catch (error) {
@@ -223,7 +244,9 @@ async function main() {
     }
 
     const concurrency =
-        Number.isInteger(parsed.concurrency) && parsed.concurrency > 0
+        parsed.concurrency !== null &&
+        Number.isInteger(parsed.concurrency) &&
+        parsed.concurrency > 0
             ? Math.min(parsed.concurrency, files.length)
             : defaultConcurrency(files.length);
 
@@ -257,7 +280,7 @@ async function main() {
             isolation: 'process',
             execArgv: ['--import', SETUP_HOOK],
             signal: controller.signal,
-            ...(Number.isInteger(parsed.timeout) && parsed.timeout > 0
+            ...(parsed.timeout !== null && Number.isInteger(parsed.timeout) && parsed.timeout > 0
                 ? { timeout: parsed.timeout }
                 : {}),
         });
@@ -272,8 +295,8 @@ async function main() {
         const formatted = stream.compose(resolveReporter(parsed.reporter));
         formatted.pipe(process.stdout);
 
-        await new Promise((resolve, reject) => {
-            formatted.once('end', resolve);
+        await new Promise<void>((resolve, reject) => {
+            formatted.once('end', () => resolve());
             formatted.once('error', reject);
             stream.once('error', reject);
         });

@@ -11,8 +11,8 @@ import { fileURLToPath } from 'node:url';
 import { runPackIsolated } from './pack-helpers.mjs';
 
 export const root = fileURLToPath(new URL('../', import.meta.url));
-export const deploy = path.join(root, 'scripts/deploy.mjs');
-export const start = path.join(root, 'scripts/start.mjs');
+export const deploy = path.join(root, 'scripts/deploy.ts');
+export const start = path.join(root, 'scripts/start.ts');
 export const password = 'deployment-test-password';
 
 let artifacts;

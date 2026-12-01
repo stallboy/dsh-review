@@ -1,6 +1,6 @@
 /**
  * 隔离打包测试助手：
- * 直接基于已构建产物调用 scripts/pack.mjs 并将输出、缓存与暂存目录全部重定向到隔离临时目录，
+ * 直接基于已构建产物调用 scripts/pack.ts 并将输出、缓存与暂存目录全部重定向到隔离临时目录，
  * 避免测试并发期间覆写工作区 dist/、apps/server/dist/public/ 或共享 .npm-cache/。
  */
 
@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const REPO_ROOT = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
-const PACK_SCRIPT = path.join(REPO_ROOT, 'scripts/pack.mjs');
+const PACK_SCRIPT = path.join(REPO_ROOT, 'scripts/pack.ts');
 
 export function runPackIsolated(mode, outDir, extraArgs = []) {
     const cacheDir = path.join(outDir, '.npm-cache');

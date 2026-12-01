@@ -6,11 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import {
-    auditSnapshot,
-    PROMPT_MARKER,
-    summarizeSession,
-} from '../scripts/verify-audit-session.mjs';
+import { auditSnapshot, PROMPT_MARKER, summarizeSession } from '../scripts/verify-audit-session.ts';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
 import { loadReviewers } from '../packages/dsh-plugin/dist/host/reviewers.js';
 
@@ -97,7 +93,7 @@ function validAuditMarkdown(auditId) {
     ].join('\n');
 }
 
-test('Phase 5B：verify-audit-session.mjs 仅识别目录式 audits/<id>/audit.md 与规范候选目录', async (t) => {
+test('Phase 5B：verify-audit-session.ts 仅识别目录式 audits/<id>/audit.md 与规范候选目录', async (t) => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'dcr-phase5b-snap-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -130,7 +126,7 @@ test('Phase 5B：verify-audit-session.mjs 仅识别目录式 audits/<id>/audit.m
     assert.deepEqual(snap.candidates, ['2026-11/valid-issue']);
 });
 
-test('Phase 5B：verify-audit-session.mjs 识别当前总调度提示词标记且拒绝旧标记', async () => {
+test('Phase 5B：verify-audit-session.ts 识别当前总调度提示词标记且拒绝旧标记', async () => {
     const orchestratorPrompt = await readFile(
         path.join(REPO_ROOT, 'packages', 'dsh-plugin', 'assets', 'audit', 'orchestrator.md'),
         'utf8',

@@ -82,15 +82,15 @@ npm run build
 ```bash
 npm run typecheck
 npm run build
-node scripts/run-tests.mjs
+node scripts/run-tests.ts
 ```
 
-`scripts/run-tests.mjs` 默认启用自适应并发、长尾优先排程与进程级临时目录 / `DSH_HOME` 沙箱隔离（支持传 `--concurrency=<N>`、`TEST_CONCURRENCY=<N>` 或指定单个测试文件）。
+`scripts/run-tests.ts` 默认启用自适应并发、长尾优先排程与进程级临时目录 / `DSH_HOME` 沙箱隔离（支持传 `--concurrency=<N>`、`TEST_CONCURRENCY=<N>` 或指定单个测试文件）。
 
 如需在真实 DSH 桌面会话中验证 `/audit/session` 挂载与提示词受理，可运行：
 
 ```bash
-node scripts/verify-audit-session.mjs --session <DSH_SESSION_ID> --target packages/dsh-plugin/src/host --wait-audit 300
+node scripts/verify-audit-session.ts --session <DSH_SESSION_ID> --target packages/dsh-plugin/src/host --wait-audit 300
 ```
 
 ## 目录结构

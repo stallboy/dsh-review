@@ -5,7 +5,7 @@
 > **参考文档**:
 > - `../SPEC.md` — 中央模式职责、身份、执行与恢复契约。
 > - `../package.json` — 构建、打包及启动命令。
-> - `../scripts/pack.mjs` — 普通插件、独立中央与本机整合包的依赖收集。
+> - `../scripts/pack.ts` — 普通插件、独立中央与本机整合包的依赖收集。
 > - `superpowers/specs/2026-11-17-plugin-central-design.md` — 插件内中央连接、项目接入与进程生命周期设计。
 > - `superpowers/plans/2026-11-17-plugin-central.md` — 本轮实施与验收计划。
 > - `superpowers/plans/2026-11-18-central-runtime-download.md` — 可下载版的实施与验收计划。

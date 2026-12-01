@@ -1,24 +1,58 @@
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 
 export const CENTRAL_ARCHIVE_PATH = '/central-runtime.tgz';
 export const CENTRAL_VERSION_PATH = '/central-version.json';
 
-export async function servePreviewMarket(manifest, archive, central) {
+export interface PreviewManifest {
+    name: string;
+    version: string;
+    description?: string;
+    [key: string]: unknown;
+}
+
+export interface PreviewCentralRuntime {
+    version: string;
+    archive: Buffer;
+}
+
+export type PreviewArchiveInput = Buffer | ((origin: string) => Promise<Buffer> | Buffer);
+
+export interface PreviewMarketServer {
+    server: Server;
+    origin: string;
+}
+
+export async function servePreviewMarket(
+    manifest: PreviewManifest,
+    archive: PreviewArchiveInput,
+    central?: PreviewCentralRuntime,
+): Promise<PreviewMarketServer> {
     const server = createServer();
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
 
-    const origin = `http://127.0.0.1:${server.address().port}`;
+    const address = server.address();
+    if (!address || typeof address === 'string') {
+        server.close();
+        throw new Error('预览市场服务未绑定到 TCP 端口');
+    }
+    const origin = `http://127.0.0.1:${(address as AddressInfo).port}`;
+
+    let archiveBuffer: Buffer;
     if (typeof archive === 'function') {
         try {
-            archive = await archive(origin);
+            archiveBuffer = await archive(origin);
         } catch (error) {
             server.close();
             throw error;
         }
+    } else {
+        archiveBuffer = archive;
     }
+
     const { name, version, description } = manifest;
     const tarballPath = `/${name}/-/${name}-${version}.tgz`;
     const startedAt = new Date();
@@ -42,8 +76,8 @@ export async function servePreviewMarket(manifest, archive, central) {
     };
     const dist = {
         tarball: `${origin}${tarballPath}`,
-        shasum: createHash('sha1').update(archive).digest('hex'),
-        integrity: `sha512-${createHash('sha512').update(archive).digest('base64')}`,
+        shasum: createHash('sha1').update(archiveBuffer).digest('hex'),
+        integrity: `sha512-${createHash('sha512').update(archiveBuffer).digest('base64')}`,
     };
     const metadata = {
         name,
@@ -51,10 +85,10 @@ export async function servePreviewMarket(manifest, archive, central) {
         versions: { [version]: { ...manifest, dist } },
         time: { [version]: startedAt.toISOString() },
     };
-    const routes = new Map([
+    const routes = new Map<string, [string, Buffer]>([
         ['/index.json', ['application/json', Buffer.from(JSON.stringify(index))]],
         [`/${name}`, ['application/json', Buffer.from(JSON.stringify(metadata))]],
-        [tarballPath, ['application/octet-stream', archive]],
+        [tarballPath, ['application/octet-stream', archiveBuffer]],
     ]);
     if (central) {
         routes.set(CENTRAL_ARCHIVE_PATH, ['application/octet-stream', central.archive]);
@@ -68,7 +102,7 @@ export async function servePreviewMarket(manifest, archive, central) {
             response.writeHead(405, { Allow: 'GET, HEAD' }).end();
             return;
         }
-        const route = routes.get(request.url);
+        const route = request.url ? routes.get(request.url) : undefined;
         if (!route) {
             response.writeHead(404).end();
             return;

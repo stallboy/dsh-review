@@ -138,7 +138,7 @@ test('本机整合插件离线隔离安装后保留 DSH 身份并实际完成中
     await stopped(restarted, '父 IPC 断开');
 
     await t.test('从开发市场索引按包名和版本安装后能启动中央', async (t) => {
-        const { servePreviewMarket } = await import('../scripts/preview-market.mjs');
+        const { servePreviewMarket } = await import('../scripts/preview-market.ts');
         const archive = await readFile(
             path.join(packDir, `dsh-code-review-local-${manifest.version}.tgz`),
         );

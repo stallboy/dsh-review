@@ -3,7 +3,7 @@
  * 验证 Host 创建的审查会话能挂到当前 DSH 工作区并开始运行。
  *
  * 用法：
- *   node scripts/verify-audit-session.mjs --session <DSH sessionId> [options]
+ *   node scripts/verify-audit-session.ts --session <DSH sessionId> [options]
  *
  * 常用参数：
  *   --session <id>     评审页所在会话 id；缺省读 DSH_SESSION_ID
@@ -18,8 +18,8 @@
  *   --allow-dirty      跳过干净工作区检查
  *   --json             只输出最终 JSON
  */
-import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { type SpawnSyncReturns, spawnSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -30,8 +30,103 @@ const API_PREFIX = '/dsh-code-review/api';
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 export const PROMPT_MARKER = '# 仓库审查总调度';
 
-function parseArgs(argv) {
-    const options = {
+interface VerifyAuditOptions {
+    session: string;
+    base: string;
+    repo: string;
+    target: string;
+    note: string;
+    commit: boolean;
+    message: string;
+    wait: number;
+    waitAudit: number;
+    allowDirty: boolean;
+    json: boolean;
+    help?: boolean;
+}
+
+interface SessionContentPart {
+    type?: string;
+    text?: string;
+}
+
+interface SessionEndReason {
+    kind?: string;
+    [key: string]: unknown;
+}
+
+export interface SessionEvent {
+    type?: string;
+    data?: {
+        content?: SessionContentPart[];
+        preset?: string;
+        policy?: string;
+        reason?: SessionEndReason;
+        [key: string]: unknown;
+    };
+    [key: string]: unknown;
+}
+
+export interface AuditSnapshot {
+    reports: string[];
+    candidates: string[];
+}
+
+export interface SessionSummary {
+    userMessages: number;
+    turnStarts: number;
+    assistantMessages: number;
+    toolCalls: number;
+    hasAuditPrompt: boolean;
+    preset: string | undefined;
+    approvalPolicy: string | undefined;
+}
+
+interface HealthResponse {
+    configured?: boolean;
+    diagnostics?: string[];
+    repoRoot?: string;
+    currentBase?: string;
+    owner?: string;
+}
+
+interface CreatedAuditSession {
+    sessionId: string;
+    reportPath?: string;
+    baseRevision?: string;
+}
+
+interface WorkspaceStorageEntry {
+    path?: string;
+    sessionIds?: unknown[];
+}
+
+interface WorkspaceStorageFile {
+    tables?: {
+        workspaces?: Record<string, WorkspaceStorageEntry>;
+    };
+}
+
+interface VerifyResult extends SessionSummary {
+    ok: true;
+    sessionId: string;
+    reportPath: string | undefined;
+    baseRevision: string | undefined;
+    workspaceAttached: true;
+    promptAccepted: true;
+    audit?: {
+        reason: SessionEndReason;
+        newReports: string[];
+        newCandidates: string[];
+        waitedMs: number;
+    };
+}
+
+let verifyJson = false;
+let activeRepo = process.cwd();
+
+function parseArgs(argv: readonly string[]): VerifyAuditOptions {
+    const options: VerifyAuditOptions = {
         session: '',
         base: '',
         repo: process.cwd(),
@@ -46,7 +141,7 @@ function parseArgs(argv) {
     };
     for (let index = 0; index < argv.length; index += 1) {
         const arg = argv[index];
-        const readValue = () => {
+        const readValue = (): string => {
             const value = argv[index + 1];
             if (value === undefined) throw new Error(`${arg} 缺少取值`);
             index += 1;
@@ -107,49 +202,53 @@ function parseArgs(argv) {
     return options;
 }
 
-function dshHome() {
+function dshHome(): string {
     return process.env['DSH_HOME'] || path.join(os.homedir(), '.dsh');
 }
 
-function normalizePath(value) {
+function normalizePath(value: string): string {
     return path.resolve(value).replaceAll('\\', '/').toLowerCase();
 }
 
-function log(message) {
-    if (!globalThis.__verifyJson) process.stdout.write(`${message}\n`);
+function log(message: string): void {
+    if (!verifyJson) process.stdout.write(`${message}\n`);
 }
 
-function sleep(ms) {
+function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitFor(label, predicate, timeoutMs, intervalMs = 500) {
+async function waitFor<T>(
+    label: string,
+    predicate: () => Promise<T | undefined | false | ''> | T | undefined | false | '',
+    timeoutMs: number,
+    intervalMs = 500,
+): Promise<T> {
     const deadline = Date.now() + timeoutMs;
-    let last;
     while (Date.now() <= deadline) {
         try {
-            last = await predicate();
+            const last = await predicate();
             if (last) return last;
         } catch {
-            last = undefined;
+            // 忽略轮询期间的瞬态错误并继续重试。
         }
         await sleep(intervalMs);
     }
     throw new Error(`等待超时（${Math.round(timeoutMs / 1000)}s）：${label}`);
 }
 
-function git(args) {
-    return spawnSync('git', args, { cwd: globalThis.__repo, encoding: 'utf8' });
+function git(args: readonly string[]): SpawnSyncReturns<string> {
+    return spawnSync('git', args, { cwd: activeRepo, encoding: 'utf8' });
 }
 
-function workspaceStatus() {
+function workspaceStatus(): string {
     const result = git(['status', '--porcelain']);
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(`git status 失败：${result.stderr}`);
     return result.stdout.trim();
 }
 
-function commitIfNeeded(options) {
+function commitIfNeeded(options: VerifyAuditOptions): boolean {
     const dirty = workspaceStatus();
     if (!dirty) {
         log('· 工作区干净，无需提交');
@@ -172,39 +271,51 @@ function commitIfNeeded(options) {
     return true;
 }
 
-async function getJson(url) {
+function extractApiErrorMessage(payload: unknown): string | undefined {
+    if (!payload || typeof payload !== 'object' || !('error' in payload)) return undefined;
+    const error = (payload as { error?: unknown }).error;
+    if (!error || typeof error !== 'object' || !('message' in error)) return undefined;
+    const message = (error as { message?: unknown }).message;
+    return typeof message === 'string' ? message : undefined;
+}
+
+async function getJson<T>(url: string): Promise<T> {
     const response = await fetch(url);
     const text = await response.text();
-    let body;
+    let body: unknown;
     try {
         body = text ? JSON.parse(text) : null;
     } catch {
         throw new Error(`HTTP ${response.status} 返回非 JSON：${text.slice(0, 300)}`);
     }
     if (!response.ok)
-        throw new Error(`HTTP ${response.status}：${body?.error?.message ?? text.slice(0, 300)}`);
-    return body;
+        throw new Error(
+            `HTTP ${response.status}：${extractApiErrorMessage(body) ?? text.slice(0, 300)}`,
+        );
+    return body as T;
 }
 
-async function postJson(url, body) {
+async function postJson<T>(url: string, body: unknown): Promise<T> {
     const response = await fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
     });
     const text = await response.text();
-    let parsed;
+    let parsed: unknown;
     try {
         parsed = text ? JSON.parse(text) : null;
     } catch {
         throw new Error(`HTTP ${response.status} 返回非 JSON：${text.slice(0, 300)}`);
     }
     if (!response.ok)
-        throw new Error(`HTTP ${response.status}：${parsed?.error?.message ?? text.slice(0, 300)}`);
-    return parsed;
+        throw new Error(
+            `HTTP ${response.status}：${extractApiErrorMessage(parsed) ?? text.slice(0, 300)}`,
+        );
+    return parsed as T;
 }
 
-function findSessionLog(sessionId) {
+function findSessionLog(sessionId: string): string {
     const root = path.join(dshHome(), 'sessions');
     if (!existsSync(root)) return '';
     for (const folder of readdirSync(root)) {
@@ -216,9 +327,9 @@ function findSessionLog(sessionId) {
     return '';
 }
 
-function decodeSessionEvents(file) {
+function decodeSessionEvents(file: string): SessionEvent[] {
     const buffer = readFileSync(file);
-    const chunks = [];
+    const chunks: Buffer[] = [];
     let offset = 0;
     while ((offset = buffer.indexOf(ZSTD_MAGIC, offset)) >= 0) {
         try {
@@ -229,11 +340,11 @@ function decodeSessionEvents(file) {
         }
         offset += ZSTD_MAGIC.length;
     }
-    const events = [];
+    const events: SessionEvent[] = [];
     for (const line of Buffer.concat(chunks).toString('utf8').split(/\r?\n/)) {
         if (!line.trim()) continue;
         try {
-            events.push(JSON.parse(line));
+            events.push(JSON.parse(line) as SessionEvent);
         } catch {
             // 会话日志仍在写入，末行 JSON 可能尚未写完。
         }
@@ -241,17 +352,17 @@ function decodeSessionEvents(file) {
     return events;
 }
 
-function promptText(event) {
+function promptText(event: SessionEvent): string {
     if (event?.type !== 'user/message') return '';
     const content = event.data?.content ?? [];
     return content
         .filter((part) => part?.type === 'text')
-        .map((part) => part.text)
+        .map((part) => part.text ?? '')
         .join('\n');
 }
 
 /** 扫描规范目录式审查档案 `.ai-review/audits/<auditId>/audit.md` 与问题目录 `YYYY-MM/<slug>/review.md`。 */
-export function auditSnapshot(repo) {
+export function auditSnapshot(repo: string): AuditSnapshot {
     const auditsDir = path.join(repo, '.ai-review', 'audits');
     const reports = existsSync(auditsDir)
         ? readdirSync(auditsDir, { withFileTypes: true })
@@ -282,10 +393,10 @@ export function auditSnapshot(repo) {
     return { reports, candidates };
 }
 
-async function workspaceAttached(sessionId, repo) {
+async function workspaceAttached(sessionId: string, repo: string): Promise<boolean> {
     const file = path.join(dshHome(), 'storages', 'workspace.json');
     if (!existsSync(file)) return false;
-    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as WorkspaceStorageFile;
     const workspaces = Object.values(parsed?.tables?.workspaces ?? {});
     const workspace = workspaces.find(
         (item) => normalizePath(String(item.path ?? '')) === normalizePath(repo),
@@ -297,7 +408,7 @@ async function workspaceAttached(sessionId, repo) {
     );
 }
 
-export function summarizeSession(events) {
+export function summarizeSession(events: readonly SessionEvent[]): SessionSummary {
     const userMessages = events.filter((event) => event.type === 'user/message');
     const turnStarts = events.filter((event) => event.type === 'turn/start').length;
     const assistantMessages = events.filter((event) => event.type === 'assistant/message').length;
@@ -318,14 +429,14 @@ export function summarizeSession(events) {
     };
 }
 
-async function main() {
+async function main(): Promise<number> {
     const options = parseArgs(process.argv.slice(2));
     if (options.help) {
-        process.stdout.write('用法见 node scripts/verify-audit-session.mjs --help 的头部注释\n');
+        process.stdout.write('用法见 node scripts/verify-audit-session.ts --help 的头部注释\n');
         return 0;
     }
-    globalThis.__verifyJson = options.json;
-    globalThis.__repo = options.repo;
+    verifyJson = options.json;
+    activeRepo = options.repo;
     if (!options.session) throw new Error('缺少 --session（或设置 DSH_SESSION_ID）');
 
     log(`仓库：${options.repo}`);
@@ -334,7 +445,7 @@ async function main() {
 
     commitIfNeeded(options);
 
-    const health = await getJson(
+    const health = await getJson<HealthResponse>(
         `${options.base}${API_PREFIX}/health?sessionId=${encodeURIComponent(options.session)}`,
     );
     if (!health.configured)
@@ -349,7 +460,7 @@ async function main() {
     log(
         `· 点击「审查仓库」：POST ${API_PREFIX}/audit/session（target=${options.target || '全仓库'}）`,
     );
-    const created = await postJson(
+    const created = await postJson<CreatedAuditSession>(
         `${options.base}${API_PREFIX}/audit/session?sessionId=${encodeURIComponent(options.session)}`,
         { targetPath: options.target, note: options.note },
     );
@@ -388,7 +499,7 @@ async function main() {
         `· 权限 preset=${accepted.preset ?? '未记录'} approval=${accepted.approvalPolicy ?? '未记录'}`,
     );
 
-    const result = {
+    const result: VerifyResult = {
         ok: true,
         sessionId: created.sessionId,
         reportPath: created.reportPath,
@@ -430,9 +541,9 @@ async function main() {
     return 0;
 }
 
-function isCliEntrypoint() {
+function isCliEntrypoint(): boolean {
     if (!process.argv[1]) return false;
-    const resolveReal = (target) => {
+    const resolveReal = (target: string): string => {
         try {
             return realpathSync(target);
         } catch {
@@ -449,12 +560,11 @@ if (isCliEntrypoint()) {
         .then((code) => {
             process.exitCode = code ?? 0;
         })
-        .catch((error) => {
-            if (globalThis.__verifyJson)
-                process.stdout.write(
-                    `${JSON.stringify({ ok: false, error: error.message }, null, 2)}\n`,
-                );
-            else process.stderr.write(`\n❌ ${error.message}\n`);
+        .catch((error: unknown) => {
+            const message = error instanceof Error ? error.message : String(error);
+            if (verifyJson)
+                process.stdout.write(`${JSON.stringify({ ok: false, error: message }, null, 2)}\n`);
+            else process.stderr.write(`\n❌ ${message}\n`);
             process.exitCode = 1;
         });
 }

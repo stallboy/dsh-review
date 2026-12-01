@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { stageCentralWeb } from '../scripts/stage-central-web.mjs';
+import { stageCentralWeb } from '../scripts/stage-central-web.ts';
 import { createPackDir, installArchiveIsolated, runNpm, runPackIsolated } from './pack-helpers.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
