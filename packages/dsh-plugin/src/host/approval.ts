@@ -16,6 +16,7 @@ import {
     revertAndVerifyClean,
     validateApprovalPreconditions,
     validateHumanDecisionsCoverage,
+    verifyWorkspaceCleanState,
     type ApprovalDeps,
     type ApproveInput,
 } from './approval-preconditions.js';
@@ -482,7 +483,10 @@ export async function runApprovalTransaction(
                         emitStage('apply', 'failed', shadowMerged.detail);
                         emitStage('agent_assist', 'skipped');
                         return finalizeOutcome(abort('SYNC_FAILED', shadowMerged.detail));
-                    } else if (shadowMerged.status === 'process_tree_not_stopped') {
+                    } else if (
+                        shadowMerged.status === 'process_tree_not_stopped' ||
+                        shadowMerged.status === 'restore_failed'
+                    ) {
                         emitStage('apply', 'failed', shadowMerged.detail);
                         emitStage('agent_assist', 'skipped');
                         return finalizeOutcome(
@@ -520,6 +524,24 @@ export async function runApprovalTransaction(
                             });
                         }
                     } else {
+                        // I19：SVN 影子 Git 不可用时必须核验工作区已完整洁净，未确认洁净前绝不关闭写入窗口或退回待审。
+                        const cleanCheck = await verifyWorkspaceCleanState({
+                            vcs,
+                            preHead,
+                            preBranch,
+                            preSvnUrl,
+                            preAiReviewDigest,
+                        });
+                        if (!cleanCheck.ok) {
+                            emitStage('apply', 'failed', cleanCheck.detail);
+                            emitStage('agent_assist', 'skipped');
+                            return finalizeOutcome(
+                                recoverOutcome(
+                                    'RESTORE_INCOMPLETE',
+                                    `SVN 影子 Git 三方合并不可用且未能确认工作区洁净（${shadowMerged.detail}；${cleanCheck.detail}）`,
+                                ),
+                            );
+                        }
                         emitStage('apply', 'failed', shadowMerged.detail);
                         emitStage('agent_assist', 'skipped');
                         if (deps.signal?.aborted) {
@@ -714,6 +736,63 @@ export async function runApprovalTransaction(
                             `门禁期间 SVN URL 发生变化（${preSvnUrl} -> ${urlAfterGate ?? 'null'}），已保留现场并停止提交`,
                         ),
                     );
+                }
+            }
+            // AC-APPROVE-01：核验 SVN 工作副本全部节点最大 revision（及 WC-NG 删除提交），防止门禁偷跑子路径 svn commit 分裂原子提交。
+            if (vcs.type === 'svn' && vcs.getSvnMaxWorkingRevision) {
+                const postGateSvnMaxWcRev =
+                    (await vcs.getSvnMaxWorkingRevision().catch(() => null)) ?? null;
+                if (preSvnMaxWcRev === null || postGateSvnMaxWcRev === null) {
+                    return finalizeOutcome(
+                        recoverOutcome(
+                            'SYNC_STATE_UNKNOWN',
+                            '门禁结束后无法核验 SVN 工作副本最大 revision，已保留现场并停止提交',
+                        ),
+                    );
+                }
+                if (postGateSvnMaxWcRev !== preSvnMaxWcRev) {
+                    return finalizeOutcome(
+                        recoverOutcome(
+                            'SYNC_STATE_UNKNOWN',
+                            `门禁期间 SVN 工作副本最大 revision 发生变化（r${String(preSvnMaxWcRev)} -> r${String(postGateSvnMaxWcRev)}），疑似发生偷跑提交或外部更新，已保留现场并停止提交`,
+                        ),
+                    );
+                }
+            }
+            if (vcs.type === 'svn' && preSvnRemoteProbe !== null && vcs.getRemoteCommitProbe) {
+                const postGateRemote =
+                    (await vcs.getRemoteCommitProbe('.').catch(() => null)) ?? null;
+                if (postGateRemote === null) {
+                    return finalizeOutcome(
+                        recoverOutcome(
+                            'SYNC_STATE_UNKNOWN',
+                            '门禁结束后无法读取 SVN 远端版本探针，无法证明未发生偷跑提交，已保留现场并停止提交',
+                        ),
+                    );
+                }
+                if (Number(postGateRemote) > Number(preSvnRemoteProbe)) {
+                    const remoteChanges =
+                        (await vcs
+                            .listSvnRemoteChangesBetween?.(preSvnRemoteProbe, postGateRemote)
+                            .catch(() => null)) ?? null;
+                    const localStatus = await vcs.ensureCleanWorkspace().catch(() => null);
+                    const localDirtySet = new Set(localStatus?.dirtyPaths ?? []);
+                    const sneakyDeleteCommit =
+                        remoteChanges === null ||
+                        remoteChanges.some(
+                            (item) =>
+                                item.action === 'D' &&
+                                !existsSync(path.join(vcs.root, item.path)) &&
+                                !localDirtySet.has(item.path),
+                        );
+                    if (sneakyDeleteCommit) {
+                        return finalizeOutcome(
+                            recoverOutcome(
+                                'SYNC_STATE_UNKNOWN',
+                                `门禁期间 SVN 远端从 r${preSvnRemoteProbe} 推进至 r${postGateRemote} 且检测到删除路径偷跑提交，已保留现场并停止提交`,
+                            ),
+                        );
+                    }
                 }
             }
 

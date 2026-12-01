@@ -324,6 +324,17 @@ export async function git(
     );
 }
 
+/** 固定 SVN 输出消息为英文，同时保留现有 LC_CTYPE / UTF-8 路径编码支持（AC-APPROVE-01 / AC-RECOVERY-01）。 */
+export function svnLocaleEnv(baseEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+    const ctype = baseEnv['LC_CTYPE'] || baseEnv['LC_ALL'] || baseEnv['LANG'];
+    return {
+        ...(ctype ? { LC_CTYPE: ctype } : {}),
+        LC_ALL: '',
+        LC_MESSAGES: 'C',
+        LANGUAGE: 'C',
+    };
+}
+
 export async function svn(
     root: string,
     args: string[],
@@ -333,6 +344,7 @@ export async function svn(
         cwd: root,
         timeoutMs,
         maxBytes: 8 * 1024 * 1024,
+        env: svnLocaleEnv(),
         killTreeOnExit: true,
     });
 }
