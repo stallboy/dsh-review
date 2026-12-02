@@ -22,10 +22,12 @@ import {
     acceptedDirtyPath,
     describeProcess,
     git,
-    hasTmpDir,
+    hasReviewTmpDir,
     normalizeCommitPath,
     parseGitPorcelainZ,
     parseStagedIndex,
+    REVIEW_TMP_REL,
+    reviewTmpDirPath,
     tallyAuthors,
     toRepoRelative,
     VCS_TIMEOUT_MS,
@@ -93,8 +95,8 @@ export class GitAdapter implements VcsAdapter {
             };
         }
         const dirtyPaths = parseGitPorcelainZ(result.stdout).filter(acceptedDirtyPath);
-        if (await hasTmpDir(this.root)) {
-            if (!dirtyPaths.includes('.tmp')) dirtyPaths.push('.tmp');
+        if (await hasReviewTmpDir(this.root)) {
+            if (!dirtyPaths.includes(REVIEW_TMP_REL)) dirtyPaths.push(REVIEW_TMP_REL);
         }
         if (dirtyPaths.length === 0)
             return { clean: true, dirtyPaths, message: '工作区干净（忽略 .ai-review 数据）' };
@@ -557,7 +559,12 @@ export class GitAdapter implements VcsAdapter {
             : ['clean', '-fdq', '-e', '.ai-review'];
         const cleaned = await git(this.root, cleanArgs);
         if (cleaned.code !== 0) throw new Error(`git clean 失败：${describeProcess(cleaned)}`);
-        await rm(path.join(this.root, '.tmp'), { recursive: true, force: true });
+        await rm(reviewTmpDirPath(this.root), {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 50,
+        });
     }
 
     async revertAllToPreHead(preHead: string, includeAiReview: boolean): Promise<void> {
@@ -939,7 +946,12 @@ export class GitAdapter implements VcsAdapter {
         const clean = await git(this.root, ['clean', '-fdq', '-e', '.ai-review']);
         if (clean.code !== 0)
             throw new Error(`git clean 清理未跟踪文件失败：${describeProcess(clean)}`);
-        await rm(path.join(this.root, '.tmp'), { recursive: true, force: true });
+        await rm(reviewTmpDirPath(this.root), {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 50,
+        });
     }
 
     /**

@@ -214,9 +214,16 @@ export function normalizeCommitPath(root: string, value: string): string {
     return toRepoRelative(relativePath);
 }
 
-/** 检测仓库根 .tmp/ 是否存在（即使 .tmp/ 被 .gitignore 或 svn:ignore 忽略）。 */
-export async function hasTmpDir(root: string): Promise<boolean> {
-    const info = await lstat(path.join(root, '.tmp')).catch(() => null);
+export const REVIEW_TMP_REL = '.ai-review/.tmp';
+
+/** 返回插件专属临时目录（.ai-review/.tmp）的绝对路径，不占用业务仓根目录 .tmp/。 */
+export function reviewTmpDirPath(root: string): string {
+    return path.join(root, '.ai-review', '.tmp');
+}
+
+/** 检测插件专属临时目录 .ai-review/.tmp/ 是否存在（即使被 VCS 忽略）。 */
+export async function hasReviewTmpDir(root: string): Promise<boolean> {
+    const info = await lstat(reviewTmpDirPath(root)).catch(() => null);
     return info !== null;
 }
 
