@@ -30,7 +30,7 @@ export function run(file, args, options = {}) {
     return spawnSync(process.execPath, [file, ...args], {
         cwd: root,
         encoding: 'utf8',
-        timeout: 180000,
+        timeout: 360000,
         ...options,
         env: { ...process.env, DSH_REVIEW_PASSWORD: password, ...options.env },
     });

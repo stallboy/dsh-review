@@ -4,6 +4,7 @@
  * 直至人工恢复现场并通过工作区与 VCS 状态核验后解除。
  */
 
+import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { atomicWriteJson } from './settings.js';
@@ -58,7 +59,16 @@ interface PersistedRecoveryFile {
 
 export function canonicalRepoKey(repoRoot: string): string {
     const resolved = path.resolve(repoRoot);
-    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    let canonical = resolved;
+    try {
+        canonical =
+            typeof realpathSync.native === 'function'
+                ? realpathSync.native(resolved)
+                : realpathSync(resolved);
+    } catch {
+        // 路径尚不存在或无法解析符号链接时回退词法归一化结果。
+    }
+    return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
 export function sameRepoRoot(left: string, right: string): boolean {

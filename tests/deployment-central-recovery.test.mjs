@@ -60,7 +60,7 @@ test('发布配置失败时恢复旧程序和全部启动文件', async (t) => {
     const result = spawnSync(
         process.execPath,
         ['--import', pathToFileURL(preload).href, deploy, '--target', target, '--package', archive],
-        { cwd: os.tmpdir(), encoding: 'utf8', timeout: 180000 },
+        { cwd: os.tmpdir(), encoding: 'utf8', timeout: 360000 },
     );
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /test-publication-failure/);

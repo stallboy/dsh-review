@@ -338,16 +338,36 @@ test('P1-03 (AC-APPROVE-01 / AC-RECOVERY-01): svnLocaleEnv 注入英文消息并
         LANGUAGE: 'C',
     });
 
+    const { wc, vcs } = await createSvnRepoFixture(t, { 'src/说明.txt': '初始内容\n' });
     const prevEnv = {
         LC_ALL: process.env.LC_ALL,
+        LC_CTYPE: process.env.LC_CTYPE,
         LC_MESSAGES: process.env.LC_MESSAGES,
         LANGUAGE: process.env.LANGUAGE,
         LANG: process.env.LANG,
     };
-    process.env.LC_ALL = 'zh_CN.UTF-8';
+    let utf8Locale = 'zh_CN.UTF-8';
+    if (process.platform !== 'win32') {
+        try {
+            const available = runCommand('locale', ['-a'], wc)
+                .stdout.split(/\r?\n/)
+                .map((line) => line.trim())
+                .filter(Boolean);
+            const installed =
+                available.find((name) => /^zh_CN\.utf-?8$/i.test(name)) ??
+                available.find((name) => /^C\.utf-?8$/i.test(name)) ??
+                available.find((name) => /^en_US\.utf-?8$/i.test(name)) ??
+                available.find((name) => /utf-?8/i.test(name));
+            if (installed) utf8Locale = installed;
+        } catch {
+            // 无法列举系统 locale 时保持默认 zh_CN.UTF-8。
+        }
+    }
+    process.env.LC_ALL = utf8Locale;
+    delete process.env.LC_CTYPE;
     process.env.LC_MESSAGES = 'zh_CN.UTF-8';
     process.env.LANGUAGE = 'zh_CN:zh';
-    process.env.LANG = 'zh_CN.UTF-8';
+    process.env.LANG = utf8Locale;
     t.after(() => {
         for (const [key, val] of Object.entries(prevEnv)) {
             if (val === undefined) delete process.env[key];
@@ -355,7 +375,6 @@ test('P1-03 (AC-APPROVE-01 / AC-RECOVERY-01): svnLocaleEnv 注入英文消息并
         }
     });
 
-    const { wc, vcs } = await createSvnRepoFixture(t, { 'src/说明.txt': '初始内容\n' });
     const updated = '非英文 locale 下的提交内容\n';
     await writeFile(path.join(wc, 'src/说明.txt'), updated);
     const res = await vcs.atomicCommit({
