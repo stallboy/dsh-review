@@ -157,23 +157,34 @@ test('Batch 2: commitWithThreeBranchRecovery 精确区分探针证实已提交�
     assert.ok(recoveryStore.blockerFor(root));
 });
 
-test('Batch 2: GitAdapter ensureCleanWorkspace 检测 .tmp/ 与 -z 重命名；computeInterRevisionDiff 隔离工作区磁盘补丁篡改', async (t) => {
+test('Batch 2: GitAdapter ensureCleanWorkspace 放行被忽略业务 .tmp/、拦截 .ai-review/.tmp/ 与 -z 重命名；computeInterRevisionDiff 隔离工作区磁盘补丁篡改', async (t) => {
     const root = await createGitFixture();
     t.after(() => rm(root, { recursive: true, force: true }));
     const vcs = new GitAdapter(root);
     const base = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
 
-    // .tmp/ 即使被 .gitignore 忽略也必须报脏
-    await writeFile(path.join(root, '.gitignore'), '.tmp/\n', 'utf8');
+    // 业务仓库自带且被 .gitignore 忽略的根目录 .tmp/ 不视为脏工作区，且 revertBusinessWorkspace 绝不误删
+    await writeFile(path.join(root, '.gitignore'), '.tmp/\n.ai-review/.tmp/\n', 'utf8');
     runCommand('git', ['add', '.gitignore'], root);
     runCommand('git', ['commit', '-qm', 'ignore tmp'], root);
     await mkdir(path.join(root, '.tmp'), { recursive: true });
-    await writeFile(path.join(root, '.tmp', 'leftover.txt'), 'scratch', 'utf8');
+    await writeFile(path.join(root, '.tmp', 'user-scratch.log'), 'keep-me', 'utf8');
+    assert.equal((await vcs.ensureCleanWorkspace()).clean, true);
+
+    // 插件专属临时目录 .ai-review/.tmp/ 即使被 .gitignore 忽略也必须报脏，且由 revertBusinessWorkspace 清空
+    await mkdir(path.join(root, '.ai-review', '.tmp'), { recursive: true });
+    await writeFile(path.join(root, '.ai-review', '.tmp', 'leftover.txt'), 'scratch', 'utf8');
     const dirtyTmp = await vcs.ensureCleanWorkspace();
     assert.equal(dirtyTmp.clean, false);
-    assert.equal(dirtyTmp.dirtyPaths.includes('.tmp'), true);
-    await rm(path.join(root, '.tmp'), { recursive: true, force: true });
+    assert.equal(dirtyTmp.dirtyPaths.includes('.ai-review/.tmp'), true);
+
+    await vcs.revertBusinessWorkspace();
     assert.equal((await vcs.ensureCleanWorkspace()).clean, true);
+    assert.equal(
+        await readFile(path.join(root, '.tmp', 'user-scratch.log'), 'utf8'),
+        'keep-me',
+        'revertBusinessWorkspace 不得误删业务仓被忽略的根目录 .tmp/',
+    );
 
     // computeInterRevisionDiff 必须使用入参共享补丁文本，忽略磁盘上被篡改的补丁路径
     const p1 = patchFixture({ to: 'export const add = (a, b) => a + b; // v1' });

@@ -12,7 +12,7 @@ DeepSeek Harness（DSH）代码评审插件与中央托管工作台，遵循单�
 1. **分阶段审查（Audit Repo）**
    - 总调度 Agent 在项目真实工作目录的完整 Harness Agent Loop 中按序派发独立 `scan`（初审）、`verify`（逐条独立复核）与 `patch`（方案生成）子阶段；外部专业执行器（如 Codex、Claude Code）可用时优先调起，不可用时自动降级为当前 Harness 独立子代理 `dsh-subagent`。
    - **两阶段按需历史查阅**：总调度通过受租约约束的 `queryAuditHistory` 工具读取待跟进历史（`awaiting_verification` / `defer` / `human_takeover` / `undecided`），严禁将历史 `accept_as_is` 拒绝理由透传给 `scan` 或 `verify`；待独立复核成立后再查既往拒绝记录。
-   - **软引导 + Host 强还原**：Agent 优先在 `.ai-review/` 与 `.tmp/` 工作并将有效取证材料归档到 `evidence/`；Host 在子阶段交接及收尾前核验进程树停止，强制还原全部非 `.ai-review/` 改动并清空 `.tmp/`。
+   - **软引导 + Host 强还原**：Agent 优先在 `.ai-review/` 与 `.ai-review/.tmp/` 工作并将有效取证材料归档到 `evidence/`；Host 在子阶段交接及收尾前核验进程树停止，强制还原全部非 `.ai-review/` 改动并清空 `.ai-review/.tmp/`。
    - **审查阶段不应用补丁**：A 类（`repair`）交付置信度最高的 **1–2 个**互斥完整补丁，仅做只读预检、不应用验证；B 类（`confirm`）交付可直接交给外部执行人的文字方案；Deferred（`deferred`）记录稳定前置 `depends_on`。
 2. **审核与处置**
    - 审核人按行或总体发表意见（支持单条与批量提交、按原文锚点跨版本重定位与左/右侧上下文行评论），可触发 Mode B 提案修订（追加不可变新补丁编号）或 Rebase，或执行人工处置：`accept_as_is`（`rejected` + 负向记忆）、`defer`（暂停态，可设复查日期/条件）、`human_takeover`（人工接手）、`add_repair_hint`、`external_completed`（`awaiting_verification`）、`resume_review`。

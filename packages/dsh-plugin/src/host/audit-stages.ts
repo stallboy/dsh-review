@@ -457,11 +457,16 @@ export class AuditStageSession {
         return { valid, errors };
     }
 
-    /** I18：子阶段交接前强制还原所有非 .ai-review/ 改动、清空 .tmp/ 并核验业务工作区干净；失败时置粘滞脏态阻断后续阶段与发布。 */
+    /** I18：子阶段交接前强制还原所有非 .ai-review/ 改动、清空 .ai-review/.tmp/ 并核验业务工作区干净；失败时置粘滞脏态阻断后续阶段与发布。 */
     private async cleanupAfterSubStage(): Promise<void> {
         try {
             await this.options.vcs.revertBusinessWorkspace();
-            await rm(path.join(this.options.root, '.tmp'), { recursive: true, force: true });
+            await rm(path.join(this.options.root, '.ai-review', '.tmp'), {
+                recursive: true,
+                force: true,
+                maxRetries: 10,
+                retryDelay: 50,
+            });
             const clean = await this.options.vcs.ensureCleanWorkspace();
             if (!clean.clean) {
                 throw new Error(

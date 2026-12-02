@@ -146,12 +146,12 @@ test('审查阶段使用真实 cwd 自主读取超过旧上限的大文件，提
     assert.equal(res.leads.length, 1);
 });
 
-test('SPEC §5.3 软引导 + Host 强还原：子阶段实验改写被彻底还原、.tmp 被清空且篡改源码不能冒充基线证据', async (t) => {
+test('I18 软引导 + Host 强还原：子阶段实验改写被彻底还原、.ai-review/.tmp 被清空且篡改源码不能冒充基线证据', async (t) => {
     const fixture = await createStageFixture(t, async (input) => {
         if (input.stage === 'scan') return { ok: true, output: scanOutput, executorUsed: 'codex' };
         await writeFile(path.join(input.cwd, 'src/math.js'), 'export const add = () => 999;\n');
-        await mkdir(path.join(input.cwd, '.tmp'), { recursive: true });
-        await writeFile(path.join(input.cwd, '.tmp/scratch.txt'), 'temp scratch');
+        await mkdir(path.join(input.cwd, '.ai-review', '.tmp'), { recursive: true });
+        await writeFile(path.join(input.cwd, '.ai-review', '.tmp', 'scratch.txt'), 'temp scratch');
         return {
             ok: true,
             executorUsed: 'codex',
@@ -177,7 +177,7 @@ test('SPEC §5.3 软引导 + Host 强还原：子阶段实验改写被彻底还�
     assert.equal(verdict.verdict, 'insufficient_evidence');
     assert.equal(await readFile(path.join(fixture.root, 'src/math.js'), 'utf8'), original);
     assert.equal((await stat(path.join(fixture.root, 'src/math.js'))).mode, mode);
-    await assert.rejects(stat(path.join(fixture.root, '.tmp/scratch.txt')));
+    await assert.rejects(stat(path.join(fixture.root, '.ai-review', '.tmp', 'scratch.txt')));
 });
 
 for (const failure of [false, true])
@@ -436,8 +436,8 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
             `const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();`,
             'writeFileSync(path.join(process.cwd(), "src", "math.js"), "export const add = () => 777;\\n", "utf8");',
             'writeFileSync(path.join(process.cwd(), "src", "codex-dirty.txt"), "dirty leftover\\n", "utf8");',
-            'mkdirSync(path.join(process.cwd(), ".tmp"), { recursive: true });',
-            'writeFileSync(path.join(process.cwd(), ".tmp", "leftover.txt"), "temp leftover\\n", "utf8");',
+            'mkdirSync(path.join(process.cwd(), ".ai-review", ".tmp"), { recursive: true });',
+            'writeFileSync(path.join(process.cwd(), ".ai-review", ".tmp", "leftover.txt"), "temp leftover\\n", "utf8");',
             'if (mode === "drift") {',
             '  execFileSync("git", ["add", "src/math.js"], { cwd: process.cwd() });',
             '  execFileSync("git", ["commit", "-qm", "illegal commit by external runner"], { cwd: process.cwd() });',
@@ -461,7 +461,7 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
             'const snapshot = {',
             '  mathContent: readFileSync(path.join(process.cwd(), "src", "math.js"), "utf8"),',
             '  dirtyFileExists: existsSync(path.join(process.cwd(), "src", "codex-dirty.txt")),',
-            '  tmpDirExists: existsSync(path.join(process.cwd(), ".tmp")),',
+            '  tmpDirExists: existsSync(path.join(process.cwd(), ".ai-review", ".tmp")),',
             '};',
             `writeFileSync(${JSON.stringify(probeFile)}, JSON.stringify(snapshot), "utf8");`,
             'process.stdin.resume();',
@@ -639,9 +639,9 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
         '基线漂移中止降级时 catch 不得绕过基线校验强行还原漂移现场',
     );
     assert.equal(
-        await readFile(path.join(root, '.tmp/leftover.txt'), 'utf8'),
+        await readFile(path.join(root, '.ai-review', '.tmp', 'leftover.txt'), 'utf8'),
         'temp leftover\n',
-        '基线漂移中止降级时不得清理 .tmp 破坏现场',
+        '基线漂移中止降级时不得清理 .ai-review/.tmp 破坏现场',
     );
     assert.deepEqual(
         stageStates.slice(statesBeforeDrift),

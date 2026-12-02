@@ -585,7 +585,7 @@ export async function finalizeIssueAudit(
         `- 起始基线：${input.baseRevision}`,
         `- 范围：${scope}`,
         '- 执行器停止状态：已确认全部阶段及子进程树退出',
-        '- 工作区还原状态：业务工作区干净，非 .ai-review/ 零残留，.tmp/ 已清理',
+        '- 工作区还原状态：业务工作区干净，非 .ai-review/ 零残留，.ai-review/.tmp/ 已清理',
         `- 索引问题数：${String(validIssueIds.length)}（总计检查 ${String(created.length)} 项，失败 ${String(created.filter((c) => c.errors.length > 0).length)} 项）`,
         '- 门禁声明：审查阶段未应用待审补丁，仅完成格式、哈希与只读预检；实际修复门禁留待人工批准后执行。',
         ...(warnings.length > 0 ? ['', '### 核验提示', ...warnings.map((w) => `- ${w}`)] : []),

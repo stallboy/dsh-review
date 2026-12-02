@@ -226,7 +226,7 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
     let probeChannel: ProductionAuditStageChannel | null = null;
     const probeFile = path.join(tempRoot, '.ai-review', 'self-test-probe.txt');
     const forensicTempFile = path.join(tempRoot, 'temp-forensic.txt');
-    const forensicTmpDir = path.join(tempRoot, '.tmp');
+    const forensicTmpDir = path.join(tempRoot, '.ai-review', '.tmp');
     const openChannel = input.channelFactory ?? openProductionAuditStageChannel;
 
     const seedForensicDirt = async (): Promise<void> => {

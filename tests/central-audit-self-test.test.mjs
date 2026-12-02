@@ -155,8 +155,12 @@ test('中央自检通过 /api/v1/test 验证多执行器降级与本 Harness 子
                         'dirty from subagent\n',
                         'utf8',
                     );
-                    await mkdir(path.join(cwd, '.tmp'), { recursive: true });
-                    await writeFile(path.join(cwd, '.tmp', 'subagent.log'), 'temp\n', 'utf8');
+                    await mkdir(path.join(cwd, '.ai-review', '.tmp'), { recursive: true });
+                    await writeFile(
+                        path.join(cwd, '.ai-review', '.tmp', 'subagent.log'),
+                        'temp\n',
+                        'utf8',
+                    );
                 }
                 return {
                     ok: true,
@@ -311,8 +315,8 @@ test('R09 回归 (SPEC §9.12 / AC-SELF-TEST-01): 自检经生产总调度与 op
             '} else {',
             "  writeFileSync('.ai-review/self-test-probe.txt', tailToken + '\\n', 'utf8');",
             "  writeFileSync('agent-forensic-dirty.txt', 'must be reverted\\n', 'utf8');",
-            "  mkdirSync('.tmp', { recursive: true });",
-            "  writeFileSync('.tmp/agent-forensic.log', 'must be cleaned\\n', 'utf8');",
+            "  mkdirSync('.ai-review/.tmp', { recursive: true });",
+            "  writeFileSync('.ai-review/.tmp/agent-forensic.log', 'must be cleaned\\n', 'utf8');",
             "  console.log(JSON.stringify({ structured_output: { verdict: 'confirmed', reason: '独立核验读到末行随机令牌', evidence: [{ path: 'large-sample.txt', line: tailLine, excerpt: tailToken, reason: '末行随机令牌' }] } }));",
             '}',
         ].join('\n'),

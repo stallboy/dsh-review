@@ -25,8 +25,10 @@ import {
     acceptedDirtyPath,
     describeProcess,
     gitBlobHash,
-    hasTmpDir,
+    hasReviewTmpDir,
     normalizeCommitPath,
+    REVIEW_TMP_REL,
+    reviewTmpDirPath,
     svn,
     svnLocaleEnv,
     svnRepoPathToRelative,
@@ -304,8 +306,8 @@ export class SvnAdapter implements VcsAdapter {
                 dirtySet.add(entry.path);
             }
         }
-        if (await hasTmpDir(this.root)) {
-            dirtySet.add('.tmp');
+        if (await hasReviewTmpDir(this.root)) {
+            dirtySet.add(REVIEW_TMP_REL);
         }
         const dirtyPaths = [...dirtySet];
         if (dirtyPaths.length === 0)
@@ -896,7 +898,12 @@ export class SvnAdapter implements VcsAdapter {
         if (cleanup.code !== 0) {
             throw new Error(`svn cleanup 失败：${describeProcess(cleanup)}`);
         }
-        await rm(path.join(this.root, '.tmp'), { recursive: true, force: true });
+        await rm(reviewTmpDirPath(this.root), {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 50,
+        });
     }
 
     async revertBusinessWorkspace(): Promise<void> {
