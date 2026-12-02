@@ -128,6 +128,7 @@ export class ReviewApi implements ApiHost {
     readonly recoveryStore: RepoRecoveryStore;
     readonly auditJobFinishes = new Map<string, (result?: unknown) => void>();
     readonly auditJobLeases = new Map<string, string>();
+    private readonly stateDir: string;
     private readonly repoLock = new RepoLock();
     private readonly caches = new ReadModelCaches();
     private readonly runtimeCache = new Map<string, Runtime>();
@@ -159,12 +160,17 @@ export class ReviewApi implements ApiHost {
                   path.dirname(stateFile),
                   `${path.basename(stateFile, '.json')}-recovery.json`,
               );
+        this.stateDir = path.dirname(recoveryFile);
         this.auditLifecycle = new AuditLifecycle(new FileLeaseStore(stateFile));
         this.recoveryStore = new RepoRecoveryStore(recoveryFile);
         this.initPromise = Promise.all([
             this.auditLifecycle.load(),
             this.recoveryStore.load(),
         ]).then(() => undefined);
+    }
+
+    auditStateDir(): string {
+        return this.stateDir;
     }
 
     get lastConfigErrors(): readonly string[] {
@@ -226,6 +232,7 @@ export class ReviewApi implements ApiHost {
             ...(settings.dshCommand ? { dshCommand: settings.dshCommand } : {}),
             settings,
             ...(this.deps.auditStageExecutor ? { executor: this.deps.auditStageExecutor } : {}),
+            ...(this.deps.auditHostSubagent ? { hostSubagent: this.deps.auditHostSubagent } : {}),
             signal,
             log: (line) => onProgress?.('self-test', line),
         });

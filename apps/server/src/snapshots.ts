@@ -218,6 +218,20 @@ export class Snapshots {
             snapshot.projectConfigRevision === project.projectConfigRevision &&
             receivedAt !== null &&
             Date.parse(this.database.now()) - Date.parse(receivedAt) <= 30000;
+        const recoveryRow = this.database.sql
+            .prepare(
+                "SELECT command_id, envelope FROM commands WHERE project_id=? AND state='recovery_required' ORDER BY updated_at DESC LIMIT 1",
+            )
+            .get(projectId) as Row | undefined;
+        const recoveryCommand = recoveryRow
+            ? {
+                  commandId: rowStr(recoveryRow, 'command_id'),
+                  operation: String(
+                      (JSON.parse(rowStr(recoveryRow, 'envelope')) as { operation?: unknown })
+                          .operation ?? '',
+                  ),
+              }
+            : undefined;
         return {
             project,
             online: node.online,
@@ -234,6 +248,7 @@ export class Snapshots {
                     ? 'synced'
                     : 'stale',
             ...(workspaceIssue ? { workspaceIssue } : {}),
+            ...(recoveryCommand ? { recoveryCommand } : {}),
             writable: Boolean(
                 project.enabled &&
                     node.online &&

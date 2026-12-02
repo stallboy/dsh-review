@@ -327,7 +327,7 @@ rejection, commit_message
 - `at`：观察时间（ISO-8601）；
 - `verdict`：`confirmed / resolved / unverified`（仅 `confirmed` 与 `resolved` 可驱动建单/重开/外部关闭，`unverified` 仅作记录）；
 - `reason`：非空结论说明；
-- `evidence[]`：每条含 `{path: 相对路径, line: 正整数, excerpt: 非空源码原文, reason: 非空说明}`。`confirmed` 与 `resolved` 必须含至少一条经 Host 在本轮基线上核验通过的真实证据。
+- `evidence[]`：每条含 `{path: 相对路径, line: 正整数, excerpt: 非空源码原文, reason: 非空说明}`，**严格限定引用当前审查基线上的业务源码**（禁止填入 `.ai-review/` 路径）。`confirmed` 与 `resolved` 必须含至少一条经 Host 在本轮基线上核验通过的真实源码证据。复核阶段可选输出独立字段 `artifacts[]`（每条含 `{path, summary}`），用于登记已归档至本轮 `.ai-review/audits/<audit_id>/evidence/` 下的复现脚本、测试输出与核验笔记，由 Host 做磁盘存在性、非空与 `realpath` 包含校验。
 
 **4. `decisions[]`（人工处置记录）**
 - `action`：`accept_as_is / defer / human_takeover / add_repair_hint / external_completed / resume_review`；
@@ -858,9 +858,9 @@ Host 必须按**任务意图与批准上下文**绑定 Runner，严禁混用提�
 | **审查与提案修订（Mode A / Mode B）** | 审查调度、`ai-fix`、`rebase`、`comments(autoFix)` | 完整 Harness 本地读写，采用「软引导 + Host 强还原」策略（提示词指引优先写 `.ai-review/` 与 `.ai-review/.tmp/`，不硬拦截项目目录写入；禁止应用待审补丁验证修复、禁止 VCS commit/push/切分支）。绑定原 guard、`optionId`、`patchId`，仅处理总体及所选方案评论。 | Host 确认进程/子任务停止、还原全部非 `.ai-review/` 改动并清理 `.ai-review/.tmp/`、校验新补丁与只读预检后，仅提交 `.ai-review/`，状态回 `pending`。 |
 | **获批冲突解决（Mode C）** | 批准事务中 Host 基于 `Base` 合并产生冲突且 `autoFixOnFailure=true` | 绑定本次批准快照、所选补丁、目标基线与工作区标准冲突标记；在绑定项目根目录给予完整本地读写/搜索/诊断能力以解决冲突，**严禁修改 `.ai-review/`，严禁自行执行 VCS `commit / merge / push / 切分支`**。 | 必须输出结构化 JSON `{verdict: "equivalent" \| "material_change", summary: string}`，交 Host 按 §5.5 工作区与范围硬护栏核验。绝不响应门禁失败。 |
 
-**多执行器优先与本 Harness 子代理降级策略**：
-- **配置与探测**：可通过 §6.4 节点本地执行配置中的 `stageExecutors` 声明优先使用的外部专业执行器清单（默认探测顺序 `["codex", "claude"]`；设为空数组 `[]` 表示直接使用本 Harness 子代理）。Host 在派发前检查对应 CLI 二进制与运行可用性，并记录每个执行器的实时状态（`available / unavailable / degraded`）。
-- **优雅降级**：外部专业执行器可用时优先委派其承担对应阶段以发挥多模型复核与分工优势；若未安装、未配置、鉴权不可用或拉起失败，系统记录降级诊断并**自动降级使用当前 Harness 自身的独立子代理**继续完成该阶段（保持独立上下文、完整 Harness Loop 与共享项目 cwd），绝不因缺少外部 CLI 而硬阻塞审查或自检。
+**多执行器优先与可配置降级策略**：
+- **配置与诚实探测**：可通过 §6.4 节点本地执行配置中的 `stageExecutors`（默认 `["codex", "claude"]`；`[]` 表示仅用本 Harness 子代理）与 `stageFallbackPolicy`（`on_failure` 默认外部失败后降级 / `direct` 直接使用本 Harness 子代理 / `never` 禁止降级）控制多执行器路由。Host 在派发前诚实探测外部 CLI 与本 Harness 子代理能力（`dsh` CLI 可达或桌面宿主提供进程内独立子会话能力时才标记 `dsh-subagent` 为 `available`，否则如实标 `unavailable`）。
+- **可配置降级与会话级熔断**：`on_failure` 模式下外部专业执行器可用时优先委派以发挥多模型复核与分工优势；若未安装、鉴权不可用或执行失败，提取尾部真实诊断错误、在本轮会话中熔断该外部执行器并降级至本 Harness 独立子代理（CLI 或桌面宿主独立子会话，保持独立上下文、完整 Harness Loop 与共享项目 cwd）。`direct` 模式直接委派本 Harness 子代理；`never` 模式在外部执行器失败或不可用时直接返回失败诊断而不静默降级。当初审与复核最终落到同一执行器时，工具返回值必须显式标记 `independenceDegraded: true`。
 
 **执行器通道类型**：
 - `dsh`（默认）：`dshCommand` 非空时作为命令前缀，否则自动探测 `dsh`；追加 `--profile headless --json -`，提示词经 stdin 投递，流式解析 JSON 事件流（不得以最终结构化结果大小上限截断正常多轮工具事件流）。
@@ -924,8 +924,8 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 
 **分阶段执行与收尾契约**：
 - 启动前强制检查 `reviewers.yml` 与有效 `default_owner`（§3.2）；不合法直接返回 412 `not_configured` 阻断；且必须检查仓库未处于 `RECOVERY_REQUIRED` 写阻塞状态。
-- **Host 重启租约降级**：Host 重启加载磁盘持久化租约时，原内存执行态已中断的 `active` 租约必须自动降级为 `releasable`（**继续保持互斥写阻塞，绝不自动释放**），从而同时开放 `/audit/finalize` 与 `/audit/release` 两条人工出路，避免重启后锁死至 3 小时超时。
-- 总调度通过 Host 受租约约束的阶段工具（`runAuditStage`、`queryAuditHistory`、`publishAuditArtifacts`；DSH 工具绑定审查会话；进程/外部 Agent 通过本轮专属回环入口 + 一次性凭据，结束即撤销）依次派发初审、逐条独立复核、方案与发布；缺失阶段能力须报错，严禁退化为源码裁剪拼接或跳过独立复核。当本轮 `scope` 存在有交集的历史记录（`historyCount > 0`）且总调度整轮从未调用过 `queryAuditHistory` 时，`publishAuditArtifacts` **必须拒绝本次发布并返回可重试错误**要求先调用 `queryAuditHistory` 查阅历史后再重交；同时对全部新发现前置执行 §4.6 同指纹查重。
+- **Host 重启租约降级与增量状态持久化**：`AuditStageSession` 每完成一个子阶段即把已登记线索、独立复核结论、补丁提案与熔断状态原子增量持久化至本机 `DSH_HOME` 运行时状态目录（`audit-state-<auditId>.json`，与租约同级，零仓库污染）。Host 重启加载磁盘持久化租约时，原内存执行态已中断的 `active` 租约必须自动降级为 `releasable`（**继续保持互斥写阻塞，绝不自动释放**），同时开放 `/audit/finalize`（若尚未调用 `publishAuditArtifacts`，可基于持久化阶段状态自动收缩发布已确认发现并收尾提交）与 `/audit/release` 两条人工出路，并在租约释放后清理该状态文件。
+- **阶段工具契约、单阶段超时与死线收缩**：总调度通过 Host 受租约约束的强类型阶段工具（`runAuditStage`、`queryAuditHistory`、`publishAuditArtifacts`；`task` 与 `publication` 优先传 JSON 对象并兼容 JSON 字符串；DSH 工具绑定审查会话并将关键阶段日志实时上报跟踪 Job；进程/外部 Agent 通过本轮专属回环入口 + 一次性凭据，结束即撤销）串行派发初审、独立复核（支持单条 `subjectId` 或同模块/同根因 1–3 条线索小批量 `items[]` 核验）、方案与发布；严禁在审查阶段从外网下载第三方二进制或重型校验器。单阶段受独立超时上限约束（默认 `scan: 20m`、`verify: 8m`、`patch: 10m`，并受总剩余时间夹取），每次阶段返回附带 `clock`（剩余分钟与 `shouldWrapUp` 收缩信号）与 `circuitOpenRunners`；临近截止时间（剩余不足 8 分钟）阻断开启新 `patch` 子阶段，引导立即收口发布。缺失阶段能力须报错，严禁退化为源码裁剪拼接或跳过独立复核。当本轮 `scope` 存在有交集的历史记录（`historyCount > 0`）且总调度整轮从未调用过 `queryAuditHistory` 时，`publishAuditArtifacts` **必须拒绝本次发布并返回可重试错误**要求先调用 `queryAuditHistory` 查阅历史后再重交；同时对全部新发现前置执行 §4.6 同指纹查重。
 - **跨轮方案身份前置校验**：派发方案任务时，Host 必须显式注入既有 `finding_id`、已有 `option_id` 列表、各自 `current_patch` 及共享 guard；产物登记前即核验 `option_id` 归属、编号与 2 方案名额上限，畸形产物立即拒绝并允许修正重交，绝不把无效产物留到发布失败或占死名额。
 - **子阶段交接与整轮收尾核验**：每个独立子阶段（初审 / 复核 / 方案）结束后、进入下一阶段前，Host 即确认该阶段进程退出并还原全部非 `.ai-review/` 业务改动与清空 `.ai-review/.tmp/`，防止前序临时取证日志污染后续独立复核 Agent。整轮收尾前：确认总调度及全部子进程/子任务树退出 → 核验起始基线未漂移 → 核验 Agent 已写入 `evidence/`（问题级 `YYYY-MM/<slug>/evidence/` 或本轮级 `audits/<audit_id>/evidence/`）的归档证据合法，并再次确认非 `.ai-review/` 零残留且 `.ai-review/.tmp/` 已清空（Host 不代猜搬运 `.ai-review/.tmp/` 内的未归档文件）→ 对所有新/更新问题的 `review.md` 与新补丁执行完整性、哈希与只读预检 → 对既有共享问题做 CAS 比对（比较并交换，确认写入前原文未被并发改动）并严格递增 `updated_at` → 原子提交本轮 `audit.md`、归档证据及合法问题更新。
 - 已有问题更新保留原路径与当前共享 `owner`；部分产物校验失败时合法产物可提交但 `audit` Job 必须返回 `VALIDATION_FAILED` 附逐项错误，不得伪报全部成功。审查总预算上限 3 小时。
@@ -1022,7 +1022,7 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 
 ### 6.4 节点本地执行配置
 
-原纯本地 `DSH_HOME/dsh-code-review/settings.json` 及单仓字段（`repoRoot`、`owner`、`baseBranch`）已废止。以下 8 项执行参数统一归属**节点本地维护的执行配置**（支持节点级默认值 + 按工作副本覆盖 `workspaces[].settings`，严禁由中央下发任意本机路径或 shell 命令，修改后节点通过 `executionConfigHash` 向中央声明）：
+原纯本地 `DSH_HOME/dsh-code-review/settings.json` 及单仓字段（`repoRoot`、`owner`、`baseBranch`）已废止。以下 9 项执行参数统一归属**节点本地维护的执行配置**（支持节点级默认值 + 按工作副本覆盖 `workspaces[].settings`，严禁由中央下发任意本机路径或 shell 命令，修改后节点通过 `executionConfigHash` 向中央声明）：
 
 - 桌面插件节点持久化于 `DSH_HOME/dsh-code-review/connection.json`（含节点默认 `executionSettings` 与每个纳管工作副本的 `settings` 覆盖），并在插件 UI 中提供编辑能力；
 - 后台静态托管节点持久化于 `DSH_HOME/dsh-code-review/managed-node.json`（含顶层默认 `settings` 与 `workspaces[].settings` 覆盖）。
@@ -1034,7 +1034,8 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 | `shadowGitRoot` | string，`""` | 仅原生 SVN 生效：外部纯元数据影子 Git 的存储根目录（版本机推荐指向大容量数据盘；空时回落至 `DSH_HOME/dsh-code-review/shadow-git/`；不得位于工作副本目录内部）。 |
 | `runner` | `dsh / manual / external`，`dsh` | 主执行器类型。 |
 | `dshCommand` / `externalCommand` | string，`""` | 自定义 Runner 命令（`runner = external` 时 `externalCommand` 必填）。 |
-| `stageExecutors` | string[]，`["codex", "claude"]` | 分阶段审查与自检优先尝试的外部专业执行器清单；可用时优先委派，不可用时自动降级为本 Harness 独立子代理；置 `[]` 表示始终直接使用本 Harness 子代理。 |
+| `stageExecutors` | string[]，`["codex", "claude"]` | 分阶段审查与自检优先尝试的外部专业执行器清单；按 `stageFallbackPolicy` 决定外部失败时是否降级为本 Harness 独立子代理；置 `[]` 表示仅使用本 Harness 子代理。 |
+| `stageFallbackPolicy` | `on_failure / direct / never`，`on_failure` | 分阶段执行降级策略：`on_failure` 外部执行器不可用或失败后降级至本 Harness 子代理；`direct` 跳过外部执行器直接使用本 Harness 子代理；`never` 禁止降级并直接返回失败诊断。 |
 | `autoFixOnFailure` | boolean，`true` | **仅控制**批准时程序应用补丁受阻是否自动唤起修复 Agent（Mode C）；门禁验证失败无论此值为何均绝不自动调用 Agent。 |
 | `gateTimeoutMs` | number，`600000` | 有限数值 `> 1000` 时保留并夹取至 `3600000`，否则回退默认值。 |
 | `syncBeforeApprove` | boolean，`true` | 批准前是否先同步远端。 |
@@ -1160,7 +1161,7 @@ Host 必须在每次启动及阶段派发时，将本章及 §0–§4 中全部�
 ### 9.4 共享视图、快照与附件
 
 - `.ai-review/` 仍是唯一评审事实源；中央缓存不可直接编辑以完成业务写入。
-- 快照携带 `projectId`、`bindingGeneration`、`projectConfigRevision`、VCS 快照、节点持久化单调序号（重启继续递增，不靠本机时钟）、采集时间以及可选的当前审查租约 **`auditLease`**（供中央 `/queue` 与中央 Web 展示阻塞横幅及触发 `audit-finalize` / `audit-release`）；整批校验完整后原子发布，旧绑定/旧序号/乱序上传不得覆盖新视图。
+- 快照携带 `projectId`、`bindingGeneration`、`projectConfigRevision`、VCS 快照、节点持久化单调序号（重启继续递增，不靠本机时钟）、采集时间以及可选的当前审查租约 **`auditLease`**（`targetPath` 允许空串 `""` 表示全仓审查，供中央 `/queue` 与中央 Web 展示阻塞横幅及触发 `audit-finalize` / `audit-release`）；整批校验完整后原子发布，旧绑定/旧序号/乱序上传不得覆盖新视图。
 - 详情、补丁、档案与差异按快照缓存；未命中时返回 202 查询标识由节点回源，快照已前进时返回 `snapshot_moved`（不污染旧缓存键）。附件按内容 SHA-256 寻址并校验落盘，补丁原字节不规范化。
 - 节点在线与数据新鲜度分开呈现；离线已有缓存可读，无缓存标明不可用；离线或恢复中禁止新写操作。
 
@@ -1174,7 +1175,7 @@ Host 必须在每次启动及阶段派发时，将本章及 §0–§4 中全部�
 
 - 中央分别保存指令状态、业务 outcome（`ApprovalOutcome` 与 `AiFixOutcome` 严格独立）、可选结构化执行阶段（`stage` 与 `stages`，形状同 §5.7）与远端交付结果；`COMMITTED` 不等价于远端已交付，**在业务改动真正落地原生 VCS（Git 原子提交并完成远端推送核验 `delivered`，或 SVN 远端提交成功）之前，中央不将该条目视为最终完成交付**。
 - 事件携带 `commandId` 与单调序号，中央去重并确认最高连续序号，拒绝同号异内容，终态不被迟到进度覆盖；节点持久化未确认回报并重传。日志按绝对偏移增量拉取。
-- 取消仅请求停止，不释放项目写名额；忙碌节点仍须处理心跳、取消与结果确认。重启、超时或失联须核验执行记录、租约与 VCS，结果不明保持恢复状态与写阻塞。
+- 取消仅请求停止，不释放项目写名额；忙碌节点仍须处理心跳、取消与结果确认。重启、超时或失联须核验执行记录、租约与 VCS，结果不明保持恢复状态与写阻塞。对处于 `recovery_required` 的 `audit` 指令调用 `POST /api/v1/commands/:commandId/recover` 时，支持可选参数 `discardUnpublishedAudit: boolean`：当业务工作区干净且 `.ai-review/` 未提交改动完全位于本轮未发布目录 `.ai-review/audits/<auditId>/` 与 `.ai-review/.tmp/` 内时，仅在操作者显式确认 `discardUnpublishedAudit: true` 后安全清理该本轮目录并释放对应租约；若存在业务改动或其他 `.ai-review/` 改动，仍必须拒绝自动清理。
 - 桌面工作台接入的节点收到手动审查指令时，按绑定工作副本定位 DSH 项目并创建用户可见且保留的独立会话，按 §5.6 跟踪收尾并关联 `sessionId`；后台节点与定时审查使用进程 Runner。
 
 ### 9.7 远端交付

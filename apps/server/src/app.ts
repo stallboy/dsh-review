@@ -388,9 +388,16 @@ async function buildCentralApp(
     app.post('/api/v1/commands/:commandId/cancel', async (req) => ({
         command: commands.cancel(params(req).commandId!),
     }));
-    app.post('/api/v1/commands/:commandId/recover', async (req) => ({
-        command: commands.requestRecovery(params(req).commandId!, body(req).confirmStopped),
-    }));
+    app.post('/api/v1/commands/:commandId/recover', async (req) => {
+        const input = body(req);
+        return {
+            command: commands.requestRecovery(
+                params(req).commandId!,
+                input.confirmStopped,
+                input.discardUnpublishedAudit === true,
+            ),
+        };
+    });
     app.get('/api/v1/queries/:queryId', async (req) => snapshots.queryStatus(params(req).queryId!));
     for (const kind of ['candidate', 'patch', 'diff', 'audit', 'reviewers'] as QueryKind[]) {
         app.get(`/api/v1/projects/:projectId/${kind}`, async (req, reply) => {

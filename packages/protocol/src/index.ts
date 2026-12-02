@@ -360,6 +360,14 @@ export function validateSnapshot(value: unknown): ProjectSnapshot {
         if (Number.isNaN(Date.parse(leaseCreatedAt))) {
             throw new ProtocolError('bad_request', 'auditLease.createdAt 格式无效');
         }
+        const rawTargetPath = auditLeaseInput.targetPath;
+        if (
+            typeof rawTargetPath !== 'string' ||
+            rawTargetPath.length > 200 ||
+            /[\r\n\0]/.test(rawTargetPath)
+        ) {
+            throw new ProtocolError('bad_request', '无效协议字段：auditLease.targetPath');
+        }
         auditLease = {
             auditId: textValue(auditLeaseInput.auditId, 'auditLease.auditId', 120),
             state: leaseState,
@@ -367,7 +375,7 @@ export function validateSnapshot(value: unknown): ProjectSnapshot {
             createdAt: leaseCreatedAt,
             owner: textValue(auditLeaseInput.owner, 'auditLease.owner', 160),
             baseRevision: textValue(auditLeaseInput.baseRevision, 'auditLease.baseRevision', 200),
-            targetPath: textValue(auditLeaseInput.targetPath, 'auditLease.targetPath', 200),
+            targetPath: rawTargetPath.trim(),
             ...(auditLeaseInput.sessionId !== undefined
                 ? { sessionId: textValue(auditLeaseInput.sessionId, 'auditLease.sessionId', 160) }
                 : {}),

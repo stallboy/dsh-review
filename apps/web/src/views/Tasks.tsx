@@ -26,6 +26,7 @@ export function Tasks() {
     const linkedId = params.get('commandId') ?? '';
     const [selectedId, setSelectedId] = useState('');
     const [confirmStopped, setConfirmStopped] = useState(false);
+    const [discardUnpublishedAudit, setDiscardUnpublishedAudit] = useState(false);
 
     const tasks = useQuery({
         queryKey: ['tasks', projectId],
@@ -109,11 +110,18 @@ export function Tasks() {
                 : request(
                       `/commands/${selected!.commandId}/${operation}`,
                       'POST',
-                      operation === 'recover' ? { confirmStopped } : {},
+                      operation === 'recover'
+                          ? {
+                                confirmStopped,
+                                ...(discardUnpublishedAudit ? { discardUnpublishedAudit: true } : {}),
+                            }
+                          : {},
                   ),
         onSuccess: () => {
             setConfirmStopped(false);
+            setDiscardUnpublishedAudit(false);
             void client.invalidateQueries({ queryKey: ['tasks'] });
+            void client.invalidateQueries({ queryKey: ['projects'] });
         },
     });
 
@@ -145,6 +153,7 @@ export function Tasks() {
                                 onClick={() => {
                                     setSelectedId(task.commandId);
                                     setConfirmStopped(false);
+                                    setDiscardUnpublishedAudit(false);
                                 }}
                             >
                                 <span>
@@ -288,6 +297,7 @@ export function Tasks() {
                                 )}
                             {selected.state === 'recovery_required' && (
                                 <div className={s.notice}>
+                                    <strong>恢复入口（先勾选下方确认项以启用恢复按钮）</strong>
                                     <p>
                                         恢复会核验原执行与交付。会话停止后，外部工具仍可能留下改动。如果工具结果未知，请先核对工作副本、外部状态和工具备份，再请求核验。
                                     </p>
@@ -303,14 +313,29 @@ export function Tasks() {
                                             ? '我已确认旧执行已停止，并核对过结果未知的外部操作'
                                             : '我已确认旧执行已停止'}
                                     </label>
+                                    {selected.operation === 'audit' && (
+                                        <label className={s.check}>
+                                            <input
+                                                type="checkbox"
+                                                checked={discardUnpublishedAudit}
+                                                onChange={(event) =>
+                                                    setDiscardUnpublishedAudit(event.target.checked)
+                                                }
+                                            />
+                                            同时放弃并清理本轮未交付的审查中间目录（仅限本轮 .ai-review/audits 与 .ai-review/.tmp）
+                                        </label>
+                                    )}
                                     <div className={s.actions}>
                                         <button
+                                            className={s.primary}
                                             disabled={!confirmStopped || control.isPending}
                                             onClick={() => control.mutate('recover')}
                                         >
                                             {typeof selected.result?.outcome.sessionId === 'string'
-                                                ? '核验原审查会话与工作副本'
-                                                : '核验并重试原提交交付'}
+                                                ? '核验原审查会话与工作副本并恢复'
+                                                : selected.operation === 'audit'
+                                                  ? '核验审查工作副本并恢复'
+                                                  : '核验并重试原提交交付'}
                                         </button>
                                         {canClearRecoveryResult(selected.result) && (
                                             <button

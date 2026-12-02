@@ -84,6 +84,7 @@ export type {
 
 export type VcsType = 'git' | 'svn';
 export type RunnerType = 'dsh' | 'manual' | 'external';
+export type StageFallbackPolicy = 'on_failure' | 'direct' | 'never';
 
 /** 节点本地维护的执行参数（SPEC §6.4 / AC-SETTINGS-01），严禁由中央下发本机路径或 shell 命令。 */
 export interface NodeExecutionSettings {
@@ -91,8 +92,10 @@ export interface NodeExecutionSettings {
     runner: RunnerType;
     dshCommand: string;
     externalCommand: string;
-    /** 分阶段审查与自检优先尝试的外部专业执行器清单；不可用时自动降级为本 Harness 独立子代理。 */
+    /** 分阶段审查与自检优先尝试的外部专业执行器清单；降级行为受 stageFallbackPolicy 控制。 */
     stageExecutors: string[];
+    /** 外部执行器降级策略：on_failure（失败后降级，默认）/ direct（直接用本 Harness 子代理）/ never（禁止自动降级）。 */
+    stageFallbackPolicy?: StageFallbackPolicy;
     /** 仅控制批准时程序应用受阻是否唤起 Mode C 修复 Agent；门禁失败绝不自动触发 Agent。 */
     autoFixOnFailure: boolean;
     gateTimeoutMs: number;

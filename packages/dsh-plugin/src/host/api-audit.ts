@@ -32,6 +32,7 @@ import {
     resolveAuditTarget,
     runHeadlessPhasedAudit,
 } from './auditor.js';
+import { debugLog } from './debug-log.js';
 import { finalizeIssueAudit } from './issue-finalize.js';
 import { sameRepoRoot } from './recovery-store.js';
 import { requireValidReviewers } from './reviewers.js';
@@ -91,6 +92,43 @@ export function queryAuditHistoryForSession(
     return bound.session.queryHistory(query);
 }
 
+function auditStateFilePath(host: ApiHost, auditId: string): string {
+    return path.join(host.auditStateDir(), `audit-state-${auditId}.json`);
+}
+
+function createDesktopSessionLogForwarder(): {
+    onLog: (line: string) => void;
+    attach: (sink: (line: string) => void) => void;
+} {
+    let sink: ((line: string) => void) | null = null;
+    const buffered: string[] = [];
+    const shouldSurface = (line: string): boolean =>
+        line.startsWith('[stage]') ||
+        line.startsWith('[降级]') ||
+        line.includes(':stderr]') ||
+        line.includes('失败') ||
+        line.includes('异常');
+    return {
+        onLog(line: string) {
+            debugLog('audit-session', line);
+            if (!shouldSurface(line)) return;
+            const trimmed = line.length > 500 ? `${line.slice(0, 500)}…` : line;
+            if (sink) {
+                sink(trimmed);
+            } else if (buffered.length < 200) {
+                buffered.push(trimmed);
+            }
+        },
+        attach(target: (line: string) => void) {
+            sink = target;
+            while (buffered.length > 0) {
+                const line = buffered.shift();
+                if (line) target(line);
+            }
+        },
+    };
+}
+
 /** 统一根据收尾结果迁移审查租约并清理通道：仅成功落盘共享提交才释放租约，0 合法问题或恢复态保留 releasable。 */
 async function applyAuditLeaseOutcome(
     host: ApiHost,
@@ -105,6 +143,7 @@ async function applyAuditLeaseOutcome(
         (outcome.status === 'VALIDATION_FAILED' && outcome.commitRevision !== null)
     ) {
         await host.auditLifecycle.transition(auditId, 'released', false);
+        await AuditStageSession.clearPersistedState(auditStateFilePath(host, auditId));
         host.auditCoordinator.closeManualChannel(auditId);
         if (sessionId) host.auditCoordinator.unbindStageSession(sessionId);
         host.auditCoordinator.clearStopping(auditId);
@@ -131,6 +170,7 @@ async function applyAuditLeaseOutcome(
             const cleanNow = await runtime.vcs.ensureCleanWorkspace().catch(() => null);
             if (cleanNow?.clean && !lease.stageProcessActive) {
                 await host.auditLifecycle.transition(auditId, 'released', false);
+                await AuditStageSession.clearPersistedState(auditStateFilePath(host, auditId));
                 host.auditCoordinator.closeManualChannel(auditId);
                 if (sessionId) host.auditCoordinator.unbindStageSession(sessionId);
                 return;
@@ -149,8 +189,10 @@ function createStageSessionForLease(params: {
     note: string;
     now: Date;
     source?: SharedCandidateSource;
+    onLog?: (line: string) => void;
 }): AuditStageSession {
-    const { host, runtime, lease, note, now, source } = params;
+    const { host, runtime, lease, note, now, source, onLog } = params;
+    const settings = host.currentSettings();
     return new AuditStageSession({
         auditId: lease.auditId,
         root: runtime.root,
@@ -164,11 +206,13 @@ function createStageSessionForLease(params: {
         vcs: runtime.vcs,
         store: runtime.store,
         ...(source ? { source } : {}),
-        stageExecutors: host.currentSettings().stageExecutors,
-        ...(host.currentSettings().dshCommand
-            ? { dshCommand: host.currentSettings().dshCommand }
-            : {}),
+        stageExecutors: settings.stageExecutors,
+        stageFallbackPolicy: settings.stageFallbackPolicy,
+        ...(settings.dshCommand ? { dshCommand: settings.dshCommand } : {}),
         ...(host.deps.auditStageExecutor ? { executor: host.deps.auditStageExecutor } : {}),
+        ...(host.deps.auditHostSubagent ? { hostSubagent: host.deps.auditHostSubagent } : {}),
+        stateFilePath: auditStateFilePath(host, lease.auditId),
+        ...(onLog ? { onLog } : {}),
         onSeal: async (manifest, issueIds) => {
             lease.stageSeal = manifest;
             lease.publishedIssueIds = issueIds;
@@ -417,6 +461,10 @@ export async function handleAuditStart(
                 ...(host.deps.auditStageExecutor
                     ? { stageExecutor: host.deps.auditStageExecutor }
                     : {}),
+                ...(host.deps.auditHostSubagent
+                    ? { hostSubagent: host.deps.auditHostSubagent }
+                    : {}),
+                stateFilePath: auditStateFilePath(host, setup.lease.auditId),
                 ...(scheduled
                     ? { scheduledBaseMatches: () => matchesAuditTarget(runtime, scheduled.target) }
                     : {}),
@@ -478,6 +526,7 @@ export async function handleAuditSession(
     const runtime = await host.runtimeFor(url);
     const trusted = currentTrustedActor();
 
+    const logForwarder = createDesktopSessionLogForwarder();
     const prepared = await host.withWriteLock(runtime.root, async () => {
         const { lease, target, owner, source, now } = await prepareAuditRun({
             host,
@@ -494,6 +543,7 @@ export async function handleAuditSession(
             note,
             now,
             ...(source ? { source } : {}),
+            onLog: logForwarder.onLog,
         });
 
         const prompt = await stageSession.buildOrchestratorPrompt('session');
@@ -563,6 +613,10 @@ export async function handleAuditSession(
     const job = host.jobManager.start('audit', async (ctx) => {
         host.auditJobFinishes.set(ctx.id, finishJob);
         const auditId = prepared.lease.auditId;
+        logForwarder.attach(ctx.log);
+        ctx.log(
+            `[stage] 已启动可见审查会话 ${sessionId}（auditId=${auditId}，范围=${prepared.target.targetPath || '全仓'}）`,
+        );
         const managedSignal = trusted?.managedAuditSession?.signal;
         const nodeShutdown = trusted?.managedAuditSession?.nodeShutdown;
         const watchSignal = managedSignal
@@ -892,6 +946,45 @@ export async function handleAuditFinalize(
 
             // 在写锁内刷新共享快照，确保 CAS 基准反映收尾时刻的最新共享事实。
             const freshSource = await sharedSourceFor(runtime);
+            const reportDiskPath = path.join(
+                runtime.root,
+                '.ai-review',
+                'audits',
+                lease.auditId,
+                'audit.md',
+            );
+            // 若原审查进程重启中断导致尚未调用 publishAuditArtifacts，尝试基于本机 DSH_HOME 增量持久态执行收缩发布。
+            if (!lease.stageSeal && !existsSync(reportDiskPath)) {
+                const recoverySession = createStageSessionForLease({
+                    host,
+                    runtime,
+                    lease,
+                    note: '',
+                    now: new Date(),
+                    ...(freshSource ? { source: freshSource } : {}),
+                    onLog: ctx.log,
+                });
+                const restored = await recoverySession.restoreFromDisk();
+                if (restored) {
+                    const recoveryPub = recoverySession.buildRecoveryPublication();
+                    if (recoveryPub) {
+                        const cleanNow = await runtime.vcs.ensureCleanWorkspace().catch(() => null);
+                        if (cleanNow?.clean) {
+                            try {
+                                await recoverySession.queryHistory().catch(() => undefined);
+                                await recoverySession.publish(recoveryPub, ctx.signal);
+                                ctx.log(
+                                    `[stage] 已基于持久化阶段状态自动收缩发布 ${lease.auditId} 的已核验成果`,
+                                );
+                            } catch (recoveryError) {
+                                ctx.log(
+                                    `[stage] 重启收缩发布未满足全部门禁，交由收尾校验处理：${recoveryError instanceof Error ? recoveryError.message : String(recoveryError)}`,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             const result = await finalizeIssueAudit(
                 {
                     store: runtime.store,
@@ -1008,6 +1101,7 @@ export async function handleAuditRelease(
     }
 
     await host.auditLifecycle.transition(auditId, 'released', false);
+    await AuditStageSession.clearPersistedState(auditStateFilePath(host, auditId));
     host.auditCoordinator.closeManualChannel(auditId);
     if (lease.sessionId) host.auditCoordinator.unbindStageSession(lease.sessionId);
     host.auditCoordinator.clearStopping(auditId);

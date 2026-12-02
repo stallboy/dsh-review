@@ -81,9 +81,28 @@ export function ProjectPage() {
                     <div className={s.notice}>
                         <Badge value={view.freshness} />
                         上次同步 {time(view.lastSyncedAt)}
+                        {view.freshness === 'stale' &&
+                            '（超过 30 秒未收到新快照，可点击“同步仓库”或查看节点日志）'}
                         {!view.project.enabled && ' · 项目已停用'}
                     </div>
                     {view.workspaceIssue && <ErrorBox error={view.workspaceIssue} />}
+                    {view.recoveryCommand && (
+                        <div className={s.notice} role="status">
+                            <strong>当前项目存在待核验恢复任务（写操作与新审查已阻塞）</strong>
+                            <span>
+                                指令 {view.recoveryCommand.operation}（
+                                {view.recoveryCommand.commandId.slice(0, 8)}）需要确认旧执行停止并核验恢复。
+                            </span>
+                            <div className={s.actions}>
+                                <Link
+                                    className={s.button}
+                                    to={`/tasks?projectId=${encodeURIComponent(projectId)}&commandId=${encodeURIComponent(view.recoveryCommand.commandId)}`}
+                                >
+                                    前往任务页恢复 →
+                                </Link>
+                            </div>
+                        </div>
+                    )}
                     {auditLease && (
                         <div className={s.notice} role="status">
                             <strong>

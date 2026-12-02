@@ -50,13 +50,13 @@ const CONTRACT: Record<AuditTemplate, string> = {
         '遵循「软引导 + Host 强还原」策略：优先在 .ai-review/ 与 .ai-review/.tmp/ 工作，Agent 退出前将有效证据归档到 evidence/，Host 在子阶段交接及收尾前强制还原所有非 .ai-review/ 改动并清空 .ai-review/.tmp/。',
         AUDIT_TYPE_GUIDE,
     ].join(''),
-    scan: `只读初审。在项目原工作目录的完整 Harness Loop 中自主搜索与读取源码（不受 scope 限制跨目录追踪调用方与测试），从入口追到真实分支、状态变化与保护逻辑。缺陷须有可观察后果，精简须有全仓引用搜索证据。未覆盖项记入 limits。${AUDIT_TYPE_GUIDE}`,
-    verify: '固定基线，独立验证一条中性问题，不继承初审推理、等级或修法。对可达性、实际后果与阻止触发的保护都须核对。成立、排除或证据不足都要给具体理由；确定结论须附可回读的路径、行号、原文和理由。必要取证优先在 .ai-review/ 与 .ai-review/.tmp/ 工作，有效材料须在退出前归档到 evidence/。',
+    scan: `只读初审。在项目原工作目录的完整 Harness Loop 中自主搜索与读取源码（不受 scope 限制跨目录追踪调用方与测试），从入口追到真实分支、状态变化与保护逻辑。缺陷须有可观察后果，精简须有全仓引用搜索证据；按风险高到低排序线索并给每条线索标注 priorityHint（P0–P3）。严禁从外网下载第三方二进制或重型校验工具。未覆盖项记入 limits。${AUDIT_TYPE_GUIDE}`,
+    verify: '固定基线，独立验证中性问题，不继承初审推理、等级或修法。对可达性、实际后果与阻止触发的保护都须核对。成立、排除或证据不足都要给具体理由；evidence[] 仅填基线业务源码路径、行号、真实连续原文和理由；归档到 .ai-review/audits/<auditId>/evidence/ 的复现脚本与运行输出改填 artifacts[]（严禁混入 evidence[]）。仅使用仓库已有工具与轻量脚本，严禁从外网下载第三方二进制/校验器；纯静态源码可证问题直接以源码证据结案。必要取证优先在 .ai-review/ 与 .ai-review/.tmp/ 工作，有效材料须在退出前归档到 evidence/。',
     patch: [
         '在项目原工作目录的完整 Harness Loop 中自主读取文件，消除根因并保持公开 API、协议和持久化格式。',
         '直接在 candidate.artifactDir 写 UTF-8 完整统一 diff，返回稳定合法的 optionId（^[a-z0-9][a-z0-9-]{0,63}$）、仓库相对 patchPath、title、summary、tradeoff、0 到 100 的整数 confidence、humanDecisions 和 reason；无法安全生成时 status=blocked、patchPath 为空。',
         '若 existingIssue 非空，跨轮更新已有方案须显式沿用已有 optionId，新增备选须使用未退役的新 optionId（每问题最多 2 个有效方案）。',
-        '严禁应用待审补丁验证修复效果或宣称门禁通过，严禁执行 git/svn commit/push/切分支，严禁把 .ai-review/ 写入补丁；修复门禁留待人工批准后由 Host 在仓库根目录执行。',
+        '严禁从外网下载第三方工具，严禁应用待审补丁验证修复效果或宣称门禁通过，严禁执行 git/svn commit/push/切分支，严禁把 .ai-review/ 写入补丁；修复门禁留待人工批准后由 Host 在仓库根目录执行。',
         AUDIT_TYPE_GUIDE,
     ].join(''),
 };

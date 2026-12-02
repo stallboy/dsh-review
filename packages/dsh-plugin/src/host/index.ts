@@ -3,7 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { stopDshAuditSession, withDshAuditSessionIdle } from './audit-session-idle.js';
 import path from 'node:path';
-import { executeAuditCli } from './audit-stage-runner.js';
+import {
+    executeAuditCli,
+    type StageRunOutcome,
+    type StageRunRequest,
+} from './audit-stage-runner.js';
+import { parseJsonPayload } from './dsh-stream.js';
 import type { ApiDeps } from './api-context.js';
 import { registerAuditStageTools, type AuditToolRegistry } from './audit-stage-tools.js';
 import { debugLog } from './debug-log.js';
@@ -305,6 +310,166 @@ async function createDshSession(
     return { sessionId };
 }
 
+/** 桌面宿主内建独立子会话执行器：仅当宿主提供完整 sessionController/agents 能力且策略允许降级或 direct 时调用。 */
+async function runDshHostSubagent(
+    host: AuditSessionHost,
+    request: StageRunRequest,
+): Promise<StageRunOutcome> {
+    const controller = host.get('sessionController') as
+        | (DshSessionController & {
+              cancel?(request: { sessionId: string }): unknown;
+              wait?(
+                  request: { sessionId: string; timeoutMs: number; maxMessages: number },
+                  signal: AbortSignal,
+              ): Promise<{ reason: string; state: { active: boolean; running: boolean } }>;
+          })
+        | undefined;
+    const agents = host.get('agents') as
+        | {
+              get?(id: string):
+                  | {
+                        session?: {
+                            snapshotEvents?(
+                                from: number,
+                            ): ReadonlyArray<{
+                                type?: string;
+                                data?: {
+                                    message?: {
+                                        role?: string;
+                                        content?: Array<{ type?: string; text?: string }>;
+                                    };
+                                };
+                            }>;
+                        };
+                    }
+                  | undefined;
+          }
+        | undefined;
+    if (
+        typeof controller?.create !== 'function' ||
+        typeof controller.prompt !== 'function' ||
+        typeof controller.wait !== 'function' ||
+        typeof agents?.get !== 'function'
+    ) {
+        return {
+            ok: false,
+            reason: 'unavailable',
+            diagnostic: '当前 DSH 宿主未提供完整内建子会话控制能力（sessionController/agents）',
+        };
+    }
+
+    const promptWithSchema = [
+        request.prompt,
+        '',
+        '## 输出 JSON Schema（必须严格满足并仅输出合法 JSON 对象）',
+        '```json',
+        JSON.stringify(request.schema, null, 2),
+        '```',
+    ].join('\n');
+
+    const deadline = Date.now() + Math.max(10_000, request.timeoutMs);
+    const timeoutController = new AbortController();
+    const timer = setTimeout(
+        () => timeoutController.abort(new Error('host_subagent_timeout')),
+        Math.max(10_000, request.timeoutMs),
+    );
+    timer.unref?.();
+    const combinedSignal = AbortSignal.any([request.signal, timeoutController.signal]);
+
+    let sessionId = '';
+    try {
+        const created = await controller.create({ cwd: request.cwd });
+        sessionId = typeof created?.sessionId === 'string' ? created.sessionId : '';
+        if (!sessionId) {
+            return { ok: false, reason: 'failed', diagnostic: 'DSH 宿主创建子会话未返回 sessionId' };
+        }
+        await controller
+            .rename?.({ sessionId, title: `审查子阶段（${request.stage}）` })
+            .catch(() => undefined);
+        const prompted = await controller.prompt(
+            {
+                requestId: `dsh-stage-${randomUUID()}`,
+                sessionId,
+                mode: 'queue',
+                content: [{ type: 'text', text: promptWithSchema }],
+            },
+            combinedSignal,
+        );
+        if (prompted?.accepted !== true) {
+            return { ok: false, reason: 'failed', diagnostic: 'DSH 宿主子会话拒绝受理提示词' };
+        }
+        while (!combinedSignal.aborted) {
+            const left = Math.max(1_000, deadline - Date.now());
+            const waited = await controller.wait(
+                { sessionId, timeoutMs: Math.min(30_000, left), maxMessages: 1 },
+                combinedSignal,
+            );
+            if (!waited.state.active || (waited.reason === 'idle' && !waited.state.running)) {
+                break;
+            }
+        }
+        if (request.signal.aborted) {
+            return { ok: false, reason: 'aborted', diagnostic: '宿主子会话阶段已取消' };
+        }
+        if (timeoutController.signal.aborted) {
+            return { ok: false, reason: 'timeout', diagnostic: '宿主子会话阶段超时' };
+        }
+        const events = agents.get(sessionId)?.session?.snapshotEvents?.(0) ?? [];
+        for (let i = events.length - 1; i >= 0; i -= 1) {
+            const ev = events[i];
+            if (ev?.type !== 'assistant/message') continue;
+            const parts = ev.data?.message?.content ?? [];
+            const text = parts
+                .filter((p) => p?.type === 'text' && typeof p.text === 'string')
+                .map((p) => p.text!)
+                .join('\n')
+                .trim();
+            if (!text) continue;
+            const parsed = parseJsonPayload(text);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                return { ok: true, output: parsed, executorUsed: 'dsh-subagent' };
+            }
+        }
+        return {
+            ok: false,
+            reason: 'invalid_output',
+            diagnostic: 'DSH 宿主子会话未输出合法结构化 JSON 对象',
+        };
+    } catch (error) {
+        if (request.signal.aborted) {
+            return { ok: false, reason: 'aborted', diagnostic: '宿主子会话阶段已取消' };
+        }
+        if (timeoutController.signal.aborted) {
+            return { ok: false, reason: 'timeout', diagnostic: '宿主子会话阶段超时' };
+        }
+        return {
+            ok: false,
+            reason: 'failed',
+            diagnostic: `DSH 宿主子会话执行失败：${describeSessionError(error)}`,
+        };
+    } finally {
+        clearTimeout(timer);
+        if (sessionId && typeof controller.cancel === 'function') {
+            try {
+                await controller.cancel({ sessionId });
+            } catch {
+                /* ignore */
+            }
+        }
+    }
+}
+
+function hasHostSubagentCapability(host: AuditSessionHost): boolean {
+    const controller = host.get('sessionController') as Record<string, unknown> | undefined;
+    const agents = host.get('agents') as Record<string, unknown> | undefined;
+    return (
+        typeof controller?.['create'] === 'function' &&
+        typeof controller?.['prompt'] === 'function' &&
+        typeof controller?.['wait'] === 'function' &&
+        typeof agents?.['get'] === 'function'
+    );
+}
+
 export function apply(ctx: HostContext): void {
     const logger = ctx.logger;
     const pluginDir = path.join(dshHome(), 'dsh-code-review');
@@ -339,7 +504,12 @@ export function apply(ctx: HostContext): void {
     };
 
     const tools = ctx.get('tools') as AuditToolRegistry | undefined;
-    const stageCapabilities = { auditStageExecutor: executeAuditCli };
+    const stageCapabilities = {
+        auditStageExecutor: executeAuditCli,
+        ...(hasHostSubagentCapability(ctx)
+            ? { auditHostSubagent: (request: StageRunRequest) => runDshHostSubagent(ctx, request) }
+            : {}),
+    };
     const auditSessions: ManagedAuditSessions = {
         ...stageCapabilities,
         auditSessionTools: typeof tools?.register === 'function',
@@ -436,6 +606,7 @@ export function apply(ctx: HostContext): void {
     ctx.effect(
         () => async () => {
             disposed = true;
+            debugLog('host', '插件停止 dispose()', { configured: connection.configured }, pluginDir);
             shutdown.abort();
             removeStageTools?.();
             offConnection();

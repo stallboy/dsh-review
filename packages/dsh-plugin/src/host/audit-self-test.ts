@@ -18,6 +18,7 @@ import {
     type AuditExecutor,
     type ExecuteAuditStage,
     type ExecutorProbeStatus,
+    type StageRunRequest,
 } from './audit-stage-runner.js';
 import { AuditStageSession } from './audit-stages.js';
 import { openProductionAuditStageChannel, type ProductionAuditStageChannel } from './auditor.js';
@@ -43,6 +44,7 @@ export interface AuditSelfTestInput {
     dshCommand?: string;
     settings?: AppSettings;
     executor?: ExecuteAuditStage;
+    hostSubagent?: StageRunRequest['hostSubagent'];
     /** 允许测试注入故障通道以验证生产通道失效时自检必须返回 ABORTED。 */
     channelFactory?: typeof openProductionAuditStageChannel;
     signal: AbortSignal;
@@ -197,7 +199,9 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
     // 区分测试自定义 mock 执行器与生产默认执行器 executeAuditCli（AC-SELF-TEST-01）：
     // 生产装配透传 executeAuditCli 时仍须按主代理流程启动并保持未安装外部 CLI 为 unavailable 跳过。
     const hasCustomExecutor = Boolean(input.executor && input.executor !== executeAuditCli);
-    const probe = probeStageExecutors(stageExecutors, effectiveDshCommand);
+    const probe = probeStageExecutors(stageExecutors, effectiveDshCommand, {
+        hasHostSubagent: Boolean(input.hostSubagent),
+    });
     const executorReports: AuditSelfTestOutcome['executors'] = probe.executors.map((e) => ({
         ...e,
     }));
@@ -277,8 +281,10 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
                 vcs,
                 store,
                 stageExecutors,
+                stageFallbackPolicy: 'never',
                 ...(effectiveDshCommand ? { dshCommand: effectiveDshCommand } : {}),
                 ...(input.executor ? { executor: input.executor } : {}),
+                ...(input.hostSubagent ? { hostSubagent: input.hostSubagent } : {}),
                 onLog: log,
             });
             probeChannel = await openChannel(probeSession);
@@ -383,6 +389,7 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
             stageExecutors: [],
             ...(effectiveDshCommand ? { dshCommand: effectiveDshCommand } : {}),
             ...(input.executor ? { executor: input.executor } : {}),
+            ...(input.hostSubagent ? { hostSubagent: input.hostSubagent } : {}),
             onLog: log,
             onSeal: async (manifest, issueIds) => {
                 sealedManifest = manifest;

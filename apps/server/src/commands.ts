@@ -269,6 +269,7 @@ export class Commands {
         commands: CommandRecord[];
         cancellations: string[];
         recoveries: string[];
+        recoveryOptions?: Record<string, { discardUnpublishedAudit?: boolean }>;
     } {
         const db = this.database;
         return db.transaction(() => {
@@ -375,13 +376,20 @@ export class Commands {
             }
             const recoveries = db.sql
                 .prepare(
-                    "SELECT command_id FROM commands WHERE node_id=? AND state='recovery_required' AND recovery_requested=1",
+                    "SELECT command_id, recovery_requested FROM commands WHERE node_id=? AND state='recovery_required' AND recovery_requested>=1",
                 )
                 .all(nodeId) as Row[];
+            const recoveryOptions: Record<string, { discardUnpublishedAudit?: boolean }> = {};
+            for (const row of recoveries) {
+                if (rowNum(row, 'recovery_requested') === 2) {
+                    recoveryOptions[rowStr(row, 'command_id')] = { discardUnpublishedAudit: true };
+                }
+            }
             return {
                 commands,
                 cancellations: all.filter((c) => c.cancelRequested).map((c) => c.commandId),
                 recoveries: recoveries.map((row) => rowStr(row, 'command_id')),
+                ...(Object.keys(recoveryOptions).length > 0 ? { recoveryOptions } : {}),
             };
         });
     }
@@ -479,7 +487,11 @@ export class Commands {
         return this.get(commandId);
     }
 
-    requestRecovery(commandId: string, confirmStopped: unknown): CommandRecord {
+    requestRecovery(
+        commandId: string,
+        confirmStopped: unknown,
+        discardUnpublishedAudit = false,
+    ): CommandRecord {
         const command = this.get(commandId);
         if (confirmStopped !== true || command.state !== 'recovery_required') {
             throw new CentralError(
@@ -488,9 +500,10 @@ export class Commands {
                 '仅在确认执行器已停止后请求核验恢复',
             );
         }
+        const flag = discardUnpublishedAudit && command.operation === 'audit' ? 2 : 1;
         this.database.sql
-            .prepare('UPDATE commands SET recovery_requested=1,updated_at=? WHERE command_id=?')
-            .run(this.database.now(), commandId);
+            .prepare('UPDATE commands SET recovery_requested=?,updated_at=? WHERE command_id=?')
+            .run(flag, this.database.now(), commandId);
         return command;
     }
 

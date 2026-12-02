@@ -1,9 +1,10 @@
 import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { entityId } from '@dsh-review/protocol';
-import { detail } from '../api.js';
+import { detail, request, type CommandRecord } from '../api.js';
 import s from '../App.module.css';
 import {
+    Badge,
     candidateUrl,
     Empty,
     ErrorBox,
@@ -15,10 +16,25 @@ import {
 
 export function Reports() {
     const projects = useProjects();
+    const auditTasks = useQuery({
+        queryKey: ['tasks', 'audit-attempts'],
+        queryFn: () => request<{ tasks: CommandRecord[] }>('/tasks'),
+        refetchInterval: 5000,
+    });
     const [params, setParams] = useSearchParams();
     const projectId = params.get('projectId') ?? '';
     const auditId = params.get('auditId') ?? '';
     const hasSelection = Boolean(projectId && auditId);
+    const projectNames = new Map(
+        (projects.data?.projects ?? []).map((view) => [view.project.projectId, view.project.name]),
+    );
+    const unfinishedAudits = (auditTasks.data?.tasks ?? [])
+        .filter(
+            (task) =>
+                task.operation === 'audit' &&
+                (task.state !== 'completed' || task.result?.outcome.status !== 'COMMITTED'),
+        )
+        .slice(0, 12);
     const queue = projects.data?.projects.find((view) => view.project.projectId === projectId)
         ?.snapshot?.queue;
     const report = useQuery({
@@ -123,6 +139,38 @@ export function Reports() {
                     )}
                 </Panel>
             </div>
+            {unfinishedAudits.length > 0 && (
+                <Panel title={`未完成或失败的审查尝试（${unfinishedAudits.length}）`}>
+                    <div className={s.stack}>
+                        {unfinishedAudits.map((task) => {
+                            const detailText = String(
+                                task.result?.outcome.message ?? task.result?.outcome.detail ?? '',
+                            );
+                            return (
+                                <Link
+                                    key={task.commandId}
+                                    className={s.reportRow}
+                                    to={`/tasks?projectId=${encodeURIComponent(task.projectId)}&commandId=${encodeURIComponent(task.commandId)}`}
+                                >
+                                    <span>
+                                        <b>
+                                            {projectNames.get(task.projectId) ??
+                                                task.projectId.slice(0, 12)}{' '}
+                                            · {task.commandId.slice(0, 8)}
+                                        </b>
+                                        <small>
+                                            {task.actor.reviewIdentity} · {time(task.createdAt)}
+                                            {task.scheduledAudit ? ' · 定时触发' : ''}
+                                        </small>
+                                        {detailText && <small>{detailText}</small>}
+                                    </span>
+                                    <Badge value={task.state} />
+                                </Link>
+                            );
+                        })}
+                    </div>
+                </Panel>
+            )}
         </>
     );
 }

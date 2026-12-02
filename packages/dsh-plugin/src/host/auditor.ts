@@ -11,7 +11,7 @@ import { AUDIT_TIMEOUT_MS, type AuditLeaseRecord } from './audit-lifecycle.js';
 import { openAuditStageChannel } from './audit-stage-channel.js';
 import { AuditStageSession } from './audit-stages.js';
 import type { AuditStage } from './audit-prompts.js';
-import type { AuditExecutor, ExecuteAuditStage } from './audit-stage-runner.js';
+import type { AuditExecutor, ExecuteAuditStage, StageRunRequest } from './audit-stage-runner.js';
 import type { StageSeal } from './audit-stage-artifacts.js';
 import { finalizeIssueAudit } from './issue-finalize.js';
 import type { RepoRecoveryStore } from './recovery-store.js';
@@ -77,6 +77,8 @@ export interface HeadlessAuditDeps {
     signal?: AbortSignal;
     resolveCredential?: (reference: string) => Promise<string | undefined>;
     stageExecutor?: ExecuteAuditStage;
+    hostSubagent?: StageRunRequest['hostSubagent'];
+    stateFilePath?: string;
     scheduledBaseMatches?: () => Promise<boolean>;
     onSeal?: (manifest: StageSeal, issueIds: string[]) => Promise<void>;
     onStageStateChange?: (active: boolean) => Promise<void>;
@@ -144,8 +146,11 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
         store,
         ...(deps.candidateSource ? { source: deps.candidateSource } : {}),
         stageExecutors: settings.stageExecutors,
+        stageFallbackPolicy: settings.stageFallbackPolicy,
         ...(settings.dshCommand ? { dshCommand: settings.dshCommand } : {}),
         ...(deps.stageExecutor ? { executor: deps.stageExecutor } : {}),
+        ...(deps.hostSubagent ? { hostSubagent: deps.hostSubagent } : {}),
+        ...(deps.stateFilePath ? { stateFilePath: deps.stateFilePath } : {}),
         onLog: log,
         onSeal: async (manifest, issueIds) => {
             stageSeal = manifest;
@@ -381,6 +386,7 @@ export async function previewAuditPrompt(input: {
         store: input.store,
         ...(input.source ? { source: input.source } : {}),
         stageExecutors: input.settings.stageExecutors,
+        stageFallbackPolicy: input.settings.stageFallbackPolicy,
         ...(input.settings.dshCommand ? { dshCommand: input.settings.dshCommand } : {}),
     });
     const orchestratorPrompt = await session.buildOrchestratorPrompt(input.mode);

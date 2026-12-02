@@ -195,7 +195,7 @@ export async function syncScheduledAudit(
 export async function scheduledReviewDataStatus(
     runtime: Runtime,
     recoveryStore?: RepoRecoveryStore,
-): Promise<{ clean: boolean; paths: string[] }> {
+): Promise<{ clean: boolean; paths: string[]; allPaths: string[] }> {
     const result = await runProcess(
         runtime.vcsType,
         runtime.vcsType === 'git'
@@ -222,14 +222,24 @@ export async function scheduledReviewDataStatus(
     );
     if (result.code !== 0 || result.processTreeStopped === false)
         throw await uncertain(runtime, '无法核验评审数据是否干净', recoveryStore);
-    if (runtime.vcsType === 'svn') return { clean: !/<entry\b/.test(result.stdout), paths: [] };
+    if (runtime.vcsType === 'svn') {
+        const svnPaths = [...result.stdout.matchAll(/<entry\b[^>]*\bpath="([^"]+)"/g)]
+            .map((match) => (match[1] ?? '').replaceAll('\\', '/').replace(/^\.\//, ''))
+            .filter(Boolean);
+        return {
+            clean: !/<entry\b/.test(result.stdout),
+            paths: svnPaths.slice(0, 5),
+            allPaths: svnPaths,
+        };
+    }
+    const gitPaths = result.stdout
+        .split('\0')
+        .filter(Boolean)
+        .map((entry) => entry.slice(3).replaceAll('\\', '/'));
     return {
         clean: !result.stdout,
-        paths: result.stdout
-            .split('\0')
-            .filter(Boolean)
-            .slice(0, 5)
-            .map((entry) => entry.slice(3)),
+        paths: gitPaths.slice(0, 5),
+        allPaths: gitPaths,
     };
 }
 

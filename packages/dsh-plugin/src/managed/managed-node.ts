@@ -52,10 +52,12 @@ export interface ManagedNodeOptions {
         command: ManagedCommand,
         previous: ManagedResult | undefined,
         project: ProjectRecord,
+        options?: { discardUnpublishedAudit?: boolean },
     ) => Promise<ManagedResult>;
     initializeWorkspaces?: () => Promise<void>;
     workspaceIssues?: () => { workspaceId: string; message: string }[];
     refreshWorkspaceIssues?: (projects: ProjectRecord[]) => Promise<void>;
+    workspaceCheckIntervalMs?: number;
     fetch?: typeof globalThis.fetch;
     clock?: () => Date;
     onError?: (error: Error) => void;
@@ -65,6 +67,7 @@ interface PollResult {
     commands: ManagedCommand[];
     cancellations: string[];
     recoveries: string[];
+    recoveryOptions?: Record<string, { discardUnpublishedAudit?: boolean }>;
     projects: ProjectRecord[];
     queries: ManagedQuery[];
 }
@@ -159,6 +162,7 @@ export class ManagedNode {
         auditSelfTest: boolean;
     };
     private nextCapabilityCheck = 0;
+    private nextWorkspaceCheckAt = 0;
     private workspaceCheck: Promise<void> | undefined;
     private initialized = false;
     private ticking: Promise<void> | null = null;
@@ -384,7 +388,19 @@ export class ManagedNode {
             ...(this.capabilities?.workspaceIssues ? { workspaceIssues } : {}),
         });
         if (this.stopping) return;
-        if (this.options.refreshWorkspaceIssues && !this.workspaceCheck) {
+        const nowMs = this.clock().getTime();
+        const shouldThrottleCheck = this.active.size > 0 && workspaceIssues.length === 0;
+        if (
+            this.options.refreshWorkspaceIssues &&
+            !this.workspaceCheck &&
+            (!shouldThrottleCheck || nowMs >= this.nextWorkspaceCheckAt)
+        ) {
+            if (shouldThrottleCheck) {
+                const interval = Math.max(this.options.workspaceCheckIntervalMs ?? 30_000, 60_000);
+                this.nextWorkspaceCheckAt = nowMs + interval;
+            } else {
+                this.nextWorkspaceCheckAt = 0;
+            }
             this.workspaceCheck = this.options.refreshWorkspaceIssues(poll.projects).finally(() => {
                 this.workspaceCheck = undefined;
             });
@@ -474,7 +490,12 @@ export class ManagedNode {
                 .then(async () => {
                     let result: ManagedResult;
                     try {
-                        result = await this.options.recover!(saved.command, saved.result, project);
+                        result = await this.options.recover!(
+                            saved.command,
+                            saved.result,
+                            project,
+                            poll.recoveryOptions?.[id],
+                        );
                     } catch (error) {
                         result = {
                             outcome: saved.result?.outcome ?? {
@@ -575,10 +596,15 @@ export class ManagedNode {
                         snapshotSequence: journal.nextSnapshotSequence(project.projectId),
                         collectedAt: this.clock().toISOString(),
                     };
-                    await this.request('/node-api/v1/snapshots', {
-                        instanceId: this.instanceId,
-                        snapshot,
-                    });
+                    try {
+                        await this.request('/node-api/v1/snapshots', {
+                            instanceId: this.instanceId,
+                            snapshot,
+                        });
+                    } catch (error) {
+                        const msg = error instanceof Error ? error.message : String(error);
+                        throw new Error(`项目 ${project.name} 快照同步失败：${msg}`);
+                    }
                     this.lastSync.set(project.projectId, this.clock().getTime());
                 });
             }

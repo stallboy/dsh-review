@@ -101,6 +101,10 @@ export function internalRequest(
 export interface ApiDeps {
     auditSessionTools?: boolean;
     auditStageExecutor?: import('./audit-stage-runner.js').ExecuteAuditStage;
+    /** DSH 桌面宿主内建独立子会话执行器（仅策略允许降级或 direct 时启用）。 */
+    auditHostSubagent?: (
+        request: import('./audit-stage-runner.js').StageRunRequest,
+    ) => Promise<import('./audit-stage-runner.js').StageRunOutcome>;
     auditStageGates?: typeof import('./validator.js').runGateChecks;
     runModeC?: (input: {
         prompt: string;
@@ -353,6 +357,8 @@ export interface ApiHost {
     readonly auditLifecycle: AuditLifecycle;
     readonly auditCoordinator: DesktopAuditSessionCoordinator;
     readonly recoveryStore: RepoRecoveryStore;
+    /** 返回独立于被审仓库之外的阶段会话持久态目录（与租约文件同级，绝不污染仓库）。 */
+    auditStateDir(): string;
     ensureNoAuditRunning(root?: string): void;
     leaseLookup(auditId: string): AuditLeaseRecord | undefined;
     leaseTransition(auditId: string, state: 'released' | 'releasable'): Promise<void>;

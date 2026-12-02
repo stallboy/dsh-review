@@ -40,6 +40,24 @@ export function Workbench() {
                 先看需要决策的事，再进入具体代码。
             </Heading>
             <ErrorBox error={projects.error} />
+            {views.some((view) => view.recoveryCommand) && (
+                <div className={s.notice} role="status">
+                    <strong>存在待恢复任务（项目写操作已阻塞）</strong>
+                    <div className={s.actions}>
+                        {views
+                            .filter((view) => view.recoveryCommand)
+                            .map((view) => (
+                                <Link
+                                    key={view.project.projectId}
+                                    className={s.button}
+                                    to={`/tasks?projectId=${encodeURIComponent(view.project.projectId)}&commandId=${encodeURIComponent(view.recoveryCommand!.commandId)}`}
+                                >
+                                    恢复 {view.project.name}（{view.recoveryCommand!.operation}）→
+                                </Link>
+                            ))}
+                    </div>
+                </div>
+            )}
             <div className={s.metrics}>
                 {[
                     ['待处理问题', actionable.length, '待审核、修订、修复失败或人工跟进'],

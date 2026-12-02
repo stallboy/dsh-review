@@ -6,7 +6,7 @@
  * - I18：每个子阶段交接前强制还原所有非 .ai-review/ 业务改动、清空 .tmp/ 并核验工作区干净。
  */
 
-import { readdir, realpath, rm } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { auditFiles } from './audit-files.js';
 import { AuditArchive, scopeCovers, type AuditTrigger } from './audit-archive.js';
@@ -34,7 +34,9 @@ import {
     probeStageExecutors,
     type AuditExecutor,
     type ExecuteAuditStage,
+    type StageRunRequest,
 } from './audit-stage-runner.js';
+import { debugLog } from './debug-log.js';
 import { AUDIT_TYPES, ISSUE_KINDS, REVIEW_PRIORITIES } from './frontmatter.js';
 import { FINDING_ID_PATTERN, OPTION_ID_PATTERN } from './invariants.js';
 import { retiredOptionIds } from './issue-review.js';
@@ -49,6 +51,7 @@ import {
 import { findDuplicateRejection } from './memory.js';
 import { isAiReviewPath, parsePatch } from './patch.js';
 import { loadReviewers, type ReviewersConfig } from './reviewers.js';
+import { atomicWriteJson } from './settings.js';
 import type { SharedCandidateSource } from './shared-facts.js';
 import type { ReviewStore } from './store.js';
 import type { VcsAdapter } from './vcs.js';
@@ -58,6 +61,7 @@ import type {
     IssueEvidence,
     IssueKind,
     ReviewPriority,
+    StageFallbackPolicy,
 } from './types.js';
 
 interface LeadRecord {
@@ -68,6 +72,12 @@ interface LeadRecord {
     precondition: string;
     expected: string;
     impact: string;
+    priorityHint?: ReviewPriority;
+}
+
+export interface VerifiedArtifact {
+    path: string;
+    summary: string;
 }
 
 interface VerifiedLead {
@@ -75,6 +85,7 @@ interface VerifiedLead {
     verdict: 'confirmed' | 'refuted' | 'insufficient_evidence';
     reason: string;
     evidence: IssueEvidence[];
+    artifacts?: VerifiedArtifact[];
     executor: AuditExecutor;
 }
 
@@ -83,6 +94,7 @@ interface VerifiedExternalReview {
     verdict: 'confirmed' | 'resolved' | 'unverified';
     reason: string;
     evidence: IssueEvidence[];
+    artifacts?: VerifiedArtifact[];
     executor: AuditExecutor;
 }
 
@@ -91,6 +103,43 @@ interface RegisteredProposal {
     findingId?: string;
     proposal: PublishedPatchProposal;
 }
+
+export interface AuditStageClock {
+    serverNow: string;
+    deadlineAt: string;
+    remainingMinutes: number;
+    shouldWrapUp: boolean;
+}
+
+export interface PersistedAuditStageState {
+    version: 1;
+    auditId: string;
+    baseRevision: string;
+    savedAt: string;
+    scanCount: number;
+    historyQueryCount: number;
+    stageFailures: number;
+    taskSeq: number;
+    leads: LeadRecord[];
+    verified: VerifiedLead[];
+    verifiedExternal: VerifiedExternalReview[];
+    proposals: Array<{
+        subjectId: string;
+        findingId?: string;
+        proposal: Omit<PublishedPatchProposal, 'patchBytes'>;
+    }>;
+    failedRunners: Array<[AuditExecutor, string]>;
+    scanExecutors: AuditExecutor[];
+}
+
+export const STAGE_MAX_TIMEOUT_MS: Readonly<Record<AuditStage, number>> = {
+    scan: 20 * 60_000,
+    verify: 8 * 60_000,
+    patch: 10 * 60_000,
+};
+
+const WRAP_UP_THRESHOLD_MS = 25 * 60_000;
+const PATCH_CUTOFF_MS = 8 * 60_000;
 
 export interface AuditStageSessionOptions {
     auditId: string;
@@ -106,6 +155,9 @@ export interface AuditStageSessionOptions {
     store: ReviewStore;
     source?: SharedCandidateSource;
     stageExecutors: readonly string[];
+    stageFallbackPolicy?: StageFallbackPolicy;
+    hostSubagent?: StageRunRequest['hostSubagent'];
+    stateFilePath?: string;
     dshCommand?: string;
     executor?: ExecuteAuditStage;
     onLog?: (line: string) => void;
@@ -128,6 +180,7 @@ const SCAN_SCHEMA = {
                     precondition: { type: 'string' },
                     expected: { type: 'string' },
                     impact: { type: 'string' },
+                    priorityHint: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] },
                 },
                 required: ['leadId', 'entry', 'path', 'line', 'precondition', 'expected', 'impact'],
             },
@@ -136,6 +189,18 @@ const SCAN_SCHEMA = {
         limits: { type: 'array', items: { type: 'string' } },
     },
     required: ['leads', 'coverage', 'limits'],
+};
+
+const ARTIFACT_LIST_SCHEMA = {
+    type: 'array',
+    items: {
+        type: 'object',
+        properties: {
+            path: { type: 'string' },
+            summary: { type: 'string' },
+        },
+        required: ['path', 'summary'],
+    },
 };
 
 const VERIFY_SCHEMA = {
@@ -156,8 +221,33 @@ const VERIFY_SCHEMA = {
                 required: ['path', 'line', 'excerpt', 'reason'],
             },
         },
+        artifacts: ARTIFACT_LIST_SCHEMA,
     },
     required: ['verdict', 'reason', 'evidence'],
+};
+
+const VERIFY_BATCH_SCHEMA = {
+    type: 'object',
+    properties: {
+        results: {
+            type: 'array',
+            items: {
+                type: 'object',
+                properties: {
+                    subjectId: { type: 'string' },
+                    verdict: {
+                        type: 'string',
+                        enum: ['confirmed', 'refuted', 'insufficient_evidence'],
+                    },
+                    reason: { type: 'string' },
+                    evidence: VERIFY_SCHEMA.properties.evidence,
+                    artifacts: ARTIFACT_LIST_SCHEMA,
+                },
+                required: ['subjectId', 'verdict', 'reason', 'evidence'],
+            },
+        },
+    },
+    required: ['results'],
 };
 
 const VERIFY_EXTERNAL_SCHEMA = {
@@ -181,6 +271,7 @@ const VERIFY_EXTERNAL_SCHEMA = {
                 required: ['path', 'line', 'excerpt', 'reason'],
             },
         },
+        artifacts: ARTIFACT_LIST_SCHEMA,
     },
     required: ['verdict', 'reason', 'evidence'],
 };
@@ -239,8 +330,33 @@ const ALLOWED_VERIFY_TASK_KEYS = new Set([
     'scenario',
     'navigation',
     'expectationIndexes',
+    'items',
+]);
+const ALLOWED_VERIFY_BATCH_ITEM_KEYS = new Set([
+    'subjectId',
+    'scenario',
+    'navigation',
+    'expectationIndexes',
 ]);
 const ALLOWED_NAVIGATION_KEYS = new Set(['path', 'line', 'symbol']);
+
+function parseExpectationIndexes(raw: unknown, maxLen: number, field = 'verify.expectationIndexes'): number[] {
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw)) {
+        throw new Error(`${field} 必须是整数下标数组（对应 extraRequirements 索引，无额外要求传 []）`);
+    }
+    const result: number[] = [];
+    for (let i = 0; i < raw.length; i += 1) {
+        const value = raw[i];
+        if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+            throw new Error(
+                `${field}[${String(i)}] 必须是非负整数下标（对应 extraRequirements 索引，禁止传入文本字符串）`,
+            );
+        }
+        if (value < maxLen) result.push(value);
+    }
+    return result;
+}
 
 function validateNavigationItem(
     raw: unknown,
@@ -298,6 +414,9 @@ export class AuditStageSession {
     /** 记录本轮已尝试独立 verify 的 awaiting_verification 项（含失败/证据不足，防止定时审查死锁 scan）。 */
     private readonly attemptedExternalVerifications = new Set<string>();
     private readonly proposalsBySubject = new Map<string, RegisteredProposal[]>();
+    private readonly failedRunners = new Map<AuditExecutor, string>();
+    private readonly runnerFailureCounts = new Map<AuditExecutor, number>();
+    private readonly scanExecutors = new Set<AuditExecutor>();
     private scanCount = 0;
     private historyQueryCount = 0;
     private stageFailures = 0;
@@ -311,6 +430,158 @@ export class AuditStageSession {
     private reviewersCache: ReviewersConfig | undefined;
 
     constructor(private readonly options: AuditStageSessionOptions) {}
+
+    private buildClock(): AuditStageClock {
+        const nowMs = Date.now();
+        const deadlineMs = Date.parse(this.options.deadlineAt);
+        const remainingMs = Number.isFinite(deadlineMs) ? Math.max(0, deadlineMs - nowMs) : 0;
+        return {
+            serverNow: new Date(nowMs).toISOString(),
+            deadlineAt: this.options.deadlineAt,
+            remainingMinutes: Math.round((remainingMs / 60_000) * 10) / 10,
+            shouldWrapUp: remainingMs <= WRAP_UP_THRESHOLD_MS,
+        };
+    }
+
+    private emitStageLog(message: string, meta?: Record<string, unknown>): void {
+        this.options.onLog?.(`[stage] ${message}`);
+        debugLog('audit-stage', message, { auditId: this.options.auditId, ...meta });
+    }
+
+    static async loadPersistedState(
+        stateFilePath: string,
+    ): Promise<PersistedAuditStageState | null> {
+        let raw: string;
+        try {
+            raw = await readFile(stateFilePath, 'utf8');
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+            return null;
+        }
+        try {
+            const parsed = JSON.parse(raw) as Partial<PersistedAuditStageState>;
+            if (parsed?.version !== 1 || typeof parsed.auditId !== 'string') return null;
+            return parsed as PersistedAuditStageState;
+        } catch {
+            return null;
+        }
+    }
+
+    static async clearPersistedState(stateFilePath: string | undefined): Promise<void> {
+        if (!stateFilePath) return;
+        await rm(stateFilePath, { force: true }).catch(() => undefined);
+    }
+
+    private async persistState(): Promise<void> {
+        if (!this.options.stateFilePath) return;
+        const proposals: PersistedAuditStageState['proposals'] = [];
+        for (const list of this.proposalsBySubject.values()) {
+            for (const item of list) {
+                const { patchBytes: _bytes, ...restProposal } = item.proposal;
+                proposals.push({
+                    subjectId: item.subjectId,
+                    ...(item.findingId ? { findingId: item.findingId } : {}),
+                    proposal: restProposal,
+                });
+            }
+        }
+        const snapshot: PersistedAuditStageState = {
+            version: 1,
+            auditId: this.options.auditId,
+            baseRevision: this.options.baseRevision,
+            savedAt: new Date().toISOString(),
+            scanCount: this.scanCount,
+            historyQueryCount: this.historyQueryCount,
+            stageFailures: this.stageFailures,
+            taskSeq: this.taskSeq,
+            leads: [...this.leads.values()],
+            verified: [...this.verified.values()],
+            verifiedExternal: [...this.verifiedExternal.values()],
+            proposals,
+            failedRunners: [...this.failedRunners.entries()],
+            scanExecutors: [...this.scanExecutors.values()],
+        };
+        await atomicWriteJson(this.options.stateFilePath, snapshot).catch(() => undefined);
+    }
+
+    async restoreFromDisk(): Promise<boolean> {
+        if (!this.options.stateFilePath) return false;
+        const saved = await AuditStageSession.loadPersistedState(this.options.stateFilePath);
+        if (
+            !saved ||
+            saved.auditId !== this.options.auditId ||
+            saved.baseRevision !== this.options.baseRevision
+        ) {
+            return false;
+        }
+        this.scanCount = saved.scanCount;
+        this.historyQueryCount = saved.historyQueryCount;
+        this.stageFailures = saved.stageFailures;
+        this.taskSeq = saved.taskSeq;
+        this.leads.clear();
+        for (const lead of saved.leads ?? []) this.leads.set(lead.leadId, lead);
+        this.verified.clear();
+        for (const item of saved.verified ?? []) this.verified.set(item.subjectId, item);
+        this.verifiedExternal.clear();
+        for (const ext of saved.verifiedExternal ?? [])
+            this.verifiedExternal.set(ext.findingId, ext);
+        this.proposalsBySubject.clear();
+        for (const item of saved.proposals ?? []) {
+            const list = this.proposalsBySubject.get(item.subjectId) ?? [];
+            list.push({
+                subjectId: item.subjectId,
+                ...(item.findingId ? { findingId: item.findingId } : {}),
+                proposal: {
+                    ...item.proposal,
+                    patchBytes: Buffer.from(item.proposal.patchText, 'utf8'),
+                },
+            });
+            this.proposalsBySubject.set(item.subjectId, list);
+        }
+        this.failedRunners.clear();
+        for (const [runner, reason] of saved.failedRunners ?? [])
+            this.failedRunners.set(runner, reason);
+        this.scanExecutors.clear();
+        for (const exec of saved.scanExecutors ?? []) this.scanExecutors.add(exec);
+        return true;
+    }
+
+    /** 基于本机持久态构建重启收缩发布载荷（仅纳入已确认 finding，未核验线索如实写入 coverage）。 */
+    buildRecoveryPublication(): Record<string, unknown> | null {
+        const confirmed = [...this.verified.values()].filter((v) => v.verdict === 'confirmed');
+        if (this.scanCount === 0 && this.verifiedExternal.size === 0) return null;
+        const findings = confirmed.map((record) => {
+            const lead = this.leads.get(record.subjectId);
+            const proposals = this.proposalsBySubject.get(record.subjectId) ?? [];
+            const hasProposals = proposals.length > 0;
+            return {
+                subjectId: record.subjectId,
+                title: oneLine(
+                    lead?.impact || lead?.entry || record.reason || `已核验问题 ${record.subjectId}`,
+                ).slice(0, 120),
+                priority: lead?.priorityHint ?? 'P2',
+                kind: hasProposals ? 'repair' : 'confirm',
+                summary: record.reason,
+                rootCause: record.reason,
+                repairPlan: hasProposals
+                    ? proposals[0]!.proposal.summary || record.reason
+                    : `本轮审查因节点中断由持久化核验状态收缩交付；请根据复核证据处理：${record.reason}`,
+            };
+        });
+        const unverifiedIds = [...this.leads.keys()].filter((id) => !this.verified.has(id));
+        const coverage = [
+            `本轮审查在节点重启后基于持久化阶段状态完成收缩发布（已完成 ${String(this.scanCount)} 次初审，独立核验 ${String(this.verified.size)}/${String(this.leads.size)} 条线索，确认 ${String(confirmed.length)} 条）。`,
+            ...(unverifiedIds.length > 0
+                ? [`未完成独立复核的悬置线索（不得直接采信）：${unverifiedIds.join(', ')}`]
+                : []),
+        ];
+        return {
+            findings,
+            coverage,
+            requirements: [],
+            history: ['重启后自动收缩交付，沿用本轮已核验阶段产物。'],
+        };
+    }
 
     get isPublished(): boolean {
         return this.published;
@@ -357,7 +628,12 @@ export class AuditStageSession {
         executionMode: 'session' | 'headless' | 'manual',
     ): Promise<string> {
         const [reviewers, history] = await Promise.all([this.getReviewers(), this.getHistory()]);
-        const probe = probeStageExecutors(this.options.stageExecutors, this.options.dshCommand);
+        const probe = probeStageExecutors(this.options.stageExecutors, this.options.dshCommand, {
+            hasHostSubagent: Boolean(this.options.hostSubagent),
+            ...(this.options.stageFallbackPolicy
+                ? { fallbackPolicy: this.options.stageFallbackPolicy }
+                : {}),
+        });
         const reportPath = `.ai-review/audits/${this.options.auditId}/audit.md`;
         const extraRequirements = this.options.note.trim()
             ? this.options.note
@@ -457,6 +733,72 @@ export class AuditStageSession {
         return { valid, errors };
     }
 
+    /** 校验归档在本轮 .ai-review/audits/<auditId>/evidence/ 下的复现产物引用（与基线源码 evidence[] 严格分离）。 */
+    private async verifyArtifactList(
+        rawList: unknown,
+    ): Promise<{ valid: VerifiedArtifact[]; errors: string[] }> {
+        if (rawList === undefined) return { valid: [], errors: [] };
+        if (!Array.isArray(rawList)) return { valid: [], errors: ['artifacts 必须是数组'] };
+        const valid: VerifiedArtifact[] = [];
+        const errors: string[] = [];
+        const expectedPrefix = `.ai-review/audits/${this.options.auditId}/evidence/`;
+        const realRoot = await realpath(this.options.root);
+        const evidenceRootAbs = path.resolve(realRoot, expectedPrefix);
+        const realEvidenceRoot = await realpath(evidenceRootAbs).catch(() => null);
+        const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+
+        for (let i = 0; i < rawList.length; i += 1) {
+            const item = rawList[i];
+            if (!item || typeof item !== 'object' || Array.isArray(item)) {
+                errors.push(`artifacts[${String(i)}] 必须是对象`);
+                continue;
+            }
+            const rec = item as Record<string, unknown>;
+            const rel =
+                typeof rec['path'] === 'string'
+                    ? rec['path'].trim().replaceAll('\\', '/').replace(/^\.\//, '')
+                    : '';
+            const summary = typeof rec['summary'] === 'string' ? oneLine(rec['summary']) : '';
+            if (!rel || !summary || !rel.startsWith(expectedPrefix) || /[\\:\r\n\0]/.test(rel)) {
+                errors.push(
+                    `artifacts[${String(i)}] 路径必须位于 ${expectedPrefix} 内且附带非空 summary`,
+                );
+                continue;
+            }
+            if (!realEvidenceRoot) {
+                errors.push(`artifacts[${String(i)}] 对应归档目录尚未创建：${rel}`);
+                continue;
+            }
+            const abs = path.resolve(realRoot, rel);
+            const linfo = await lstat(abs).catch(() => null);
+            if (!linfo || linfo.isSymbolicLink() || !linfo.isFile()) {
+                errors.push(`artifacts[${String(i)}] 文件不存在或为非法符号链接：${rel}`);
+                continue;
+            }
+            const realTarget = await realpath(abs).catch(() => null);
+            const relToEv = realTarget
+                ? path.relative(norm(realEvidenceRoot), norm(realTarget))
+                : '';
+            if (
+                !realTarget ||
+                !relToEv ||
+                relToEv === '..' ||
+                relToEv.startsWith(`..${path.sep}`) ||
+                path.isAbsolute(relToEv)
+            ) {
+                errors.push(`artifacts[${String(i)}] 路径越界：${rel}`);
+                continue;
+            }
+            const finfo = await stat(realTarget).catch(() => null);
+            if (!finfo || finfo.size <= 0) {
+                errors.push(`artifacts[${String(i)}] 归档文件为空：${rel}`);
+                continue;
+            }
+            valid.push({ path: rel, summary });
+        }
+        return { valid, errors };
+    }
+
     /** I18：子阶段交接前强制还原所有非 .ai-review/ 改动、清空 .ai-review/.tmp/ 并核验业务工作区干净；失败时置粘滞脏态阻断后续阶段与发布。 */
     private async cleanupAfterSubStage(): Promise<void> {
         try {
@@ -529,7 +871,9 @@ export class AuditStageSession {
 
         const task = asObj(rawTask, 'task');
         const requestedNormalized = normalizeExecutorName(requestedRunner);
-        // AC-RUNNER-01：强制执行 stageExecutors 白名单；配置为 [] 时严禁唤起外部 CLI，直接改用 dsh-subagent。
+        const fallbackPolicy: StageFallbackPolicy =
+            this.options.stageFallbackPolicy ?? 'on_failure';
+        // AC-RUNNER-01：强制执行 stageExecutors 白名单与 stageFallbackPolicy 降级策略。
         const allowedExternal = new Set(
             this.options.stageExecutors
                 .map(normalizeExecutorName)
@@ -537,22 +881,118 @@ export class AuditStageSession {
         );
         let runner: AuditExecutor = requestedNormalized;
         let whitelistDegradedFrom: AuditExecutor | undefined;
-        if (runner !== 'dsh-subagent' && !allowedExternal.has(runner)) {
-            whitelistDegradedFrom = runner;
-            runner = 'dsh-subagent';
-            this.options.onLog?.(
-                `[降级] 请求的外部执行器 ${whitelistDegradedFrom} 未在 stageExecutors 白名单中，自动改用本 Harness 独立子代理 dsh-subagent`,
-            );
+        let circuitShortCircuit: { reason: 'unavailable'; diagnostic: string } | null = null;
+        if (fallbackPolicy === 'direct') {
+            if (runner !== 'dsh-subagent') {
+                whitelistDegradedFrom = runner;
+                runner = 'dsh-subagent';
+                this.options.onLog?.(
+                    `[降级] 当前降级策略为 direct，跳过外部执行器 ${whitelistDegradedFrom} 直接改用本 Harness 独立子代理 dsh-subagent`,
+                );
+            }
+        } else if (runner !== 'dsh-subagent' && !allowedExternal.has(runner)) {
+            if (fallbackPolicy === 'never') {
+                circuitShortCircuit = {
+                    reason: 'unavailable',
+                    diagnostic: `请求的外部执行器 ${runner} 未在 stageExecutors 白名单中，且当前降级策略为 never（禁止降级）`,
+                };
+            } else {
+                whitelistDegradedFrom = runner;
+                runner = 'dsh-subagent';
+                this.options.onLog?.(
+                    `[降级] 请求的外部执行器 ${whitelistDegradedFrom} 未在 stageExecutors 白名单中，自动改用本 Harness 独立子代理 dsh-subagent`,
+                );
+            }
+        } else if (runner !== 'dsh-subagent' && this.failedRunners.has(runner)) {
+            const prevReason = this.failedRunners.get(runner)!;
+            if (fallbackPolicy === 'never') {
+                circuitShortCircuit = {
+                    reason: 'unavailable',
+                    diagnostic: `外部执行器 ${runner} 本轮已熔断（${prevReason}），且当前降级策略为 never（禁止降级）`,
+                };
+            } else {
+                whitelistDegradedFrom = runner;
+                runner = 'dsh-subagent';
+                this.options.onLog?.(
+                    `[降级] 外部执行器 ${whitelistDegradedFrom} 本轮已熔断（${prevReason}），跳过重试直接改用 dsh-subagent`,
+                );
+            }
         }
-        const taskId = `${stage}-${String(++this.taskSeq)}`;
+
         const remainingMs = Math.max(10_000, Date.parse(this.options.deadlineAt) - Date.now());
+        const stageTimeoutMs = Math.min(remainingMs, STAGE_MAX_TIMEOUT_MS[stage]);
         const execute = this.options.executor ?? executeAuditCli;
 
+        const recordRunnerOutcome = (
+            outcome: Awaited<ReturnType<ExecuteAuditStage>>,
+            usedRunner: AuditExecutor,
+        ): void => {
+            if (outcome.ok && !outcome.degradedFrom && usedRunner !== 'dsh-subagent') {
+                this.runnerFailureCounts.delete(usedRunner);
+                return;
+            }
+            if (!outcome.ok && usedRunner !== 'dsh-subagent') {
+                if (outcome.reason === 'unavailable' || outcome.reason === 'auth') {
+                    this.failedRunners.set(usedRunner, outcome.diagnostic || outcome.reason);
+                } else if (outcome.reason === 'failed') {
+                    const count = (this.runnerFailureCounts.get(usedRunner) ?? 0) + 1;
+                    this.runnerFailureCounts.set(usedRunner, count);
+                    if (count >= 2) {
+                        this.failedRunners.set(usedRunner, outcome.diagnostic || outcome.reason);
+                    }
+                }
+                return;
+            }
+            if (
+                outcome.ok &&
+                outcome.degradedFrom &&
+                outcome.degradedFrom !== 'dsh-subagent' &&
+                !whitelistDegradedFrom
+            ) {
+                const reason = outcome.degradedReason;
+                if (reason === 'unavailable' || reason === 'auth') {
+                    this.failedRunners.set(
+                        outcome.degradedFrom,
+                        `外部执行器不可用或鉴权失败（${reason}），已降级至 dsh-subagent`,
+                    );
+                } else if (reason === 'failed') {
+                    const count = (this.runnerFailureCounts.get(outcome.degradedFrom) ?? 0) + 1;
+                    this.runnerFailureCounts.set(outcome.degradedFrom, count);
+                    if (count >= 2) {
+                        this.failedRunners.set(
+                            outcome.degradedFrom,
+                            '外部执行器连续失败并已降级至 dsh-subagent',
+                        );
+                    }
+                }
+            }
+        };
+
         const runWithHandoffCleanup = async (
+            taskId: string,
             prompt: string,
             schema: Record<string, unknown>,
             artifactDir?: string,
         ) => {
+            if (circuitShortCircuit) {
+                this.emitStageLog(`${taskId} 被熔断/策略拦截：${circuitShortCircuit.diagnostic}`, {
+                    stage,
+                    taskId,
+                    runner: requestedNormalized,
+                    fallbackPolicy,
+                });
+                return {
+                    ok: false as const,
+                    reason: circuitShortCircuit.reason,
+                    diagnostic: circuitShortCircuit.diagnostic,
+                    executorUsed: requestedNormalized,
+                };
+            }
+            const startedAt = Date.now();
+            this.emitStageLog(
+                `开始执行 ${taskId}（runner=${runner}${whitelistDegradedFrom ? `, degradedFrom=${whitelistDegradedFrom}` : ''}, timeout=${String(Math.round(stageTimeoutMs / 60_000))}m）`,
+                { stage, taskId, runner, timeoutMs: stageTimeoutMs },
+            );
             let stopUnknown = false;
             let cleanupAttempted = false;
             let skipCatchCleanup = false;
@@ -565,9 +1005,13 @@ export class AuditStageSession {
                     ...(artifactDir ? { artifactDir } : {}),
                     prompt,
                     schema,
-                    timeoutMs: Math.min(remainingMs, 60 * 60_000),
+                    timeoutMs: stageTimeoutMs,
                     signal,
                     ...(this.options.dshCommand ? { dshCommand: this.options.dshCommand } : {}),
+                    fallbackPolicy,
+                    ...(this.options.hostSubagent
+                        ? { hostSubagent: this.options.hostSubagent }
+                        : {}),
                     ...(this.options.onLog ? { onLog: this.options.onLog } : {}),
                     beforeFallback: async () => {
                         if (
@@ -602,6 +1046,18 @@ export class AuditStageSession {
                 });
                 cleanupAttempted = true;
                 await this.cleanupAfterSubStage();
+                recordRunnerOutcome(outcome, runner);
+                const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+                this.emitStageLog(
+                    `完成 ${taskId}（ok=${String(outcome.ok)}, executor=${outcome.executorUsed ?? runner}, ${String(elapsedSec)}s${!outcome.ok ? `, reason=${outcome.reason}` : ''}）`,
+                    {
+                        stage,
+                        taskId,
+                        ok: outcome.ok,
+                        executorUsed: outcome.executorUsed ?? runner,
+                        elapsedSec,
+                    },
+                );
                 if (whitelistDegradedFrom && !outcome.degradedFrom) {
                     return { ...outcome, degradedFrom: whitelistDegradedFrom };
                 }
@@ -657,15 +1113,23 @@ export class AuditStageSession {
                 }
             }
 
-            const taskScope = asStrArray(
+            const rawTaskScope = asStrArray(
                 task['taskScope'] ?? [this.options.scope || '.'],
                 'taskScope',
             );
+            const taskScope = rawTaskScope.map((p) => {
+                const normalized = p.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
+                return normalized || '.';
+            });
             for (const p of taskScope) {
                 if (p !== '.' && (!validSourcePath(p) || !withinScope(this.options.scope, p))) {
                     throw new Error(`scan.taskScope 超出本轮范围或路径非法：${p}`);
                 }
             }
+            const scenarios = asStrArray(task['scenarios'] ?? [], 'scenarios');
+            const questions = asStrArray(task['questions'] ?? [], 'questions');
+            const constraints = asStrArray(task['constraints'] ?? [], 'constraints');
+            const taskId = `${stage}-${String(++this.taskSeq)}`;
             const prompt = await renderAuditTemplate('scan', {
                 auditId: this.options.auditId,
                 baseRevision: this.options.baseRevision,
@@ -673,20 +1137,23 @@ export class AuditStageSession {
                 vcsType: this.options.vcs.type,
                 taskId,
                 taskScope,
-                scenarios: asStrArray(task['scenarios'] ?? [], 'scenarios'),
-                questions: asStrArray(task['questions'] ?? [], 'questions'),
-                constraints: asStrArray(task['constraints'] ?? [], 'constraints'),
+                scenarios,
+                questions,
+                constraints,
             });
 
-            const outcome = await runWithHandoffCleanup(prompt, SCAN_SCHEMA);
+            const outcome = await runWithHandoffCleanup(taskId, prompt, SCAN_SCHEMA);
             if (!outcome.ok) {
                 this.stageFailures += 1;
+                await this.persistState();
                 return {
                     ok: false,
                     stage,
                     taskId,
                     reason: outcome.reason,
                     diagnostic: outcome.diagnostic,
+                    circuitOpenRunners: [...this.failedRunners.keys()],
+                    clock: this.buildClock(),
                 };
             }
 
@@ -698,7 +1165,9 @@ export class AuditStageSession {
                 const r = item as Record<string, unknown>;
                 const leadId = typeof r['leadId'] === 'string' ? r['leadId'].trim() : '';
                 const file =
-                    typeof r['path'] === 'string' ? r['path'].trim().replaceAll('\\', '/') : '';
+                    typeof r['path'] === 'string'
+                        ? r['path'].trim().replaceAll('\\', '/').replace(/^\.\//, '')
+                        : '';
                 const line =
                     typeof r['line'] === 'number' && Number.isInteger(r['line']) ? r['line'] : 0;
                 if (
@@ -708,6 +1177,11 @@ export class AuditStageSession {
                     line < 1
                 )
                     continue;
+                const rawHint =
+                    typeof r['priorityHint'] === 'string' ? r['priorityHint'].trim() : '';
+                const priorityHint = REVIEW_PRIORITIES.includes(rawHint as ReviewPriority)
+                    ? (rawHint as ReviewPriority)
+                    : undefined;
                 const lead: LeadRecord = {
                     leadId,
                     entry: oneLine(String(r['entry'] ?? '')),
@@ -716,20 +1190,26 @@ export class AuditStageSession {
                     precondition: oneLine(String(r['precondition'] ?? '')),
                     expected: oneLine(String(r['expected'] ?? '')),
                     impact: oneLine(String(r['impact'] ?? '')),
+                    ...(priorityHint ? { priorityHint } : {}),
                 };
                 this.leads.set(leadId, lead);
                 registered.push(lead);
             }
+            const usedExecutor = outcome.executorUsed ?? runner;
+            this.scanExecutors.add(usedExecutor);
             this.scanCount += 1;
+            await this.persistState();
             return {
                 ok: true,
                 stage,
                 taskId,
-                executorUsed: outcome.executorUsed ?? runner,
+                executorUsed: usedExecutor,
                 ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
                 leads: registered,
                 coverage: Array.isArray(data['coverage']) ? data['coverage'] : [],
                 limits: Array.isArray(data['limits']) ? data['limits'] : [],
+                circuitOpenRunners: [...this.failedRunners.keys()],
+                clock: this.buildClock(),
             };
         }
 
@@ -741,6 +1221,207 @@ export class AuditStageSession {
                     `verify.task 包含禁止透传的字段（防初审推理泄漏）：${forbiddenKeys.join(', ')}`,
                 );
             }
+            const extraReqs = this.options.note.trim()
+                ? this.options.note
+                      .split(/\r?\n/)
+                      .map((l) => l.trim())
+                      .filter(Boolean)
+                : [];
+
+            // 支持同模块/同根因 1–3 条线索小批量独立核验（verify.items），减少单 cwd 串行子代理冷启动开销
+            if (task['items'] !== undefined) {
+                if (!Array.isArray(task['items']) || task['items'].length === 0 || task['items'].length > 3) {
+                    throw new Error('verify.items 必须是长度为 1–3 的对象数组');
+                }
+                if (task['subjectId'] !== undefined) {
+                    throw new Error('verify.items 与 verify.subjectId 不能同时指定');
+                }
+                const seenBatchIds = new Set<string>();
+                const batchItems = (task['items'] as unknown[]).map((rawItem, idx) => {
+                    const itemObj = asObj(rawItem, `verify.items[${String(idx)}]`);
+                    const itemForbidden = Object.keys(itemObj).filter(
+                        (k) => !ALLOWED_VERIFY_BATCH_ITEM_KEYS.has(k),
+                    );
+                    if (itemForbidden.length > 0) {
+                        throw new Error(
+                            `verify.items[${String(idx)}] 包含禁止透传的字段（防初审推理泄漏）：${itemForbidden.join(', ')}`,
+                        );
+                    }
+                    const sid =
+                        typeof itemObj['subjectId'] === 'string'
+                            ? itemObj['subjectId'].trim()
+                            : '';
+                    const lead = this.leads.get(sid);
+                    if (!lead) {
+                        throw new Error(
+                            `verify.items[${String(idx)}].subjectId 必须是已登记的初审线索（批量核验不支持 awaiting_verification 外部完成项）：${sid}`,
+                        );
+                    }
+                    if (seenBatchIds.has(sid)) {
+                        throw new Error(`verify.items 包含重复的 subjectId：${sid}`);
+                    }
+                    seenBatchIds.add(sid);
+                    const scenario =
+                        typeof itemObj['scenario'] === 'string'
+                            ? itemObj['scenario'].trim()
+                            : 'reachable_behavior';
+                    if (!scenario || scenario.length > 120 || /\r|\n/.test(scenario)) {
+                        throw new Error(
+                            `verify.items[${String(idx)}].scenario 必须是简短单行中性场景标识（不超过 120 字符）`,
+                        );
+                    }
+                    const fallbackNav = { path: lead.path, line: lead.line };
+                    const navigation = validateVerifyNavigation(itemObj['navigation'], fallbackNav);
+                    const indexes = parseExpectationIndexes(
+                        itemObj['expectationIndexes'],
+                        extraReqs.length,
+                        `verify.items[${String(idx)}].expectationIndexes`,
+                    );
+                    return {
+                        subjectId: sid,
+                        scenario,
+                        fallbackNav,
+                        navigation,
+                        indexes,
+                    };
+                });
+
+                const taskId = `${stage}-${String(++this.taskSeq)}`;
+                const flattenedNav = batchItems.flatMap((it) =>
+                    Array.isArray(it.navigation) ? it.navigation : [it.navigation],
+                );
+                const expectedBehavior = batchItems.map((it) => {
+                    const extraText =
+                        it.indexes.length > 0
+                            ? `；额外业务约束：${it.indexes.map((i) => extraReqs[i]!).join(' / ')}`
+                            : '';
+                    return `[${it.subjectId}] 场景 ${it.scenario}（定位 ${it.fallbackNav.path}:${String(it.fallbackNav.line)}）：独立核查是否成立，并在 results[] 中返回对应 subjectId 的 verdict、reason、evidence（仅基线业务源码）与可选 artifacts${extraText}`;
+                });
+                const prompt = await renderAuditTemplate('verify', {
+                    auditId: this.options.auditId,
+                    baseRevision: this.options.baseRevision,
+                    scope: this.options.scope || '.',
+                    vcsType: this.options.vcs.type,
+                    taskId,
+                    subjectId: batchItems.map((it) => it.subjectId).join(','),
+                    question: `请在单次独立复核中逐条核查以下 ${String(batchItems.length)} 条线索并按 results[] 返回结论：${batchItems.map((it) => `${it.subjectId}(${it.fallbackNav.path}:${String(it.fallbackNav.line)} ${it.scenario})`).join('；')}`,
+                    navigation: flattenedNav,
+                    expectedBehavior,
+                });
+
+                const outcome = await runWithHandoffCleanup(taskId, prompt, VERIFY_BATCH_SCHEMA);
+                if (!outcome.ok) {
+                    this.stageFailures += 1;
+                    await this.persistState();
+                    return {
+                        ok: false,
+                        stage,
+                        taskId,
+                        batch: true,
+                        reason: outcome.reason,
+                        diagnostic: outcome.diagnostic,
+                        circuitOpenRunners: [...this.failedRunners.keys()],
+                        clock: this.buildClock(),
+                    };
+                }
+
+                const data = asObj(outcome.output, 'verify.batch.output');
+                const rawResults = Array.isArray(data['results']) ? data['results'] : [];
+                const bySubject = new Map<string, Record<string, unknown>>();
+                for (const rawRes of rawResults) {
+                    if (!rawRes || typeof rawRes !== 'object' || Array.isArray(rawRes)) continue;
+                    const rec = rawRes as Record<string, unknown>;
+                    const sid = typeof rec['subjectId'] === 'string' ? rec['subjectId'].trim() : '';
+                    if (sid) bySubject.set(sid, rec);
+                }
+                const usedExecutor = outcome.executorUsed ?? runner;
+                const independenceDegraded =
+                    this.scanExecutors.size > 0 && this.scanExecutors.has(usedExecutor);
+                const results = [];
+                for (const item of batchItems) {
+                    const rec = bySubject.get(item.subjectId);
+                    if (!rec) {
+                        const fallbackRecord: VerifiedLead = {
+                            subjectId: item.subjectId,
+                            verdict: 'insufficient_evidence',
+                            reason: '批量复核输出未包含该线索结论',
+                            evidence: [],
+                            executor: usedExecutor,
+                        };
+                        this.verified.set(item.subjectId, fallbackRecord);
+                        results.push({
+                            subjectId: item.subjectId,
+                            verdict: fallbackRecord.verdict,
+                            reason: fallbackRecord.reason,
+                            evidence: [],
+                            evidenceErrors: ['批量复核结果缺失该 subjectId'],
+                            artifacts: [],
+                            artifactErrors: [],
+                        });
+                        continue;
+                    }
+                    const rawVerdict = rec['verdict'];
+                    const reason = oneLine(String(rec['reason'] ?? ''));
+                    const [checked, checkedArtifacts] = await Promise.all([
+                        this.verifyEvidenceList(rec['evidence']),
+                        this.verifyArtifactList(rec['artifacts']),
+                    ]);
+                    let finalVerdict: VerifiedLead['verdict'] =
+                        rawVerdict === 'confirmed' ||
+                        rawVerdict === 'refuted' ||
+                        rawVerdict === 'insufficient_evidence'
+                            ? rawVerdict
+                            : 'insufficient_evidence';
+                    if (finalVerdict === 'confirmed') {
+                        if (
+                            checked.valid.length === 0 ||
+                            !scopeCovers(
+                                this.options.scope,
+                                checked.valid.map((e) => e.path),
+                            )
+                        ) {
+                            finalVerdict = 'insufficient_evidence';
+                        }
+                    }
+                    const record: VerifiedLead = {
+                        subjectId: item.subjectId,
+                        verdict: finalVerdict,
+                        reason:
+                            checked.errors.length > 0
+                                ? `${reason}（证据校验提示：${checked.errors.join('；')}）`
+                                : reason,
+                        evidence: checked.valid,
+                        ...(checkedArtifacts.valid.length > 0
+                            ? { artifacts: checkedArtifacts.valid }
+                            : {}),
+                        executor: usedExecutor,
+                    };
+                    this.verified.set(item.subjectId, record);
+                    results.push({
+                        subjectId: item.subjectId,
+                        verdict: record.verdict,
+                        reason: record.reason,
+                        evidence: record.evidence,
+                        evidenceErrors: checked.errors,
+                        artifacts: checkedArtifacts.valid,
+                        artifactErrors: checkedArtifacts.errors,
+                    });
+                }
+                await this.persistState();
+                return {
+                    ok: true,
+                    stage,
+                    taskId,
+                    batch: true,
+                    results,
+                    executorUsed: usedExecutor,
+                    ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
+                    independenceDegraded,
+                    circuitOpenRunners: [...this.failedRunners.keys()],
+                    clock: this.buildClock(),
+                };
+            }
+
             const subjectId = typeof task['subjectId'] === 'string' ? task['subjectId'].trim() : '';
             const lead = this.leads.get(subjectId);
             const history = lead ? null : await this.getHistory();
@@ -774,21 +1455,12 @@ export class AuditStageSession {
                 throw new Error('verify.scenario 必须是简短单行中性场景标识（不超过 120 字符）');
             }
             const navigation = validateVerifyNavigation(task['navigation'], fallbackNav);
-            const extraReqs = this.options.note.trim()
-                ? this.options.note
-                      .split(/\r?\n/)
-                      .map((l) => l.trim())
-                      .filter(Boolean)
-                : [];
-            const indexes = Array.isArray(task['expectationIndexes'])
-                ? (task['expectationIndexes'] as unknown[]).filter(
-                      (n): n is number =>
-                          typeof n === 'number' &&
-                          Number.isInteger(n) &&
-                          n >= 0 &&
-                          n < extraReqs.length,
-                  )
-                : [];
+            const indexes = parseExpectationIndexes(
+                task['expectationIndexes'],
+                extraReqs.length,
+                'verify.expectationIndexes',
+            );
+            const taskId = `${stage}-${String(++this.taskSeq)}`;
             const expectedBehavior = isAwaitingExternal
                 ? [
                       `请针对场景 ${scenario} 独立核查：在 ${fallbackNav.path}:${String(fallbackNav.line)} 附近，原待核验问题是否已由当前基线代码真正修复（resolved）或仍然成立（confirmed），并给出可回读代码证据。`,
@@ -816,6 +1488,7 @@ export class AuditStageSession {
             let outcome;
             try {
                 outcome = await runWithHandoffCleanup(
+                    taskId,
                     prompt,
                     isAwaitingExternal ? VERIFY_EXTERNAL_SCHEMA : VERIFY_SCHEMA,
                 );
@@ -836,19 +1509,28 @@ export class AuditStageSession {
             }
             if (!outcome.ok) {
                 this.stageFailures += 1;
+                await this.persistState();
                 return {
                     ok: false,
                     stage,
                     taskId,
                     reason: outcome.reason,
                     diagnostic: outcome.diagnostic,
+                    circuitOpenRunners: [...this.failedRunners.keys()],
+                    clock: this.buildClock(),
                 };
             }
 
             const data = asObj(outcome.output, 'verify.output');
             const rawVerdict = data['verdict'];
             const reason = oneLine(String(data['reason'] ?? ''));
-            const checked = await this.verifyEvidenceList(data['evidence']);
+            const [checked, checkedArtifacts] = await Promise.all([
+                this.verifyEvidenceList(data['evidence']),
+                this.verifyArtifactList(data['artifacts']),
+            ]);
+            const usedExecutor = outcome.executorUsed ?? runner;
+            const independenceDegraded =
+                this.scanExecutors.size > 0 && this.scanExecutors.has(usedExecutor);
 
             if (isAwaitingExternal) {
                 if (
@@ -863,6 +1545,7 @@ export class AuditStageSession {
                         taskId,
                         reason: 'invalid_output',
                         diagnostic: 'verify verdict 非法',
+                        clock: this.buildClock(),
                     };
                 }
                 const evidenceInScope =
@@ -889,7 +1572,10 @@ export class AuditStageSession {
                             ? `${reason}（证据校验提示：${checked.errors.join('；')}）`
                             : reason,
                     evidence: checked.valid,
-                    executor: outcome.executorUsed ?? runner,
+                    ...(checkedArtifacts.valid.length > 0
+                        ? { artifacts: checkedArtifacts.valid }
+                        : {}),
+                    executor: usedExecutor,
                 };
                 this.verifiedExternal.set(extRecord.findingId, extRecord);
                 if (mappedVerdict === 'confirmed') {
@@ -898,9 +1584,11 @@ export class AuditStageSession {
                         verdict: 'confirmed',
                         reason: extRecord.reason,
                         evidence: extRecord.evidence,
+                        ...(extRecord.artifacts ? { artifacts: extRecord.artifacts } : {}),
                         executor: extRecord.executor,
                     });
                 }
+                await this.persistState();
                 return {
                     ok: true,
                     stage,
@@ -911,8 +1599,13 @@ export class AuditStageSession {
                     reason: extRecord.reason,
                     evidence: extRecord.evidence,
                     evidenceErrors: checked.errors,
-                    executorUsed: outcome.executorUsed ?? runner,
+                    artifacts: checkedArtifacts.valid,
+                    artifactErrors: checkedArtifacts.errors,
+                    executorUsed: usedExecutor,
                     ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
+                    independenceDegraded,
+                    circuitOpenRunners: [...this.failedRunners.keys()],
+                    clock: this.buildClock(),
                 };
             }
 
@@ -927,6 +1620,7 @@ export class AuditStageSession {
                     taskId,
                     reason: 'invalid_output',
                     diagnostic: 'verify verdict 非法',
+                    clock: this.buildClock(),
                 };
             }
 
@@ -952,9 +1646,11 @@ export class AuditStageSession {
                         ? `${reason}（证据校验提示：${checked.errors.join('；')}）`
                         : reason,
                 evidence: checked.valid,
-                executor: outcome.executorUsed ?? runner,
+                ...(checkedArtifacts.valid.length > 0 ? { artifacts: checkedArtifacts.valid } : {}),
+                executor: usedExecutor,
             };
             this.verified.set(subjectId, record);
+            await this.persistState();
 
             return {
                 ok: true,
@@ -965,12 +1661,28 @@ export class AuditStageSession {
                 reason: record.reason,
                 evidence: record.evidence,
                 evidenceErrors: checked.errors,
-                executorUsed: outcome.executorUsed ?? runner,
+                artifacts: checkedArtifacts.valid,
+                artifactErrors: checkedArtifacts.errors,
+                executorUsed: usedExecutor,
                 ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
+                independenceDegraded,
+                circuitOpenRunners: [...this.failedRunners.keys()],
+                clock: this.buildClock(),
             };
         }
 
         // stage === 'patch'
+        if (remainingMs < PATCH_CUTOFF_MS && this.scanCount > 0) {
+            return {
+                ok: false,
+                stage,
+                reason: 'timeout',
+                diagnostic:
+                    '距离审查截止时间已不足 8 分钟，触发死线收缩策略：不再开启新 patch 子阶段，请立即调用 publishAuditArtifacts 交付已确认发现',
+                circuitOpenRunners: [...this.failedRunners.keys()],
+                clock: this.buildClock(),
+            };
+        }
         const subjectId = typeof task['subjectId'] === 'string' ? task['subjectId'].trim() : '';
         const verified = this.verified.get(subjectId);
         if (!verified || verified.verdict !== 'confirmed') {
@@ -1025,6 +1737,7 @@ export class AuditStageSession {
             throw new Error(`问题 ${subjectId} 本轮已登记 2 个有效补丁方案，已达上限`);
         }
 
+        const taskId = `${stage}-${String(++this.taskSeq)}`;
         const artifactRel = `.ai-review/audits/${this.options.auditId}/stage-${taskId}`;
         const artifactAbs = await createArtifactDirectory(this.options.root, artifactRel);
         let preserveForStopUnknown = false;
@@ -1074,15 +1787,18 @@ export class AuditStageSession {
                     : null,
             });
 
-            const outcome = await runWithHandoffCleanup(prompt, PATCH_SCHEMA, artifactAbs);
+            const outcome = await runWithHandoffCleanup(taskId, prompt, PATCH_SCHEMA, artifactAbs);
             if (!outcome.ok) {
                 this.stageFailures += 1;
+                await this.persistState();
                 return {
                     ok: false,
                     stage,
                     taskId,
                     reason: outcome.reason,
                     diagnostic: outcome.diagnostic,
+                    circuitOpenRunners: [...this.failedRunners.keys()],
+                    clock: this.buildClock(),
                 };
             }
 
@@ -1096,6 +1812,8 @@ export class AuditStageSession {
                     reason: oneLine(String(data['reason'] ?? '无法生成安全补丁')),
                     tradeoff: oneLine(String(data['tradeoff'] ?? '')),
                     executorUsed: outcome.executorUsed ?? runner,
+                    circuitOpenRunners: [...this.failedRunners.keys()],
+                    clock: this.buildClock(),
                 };
             }
 
@@ -1283,6 +2001,7 @@ export class AuditStageSession {
                 proposal,
             });
             this.proposalsBySubject.set(subjectId, list);
+            await this.persistState();
 
             return {
                 ok: true,
@@ -1294,6 +2013,8 @@ export class AuditStageSession {
                 patchStats: parsedPatch.stats,
                 executorUsed: outcome.executorUsed ?? runner,
                 ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
+                circuitOpenRunners: [...this.failedRunners.keys()],
+                clock: this.buildClock(),
             };
         } catch (error) {
             if (error instanceof AuditStopUnknown) {
@@ -1471,6 +2192,17 @@ export class AuditStageSession {
                 }
             }
 
+            const baseRepairPlan = String(item['repairPlan'] ?? item['decision'] ?? '').trim();
+            const artifactNote =
+                verified.artifacts && verified.artifacts.length > 0
+                    ? `归档取证产物：${verified.artifacts.map((a) => `${a.path}（${a.summary}）`).join('；')}`
+                    : '';
+            const repairPlan = artifactNote
+                ? baseRepairPlan
+                    ? `${baseRepairPlan}\n\n${artifactNote}`
+                    : artifactNote
+                : baseRepairPlan;
+
             findings.push({
                 findingId: rawFindingId,
                 title: rawTitle,
@@ -1482,7 +2214,7 @@ export class AuditStageSession {
                 reason: verified.reason,
                 problemSummary: oneLine(String(item['summary'] ?? verified.reason)),
                 rootCause: oneLine(String(item['rootCause'] ?? verified.reason)),
-                repairPlan: String(item['repairPlan'] ?? item['decision'] ?? '').trim(),
+                repairPlan,
                 tags: Array.isArray(item['tags']) ? asStrArray(item['tags'], 'tags') : [],
                 evidence: verified.evidence,
                 proposals: finalProposals,
@@ -1630,11 +2362,17 @@ export class AuditStageSession {
         );
 
         this.published = true;
+        await AuditStageSession.clearPersistedState(this.options.stateFilePath);
+        this.emitStageLog(
+            `已发布本轮审查产物（${String(built.auditMeta.issues.length)} 条问题，报告 ${built.reportPath}）`,
+            { issues: built.auditMeta.issues.length, reportPath: built.reportPath },
+        );
         return {
             ok: true,
             reportPath: built.reportPath,
             issues: built.auditMeta.issues,
             overview: built.overview,
+            clock: this.buildClock(),
         };
     }
 }

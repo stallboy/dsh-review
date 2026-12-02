@@ -47,14 +47,19 @@ export function registerAuditStageTools(
         return { runtime, sessionId };
     };
     const parse = (value: unknown): unknown => {
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+            const serialized = JSON.stringify(value);
+            if (serialized.length > 64 * 1024) throw new Error('阶段工具参数对象超过 64KB 上限');
+            return value;
+        }
         if (typeof value !== 'string' || !value || value.length > 64 * 1024)
-            throw new Error('阶段工具需要有效 JSON 参数');
+            throw new Error('阶段工具需要有效对象或 JSON 字符串参数');
         return JSON.parse(value);
     };
     const run = registry.register({
         name: 'runAuditStage',
         description:
-            '在当前审查租约运行初审(scan)、独立复核(verify)或补丁方案(patch)阶段。外部执行器不可用时自动降级为本 Harness 独立子代理。',
+            '在当前审查租约运行初审(scan)、独立复核(verify)或补丁方案(patch)阶段。task 直接传结构化对象（亦兼容 JSON 字符串）。',
         parameters: {
             type: 'object',
             properties: {
@@ -63,7 +68,12 @@ export function registerAuditStageTools(
                     type: 'string',
                     enum: ['codex', 'claude', 'claude-code', 'dsh-subagent'],
                 },
-                task: { type: 'string' },
+                task: {
+                    type: 'object',
+                    description:
+                        '按 stage 传入结构化字段：scan={taskScope:string[], scenarios:string[], questions?:string[], constraints?:string[]}；verify={subjectId:string, scenario?:string, navigation?:{path:string,line?:number,symbol?:string}, expectationIndexes?:number[]}（或批量 items:[1..3]）；patch={subjectId:string, auditType:string, allowedPaths:string[], acceptance:string[], gateCommands:string[], optionId?:string, approach?:string, findingId?:string}。',
+                    additionalProperties: true,
+                },
             },
             required: ['stage', 'runner', 'task'],
             additionalProperties: false,
@@ -88,10 +98,17 @@ export function registerAuditStageTools(
             registry.register({
                 name: 'publishAuditArtifacts',
                 description:
-                    '发布已核验的正式问题记录与本轮索引，供 Host 校验收尾。publication 为 JSON 字符串。',
+                    '发布已核验的正式问题记录与本轮索引，供 Host 校验收尾。publication 直接传结构化对象（亦兼容 JSON 字符串）。',
                 parameters: {
                     type: 'object',
-                    properties: { publication: { type: 'string' } },
+                    properties: {
+                        publication: {
+                            type: 'object',
+                            description:
+                                '{ findings: Array<{subjectId, title, priority, kind, repairPlan, ...}>, coverage: string[], requirements?: string[], history?: string[], reviewedFindings?: Array<{findingId, status, reason?}> }',
+                            additionalProperties: true,
+                        },
+                    },
                     required: ['publication'],
                     additionalProperties: false,
                 },

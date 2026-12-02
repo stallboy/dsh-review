@@ -406,12 +406,25 @@ test('AC-AUDIT-03：外部执行器名称归一化、可用性探测与优雅降
     assert.equal(normalizeExecutorName('claude'), 'claude');
     assert.equal(normalizeExecutorName('unknown-runner'), 'dsh-subagent');
 
-    const probed = probeStageExecutors(
+    const probedNoHost = probeStageExecutors(
         ['codex', 'claude', 'dsh-subagent'],
         'nonexistent-dsh-bin-xyz',
     );
-    assert.ok(probed.availableRunners.includes('dsh-subagent'));
-    assert.ok(probed.executors.some((e) => e.name === 'dsh-subagent'));
+    const subagentNoHost = probedNoHost.executors.find((e) => e.name === 'dsh-subagent');
+    assert.ok(subagentNoHost);
+    assert.equal(subagentNoHost.status, 'unavailable');
+    assert.equal(probedNoHost.availableRunners.includes('dsh-subagent'), false);
+
+    const probedWithHost = probeStageExecutors(
+        ['codex', 'claude', 'dsh-subagent'],
+        'nonexistent-dsh-bin-xyz',
+        { hasHostSubagent: true },
+    );
+    assert.ok(probedWithHost.availableRunners.includes('dsh-subagent'));
+    assert.equal(
+        probedWithHost.executors.find((e) => e.name === 'dsh-subagent')?.status,
+        'available',
+    );
 
     // 使用脚本入口模拟 dsh CLI，确保 --profile headless --json - 作为脚本参数而非 node 自身选项传递
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'dcr-ac-audit-03-'));

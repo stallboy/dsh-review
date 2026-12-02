@@ -118,6 +118,7 @@ export function Projects() {
                         <div className={s.actions}>
                             <span className={s.projectIcon}>{view.project.name.slice(0, 1)}</span>
                             <Badge value={view.freshness} />
+                            {view.recoveryCommand && <Badge value="recovery_required" />}
                         </div>
                         <h2>{view.project.name}</h2>
                         <p>

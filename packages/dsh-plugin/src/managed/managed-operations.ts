@@ -1,4 +1,4 @@
-import { realpath, mkdir } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import type {
@@ -33,6 +33,7 @@ import {
     scheduledReviewDataStatus,
 } from '../host/scheduled-audit-vcs.js';
 import { readSvnAuditUrl } from '../host/audit-stage-artifacts.js';
+import { sameRepoRoot } from '../host/recovery-store.js';
 import { runProcess } from '../host/shell.js';
 import type { AppSettings } from '../host/types.js';
 
@@ -53,6 +54,7 @@ export interface ManagedWorkspace {
             | 'syncBeforeApprove'
             | 'autoFixOnFailure'
             | 'stageExecutors'
+            | 'stageFallbackPolicy'
             | 'shadowGitRoot'
         >
     >;
@@ -109,6 +111,9 @@ function executionConfigHash(config: ManagedWorkspace): string {
                 syncBeforeApprove: settings.syncBeforeApprove,
                 autoFixOnFailure: settings.autoFixOnFailure,
                 stageExecutors: settings.stageExecutors,
+                ...(settings.stageFallbackPolicy && settings.stageFallbackPolicy !== 'on_failure'
+                    ? { stageFallbackPolicy: settings.stageFallbackPolicy }
+                    : {}),
                 ...(shadowGitRoot ? { shadowGitRoot } : {}),
             }),
         )
@@ -133,6 +138,64 @@ class WorkspaceTargetError extends WorkspaceConfigurationError {
     }
 }
 
+export interface RecoveryExecutionOptions {
+    discardUnpublishedAudit?: boolean;
+}
+
+/** 常规 Git 仓库零子进程快路径读取当前分支；worktree/detached/异常时返回 null 交由 git 命令回退确认。 */
+export async function readGitBranchFast(root: string): Promise<string | null> {
+    try {
+        const gitPath = path.join(root, '.git');
+        const info = await lstat(gitPath);
+        if (!info.isDirectory()) return null;
+        const head = (await readFile(path.join(gitPath, 'HEAD'), 'utf8')).trim();
+        const match = /^ref:\s+refs\/heads\/(.+)$/.exec(head);
+        return match?.[1]?.trim() || null;
+    } catch {
+        return null;
+    }
+}
+
+function isOwnedAuditTempPath(rawPath: string, auditId: string): boolean {
+    const normalized = rawPath.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
+    if (!normalized) return false;
+    const auditDir = `.ai-review/audits/${auditId}`;
+    return (
+        normalized === auditDir ||
+        normalized.startsWith(`${auditDir}/`) ||
+        normalized === '.ai-review/.tmp' ||
+        normalized.startsWith('.ai-review/.tmp/')
+    );
+}
+
+function isBusinessCleanIgnoringReviewTmp(workspace: {
+    clean: boolean;
+    dirtyPaths: string[];
+}): boolean {
+    return (
+        workspace.clean ||
+        (workspace.dirtyPaths.length > 0 &&
+            workspace.dirtyPaths.every((p) => p === '.ai-review/.tmp'))
+    );
+}
+
+async function safeRemoveOwnedAuditDir(root: string, relativePath: string): Promise<void> {
+    const realRoot = await realpath(root);
+    const targetAbs = path.resolve(realRoot, relativePath);
+    const info = await lstat(targetAbs).catch(() => null);
+    if (!info) return;
+    if (info.isSymbolicLink()) {
+        throw new Error(`拒绝清理符号链接路径：${relativePath}`);
+    }
+    const realTarget = await realpath(targetAbs);
+    const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const rel = path.relative(norm(realRoot), norm(realTarget));
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        throw new Error(`清理目标越界：${relativePath}`);
+    }
+    await rm(realTarget, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+}
+
 export class ManagedOperations {
     private readonly runtimes = new Map<string, WorkspaceRuntime>();
     private readonly configs = new Map<string, ManagedWorkspace>();
@@ -141,6 +204,7 @@ export class ManagedOperations {
     private readonly roots = new Map<string, string>();
     private stopped = false;
     private readonly issues = new Map<string, string>();
+    private readonly transientFailures = new Map<string, number>();
 
     constructor(
         private readonly options: {
@@ -216,12 +280,18 @@ export class ManagedOperations {
                 throw new WorkspaceTargetError(project.target, current.registration.target);
             }
             if (runtime) await this.checkTarget(runtime);
+            this.transientFailures.delete(config.workspaceId);
             this.issues.delete(config.workspaceId);
         } catch (error) {
-            const message =
-                error instanceof WorkspaceConfigurationError
-                    ? error.message
-                    : '无法初始化或读取工作副本，请在节点上核对目录和 VCS 配置';
+            const isConfigError = error instanceof WorkspaceConfigurationError;
+            if (!isConfigError && this.runtimes.has(config.workspaceId)) {
+                const count = (this.transientFailures.get(config.workspaceId) ?? 0) + 1;
+                this.transientFailures.set(config.workspaceId, count);
+                if (count < 2) return;
+            }
+            const message = isConfigError
+                ? error.message
+                : '无法初始化或读取工作副本，请在节点上核对目录和 VCS 配置';
             this.issues.set(config.workspaceId, message);
         }
     }
@@ -422,6 +492,12 @@ export class ManagedOperations {
     }
 
     private async checkTarget(runtime: WorkspaceRuntime): Promise<void> {
+        if (runtime.registration.vcsType === 'git') {
+            const fastBranch = await readGitBranchFast(runtime.root);
+            if (fastBranch === runtime.registration.target) {
+                return;
+            }
+        }
         const result = await runProcess(
             runtime.registration.vcsType,
             runtime.registration.vcsType === 'git'
@@ -429,6 +505,9 @@ export class ManagedOperations {
                 : ['info', '--show-item', 'relative-url', '.'],
             { cwd: runtime.root, timeoutMs: 30000, killTreeOnExit: true },
         );
+        if (result.timedOut) {
+            throw new Error('读取工作副本目标分支超时');
+        }
         if (
             result.code !== 0 ||
             result.processTreeStopped === false ||
@@ -827,6 +906,7 @@ export class ManagedOperations {
         command: ManagedCommand,
         previous: ManagedResult | undefined,
         project: ProjectRecord,
+        options?: RecoveryExecutionOptions,
     ): Promise<ManagedResult> {
         if (command.operation === 'audit-self-test') {
             const checkpoint = this.options.journal.recoveryData(command.commandId);
@@ -900,7 +980,7 @@ export class ManagedOperations {
                 lease &&
                 !lease.sessionId &&
                 lease.commandId === command.commandId &&
-                lease.root === runtime.root &&
+                sameRepoRoot(lease.root, runtime.root) &&
                 lease.trigger === (command.scheduledAudit ? 'scheduled' : 'manual')
                     ? lease
                     : undefined;
@@ -912,43 +992,73 @@ export class ManagedOperations {
                 if (phasedRunner) {
                     const releaseStarted = checkpoint?.phase === 'runner_releasing';
                     const current = await runtime.api.runtimeFor(new URL('http://managed/'));
-                    if (
+                    const baseOk =
                         !phasedRunner.commitOutcomeUnknown &&
                         (phasedRunner.state === 'releasable' ||
                             (phasedRunner.state === 'released' && releaseStarted)) &&
                         (await current.vcs.getCurrentBase()) === phasedRunner.baseRevision &&
                         (current.vcsType !== 'svn' ||
-                            (phasedRunner.svnUrl &&
-                                (await readSvnAuditUrl(current.root)) === phasedRunner.svnUrl &&
-                                (
-                                    await (
-                                        await managedSource(current.root, current.vcsType)
-                                    ).source.snapshotId()
-                                )?.endsWith(`@${phasedRunner.baseRevision}`))) &&
-                        (await current.vcs.ensureCleanWorkspace()).clean &&
-                        (await scheduledReviewDataClean(current))
-                    ) {
-                        this.options.journal.checkpoint(command.commandId, {
-                            phase: 'runner_releasing',
-                            auditId: phasedRunner.auditId,
-                        });
-                        if (phasedRunner.state !== 'released')
-                            await runtime.api.leaseTransition(phasedRunner.auditId, 'released');
-                        const recovered: ManagedResult = {
-                            outcome: {
-                                status: 'ABORTED',
-                                reason: 'CANCELLED',
+                            Boolean(
+                                phasedRunner.svnUrl &&
+                                    (await readSvnAuditUrl(current.root)) === phasedRunner.svnUrl &&
+                                    (
+                                        await (
+                                            await managedSource(current.root, current.vcsType)
+                                        ).source.snapshotId()
+                                    )?.endsWith(`@${phasedRunner.baseRevision}`),
+                            ));
+                    if (baseOk) {
+                        let workspace = await current.vcs.ensureCleanWorkspace();
+                        const businessClean = isBusinessCleanIgnoringReviewTmp(workspace);
+                        let reviewData = businessClean
+                            ? await scheduledReviewDataStatus(current)
+                            : undefined;
+                        const onlyOwnedResidue =
+                            businessClean &&
+                            reviewData !== undefined &&
+                            (!workspace.clean || !reviewData.clean) &&
+                            reviewData.allPaths.every((p) =>
+                                isOwnedAuditTempPath(p, phasedRunner.auditId),
+                            );
+                        if (onlyOwnedResidue) {
+                            if (options?.discardUnpublishedAudit === true) {
+                                await safeRemoveOwnedAuditDir(
+                                    current.root,
+                                    `.ai-review/audits/${phasedRunner.auditId}`,
+                                );
+                                await safeRemoveOwnedAuditDir(current.root, '.ai-review/.tmp');
+                                workspace = await current.vcs.ensureCleanWorkspace();
+                                reviewData = await scheduledReviewDataStatus(current);
+                            } else {
+                                diagnostic = `工作副本仅残留本轮未交付审查目录（.ai-review/audits/${phasedRunner.auditId}/），未触及业务代码。如需保留请先人工备份，或勾选「同时清理本轮未交付审查目录」后重新核验恢复。`;
+                            }
+                        }
+                        if (workspace.clean && reviewData?.clean) {
+                            this.options.journal.checkpoint(command.commandId, {
+                                phase: 'runner_releasing',
                                 auditId: phasedRunner.auditId,
-                                baseRevision: phasedRunner.baseRevision,
-                                message: '已核验原 Runner 的工作副本安全并释放租约',
-                            },
-                            delivery: { state: 'not_required' },
-                        };
-                        this.options.journal.checkpoint(command.commandId, {
-                            phase: 'finished',
-                            result: recovered,
-                        });
-                        return recovered;
+                            });
+                            if (phasedRunner.state !== 'released')
+                                await runtime.api.leaseTransition(phasedRunner.auditId, 'released');
+                            const recovered: ManagedResult = {
+                                outcome: {
+                                    status: 'ABORTED',
+                                    reason: 'CANCELLED',
+                                    auditId: phasedRunner.auditId,
+                                    baseRevision: phasedRunner.baseRevision,
+                                    message:
+                                        options?.discardUnpublishedAudit === true
+                                            ? '已清理本轮未交付审查目录、核验工作副本安全并释放租约'
+                                            : '已核验原 Runner 的工作副本安全并释放租约',
+                                },
+                                delivery: { state: 'not_required' },
+                            };
+                            this.options.journal.checkpoint(command.commandId, {
+                                phase: 'finished',
+                                result: recovered,
+                            });
+                            return recovered;
+                        }
                     }
                     return {
                         outcome: {
@@ -963,7 +1073,7 @@ export class ManagedOperations {
                     const releaseStarted = checkpoint?.phase === 'session_releasing';
                     if (
                         lease &&
-                        lease.root === runtime.root &&
+                        sameRepoRoot(lease.root, runtime.root) &&
                         lease.trigger === 'manual' &&
                         lease.sessionId === session.sessionId &&
                         !lease.commitOutcomeUnknown &&
@@ -983,10 +1093,35 @@ export class ManagedOperations {
                         ) {
                             diagnostic = '工作副本的版本与原审查基线不一致，请核验变更后重试恢复。';
                         } else {
-                            const workspace = await current.vcs.ensureCleanWorkspace();
-                            const reviewData = workspace.clean
+                            let workspace = await current.vcs.ensureCleanWorkspace();
+                            const businessClean = isBusinessCleanIgnoringReviewTmp(workspace);
+                            let reviewData = businessClean
                                 ? await scheduledReviewDataStatus(current)
                                 : undefined;
+                            const onlyOwnedResidue =
+                                businessClean &&
+                                reviewData !== undefined &&
+                                (!workspace.clean || !reviewData.clean) &&
+                                reviewData.allPaths.every((p) =>
+                                    isOwnedAuditTempPath(p, lease.auditId),
+                                );
+                            if (onlyOwnedResidue) {
+                                if (options?.discardUnpublishedAudit === true) {
+                                    await safeRemoveOwnedAuditDir(
+                                        current.root,
+                                        `.ai-review/audits/${lease.auditId}`,
+                                    );
+                                    await safeRemoveOwnedAuditDir(current.root, '.ai-review/.tmp');
+                                    workspace = await current.vcs.ensureCleanWorkspace();
+                                    reviewData = await scheduledReviewDataStatus(current);
+                                } else {
+                                    diagnostic = `工作副本仅残留本轮未交付审查目录（.ai-review/audits/${lease.auditId}/），未触及业务代码。如需保留请先人工备份，或勾选「同时清理本轮未交付审查目录」后重新核验恢复。`;
+                                    return {
+                                        outcome: { ...unknownResult(diagnostic).outcome, ...session },
+                                        delivery: { state: 'unknown' },
+                                    };
+                                }
+                            }
                             if (!workspace.clean || !reviewData?.clean) {
                                 const paths = (reviewData?.paths ?? workspace.dirtyPaths).slice(
                                     0,
@@ -1022,7 +1157,9 @@ export class ManagedOperations {
                                     reason: 'CANCELLED',
                                     ...session,
                                     message:
-                                        '已确认会话停止且工作副本无本轮遗留改动，审查占用已释放',
+                                        options?.discardUnpublishedAudit === true
+                                            ? '已确认会话停止、清理本轮未交付审查目录并释放审查占用'
+                                            : '已确认会话停止且工作副本无本轮遗留改动，审查占用已释放',
                                 },
                                 delivery: { state: 'not_required' },
                             };

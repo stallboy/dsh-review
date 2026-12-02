@@ -53,16 +53,25 @@ Host 绑定本轮基线、范围、可用执行器与截止时间。用户关注
 
 ## 4. 发布并交由 Host 收尾
 
-- 按 `deadlineAt` 为发布留出充足时间；时间不足时停止可选扩展，如实记录未完成覆盖。
-- 若外部专业执行器认证或调用失败，本轮改用其他可用执行器或 `dsh-subagent` 兜底。
+- **死线纪律与预算裁剪**：每次工具调用返回的 `clock`（含 `serverNow`、`remainingMinutes`、`shouldWrapUp`）为唯一权威时钟。**不完整但诚实的交付优先于零交付**：
+  - `scan` 返回大量线索时，立即结合剩余窗口估算可执行核验条数，优先核验高风险（P0/P1/P2）线索，对同模块/同根因弱线索可使用 `verify.task.items`（1–3 条小批量）提速，其余线索如实记入 `coverage` 说明未核验；
+  - 当 `clock.shouldWrapUp == true`（剩余不足 25 分钟）时，立即停止新的可选 `verify`/`patch` 扩展，整理已确认发现调用 `publishAuditArtifacts`；剩余不足 10 分钟时 Host 将拒绝新派发 `patch`。
+- 若外部专业执行器认证或调用失败（返回的 `circuitOpenRunners` 标明本轮已熔断），切勿重复派发同一失败执行器，改选其他可用执行器或按节点降级策略处理；若全部确认发现来自单执行器自审自核，在 `coverage` 中如实披露独立性降级。
 - 至少完成一次初审（且当本轮范围存在历史记录时已至少调用一次 `queryAuditHistory`）并结束全部子阶段后，调用 `publishAuditArtifacts` 交付全部已确认发现、覆盖说明、额外要求验证状态与历史复查结论（含对 `awaiting_verification` 项经独立复核的 `resolved` / `confirmed` / `unverified` 核验）。当 `trigger == "scheduled"` 时，`reviewedFindings` 必须覆盖本轮范围内的全部 `awaiting_verification` 项（`resolved` / `confirmed` 须经独立 `verify`，或显式 `unverified` 附具体理由）；存在开放或到期延期项时，`history` 必须交代跟进结果或未覆盖理由。
 - Host 核验全部 `schema_version: 1` 不变量（含唯一 `review.md`、纯索引 `audit.md`、只读补丁预检、非 `.ai-review/` 零残留与 `.ai-review/.tmp/` 已清空）并执行统一归档提交。最终汇报必须以 Host 返回的 `overview`、`reportPath` 与提交状态为准。
 
-## 工具参数速查
+## 工具参数速查（直接传结构化 JSON 对象，严禁随意添加未列出的键）
 
-- `runAuditStage`：`stage` 取 `scan | verify | patch`，`runner` 从 `availableRunners` 选取（外部不可用时用 `dsh-subagent`），`task` 传 JSON 字符串：
-  - `scan.task`：`{ taskScope, scenarios, questions, constraints }`
-  - `verify.task`：`{ subjectId, scenario, navigation, expectationIndexes }`（`subjectId` 可为初审 `leadId` 或待核验历史项的 `findingId`）
-  - `patch.task`：`{ subjectId, auditType, allowedPaths, acceptance, gateCommands, optionId?, approach?, findingId? }`
+- `runAuditStage`：`stage` 取 `scan | verify | patch`，`runner` 从 `availableRunners` 选取（避开 `circuitOpenRunners`），`task` 直接传对象：
+  - `scan.task`：`{ "taskScope": ["."], "scenarios": ["..."], "questions": ["..."], "constraints": ["..."] }`
+    - `taskScope` 必须是**字符串数组**（仓库相对路径，勿带尾斜杠，全仓传 `["."]`）。
+  - `verify.task`（单条，防推理泄漏仅放行以下 4 键）：
+    `{ "subjectId": "L001", "scenario": "简短单行中性场景（≤120字）", "navigation": { "path": "packages/foo/src/bar.ts", "line": 42, "symbol": "fnName" }, "expectationIndexes": [0] }`
+    - `navigation` 必须是对象 `{ path, line?, symbol? }` 或其长度 1–12 的数组，**严禁传字符串或 `files`/`pointers` 等额外键**；
+    - `expectationIndexes` 必须是对应 `extraRequirements` 的**非负整数下标数组**（无额外要求时传 `[]`，**严禁传文本字符串**）。
+  - `verify.task`（同模块小批量，1–3 条已登记线索）：
+    `{ "items": [{ "subjectId": "L002", "scenario": "...", "navigation": { "path": "..." }, "expectationIndexes": [] }] }`
+  - `patch.task`：`{ "subjectId": "L001", "auditType": "bugfix", "allowedPaths": ["packages/foo/src/bar.ts"], "acceptance": ["验收条件1", "验收条件2"], "gateCommands": ["npm test"], "optionId": "l001-fix", "approach": "可选思路" }`
+    - `allowedPaths`、`acceptance`、`gateCommands` 均必须是**字符串数组**。
 - `queryAuditHistory`：只读分页查询历史，参数均为可选：`{ disposition?, hasRejectionHistory?, module?, pathPrefix?, findingId?, limit? (默认 50，上限 100), offset? (默认 0) }`；`disposition` 取 `undecided | accept_as_is | defer | human_takeover | awaiting_verification | applied | resolved`。返回 `{ total, returned, truncated, nextOffset, windowDays, availableModules, countsByDisposition, untrustedDataNotice, items }`。
-- `publishAuditArtifacts`：`publication` 传 JSON 字符串，包含 `findings`、`coverage`、`requirements`、`history` 与可选 `reviewedFindings`。每条 finding 包含 `subjectId`、`title`、`module?`、`auditType?`、`tags?`、`priority`、`kind`（`repair | confirm | deferred`）、`summary?`、`rootCause?`、`decision?`、`dependsOn?`、`repairPlan` 与既有问题原 `findingId?`。
+- `publishAuditArtifacts`：`publication` 直接传对象，包含 `findings`、`coverage`、`requirements`、`history` 与可选 `reviewedFindings`。每条 finding 包含 `subjectId`、`title`、`module?`、`auditType?`、`tags?`、`priority`、`kind`（`repair | confirm | deferred`）、`summary?`、`rootCause?`、`decision?`、`dependsOn?`、`repairPlan` 与既有问题原 `findingId?`。

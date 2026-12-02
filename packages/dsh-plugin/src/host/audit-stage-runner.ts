@@ -9,9 +9,11 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { AuditStage } from './audit-prompts.js';
+import { debugLog } from './debug-log.js';
 import { DshEventStreamParser, parseJsonPayload } from './dsh-stream.js';
 import { splitCommandLine } from './runner.js';
 import { commandExists, runProcess } from './shell.js';
+import type { StageFallbackPolicy } from './types.js';
 
 export type AuditExecutor = 'codex' | 'claude' | 'claude-code' | 'dsh-subagent';
 
@@ -31,6 +33,10 @@ export interface StageRunRequest {
     timeoutMs: number;
     signal: AbortSignal;
     dshCommand?: string;
+    /** 外部执行器降级策略：on_failure（失败后降级，默认）/ direct（直接降级）/ never（禁止降级）。 */
+    fallbackPolicy?: StageFallbackPolicy;
+    /** DSH 桌面宿主注入的进程内独立子会话执行器（仅策略允许降级或 direct 时调用）。 */
+    hostSubagent?: (request: StageRunRequest) => Promise<StageRunOutcome>;
     onLog?: (line: string) => void;
     /** 外部执行器失败准备降级至 dsh-subagent 前的前置钩子，用于核验基线未漂移并还原脏工作区。 */
     beforeFallback?: () => Promise<void>;
@@ -41,6 +47,7 @@ export interface StageRunOutcome {
     output?: unknown;
     executorUsed?: AuditExecutor;
     degradedFrom?: AuditExecutor;
+    degradedReason?: 'auth' | 'unavailable' | 'timeout' | 'aborted' | 'invalid_output' | 'failed';
     diagnostic?: string;
     reason?: 'auth' | 'unavailable' | 'timeout' | 'aborted' | 'invalid_output' | 'failed';
 }
@@ -61,14 +68,21 @@ export function normalizeExecutorName(raw: string): AuditExecutor {
     return 'dsh-subagent';
 }
 
-/** 探测已配置的外部专业执行器与本 Harness 子代理的实时可用状态。 */
+export interface ProbeStageExecutorOptions {
+    hasHostSubagent?: boolean;
+    fallbackPolicy?: StageFallbackPolicy;
+}
+
+/** 探测已配置的外部专业执行器与本 Harness 子代理的实时可用状态（诚实探测，不再对不可用入口虚假承诺）。 */
 export function probeStageExecutors(
     configured: readonly string[],
     dshCommand = '',
+    options: ProbeStageExecutorOptions = {},
 ): {
     executors: ExecutorProbeStatus[];
     availableRunners: AuditExecutor[];
 } {
+    const policy = options.fallbackPolicy ?? 'on_failure';
     const executors: ExecutorProbeStatus[] = [];
     const availableRunners: AuditExecutor[] = [];
     const seen = new Set<string>();
@@ -77,6 +91,14 @@ export function probeStageExecutors(
         const name = normalizeExecutorName(raw);
         if (name === 'dsh-subagent' || seen.has(name)) continue;
         seen.add(name);
+        if (policy === 'direct') {
+            executors.push({
+                name,
+                status: 'unavailable',
+                reason: '节点配置为直接降级模式（stageFallbackPolicy=direct），跳过外部执行器',
+            });
+            continue;
+        }
         const bin = name === 'codex' ? 'codex' : 'claude';
         if (commandExists(bin)) {
             executors.push({ name, status: 'available' });
@@ -85,25 +107,67 @@ export function probeStageExecutors(
             executors.push({
                 name,
                 status: 'unavailable',
-                reason: `未检测到 ${bin} 可执行文件，将自动降级为本 Harness 独立子代理`,
+                reason:
+                    policy === 'never'
+                        ? `未检测到 ${bin} 可执行文件（节点策略禁止自动降级）`
+                        : `未检测到 ${bin} 可执行文件，失败时将按策略尝试降级`,
             });
         }
     }
 
     const dshBin = splitCommandLine(dshCommand.trim())[0] || 'dsh';
-    if (commandExists(dshBin)) {
-        executors.push({ name: 'dsh-subagent', status: 'available' });
+    const cliAvailable = commandExists(dshBin);
+    const hostAvailable = options.hasHostSubagent === true;
+
+    if (policy === 'never') {
+        executors.push({
+            name: 'dsh-subagent',
+            status: 'unavailable',
+            reason: '节点配置禁止降级为本 Harness 子代理（stageFallbackPolicy=never）',
+        });
+    } else if (cliAvailable || hostAvailable) {
+        executors.push({
+            name: 'dsh-subagent',
+            status: 'available',
+            ...(hostAvailable && !cliAvailable ? { reason: '通过 DSH 桌面宿主内建子会话提供' } : {}),
+        });
         availableRunners.push('dsh-subagent');
     } else {
         executors.push({
             name: 'dsh-subagent',
-            status: 'degraded',
-            reason: `未在 PATH 检测到 ${dshBin}（若在 DSH 宿主内运行仍由宿主提供子代理能力）`,
+            status: 'unavailable',
+            reason: `未在 PATH 检测到 ${dshBin} 且当前无可用桌面宿主子会话入口`,
         });
-        availableRunners.push('dsh-subagent');
     }
 
     return { executors, availableRunners };
+}
+
+const BANNER_LINE_PATTERN =
+    /^(?:-{3,}|={3,}|OpenAI Codex\b|workdir:|model:|provider:|approval:|sandbox:|reasoning\b|session id:)/i;
+const ERROR_SIGNAL_PATTERN =
+    /\b(?:error|failed|fatal|timeout|timed out|unauthorized|forbidden|denied|exception|panic|401|403|429|5\d\d)\b|失败|超时|拒绝|错误/i;
+
+/** 提取外部执行器失败的尾部有效诊断，过滤前置启动 banner 并保留末尾关键报错信息。 */
+export function extractFailureDiagnostic(
+    stdoutLines: readonly string[],
+    stderr: string,
+    maxChars = 600,
+): string {
+    const rawLines = [...stderr.split(/\r?\n/), ...stdoutLines]
+        .map((line) => line.trim())
+        .filter(Boolean);
+    const meaningful = rawLines.filter((line) => !BANNER_LINE_PATTERN.test(line));
+    const errorLines = meaningful.filter((line) => ERROR_SIGNAL_PATTERN.test(line));
+    const source =
+        errorLines.length > 0
+            ? errorLines.slice(-8)
+            : meaningful.length > 0
+              ? meaningful.slice(-8)
+              : rawLines.slice(-8);
+    const joined = source.join('\n').trim();
+    if (joined.length <= maxChars) return joined;
+    return `…${joined.slice(-maxChars)}`;
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
@@ -169,17 +233,26 @@ async function runExternalExecutor(
 
         const combined = `${stdoutTail.join('\n')}\n${result.stderr}`;
         if (result.code !== 0) {
+            const summary = extractFailureDiagnostic(stdoutTail, result.stderr, 600);
+            debugLog('audit-stage-runner', '外部执行器非零退出', {
+                executor,
+                stage: request.stage,
+                code: result.code,
+                diagnostic: summary,
+                stderrTail: result.stderr.trim().slice(-2000),
+                stdoutTail: stdoutTail.slice(-20).join('\n').slice(-2000),
+            });
             if (/unauthorized|auth|api[_ -]?key|login|token|credential|401|403/i.test(combined)) {
                 return {
                     ok: false,
                     reason: 'auth',
-                    diagnostic: `${executor} 鉴权不可用：${combined.trim().slice(0, 300)}`,
+                    diagnostic: `${executor} 鉴权不可用：${summary}`,
                 };
             }
             return {
                 ok: false,
                 reason: 'failed',
-                diagnostic: `${executor} 退出码 ${String(result.code)}：${combined.trim().slice(0, 300)}`,
+                diagnostic: `${executor} 退出码 ${String(result.code)}：${summary}`,
             };
         }
 
@@ -210,10 +283,17 @@ async function runNativeHarnessSubagent(request: StageRunRequest): Promise<Stage
     const tokens = splitCommandLine(request.dshCommand?.trim() || 'dsh');
     const bin = tokens[0] ?? 'dsh';
     if (!commandExists(bin)) {
+        if (request.hostSubagent) {
+            request.onLog?.('[dsh-subagent] 通过 DSH 桌面宿主内建独立子会话执行当前阶段');
+            const hostRes = await request.hostSubagent({ ...request, runner: 'dsh-subagent' });
+            return hostRes.ok
+                ? { ...hostRes, executorUsed: hostRes.executorUsed ?? 'dsh-subagent' }
+                : hostRes;
+        }
         return {
             ok: false,
             reason: 'unavailable',
-            diagnostic: `未检测到本 Harness 子代理入口：${bin}`,
+            diagnostic: `未检测到本 Harness 子代理入口：${bin}（且无可用桌面宿主子会话）`,
         };
     }
     const promptWithSchema = [
@@ -254,10 +334,16 @@ async function runNativeHarnessSubagent(request: StageRunRequest): Promise<Stage
     if (result.aborted) return { ok: false, reason: 'aborted', diagnostic: '子代理阶段已取消' };
     if (result.timedOut) return { ok: false, reason: 'timeout', diagnostic: '子代理阶段超时' };
     if (result.code !== 0) {
+        const summary = extractFailureDiagnostic(stdoutTail, result.stderr, 600);
+        debugLog('audit-stage-runner', 'dsh-subagent 非零退出', {
+            stage: request.stage,
+            code: result.code,
+            diagnostic: summary,
+        });
         return {
             ok: false,
             reason: 'failed',
-            diagnostic: `dsh-subagent 退出码 ${String(result.code)}：${(result.stderr || stdoutTail.join('\n')).trim().slice(0, 300)}`,
+            diagnostic: `dsh-subagent 退出码 ${String(result.code)}：${summary}`,
         };
     }
     const parsed = streamParser.extractJsonOutput();
@@ -272,13 +358,34 @@ async function runNativeHarnessSubagent(request: StageRunRequest): Promise<Stage
 }
 
 /**
- * 默认分阶段执行器：
- * 优先调用请求指定的外部专业执行器（codex / claude）；
- * 若不可用、鉴权失败或拉起失败，自动优雅降级至本 Harness 独立子代理（dsh-subagent）。
+ * 默认分阶段执行器（AC-RUNNER-01 / SPEC §5.4）：
+ * 按 stageFallbackPolicy 控制外部执行器与本 Harness 子代理的协作策略：
+ * - on_failure（默认）：优先外部执行器，仅失败/不可用时还原工作区并降级至本 Harness 子代理；
+ * - direct：跳过外部 CLI，直接使用本 Harness 子代理；
+ * - never：严禁自动降级至本 Harness 子代理，外部失败直接返回完整诊断。
  */
 export async function executeAuditCli(request: StageRunRequest): Promise<StageRunOutcome> {
     const normalized = normalizeExecutorName(request.runner);
+    const policy = request.fallbackPolicy ?? 'on_failure';
+
+    if (policy === 'direct') {
+        const directResult = await runNativeHarnessSubagent({
+            ...request,
+            runner: 'dsh-subagent',
+        });
+        return normalized !== 'dsh-subagent'
+            ? { ...directResult, degradedFrom: normalized }
+            : directResult;
+    }
+
     if (normalized === 'dsh-subagent') {
+        if (policy === 'never') {
+            return {
+                ok: false,
+                reason: 'unavailable',
+                diagnostic: '当前节点策略禁止降级使用本 Harness 子代理（stageFallbackPolicy=never）',
+            };
+        }
         return runNativeHarnessSubagent(request);
     }
 
@@ -288,7 +395,14 @@ export async function executeAuditCli(request: StageRunRequest): Promise<StageRu
         return primary;
     }
 
-    // 外部专业执行器不可用 / 鉴权失败 / 异常时，先完成基线核验与工作区还原，再优雅降级至本 Harness 独立子代理。
+    if (policy === 'never') {
+        return {
+            ...primary,
+            diagnostic: `${primary.diagnostic ?? primary.reason ?? '外部执行器失败'}（节点策略 stageFallbackPolicy=never，已禁止自动降级）`,
+        };
+    }
+
+    // 外部专业执行器不可用 / 鉴权失败 / 异常时，先完成基线核验与工作区还原，再按策略降级至本 Harness 独立子代理。
     request.onLog?.(
         `[降级] 外部执行器 ${normalized} 不可用（${primary.diagnostic ?? primary.reason ?? 'unknown'}），降级使用本 Harness 独立子代理`,
     );
@@ -297,6 +411,7 @@ export async function executeAuditCli(request: StageRunRequest): Promise<StageRu
     return {
         ...fallback,
         degradedFrom: normalized,
+        ...(primary.reason ? { degradedReason: primary.reason } : {}),
         diagnostic: fallback.ok
             ? `由 ${normalized} 自动降级至 dsh-subagent 完成（原原因：${primary.diagnostic ?? primary.reason ?? 'unavailable'}）`
             : `外部执行器 ${normalized} 失败（${primary.diagnostic ?? ''}），且降级 dsh-subagent 失败（${fallback.diagnostic ?? ''}）`,

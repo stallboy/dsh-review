@@ -37,6 +37,8 @@ export interface Loader {
     load(spec: { id: string; factory: (require: (id: string) => unknown) => unknown }): void;
 }
 
+export type StageFallbackPolicy = 'on_failure' | 'direct' | 'never';
+
 /** 节点本地执行配置（SPEC §6.4 / AC-SETTINGS-01）。 */
 export interface NodeExecutionSettings {
     shadowGitRoot: string;
@@ -44,6 +46,7 @@ export interface NodeExecutionSettings {
     dshCommand: string;
     externalCommand: string;
     stageExecutors: string[];
+    stageFallbackPolicy?: StageFallbackPolicy;
     autoFixOnFailure: boolean;
     gateTimeoutMs: number;
     syncBeforeApprove: boolean;

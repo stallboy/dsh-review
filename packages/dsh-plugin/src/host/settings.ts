@@ -3,7 +3,13 @@ import { existsSync } from 'node:fs';
 import { mkdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import type { AppSettings, NodeExecutionSettings, RunnerType, VcsType } from './types.js';
+import type {
+    AppSettings,
+    NodeExecutionSettings,
+    RunnerType,
+    StageFallbackPolicy,
+    VcsType,
+} from './types.js';
 
 /** 原子写入 JSON 文件（UUID 临时文件防同毫秒碰撞，失败自动清理）。 */
 export async function atomicWriteJson(filePath: string, value: unknown): Promise<void> {
@@ -19,6 +25,7 @@ export async function atomicWriteJson(filePath: string, value: unknown): Promise
 }
 
 export const DEFAULT_STAGE_EXECUTORS = ['codex', 'claude'] as const;
+export const DEFAULT_STAGE_FALLBACK_POLICY: StageFallbackPolicy = 'on_failure';
 
 export const DEFAULT_EXECUTION_SETTINGS: NodeExecutionSettings = {
     shadowGitRoot: '',
@@ -26,6 +33,7 @@ export const DEFAULT_EXECUTION_SETTINGS: NodeExecutionSettings = {
     dshCommand: '',
     externalCommand: '',
     stageExecutors: [...DEFAULT_STAGE_EXECUTORS],
+    stageFallbackPolicy: DEFAULT_STAGE_FALLBACK_POLICY,
     autoFixOnFailure: true,
     gateTimeoutMs: 600_000,
     syncBeforeApprove: true,
@@ -75,6 +83,12 @@ function normalizeVcs(value: unknown): 'auto' | VcsType {
     return value === 'git' || value === 'svn' ? value : 'auto';
 }
 
+export function normalizeStageFallbackPolicy(value: unknown): StageFallbackPolicy {
+    return value === 'direct' || value === 'never' || value === 'on_failure'
+        ? value
+        : DEFAULT_STAGE_FALLBACK_POLICY;
+}
+
 function normalizeRunner(value: unknown): RunnerType {
     return value === 'dsh' || value === 'manual' || value === 'external' ? value : 'dsh';
 }
@@ -103,6 +117,10 @@ export function normalizeNodeExecutionSettings(
             input['stageExecutors'] === undefined
                 ? [...fallback.stageExecutors]
                 : normalizeStageExecutors(input['stageExecutors']),
+        stageFallbackPolicy:
+            input['stageFallbackPolicy'] === undefined
+                ? (fallback.stageFallbackPolicy ?? DEFAULT_STAGE_FALLBACK_POLICY)
+                : normalizeStageFallbackPolicy(input['stageFallbackPolicy']),
         autoFixOnFailure:
             typeof input['autoFixOnFailure'] === 'boolean'
                 ? input['autoFixOnFailure']
@@ -136,6 +154,9 @@ export function normalizePartialNodeExecutionSettings(
     }
     if (input['stageExecutors'] !== undefined) {
         result.stageExecutors = normalizeStageExecutors(input['stageExecutors']);
+    }
+    if (input['stageFallbackPolicy'] !== undefined) {
+        result.stageFallbackPolicy = normalizeStageFallbackPolicy(input['stageFallbackPolicy']);
     }
     if (typeof input['autoFixOnFailure'] === 'boolean') {
         result.autoFixOnFailure = input['autoFixOnFailure'];

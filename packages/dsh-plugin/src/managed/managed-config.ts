@@ -19,6 +19,7 @@ export type ManagedAuditSessions = Pick<
     | 'stopAuditSession'
     | 'auditSessionTools'
     | 'auditStageExecutor'
+    | 'auditHostSubagent'
     | 'auditStageGates'
 >;
 
