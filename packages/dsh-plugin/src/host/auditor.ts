@@ -78,6 +78,7 @@ export interface HeadlessAuditDeps {
     resolveCredential?: (reference: string) => Promise<string | undefined>;
     stageExecutor?: ExecuteAuditStage;
     hostSubagent?: StageRunRequest['hostSubagent'];
+    hasHostSubagent?: () => boolean;
     stateFilePath?: string;
     scheduledBaseMatches?: () => Promise<boolean>;
     onSeal?: (manifest: StageSeal, issueIds: string[]) => Promise<void>;
@@ -150,6 +151,7 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
         ...(settings.dshCommand ? { dshCommand: settings.dshCommand } : {}),
         ...(deps.stageExecutor ? { executor: deps.stageExecutor } : {}),
         ...(deps.hostSubagent ? { hostSubagent: deps.hostSubagent } : {}),
+        ...(deps.hasHostSubagent ? { hasHostSubagent: deps.hasHostSubagent } : {}),
         ...(deps.stateFilePath ? { stateFilePath: deps.stateFilePath } : {}),
         onLog: log,
         onSeal: async (manifest, issueIds) => {

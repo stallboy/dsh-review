@@ -153,6 +153,7 @@ export class ManagedNode {
     >();
     private readonly background = new Map<string, { projectId: string; promise: Promise<void> }>();
     private readonly lastSync = new Map<string, number>();
+    private readonly snapshotErrors = new Map<string, string>();
     private timer: ReturnType<typeof setInterval> | null = null;
     private registered = false;
     private registrationKey = '';
@@ -386,6 +387,10 @@ export class ManagedNode {
             scheduledAuditWorkspaces,
             supportsScheduledAuditNotes: true,
             ...(this.capabilities?.workspaceIssues ? { workspaceIssues } : {}),
+            snapshotErrors: [...this.snapshotErrors.entries()].map(([projectId, message]) => ({
+                projectId,
+                message,
+            })),
         });
         if (this.stopping) return;
         const nowMs = this.clock().getTime();
@@ -601,8 +606,10 @@ export class ManagedNode {
                             instanceId: this.instanceId,
                             snapshot,
                         });
+                        this.snapshotErrors.delete(project.projectId);
                     } catch (error) {
                         const msg = error instanceof Error ? error.message : String(error);
+                        this.snapshotErrors.set(project.projectId, msg.slice(0, 400));
                         throw new Error(`项目 ${project.name} 快照同步失败：${msg}`);
                     }
                     this.lastSync.set(project.projectId, this.clock().getTime());

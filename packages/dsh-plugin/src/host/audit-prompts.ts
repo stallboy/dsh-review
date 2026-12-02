@@ -14,6 +14,7 @@ export const AUDIT_PROMPT_FIELDS: Readonly<Record<AuditTemplate, readonly string
         'reportPath',
         'executionMode',
         'availableRunners',
+        'stageFallbackPolicy',
         'ownerRouting',
         'history',
         'focus',

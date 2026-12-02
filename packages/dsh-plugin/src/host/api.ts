@@ -233,6 +233,9 @@ export class ReviewApi implements ApiHost {
             settings,
             ...(this.deps.auditStageExecutor ? { executor: this.deps.auditStageExecutor } : {}),
             ...(this.deps.auditHostSubagent ? { hostSubagent: this.deps.auditHostSubagent } : {}),
+            ...(this.deps.hasAuditHostSubagent
+                ? { hasHostSubagent: this.deps.hasAuditHostSubagent }
+                : {}),
             signal,
             log: (line) => onProgress?.('self-test', line),
         });

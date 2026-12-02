@@ -58,6 +58,7 @@ export interface ArtifactFs {
 
 export class Snapshots {
     private readonly fs: ArtifactFs;
+    private readonly syncErrors = new Map<string, string>();
 
     constructor(
         private readonly database: CentralDatabase,
@@ -65,6 +66,24 @@ export class Snapshots {
         fs: Partial<ArtifactFs> = {},
     ) {
         this.fs = { mkdir, readFile, rename, stat, unlink, writeFile, ...fs };
+    }
+
+    setNodeSyncErrors(
+        nodeId: string,
+        errors: ReadonlyArray<{ projectId: string; message: string }>,
+    ): void {
+        const owned = new Set(this.database.listProjects(nodeId).map((p) => p.projectId));
+        const incoming = new Map<string, string>();
+        for (const item of errors) {
+            if (owned.has(item.projectId)) {
+                incoming.set(item.projectId, item.message.slice(0, 400));
+            }
+        }
+        for (const projectId of owned) {
+            const msg = incoming.get(projectId);
+            if (msg) this.syncErrors.set(projectId, msg);
+            else this.syncErrors.delete(projectId);
+        }
     }
 
     get(projectId: string): ProjectSnapshot | null {
@@ -111,6 +130,7 @@ export class Snapshots {
                     JSON.stringify(snapshot),
                     db.now(),
                 );
+            this.syncErrors.delete(snapshot.projectId);
             this.pruneProjectQueries(snapshot.projectId, snapshot, {
                 configChanged: Boolean(
                     old && old.projectConfigRevision !== snapshot.projectConfigRevision,
@@ -248,6 +268,7 @@ export class Snapshots {
                     ? 'synced'
                     : 'stale',
             ...(workspaceIssue ? { workspaceIssue } : {}),
+            ...(this.syncErrors.get(projectId) ? { syncError: this.syncErrors.get(projectId) } : {}),
             ...(recoveryCommand ? { recoveryCommand } : {}),
             writable: Boolean(
                 project.enabled &&

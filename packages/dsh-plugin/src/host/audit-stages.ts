@@ -157,6 +157,7 @@ export interface AuditStageSessionOptions {
     stageExecutors: readonly string[];
     stageFallbackPolicy?: StageFallbackPolicy;
     hostSubagent?: StageRunRequest['hostSubagent'];
+    hasHostSubagent?: () => boolean;
     stateFilePath?: string;
     dshCommand?: string;
     executor?: ExecuteAuditStage;
@@ -628,8 +629,11 @@ export class AuditStageSession {
         executionMode: 'session' | 'headless' | 'manual',
     ): Promise<string> {
         const [reviewers, history] = await Promise.all([this.getReviewers(), this.getHistory()]);
+        const hostSubagentAvailable = this.options.hasHostSubagent
+            ? this.options.hasHostSubagent()
+            : Boolean(this.options.hostSubagent);
         const probe = probeStageExecutors(this.options.stageExecutors, this.options.dshCommand, {
-            hasHostSubagent: Boolean(this.options.hostSubagent),
+            hasHostSubagent: hostSubagentAvailable,
             ...(this.options.stageFallbackPolicy
                 ? { fallbackPolicy: this.options.stageFallbackPolicy }
                 : {}),
@@ -652,6 +656,7 @@ export class AuditStageSession {
             reportPath,
             executionMode,
             availableRunners: probe.availableRunners,
+            stageFallbackPolicy: this.options.stageFallbackPolicy ?? 'on_failure',
             ownerRouting: {
                 defaultOwner: reviewers.defaultOwner,
                 ruleCount: reviewers.rules.length,
@@ -670,12 +675,15 @@ export class AuditStageSession {
         const params = parseAuditHistoryQueryParams(rawQuery);
         const history = await this.getHistory();
         this.historyQueryCount += 1;
-        return queryAuditHistoryEnvelope(
-            history.allCandidates,
-            this.options.scope,
-            params,
-            history.windowDays,
-        );
+        return {
+            ...queryAuditHistoryEnvelope(
+                history.allCandidates,
+                this.options.scope,
+                params,
+                history.windowDays,
+            ),
+            clock: this.buildClock(),
+        };
     }
 
     /** 在当前基线上独立核验代码证据（路径、行号与精确原文子串）。 */
@@ -737,7 +745,7 @@ export class AuditStageSession {
     private async verifyArtifactList(
         rawList: unknown,
     ): Promise<{ valid: VerifiedArtifact[]; errors: string[] }> {
-        if (rawList === undefined) return { valid: [], errors: [] };
+        if (rawList === undefined || rawList === null) return { valid: [], errors: [] };
         if (!Array.isArray(rawList)) return { valid: [], errors: ['artifacts 必须是数组'] };
         const valid: VerifiedArtifact[] = [];
         const errors: string[] = [];
@@ -996,6 +1004,9 @@ export class AuditStageSession {
             let stopUnknown = false;
             let cleanupAttempted = false;
             let skipCatchCleanup = false;
+            const hostSubagentAvailable = this.options.hasHostSubagent
+                ? this.options.hasHostSubagent()
+                : Boolean(this.options.hostSubagent);
             await this.options.onStageStateChange?.(true);
             try {
                 const outcome = await execute({
@@ -1009,7 +1020,7 @@ export class AuditStageSession {
                     signal,
                     ...(this.options.dshCommand ? { dshCommand: this.options.dshCommand } : {}),
                     fallbackPolicy,
-                    ...(this.options.hostSubagent
+                    ...(hostSubagentAvailable && this.options.hostSubagent
                         ? { hostSubagent: this.options.hostSubagent }
                         : {}),
                     ...(this.options.onLog ? { onLog: this.options.onLog } : {}),
@@ -2334,6 +2345,17 @@ export class AuditStageSession {
             existingAudits.find((a) => !a.parseError && a.auditId !== this.options.auditId)
                 ?.auditId ?? null;
 
+        const unverifiedIds = [...this.leads.keys()].filter((id) => !this.verified.has(id));
+        const finalCoverageLines = [...coverageLines];
+        if (
+            unverifiedIds.length > 0 &&
+            !finalCoverageLines.some((line) => line.includes('未完成独立复核'))
+        ) {
+            finalCoverageLines.push(
+                `未完成独立复核的悬置线索（未采信为正式问题）：${unverifiedIds.join(', ')}`,
+            );
+        }
+
         const built = await buildIssuePublication(this.options.root, {
             auditId: this.options.auditId,
             baseRevision: this.options.baseRevision,
@@ -2346,7 +2368,7 @@ export class AuditStageSession {
             ...(this.options.source ? { source: this.options.source } : {}),
             findings,
             reviewedExternal,
-            coverageLines,
+            coverageLines: finalCoverageLines,
             requirementLines,
             historyLines,
         });

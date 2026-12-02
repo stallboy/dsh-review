@@ -522,6 +522,15 @@ export function validateSnapshot(value: unknown): ProjectSnapshot {
         ) {
             throw new ProtocolError('bad_request', '无效协议字段：auditLease.targetPath');
         }
+        const normalizedLeaseTarget = rawTargetPath.trim().replaceAll('\\', '/');
+        if (
+            normalizedLeaseTarget &&
+            (normalizedLeaseTarget.startsWith('/') ||
+                /^[A-Za-z]:/.test(normalizedLeaseTarget) ||
+                normalizedLeaseTarget.split('/').includes('..'))
+        ) {
+            throw new ProtocolError('bad_request', '无效协议字段：auditLease.targetPath');
+        }
         auditLease = {
             auditId: textValue(auditLeaseInput.auditId, 'auditLease.auditId', 120),
             state: leaseState,

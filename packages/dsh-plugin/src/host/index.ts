@@ -378,17 +378,50 @@ async function runDshHostSubagent(
 
     let sessionId = '';
     try {
-        const created = await controller.create({ cwd: request.cwd });
+        // 优先匹配已登记的 DSH 工作区（确保继承项目上下文与分组），临时仓库（如自检）回退 cwd。
+        let matchedWorkspaceId: string | undefined;
+        try {
+            const registry = host.get('workspaceRegistry') as WorkspaceRegistryLike | undefined;
+            if (registry) {
+                const targetReal = await realpath(request.cwd).catch(() => path.resolve(request.cwd));
+                const byPath = await registry.resolveByPath?.(request.cwd).catch(() => undefined);
+                if (byPath?.path) {
+                    const byPathReal = await realpath(byPath.path).catch(() => path.resolve(byPath.path));
+                    if (sameRepoRoot(byPathReal, targetReal)) matchedWorkspaceId = byPath.id;
+                }
+                if (!matchedWorkspaceId && typeof registry.list === 'function') {
+                    for (const ws of registry.list()) {
+                        const wsReal = await realpath(ws.path).catch(() => path.resolve(ws.path));
+                        if (sameRepoRoot(wsReal, targetReal)) {
+                            matchedWorkspaceId = ws.id;
+                            break;
+                        }
+                    }
+                }
+            }
+        } catch {
+            matchedWorkspaceId = undefined;
+        }
+        const created = matchedWorkspaceId
+            ? await controller.create({ workspaceId: matchedWorkspaceId })
+            : await controller.create({ cwd: request.cwd });
         sessionId = typeof created?.sessionId === 'string' ? created.sessionId : '';
         if (!sessionId) {
             return { ok: false, reason: 'failed', diagnostic: 'DSH 宿主创建子会话未返回 sessionId' };
         }
+        debugLog('host-subagent', '已创建宿主内建子会话', {
+            stage: request.stage,
+            sessionId,
+            workspaceId: matchedWorkspaceId ?? null,
+            cwd: request.cwd,
+        });
         await controller
             .rename?.({ sessionId, title: `审查子阶段（${request.stage}）` })
             .catch(() => undefined);
+        const promptRequestId = `dsh-stage-${randomUUID()}`;
         const prompted = await controller.prompt(
             {
-                requestId: `dsh-stage-${randomUUID()}`,
+                requestId: promptRequestId,
                 sessionId,
                 mode: 'queue',
                 content: [{ type: 'text', text: promptWithSchema }],
@@ -404,8 +437,32 @@ async function runDshHostSubagent(
                 { sessionId, timeoutMs: Math.min(30_000, left), maxMessages: 1 },
                 combinedSignal,
             );
-            if (!waited.state.active || (waited.reason === 'idle' && !waited.state.running)) {
-                break;
+            const state = waited.state as {
+                active?: boolean;
+                running?: boolean;
+                queue?: unknown[] | null;
+                pendingInput?: unknown[];
+            };
+            if (!state.active) break;
+            if (waited.reason === 'input-required') {
+                debugLog('host-subagent', '宿主子会话暂停等待交互审批', {
+                    stage: request.stage,
+                    sessionId,
+                });
+                return {
+                    ok: false,
+                    reason: 'failed',
+                    diagnostic:
+                        'DSH 宿主内建子会话因需要交互审批而暂停，无法在非交互阶段自动继续（请检查桌面权限预设或在节点配置中设置 dshCommand）',
+                };
+            }
+            const queueEmpty = !Array.isArray(state.queue) || state.queue.length === 0;
+            const pendingEmpty =
+                !Array.isArray(state.pendingInput) || state.pendingInput.length === 0;
+            if (waited.reason === 'idle' && !state.running && queueEmpty && pendingEmpty) {
+                const evs = agents.get(sessionId)?.session?.snapshotEvents?.(0) ?? [];
+                const hasAssistantReply = evs.some((ev) => ev?.type === 'assistant/message');
+                if (hasAssistantReply) break;
             }
         }
         if (request.signal.aborted) {
@@ -462,12 +519,22 @@ async function runDshHostSubagent(
 function hasHostSubagentCapability(host: AuditSessionHost): boolean {
     const controller = host.get('sessionController') as Record<string, unknown> | undefined;
     const agents = host.get('agents') as Record<string, unknown> | undefined;
-    return (
+    const ok =
         typeof controller?.['create'] === 'function' &&
         typeof controller?.['prompt'] === 'function' &&
         typeof controller?.['wait'] === 'function' &&
-        typeof agents?.['get'] === 'function'
-    );
+        typeof agents?.['get'] === 'function';
+    if (!ok) {
+        debugLog('host-subagent', '运行时探测桌面宿主子会话能力未就绪', {
+            hasController: Boolean(controller),
+            hasCreate: typeof controller?.['create'] === 'function',
+            hasPrompt: typeof controller?.['prompt'] === 'function',
+            hasWait: typeof controller?.['wait'] === 'function',
+            hasAgents: Boolean(agents),
+            hasAgentsGet: typeof agents?.['get'] === 'function',
+        });
+    }
+    return ok;
 }
 
 export function apply(ctx: HostContext): void {
@@ -504,11 +571,12 @@ export function apply(ctx: HostContext): void {
     };
 
     const tools = ctx.get('tools') as AuditToolRegistry | undefined;
+    // 注意：不能在 apply(ctx) 同步阶段提前求值 hasHostSubagentCapability(ctx)，
+    // 因为本插件仅 inject=['webServer']，sessionController 与 agents 可能在稍后挂载，须改为运行时懒探测。
     const stageCapabilities = {
         auditStageExecutor: executeAuditCli,
-        ...(hasHostSubagentCapability(ctx)
-            ? { auditHostSubagent: (request: StageRunRequest) => runDshHostSubagent(ctx, request) }
-            : {}),
+        hasAuditHostSubagent: () => hasHostSubagentCapability(ctx),
+        auditHostSubagent: (request: StageRunRequest) => runDshHostSubagent(ctx, request),
     };
     const auditSessions: ManagedAuditSessions = {
         ...stageCapabilities,

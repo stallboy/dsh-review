@@ -21,6 +21,7 @@ export interface ProjectView {
     freshness: 'not_synced' | 'synced' | 'offline' | 'stale';
     writable: boolean;
     workspaceIssue?: string;
+    syncError?: string;
     recoveryCommand?: { commandId: string; operation: string };
     lastSyncedAt: string | null;
     vcsSnapshot: string | null;
