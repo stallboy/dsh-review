@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import {
     createDshAuditSession,
     runDshHostSubagent,
 } from '../packages/dsh-plugin/dist/index.js';
 import { isExternalAuthFailure } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
+import { canonicalRepoKey } from '../packages/dsh-plugin/dist/host/recovery-store.js';
 
 const CWD = process.cwd();
 
@@ -601,4 +603,15 @@ test('isExternalAuthFailure：不把 429 限额与 usage token 统计误判为�
     assert.equal(isExternalAuthFailure('', '403 Forbidden: permission denied'), true);
     assert.equal(isExternalAuthFailure('Not logged in. Please login first.', ''), true);
     assert.equal(isExternalAuthFailure('expired access token', ''), true);
+});
+
+test('canonicalRepoKey：对尚不存在的子路径仍沿最近存在祖先做 realpath 归一化，保证前缀归属判定一致', () => {
+    const repoKey = canonicalRepoKey(CWD);
+    const missingState = path.join(CWD, '.tmp', 'non-existent-sub', 'mem-state.json');
+    const stateKey = canonicalRepoKey(missingState);
+    assert.equal(stateKey.startsWith(`${repoKey}${path.sep}`), true);
+    assert.equal(
+        stateKey,
+        path.join(repoKey, '.tmp', 'non-existent-sub', 'mem-state.json'),
+    );
 });

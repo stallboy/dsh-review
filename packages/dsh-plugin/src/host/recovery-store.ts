@@ -59,16 +59,25 @@ interface PersistedRecoveryFile {
 
 export function canonicalRepoKey(repoRoot: string): string {
     const resolved = path.resolve(repoRoot);
-    let canonical = resolved;
-    try {
-        canonical =
-            typeof realpathSync.native === 'function'
-                ? realpathSync.native(resolved)
-                : realpathSync(resolved);
-    } catch {
-        // 路径尚不存在或无法解析符号链接时回退词法归一化结果。
+    let current = resolved;
+    const missing: string[] = [];
+    while (true) {
+        try {
+            const real =
+                typeof realpathSync.native === 'function'
+                    ? realpathSync.native(current)
+                    : realpathSync(current);
+            const full = missing.length > 0 ? path.join(real, ...missing.reverse()) : real;
+            return process.platform === 'win32' ? full.toLowerCase() : full;
+        } catch {
+            const parent = path.dirname(current);
+            if (parent === current) {
+                return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+            }
+            missing.push(path.basename(current));
+            current = parent;
+        }
     }
-    return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
 export function sameRepoRoot(left: string, right: string): boolean {
