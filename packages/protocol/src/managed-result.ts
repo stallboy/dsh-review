@@ -4,7 +4,7 @@
  * 同时保留未知扩展字段以兼容相邻版本滚动升级。
  */
 
-import type { ManagedResult, Operation } from './index.js';
+import type { ManagedResult, Operation } from './execution.js';
 import { ProtocolError, record, textValue } from './primitives.js';
 
 const DELIVERY_STATES = new Set<string>([
@@ -18,7 +18,7 @@ const DELIVERY_STATES = new Set<string>([
 const APPROVAL_OUTCOME_STATUSES = new Set<string>([
     'COMMITTED',
     'REPAIR_FAILED',
-    'FALLBACK_TO_PENDING',
+    'FALLBACK_TO_OPEN',
     'ABORTED',
     'RECOVERY_REQUIRED',
 ]);
@@ -78,7 +78,7 @@ const OPERATION_RESULT_RULES: Readonly<Record<Operation, OperationResultRule>> =
         forbiddenAbortReasons: APPROVAL_FORBIDDEN_ABORT_REASONS,
         requiredReasonByStatus: {
             REPAIR_FAILED: APPROVE_REPAIR_FAILED_REASONS,
-            FALLBACK_TO_PENDING: APPROVE_FALLBACK_REASONS,
+            FALLBACK_TO_OPEN: APPROVE_FALLBACK_REASONS,
         },
     },
     'ai-fix': AI_FIX_RULE,
@@ -90,7 +90,6 @@ const OPERATION_RESULT_RULES: Readonly<Record<Operation, OperationResultRule>> =
     'comments-batch': SYNC_WRITE_RULE,
     'comment-status': SYNC_WRITE_RULE,
     takeover: SYNC_WRITE_RULE,
-    resume: SYNC_WRITE_RULE,
     'finding-decision': SYNC_WRITE_RULE,
     'reviewers-init': SYNC_WRITE_RULE,
     'audit-self-test': {

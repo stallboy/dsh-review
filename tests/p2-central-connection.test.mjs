@@ -249,7 +249,10 @@ test('P2-14a 回归 (AC-CENTRAL-05): 按 QueryKind 白名单过滤缓存键参�
     assert.deepEqual(
         filterQueryParams('findings', {
             scope: 'src',
-            dispositions: 'open',
+            statuses: 'open',
+            paused: 'false',
+            verification: 'in_progress',
+            resolution: 'approved',
             owner: '审核者甲',
             text: 'auth',
             findingId: 'F-1',
@@ -257,7 +260,10 @@ test('P2-14a 回归 (AC-CENTRAL-05): 按 QueryKind 白名单过滤缓存键参�
         }),
         {
             scope: 'src',
-            dispositions: 'open',
+            statuses: 'open',
+            paused: 'false',
+            verification: 'in_progress',
+            resolution: 'approved',
             owner: '审核者甲',
             text: 'auth',
             findingId: 'F-1',

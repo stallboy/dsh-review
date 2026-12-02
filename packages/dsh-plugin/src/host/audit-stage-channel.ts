@@ -71,7 +71,7 @@ export async function openAuditStageChannel(dispatch: AuditStageRequest): Promis
                 '。',
             '只向这个本机入口发送本轮凭据。避免在报告、摘要和计划中输出凭据。',
             '运行阶段发送 {"operation":"runAuditStage","stage":"scan","runner":"codex","task":{...}}，按工具说明填写 task 对象。',
-            '查询历史发送 {"operation":"queryAuditHistory"}，可选字段：disposition、hasRejectionHistory、module、pathPrefix、findingId、limit（默认 50，上限 100）、offset（默认 0）；严禁把历史拒绝理由透传给 scan/verify。发布发送 {"operation":"publishAuditArtifacts","publication":{...}}。',
+            '查询历史发送 {"operation":"queryAuditHistory"}，可选字段：status（open/human_takeover/rejected/closed）、paused（布尔，对应人工 defer 暂停项）、verification（in_progress/awaiting）、hasRejectionHistory、module、pathPrefix、findingId、limit（默认 50，上限 100）、offset（默认 0）；严禁把历史拒绝理由透传给 scan/verify。发布发送 {"operation":"publishAuditArtifacts","publication":{...}}。',
             '结果在响应的 result 中。发布成功后结束执行，由 Host 确认停止并收尾。',
         ].join('\n'),
         redact: (line) => line.replaceAll(secret, '[阶段凭据]'),

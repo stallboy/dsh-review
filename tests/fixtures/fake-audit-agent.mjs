@@ -48,7 +48,10 @@ updated_at: "2026-10-31T21:00:00+08:00"
 owner: tester
 tags: [math, bug]
 ticket: null
-status: pending
+status: open
+pause: null
+verification: null
+resolution: null
 target_files: [src/math.js]
 record_revision: 1
 patches:

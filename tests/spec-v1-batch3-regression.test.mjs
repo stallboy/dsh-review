@@ -33,7 +33,10 @@ function makeBaseMeta(overrides = {}) {
         owner: 'alice',
         tags: ['net'],
         ticket: null,
-        status: 'pending',
+        status: 'open',
+        pause: null,
+        verification: null,
+        resolution: null,
         targetFiles: ['src/net.js'],
         recordRevision: 2,
         patches: [
@@ -366,7 +369,8 @@ test('Batch 3: GET /findings 支持 awaiting_verification，全部初审失败�
             reviewFixture('ext-done', {
                 baseRevision: JSON.stringify(base),
                 owner: 'alice',
-                status: 'awaiting_verification',
+                status: 'human_takeover',
+                verification: 'awaiting',
                 issueKind: 'confirm',
                 patches: ' []',
                 options: ' []',
@@ -435,15 +439,16 @@ test('Batch 3: GET /findings 支持 awaiting_verification，全部初审失败�
         });
         await api.init();
 
-        // 1) GET /findings?dispositions=awaiting_verification
+        // 1) GET /findings?statuses=human_takeover&verification=awaiting
         const findingsRes = await api.invoke({
             method: 'GET',
             path: '/findings',
-            query: { dispositions: 'awaiting_verification' },
+            query: { statuses: 'human_takeover', verification: 'awaiting' },
         });
         assert.equal(findingsRes.status, 200);
         assert.equal(findingsRes.body.findings.length, 1);
-        assert.equal(findingsRes.body.findings[0].disposition, 'awaiting_verification');
+        assert.equal(findingsRes.body.findings[0].status, 'human_takeover');
+        assert.equal(findingsRes.body.findings[0].verification, 'awaiting');
 
         // 2) POST /audit/session 全部初审阶段失败 -> 空闲收尾返回 RECOVERY_REQUIRED 且不写空报告
         const sessRes = await api.invoke({

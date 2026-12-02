@@ -149,7 +149,12 @@ export class ManagedNode {
     private readonly shutdown = new AbortController();
     private readonly active = new Map<
         string,
-        { projectId: string; operation: string; controller: AbortController; promise: Promise<void> }
+        {
+            projectId: string;
+            operation: string;
+            controller: AbortController;
+            promise: Promise<void>;
+        }
     >();
     private readonly background = new Map<string, { projectId: string; promise: Promise<void> }>();
     private readonly lastSync = new Map<string, number>();

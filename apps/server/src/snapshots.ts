@@ -24,7 +24,16 @@ const QUERY_PARAM_WHITELIST: Record<QueryKind, readonly string[]> = {
     diff: ['id', 'from', 'to', 'optionId', 'patchId'],
     audit: ['id'],
     reviewers: [],
-    findings: ['scope', 'dispositions', 'owner', 'text', 'findingId'],
+    findings: [
+        'scope',
+        'statuses',
+        'paused',
+        'verification',
+        'resolution',
+        'owner',
+        'text',
+        'findingId',
+    ],
 };
 
 /** AC-CENTRAL-05：按 QueryKind 白名单过滤查询参数，避免无关参数放大缓存键。 */
@@ -268,7 +277,9 @@ export class Snapshots {
                     ? 'synced'
                     : 'stale',
             ...(workspaceIssue ? { workspaceIssue } : {}),
-            ...(this.syncErrors.get(projectId) ? { syncError: this.syncErrors.get(projectId) } : {}),
+            ...(this.syncErrors.get(projectId)
+                ? { syncError: this.syncErrors.get(projectId) }
+                : {}),
             ...(recoveryCommand ? { recoveryCommand } : {}),
             writable: Boolean(
                 project.enabled &&

@@ -44,10 +44,11 @@ test('总调度与阶段提示词保留作为数据输入的模板语法且展�
         history: {
             counts: {
                 open: 1,
-                awaitingVerification: 1,
-                dueDeferred: 0,
+                paused: 0,
+                duePaused: 0,
                 humanTakeover: 0,
-                acceptedAsIs: 0,
+                awaitingVerification: 1,
+                rejected: 0,
                 blockingRejections: 0,
             },
             knownModules: ['math'],

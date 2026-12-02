@@ -216,6 +216,6 @@ test('AC-DECISION-01：未知 id / 重复 / 交叉的确认-知悉集合均拒�
         path.join(root, '.ai-review', '2026-11', '20261105-net-decisions', 'review.md'),
         'utf8',
     );
-    assert.match(reviewText, /status: pending/);
+    assert.match(reviewText, /status: open/);
     assert.match(reviewText, /approval: null/);
 });

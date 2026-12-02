@@ -86,7 +86,7 @@ test('Phase 3 (AC-MEMORY-01): queryAuditHistory 跨目录 scopeOverlaps、分页
         commitMessage: 'math: 旧拒恢复项',
         baseRevision: JSON.stringify(base),
         targetFiles: '["src/math.js"]',
-        status: 'pending',
+        status: 'open',
         updatedAt: new Date(Date.now() - 86_400_000).toISOString(),
         decisions: [
             '',
@@ -171,7 +171,7 @@ test('Phase 3 (AC-MEMORY-01): queryAuditHistory 跨目录 scopeOverlaps、分页
     const prompt = await session.buildOrchestratorPrompt('headless');
     assert.doesNotMatch(prompt, /45天前曾忽略/);
     assert.doesNotMatch(prompt, /AAAAAAAAAA/);
-    assert.match(prompt, /"acceptedAsIs": 1/);
+    assert.match(prompt, /"rejected": 1/);
     assert.match(prompt, /"blockingRejections": 1/);
     assert.match(prompt, /"windowDays": 30/);
 
@@ -444,7 +444,7 @@ test('Phase 3 (SPEC §4.1 / I6 / I14): rejected 新证据冻结指纹与原方�
         { action: 'resume_review', reason: '新证据成立，恢复审核' },
         'tester',
     );
-    assert.equal(resumedMeta.status, 'pending');
+    assert.equal(resumedMeta.status, 'open');
     assert.equal(resumedMeta.rejection, null);
     const [rejMonth, rejSlug] = rejId.split('/');
     assert.deepEqual(
@@ -461,7 +461,7 @@ test('Phase 3 (SPEC §4.1 / I6 / I14): rejected 新证据冻结指纹与原方�
         commitMessage: 'math: 判断项扩展键保真',
         baseRevision: JSON.stringify(base),
         targetFiles: '["src/math.js"]',
-        status: 'pending',
+        status: 'open',
         humanDecisions: '\n  - id: h1\n    question: "原问题"\n    custom_vendor_key: keep-me',
     });
     const sourceAfterExtra = await GitHeadCandidateSource.create(root);
@@ -544,7 +544,8 @@ test('Phase 3 (SPEC §4.1 / I6 / I14): rejected 新证据冻结指纹与原方�
 
     const approvedMeta = {
         ...existingRej.meta,
-        status: 'approved',
+        status: 'closed',
+        resolution: 'approved',
         rejection: null,
         approval: {
             optionId: 'opt-a',
@@ -572,7 +573,8 @@ test('Phase 3 (SPEC §4.1 / I6 / I14): rejected 新证据冻结指纹与原方�
     };
     const reusedRetired = {
         ...approvedMeta,
-        status: 'pending',
+        status: 'open',
+        resolution: null,
         recordRevision: 2,
         updatedAt: '2026-11-27T11:00:00Z',
         approval: null,
@@ -607,7 +609,10 @@ test('Phase 3 (I4 / I15 / I20): 仅本轮新补丁跑预检、仅本轮观察验
         commitMessage: 'math: 外部已修复待核验',
         baseRevision: JSON.stringify(base),
         targetFiles: '["src/math.js", "lib/other.js"]',
-        status: 'awaiting_verification',
+        status: 'human_takeover',
+        verification: 'awaiting',
+        decisions:
+            '\n  - action: external_completed\n    actor: tester\n    at: "2026-11-20T01:00:00Z"\n    reason: "外部已修复"',
         observations: [
             '',
             '  - audit_id: 20261120-000000-repo',
@@ -667,7 +672,7 @@ test('Phase 3 (I4 / I15 / I20): 仅本轮新补丁跑预检、仅本轮观察验
                   },
     });
 
-    await session.queryHistory({ disposition: 'awaiting_verification' });
+    await session.queryHistory({ status: 'human_takeover', verification: 'awaiting' });
     await session.runStage(
         'scan',
         'dsh-subagent',
@@ -742,7 +747,8 @@ test('Phase 3 (I4 / I15 / I20): 仅本轮新补丁跑预检、仅本轮观察验
     const afterReview = parseReviewMarkdown(
         await readFile(path.join(root, '.ai-review', awaitId, 'review.md'), 'utf8'),
     );
-    assert.equal(afterReview.meta.status, 'resolved');
+    assert.equal(afterReview.meta.status, 'closed');
+    assert.equal(afterReview.meta.resolution, 'external_verified');
 });
 
 test('Phase 3 (AC-RUNNER-01 / AC-API-01): AuditStopUnknown 不清 stageProcessActive、auditSessionTools=false 返回 412、废止 /fix-session 返回 404 与 local 拒绝 Mode B', async (t) => {
@@ -1212,7 +1218,8 @@ test('R10 回归 (SPEC §9.11 / AC-CENTRAL-SCHEDULE-06): 定时审查显式区�
         commitMessage: 'math: 定时待核验外部完成项',
         baseRevision: JSON.stringify(base),
         targetFiles: '["src/math.js"]',
-        status: 'awaiting_verification',
+        status: 'human_takeover',
+        verification: 'awaiting',
         decisions: [
             '',
             '  - action: human_takeover',
@@ -1232,7 +1239,14 @@ test('R10 回归 (SPEC §9.11 / AC-CENTRAL-SCHEDULE-06): 定时审查显式区�
         commitMessage: 'math: 定时到期延期项',
         baseRevision: JSON.stringify(base),
         targetFiles: '["src/math.js"]',
-        status: 'pending',
+        status: 'open',
+        pause: [
+            '',
+            '  actor: bob',
+            '  at: "2026-11-10T08:00:00Z"',
+            '  reason: "下周复核"',
+            '  review_after: "2026-11-15"',
+        ].join('\n'),
         decisions: [
             '',
             '  - action: defer',
@@ -1249,7 +1263,8 @@ test('R10 回归 (SPEC §9.11 / AC-CENTRAL-SCHEDULE-06): 定时审查显式区�
         commitMessage: 'math: 已程序修复关闭项',
         baseRevision: JSON.stringify(base),
         targetFiles: '["src/math.js"]',
-        status: 'approved',
+        status: 'closed',
+        resolution: 'approved',
         repairAttempts: `\n  - id: 1\n    option_id: opt-a\n    patch_id: 1\n    base_revision: ${JSON.stringify(base)}\n    actor: tester\n    at: "2026-11-12T08:00:00Z"\n    apply_mode: program_strict\n    result: applied\n    restored: false\n    evidence: "ok"`,
         approval: `\n  option_id: opt-a\n  patch_id: 1\n  record_revision: 1\n  repair_attempt_id: 1\n  base_revision: ${JSON.stringify(base)}\n  patch_sha256: "${sha}"\n  approved_by: tester\n  approved_at: "2026-11-12T08:00:00Z"\n  gate_checks: ["node --version"]\n  gate_results:\n    - command: "node --version"\n      exit_code: 0\n      duration_ms: 5\n  confirmed_decisions: []\n  waived_decisions: []`,
     });
@@ -1312,7 +1327,7 @@ test('R10 回归 (SPEC §9.11 / AC-CENTRAL-SCHEDULE-06): 定时审查显式区�
     assert.match(prompt, /"trigger": "scheduled"/);
     assert.match(prompt, /先于全仓 `scan`/);
     assert.match(prompt, /"awaitingVerification": 1/);
-    assert.match(prompt, /"dueDeferred": 1/);
+    assert.match(prompt, /"duePaused": 1/);
 
     // 2) 未查历史直接 scan 被拒绝
     await assert.rejects(
@@ -1344,7 +1359,7 @@ test('R10 回归 (SPEC §9.11 / AC-CENTRAL-SCHEDULE-06): 定时审查显式区�
             { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
             new AbortController().signal,
         ),
-        /awaiting_verification.*sched-ext-awaiting/,
+        /sched-ext-awaiting/,
     );
     assert.deepEqual(stageOrder, [], '未独立 verify 待核验外部完成项前不得执行 scan 执行器');
 
@@ -1444,9 +1459,10 @@ test('R10 回归 (SPEC §9.11 / AC-CENTRAL-SCHEDULE-06): 定时审查显式区�
     const afterReview = parseReviewMarkdown(
         await readFile(path.join(root, '.ai-review', awaitId, 'review.md'), 'utf8'),
     );
-    assert.equal(afterReview.meta.status, 'resolved');
+    assert.equal(afterReview.meta.status, 'closed');
+    assert.equal(afterReview.meta.resolution, 'external_verified');
 
-    // 7) 回归不死锁：若某条 awaiting_verification 的独立 verify 执行器失败，仍计入已尝试不死锁 scan，且 publish 要求显式 unverified 附非空理由
+    // 7) 回归不死锁：若某条 awaiting 项的独立 verify 执行器失败，仍计入已尝试不死锁 scan，且 publish 要求显式 unverified 附非空理由
     const failVerifyId = await writeSharedIssue(root, 'sched-ext-fail-verify', {
         findingId: 'sched-ext-fail-verify',
         module: 'math',
@@ -1454,7 +1470,10 @@ test('R10 回归 (SPEC §9.11 / AC-CENTRAL-SCHEDULE-06): 定时审查显式区�
         commitMessage: 'math: 定时核验失败不死锁项',
         baseRevision: JSON.stringify(newBase),
         targetFiles: '["src/math.js"]',
-        status: 'awaiting_verification',
+        status: 'human_takeover',
+        verification: 'awaiting',
+        decisions:
+            '\n  - action: external_completed\n    actor: tester\n    at: "2026-11-21T08:00:00Z"\n    reason: "外部已修复"',
     });
     const source2 = await GitHeadCandidateSource.create(root);
     const nonDeadlockSession = new AuditStageSession({
@@ -1549,9 +1568,10 @@ test('R10 回归 (SPEC §9.11 / AC-CENTRAL-SCHEDULE-06): 定时审查显式区�
     );
     assert.equal(
         afterUnverified.meta.status,
-        'awaiting_verification',
-        'unverified 外部完成项须保持 awaiting_verification',
+        'human_takeover',
+        'unverified 外部完成项须保持 human_takeover / awaiting',
     );
+    assert.equal(afterUnverified.meta.verification, 'awaiting');
 
     // 8) 手动审查（trigger: 'manual'）不受定时审查前置顺序门禁误伤：仍可直接 scan 后再 verify 外部完成项
     const source3 = await GitHeadCandidateSource.create(root);

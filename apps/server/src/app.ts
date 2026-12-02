@@ -315,7 +315,10 @@ async function buildCentralApp(
         const query = (req.query ?? {}) as Record<string, string | undefined>;
         const items = filterFindingViews(snapshots.get(id)?.findings ?? [], {
             ...(query.scope ? { scope: query.scope } : {}),
-            ...(query.dispositions ? { dispositions: query.dispositions } : {}),
+            ...(query.statuses ? { statuses: query.statuses } : {}),
+            ...(query.paused ? { paused: query.paused } : {}),
+            ...(query.verification ? { verification: query.verification } : {}),
+            ...(query.resolution ? { resolution: query.resolution } : {}),
             ...(query.owner ? { owner: query.owner } : {}),
             ...(query.text ? { text: query.text } : {}),
             ...(query.findingId ? { findingId: query.findingId } : {}),

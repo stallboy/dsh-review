@@ -484,10 +484,14 @@ export async function runDshHostSubagent(
         try {
             const registry = host.get('workspaceRegistry') as WorkspaceRegistryLike | undefined;
             if (registry) {
-                const targetReal = await realpath(request.cwd).catch(() => path.resolve(request.cwd));
+                const targetReal = await realpath(request.cwd).catch(() =>
+                    path.resolve(request.cwd),
+                );
                 const byPath = await registry.resolveByPath?.(request.cwd).catch(() => undefined);
                 if (byPath?.path) {
-                    const byPathReal = await realpath(byPath.path).catch(() => path.resolve(byPath.path));
+                    const byPathReal = await realpath(byPath.path).catch(() =>
+                        path.resolve(byPath.path),
+                    );
                     if (sameRepoRoot(byPathReal, targetReal)) matchedWorkspaceId = byPath.id;
                 }
                 if (!matchedWorkspaceId && typeof registry.list === 'function') {
@@ -508,7 +512,11 @@ export async function runDshHostSubagent(
             : await controller.create({ cwd: request.cwd });
         sessionId = typeof created?.sessionId === 'string' ? created.sessionId : '';
         if (!sessionId) {
-            return { ok: false, reason: 'failed', diagnostic: 'DSH 宿主创建子会话未返回 sessionId' };
+            return {
+                ok: false,
+                reason: 'failed',
+                diagnostic: 'DSH 宿主创建子会话未返回 sessionId',
+            };
         }
         debugLog('host-subagent', '已创建宿主内建子会话', {
             stage: request.stage,
@@ -816,7 +824,12 @@ export function apply(ctx: HostContext): void {
     ctx.effect(
         () => async () => {
             disposed = true;
-            debugLog('host', '插件停止 dispose()', { configured: connection.configured }, pluginDir);
+            debugLog(
+                'host',
+                '插件停止 dispose()',
+                { configured: connection.configured },
+                pluginDir,
+            );
             shutdown.abort();
             removeStageTools?.();
             offConnection();

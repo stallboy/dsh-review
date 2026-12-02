@@ -68,11 +68,14 @@ function candidateFixture(extra = {}) {
         recordRevision: 2,
         updatedAt: 'now',
         owner: '张三',
-        status: 'pending',
+        status: 'open',
+        pause: null,
+        verification: null,
+        resolution: null,
         issueKind: 'repair',
         priority: 'P2',
         title: '测试问题',
-        comments: [{ id: 'old-comment', status: 'unresolved' }],
+        comments: [{ id: 'old-comment', revision: 1, file: '', line: 0, status: 'unresolved' }],
         options: [
             {
                 id: 'opt-a',
@@ -183,6 +186,7 @@ function candidateFixture(extra = {}) {
         time: (item) => item,
         s: {},
         evaluateHumanDecisions: protocol.evaluateHumanDecisions,
+        blockingUnresolvedCommentsForOption: protocol.blockingUnresolvedCommentsForOption,
     });
     const render = () => {
         for (let turn = 0; turn < 2; turn++) {
@@ -332,7 +336,8 @@ test('AC-UI-01 已批准候选展示派生业务提交及三态诊断并保留�
     ]) {
         const view = candidateFixture({
             meta: {
-                status: 'approved',
+                status: 'closed',
+                resolution: 'approved',
                 approval: {
                     optionId: 'opt-a',
                     patchId: 2,

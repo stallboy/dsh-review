@@ -1,13 +1,12 @@
-/** 问题生命周期领域逻辑：8 状态转移、补丁永久封禁、延期暂停、人工处置与视图投影。 */
+/** 问题生命周期领域逻辑：4 业务主状态与互斥子状态转移、补丁永久封禁、人工处置与视图投影。 */
 
 import { createHash } from 'node:crypto';
 import type {
-    FindingDisposition,
     IssueDecision,
-    IssueDecisionAction,
     IssueFindingView,
     IssueSelection,
     PatchEntry,
+    PauseInfo,
     RepairOption,
     ReviewCandidate,
     ReviewFrontmatter,
@@ -23,11 +22,7 @@ export type IssueDecisionRequest =
     | { action: 'external_completed'; reason: string }
     | { action: 'resume_review'; reason: string };
 
-export const COMMENTABLE_STATUSES: ReadonlySet<ReviewStatus> = new Set([
-    'pending',
-    'changes_requested',
-    'repair_failed',
-]);
+export const COMMENTABLE_STATUSES: ReadonlySet<ReviewStatus> = new Set(['open']);
 
 export function sha256Hex(content: Buffer | Uint8Array | string): string {
     return createHash('sha256').update(content).digest('hex');
@@ -64,6 +59,20 @@ export function isPatchBanned(meta: ReviewFrontmatter, optionId: string, patchId
     return bannedOptionPatches(meta).has(patchKey(optionId, patchId));
 }
 
+export function hasFailedAttempt(meta: ReviewFrontmatter): boolean {
+    return meta.repairAttempts.some((attempt) => attempt.result === 'verification_failed');
+}
+
+export function hasUnbannedOption(meta: ReviewFrontmatter): boolean {
+    if (meta.options.length === 0) return false;
+    const banned = bannedOptionPatches(meta);
+    return meta.options.some((option) => !banned.has(patchKey(option.id, option.currentPatch)));
+}
+
+export function allOptionsBanned(meta: ReviewFrontmatter): boolean {
+    return meta.options.length > 0 && !hasUnbannedOption(meta);
+}
+
 /** 所有曾经使用过、且当前已不在 options[] 中的 option_id（含历史批准方案）均视为退役，不得复用。 */
 export function retiredOptionIds(meta: ReviewFrontmatter): Set<string> {
     const active = new Set(meta.options.map((o) => o.id));
@@ -77,33 +86,9 @@ export function retiredOptionIds(meta: ReviewFrontmatter): Set<string> {
     return retired;
 }
 
-/**
- * SPEC §4.1 defer 暂停态判定（无时钟漂移）：
- * 扫描 decisions[] 最后一条影响暂停态的记录；绝不因服务器时钟跨过 review_after 自动解除。
- */
-export function isDeferred(meta: ReviewFrontmatter): boolean {
-    if (!COMMENTABLE_STATUSES.has(meta.status)) return false;
-    for (let index = meta.decisions.length - 1; index >= 0; index -= 1) {
-        const decision = meta.decisions[index];
-        if (!decision) continue;
-        if (decision.action === 'add_repair_hint') continue;
-        return decision.action === 'defer';
-    }
-    return false;
-}
-
-export function latestDeferDecision(meta: ReviewFrontmatter): IssueDecision | undefined {
-    if (!isDeferred(meta)) return undefined;
-    for (let index = meta.decisions.length - 1; index >= 0; index -= 1) {
-        if (meta.decisions[index]?.action === 'defer') return meta.decisions[index];
-    }
-    return undefined;
-}
-
-export function hasUnbannedOption(meta: ReviewFrontmatter): boolean {
-    if (meta.options.length === 0) return false;
-    const banned = bannedOptionPatches(meta);
-    return meta.options.some((option) => !banned.has(patchKey(option.id, option.currentPatch)));
+/** SPEC §4.1：判断问题当前是否处于人工 defer 暂停态（直接读取顶层 pause，绝不随系统时钟静默解除）。 */
+export function isPaused(meta: Pick<ReviewFrontmatter, 'status' | 'pause'>): boolean {
+    return meta.status === 'open' && meta.pause !== null;
 }
 
 export function resolveOptionSelection(
@@ -231,8 +216,8 @@ export function parseDecisionRequest(body: Record<string, unknown>): IssueDecisi
 }
 
 /**
- * AC-STATE-01 / I16 / I20：严格按 SPEC §4.1–§4.2 状态转移矩阵应用人工处置，
- * 就地返回新 ReviewFrontmatter（不修改入参对象）。
+ * AC-STATE-01 / I8 / I16 / I20：严格按 SPEC §4.1–§4.2 状态转移矩阵应用人工处置，
+ * 严格区分 (human_takeover, in_progress) 与 (human_takeover, awaiting)，就地返回新 ReviewFrontmatter。
  */
 export function applyIssueDecision(
     meta: ReviewFrontmatter,
@@ -242,22 +227,24 @@ export function applyIssueDecision(
     relatedSymbols?: string[],
 ): ReviewFrontmatter {
     const at = nextUpdatedAt(meta.updatedAt, now);
-    const deferred = isDeferred(meta);
+    const isTakeoverInProgress =
+        meta.status === 'human_takeover' && meta.verification === 'in_progress';
+    const isTakeoverAwaiting = meta.status === 'human_takeover' && meta.verification === 'awaiting';
+
     let nextStatus: ReviewStatus = meta.status;
+    let nextPause: PauseInfo | null = meta.pause;
+    let nextVerification = meta.verification;
+    let nextResolution = meta.resolution;
     let nextRejection = meta.rejection;
     let entry: IssueDecision;
 
     switch (request.action) {
         case 'accept_as_is': {
-            if (
-                !['pending', 'changes_requested', 'repair_failed', 'human_takeover'].includes(
-                    meta.status,
-                )
-            ) {
+            if (meta.status !== 'open' && !isTakeoverInProgress) {
                 throw new ApiError(
                     409,
                     'conflict',
-                    `当前状态 ${meta.status} 不允许执行 accept_as_is`,
+                    `当前状态 ${meta.status}${meta.verification ? ` (${meta.verification})` : ''} 不允许执行 accept_as_is`,
                 );
             }
             const symbols =
@@ -271,6 +258,9 @@ export function applyIssueDecision(
                 ...(symbols ? { relatedSymbols: symbols } : {}),
             };
             nextStatus = 'rejected';
+            nextPause = null;
+            nextVerification = null;
+            nextResolution = null;
             nextRejection = {
                 rejectedBy: actor,
                 rejectedAt: at,
@@ -281,8 +271,15 @@ export function applyIssueDecision(
             break;
         }
         case 'defer': {
-            if (!COMMENTABLE_STATUSES.has(meta.status)) {
+            if (meta.status !== 'open') {
                 throw new ApiError(409, 'conflict', `当前状态 ${meta.status} 不允许执行 defer`);
+            }
+            if (meta.pause !== null) {
+                throw new ApiError(
+                    409,
+                    'conflict',
+                    '问题当前已处于暂停（defer）状态，请勿重复暂停',
+                );
             }
             entry = {
                 action: 'defer',
@@ -292,32 +289,29 @@ export function applyIssueDecision(
                 ...(request.reviewAfter ? { reviewAfter: request.reviewAfter } : {}),
                 ...(request.reviewWhen ? { reviewWhen: request.reviewWhen } : {}),
             };
-            nextStatus = meta.status;
+            nextStatus = 'open';
+            nextPause = {
+                actor,
+                at,
+                reason: request.reason,
+                ...(request.reviewAfter ? { reviewAfter: request.reviewAfter } : {}),
+                ...(request.reviewWhen ? { reviewWhen: request.reviewWhen } : {}),
+            };
             break;
         }
         case 'human_takeover': {
-            if (
-                ![
-                    'pending',
-                    'changes_requested',
-                    'repair_failed',
-                    'awaiting_verification',
-                ].includes(meta.status)
-            ) {
+            if (meta.status !== 'open' && !isTakeoverAwaiting) {
                 throw new ApiError(
                     409,
                     'conflict',
-                    `当前状态 ${meta.status} 不允许执行 human_takeover`,
+                    `当前状态 ${meta.status}${meta.verification ? ` (${meta.verification})` : ''} 不允许执行 human_takeover`,
                 );
             }
-            if (
-                meta.status === 'awaiting_verification' &&
-                (!request.reason || !request.reason.trim())
-            ) {
+            if (isTakeoverAwaiting && (!request.reason || !request.reason.trim())) {
                 throw new ApiError(
                     422,
                     'bad_request',
-                    '从 awaiting_verification 撤回外部完成时必须填写非空 reason',
+                    '从待复查验证（awaiting）撤回外部完成时必须填写非空 reason',
                 );
             }
             entry = {
@@ -327,14 +321,17 @@ export function applyIssueDecision(
                 reason: request.reason?.trim() ?? '',
             };
             nextStatus = 'human_takeover';
+            nextPause = null;
+            nextVerification = 'in_progress';
+            nextResolution = null;
             break;
         }
         case 'add_repair_hint': {
-            if (meta.status !== 'human_takeover') {
+            if (!isTakeoverInProgress) {
                 throw new ApiError(
                     409,
                     'conflict',
-                    `只有 human_takeover 状态允许补充修复线索（当前为 ${meta.status}）`,
+                    `只有人工接手进行中（human_takeover / in_progress）状态允许补充修复线索（当前为 ${meta.status}${meta.verification ? ` / ${meta.verification}` : ''}）`,
                 );
             }
             entry = {
@@ -343,15 +340,14 @@ export function applyIssueDecision(
                 at,
                 reason: request.hint,
             };
-            nextStatus = 'human_takeover';
             break;
         }
         case 'external_completed': {
-            if (meta.status !== 'human_takeover') {
+            if (!isTakeoverInProgress) {
                 throw new ApiError(
                     409,
                     'conflict',
-                    `只有 human_takeover 状态允许反馈外部完成（当前为 ${meta.status}）`,
+                    `只有人工接手进行中（human_takeover / in_progress）状态允许反馈外部完成（当前为 ${meta.status}${meta.verification ? ` / ${meta.verification}` : ''}）`,
                 );
             }
             entry = {
@@ -360,34 +356,25 @@ export function applyIssueDecision(
                 at,
                 reason: request.reason,
             };
-            nextStatus = 'awaiting_verification';
+            nextStatus = 'human_takeover';
+            nextVerification = 'awaiting';
             break;
         }
         case 'resume_review': {
-            if (deferred) {
-                // 解除 defer 暂停时严格保留原状态（repair_failed 仍为 repair_failed，不可洗白为 pending）。
-                nextStatus = meta.status;
-            } else if (meta.status === 'rejected' || meta.status === 'human_takeover') {
+            if (meta.status === 'open' && meta.pause !== null) {
+                nextStatus = 'open';
+                nextPause = null;
+            } else if (meta.status === 'rejected' || isTakeoverInProgress) {
+                nextStatus = 'open';
+                nextPause = null;
+                nextVerification = null;
+                nextResolution = null;
                 nextRejection = null;
-                if (meta.options.length === 0 || hasUnbannedOption(meta)) {
-                    nextStatus = 'pending';
-                } else {
-                    nextStatus = 'repair_failed';
-                }
-            } else if (meta.status === 'repair_failed') {
-                if (!hasUnbannedOption(meta)) {
-                    throw new ApiError(
-                        409,
-                        'conflict',
-                        '当前所有方案的补丁均已因验证失败被永久封禁，不能直接 resume_review 回到 pending；请评论并生成新补丁、或转人工接手/本次不修改',
-                    );
-                }
-                nextStatus = 'pending';
             } else {
                 throw new ApiError(
                     409,
                     'conflict',
-                    `当前状态 ${meta.status}（未处于延期）不允许执行 resume_review`,
+                    `当前状态 ${meta.status}${meta.verification ? ` (${meta.verification})` : ''}（未处于暂停）不允许执行 resume_review`,
                 );
             }
             entry = {
@@ -403,6 +390,9 @@ export function applyIssueDecision(
     return {
         ...meta,
         status: nextStatus,
+        pause: nextPause,
+        verification: nextVerification,
+        resolution: nextResolution,
         rejection: nextRejection,
         recordRevision: meta.recordRevision + 1,
         updatedAt: at,
@@ -410,21 +400,9 @@ export function applyIssueDecision(
     };
 }
 
-export function deriveIssueDisposition(meta: ReviewFrontmatter): FindingDisposition {
-    if (meta.status === 'approved') return 'applied';
-    if (meta.status === 'resolved') return 'resolved';
-    if (meta.status === 'rejected') return 'accept_as_is';
-    if (meta.status === 'awaiting_verification') return 'awaiting_verification';
-    if (meta.status === 'human_takeover') return 'human_takeover';
-    if (isDeferred(meta)) return 'defer';
-    return 'undecided';
-}
-
 export function buildFindingView(candidate: ReviewCandidate): IssueFindingView {
     const { meta, sections } = candidate;
     const banned = bannedOptionPatches(meta);
-    const deferred = isDeferred(meta);
-    const disposition = deriveIssueDisposition(meta);
     const latestDecision = [...meta.decisions]
         .reverse()
         .find((d) => d.action !== 'add_repair_hint');
@@ -447,11 +425,14 @@ export function buildFindingView(candidate: ReviewCandidate): IssueFindingView {
         module: meta.module,
         auditType: meta.auditType,
         priority: meta.priority,
-        issueStatus: meta.status,
+        status: meta.status,
+        pause: meta.pause ? { ...meta.pause } : null,
+        verification: meta.verification,
+        resolution: meta.resolution,
+        hasFailedAttempt: hasFailedAttempt(meta),
+        allOptionsBanned: allOptionsBanned(meta),
         issueKind: meta.issueKind,
         dependsOn: meta.dependsOn,
-        deferred,
-        disposition,
         baseRevision: meta.baseRevision,
         targetFiles: [...meta.targetFiles],
         repairPlan: sections.solution || '',

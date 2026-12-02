@@ -120,7 +120,7 @@ test('P6: scopeCovers 覆盖判定', () => {
     assert.equal(scopeCovers('src/host', ['src/host/api.ts', 'src/net/session.ts']), false);
 });
 
-test('P6: API /audits 与 /findings 统一来自单一问题账本（含 8 状态）', async () => {
+test('P6: API /audits 与 /findings 统一来自单一问题账本（含 4 业务态）', async () => {
     const root = await createGitFixture();
     const archive = new AuditArchive(root);
     const patchText = patchFixture();
@@ -129,7 +129,8 @@ test('P6: API /audits 与 /findings 统一来自单一问题账本（含 8 状�
     await writeCandidate(root, '20261104-a', {
         review: {
             findingId: 'f-approved',
-            status: 'approved',
+            status: 'closed',
+            resolution: 'approved',
             recordRevision: 2,
             patchText,
             patchSha256: sha,
@@ -149,7 +150,7 @@ test('P6: API /audits 与 /findings 统一来自单一问题账本（含 8 状�
     await writeCandidate(root, '20261104-c', {
         review: {
             findingId: 'f-open',
-            status: 'pending',
+            status: 'open',
         },
     });
     await writeCandidate(root, '20261104-d', {
@@ -159,7 +160,7 @@ test('P6: API /audits 与 /findings 统一来自单一问题账本（含 8 状�
             patches: ' []',
             options: ' []',
             commitMessage: null,
-            status: 'pending',
+            status: 'open',
         },
     });
     await archive.writeAudit(
@@ -184,9 +185,10 @@ test('P6: API /audits 与 /findings 统一来自单一问题账本（含 8 状�
 
     const findings = await (await fetch(`${base}/findings`)).json();
     const byId = Object.fromEntries(findings.findings.map((f) => [f.findingId, f]));
-    assert.equal(byId['f-approved']?.issueStatus, 'approved');
-    assert.equal(byId['f-rejected']?.issueStatus, 'rejected');
-    assert.equal(byId['f-open']?.issueStatus, 'pending');
+    assert.equal(byId['f-approved']?.status, 'closed');
+    assert.equal(byId['f-approved']?.resolution, 'approved');
+    assert.equal(byId['f-rejected']?.status, 'rejected');
+    assert.equal(byId['f-open']?.status, 'open');
     assert.equal(byId['f-confirm']?.issueKind, 'confirm');
     assert.equal(byId['f-confirm']?.options.length, 0);
 });

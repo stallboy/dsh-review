@@ -226,7 +226,11 @@ export function createReviewPanel(React: ReactLike): () => unknown {
                 return;
             }
             const onMessage = (event: MessageEvent): void => {
-                if (event.origin && window.location?.origin && event.origin !== window.location.origin) {
+                if (
+                    event.origin &&
+                    window.location?.origin &&
+                    event.origin !== window.location.origin
+                ) {
                     return;
                 }
                 const data = event.data as Record<string, unknown> | null;
@@ -1351,10 +1355,7 @@ export function createReviewPanel(React: ReactLike): () => unknown {
 
         componentDidCatch(error: unknown, info?: { componentStack?: string }): void {
             const msg = error instanceof Error ? error.message : String(error);
-            const stack = [
-                error instanceof Error ? error.stack : '',
-                info?.componentStack ?? '',
-            ]
+            const stack = [error instanceof Error ? error.stack : '', info?.componentStack ?? '']
                 .filter(Boolean)
                 .join('\n');
             console.error('[dsh-code-review] 评审面板渲染异常:', error, info);

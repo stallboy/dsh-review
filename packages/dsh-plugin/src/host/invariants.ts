@@ -273,14 +273,16 @@ function validateIdentityAndFields(
     if (!meta.owner.trim()) errors.push('owner 不能为空');
 
     // I7: depends_on
-    if (meta.issueKind === 'deferred') {
-        if (!meta.dependsOn || !FINDING_ID_PATTERN.test(meta.dependsOn)) {
-            errors.push('issue_kind 为 deferred 时 depends_on 必须是合法前置 finding_id');
+    if (meta.issueKind === 'repair') {
+        if (meta.dependsOn !== null) {
+            errors.push('issue_kind 为 repair 时 depends_on 必须为 null');
+        }
+    } else if (meta.dependsOn !== null) {
+        if (!FINDING_ID_PATTERN.test(meta.dependsOn)) {
+            errors.push('depends_on 非 null 时必须是合法前置 finding_id');
         } else if (meta.dependsOn === meta.findingId) {
             errors.push('depends_on 不能等于自身 finding_id');
         }
-    } else if (meta.dependsOn !== null) {
-        errors.push(`issue_kind 为 ${meta.issueKind} 时 depends_on 必须为 null`);
     }
 
     // I13: timestamps
@@ -643,19 +645,111 @@ function validateApprovalRejectionAndCommitMessage(
     meta: ReviewFrontmatter,
     errors: string[],
 ): void {
-    // I8 & I9: approval / approval_history / rejection
-    if (meta.status === 'approved' && meta.approval === null) {
-        errors.push('status 为 approved 时 approval 不能为空');
+    // I8 & I9 & I20: 4 业务主状态与专属顶层子字段严格双向互斥及账本同步校验
+    const latestLifecycle = [...meta.decisions]
+        .reverse()
+        .find((d) => d.action !== 'add_repair_hint');
+
+    if (meta.status === 'open') {
+        if (meta.verification !== null)
+            errors.push('I8: status 为 open 时 verification 必须为 null');
+        if (meta.resolution !== null) errors.push('I8: status 为 open 时 resolution 必须为 null');
+        if (meta.approval !== null) errors.push('I8: status 为 open 时 approval 必须为 null');
+        if (meta.rejection !== null) errors.push('I8: status 为 open 时 rejection 必须为 null');
+        if (meta.pause !== null) {
+            if (!meta.pause.actor.trim()) errors.push('pause.actor 不能为空');
+            const pauseMs = parseTime(meta.pause.at, 'pause.at', errors);
+            if (!meta.pause.reason.trim()) errors.push('pause.reason 不能为空');
+            if (meta.pause.reviewWhen !== undefined && !meta.pause.reviewWhen.trim()) {
+                errors.push('pause.review_when 若提供则不能为空');
+            }
+            if (!latestLifecycle || latestLifecycle.action !== 'defer') {
+                errors.push(
+                    'I8: status 为 open 且 pause 非空时，decisions[] 最新生命周期处置必须为同步的 defer 记录',
+                );
+            } else {
+                const decMs = Date.parse(latestLifecycle.at);
+                const reviewAfterMatches =
+                    (latestLifecycle.reviewAfter ?? undefined) ===
+                    (meta.pause.reviewAfter ?? undefined);
+                const reviewWhenMatches =
+                    (latestLifecycle.reviewWhen ?? undefined) ===
+                    (meta.pause.reviewWhen ?? undefined);
+                if (
+                    latestLifecycle.actor !== meta.pause.actor ||
+                    latestLifecycle.reason !== meta.pause.reason ||
+                    !reviewAfterMatches ||
+                    !reviewWhenMatches ||
+                    (pauseMs !== null && Number.isFinite(decMs) && decMs !== pauseMs)
+                ) {
+                    errors.push('I8: pause 必须与 decisions[] 中最新 defer 决定保持同步');
+                }
+            }
+        } else if (latestLifecycle?.action === 'defer') {
+            errors.push(
+                'I8: status 为 open 且 pause 为 null 时，decisions[] 最新生命周期处置不得为未解除的 defer',
+            );
+        }
+    } else if (meta.status === 'human_takeover') {
+        if (meta.pause !== null) errors.push('I8: status 为 human_takeover 时 pause 必须为 null');
+        if (meta.verification !== 'in_progress' && meta.verification !== 'awaiting') {
+            errors.push(
+                'I8: status 为 human_takeover 时 verification 必须为 in_progress 或 awaiting',
+            );
+        }
+        if (meta.resolution !== null) {
+            errors.push('I8: status 为 human_takeover 时 resolution 必须为 null');
+        }
+        if (meta.approval !== null) {
+            errors.push('I8: status 为 human_takeover 时 approval 必须为 null');
+        }
+        if (meta.rejection !== null) {
+            errors.push('I8: status 为 human_takeover 时 rejection 必须为 null');
+        }
+        if (
+            meta.verification === 'awaiting' &&
+            (!latestLifecycle || latestLifecycle.action !== 'external_completed')
+        ) {
+            errors.push(
+                'I8: status 为 human_takeover 且 verification 为 awaiting 时，decisions[] 最新生命周期处置必须为 external_completed',
+            );
+        }
+    } else if (meta.status === 'rejected') {
+        if (meta.pause !== null) errors.push('I8: status 为 rejected 时 pause 必须为 null');
+        if (meta.verification !== null) {
+            errors.push('I8: status 为 rejected 时 verification 必须为 null');
+        }
+        if (meta.resolution !== null) {
+            errors.push('I8: status 为 rejected 时 resolution 必须为 null');
+        }
+        if (meta.approval !== null) errors.push('I8: status 为 rejected 时 approval 必须为 null');
+        if (meta.rejection === null) errors.push('I8: status 为 rejected 时 rejection 不能为空');
+    } else if (meta.status === 'closed') {
+        if (meta.pause !== null) errors.push('I8: status 为 closed 时 pause 必须为 null');
+        if (meta.verification !== null) {
+            errors.push('I8: status 为 closed 时 verification 必须为 null');
+        }
+        if (meta.rejection !== null) errors.push('I8: status 为 closed 时 rejection 必须为 null');
+        if (meta.resolution === 'approved') {
+            if (meta.approval === null) {
+                errors.push('I8: status 为 closed 且 resolution 为 approved 时 approval 不能为空');
+            }
+        } else if (meta.resolution === 'external_verified') {
+            if (meta.approval !== null) {
+                errors.push(
+                    'I8: status 为 closed 且 resolution 为 external_verified 时 approval 必须为 null',
+                );
+            }
+            if (!meta.observations.some((obs) => obs.verdict === 'resolved')) {
+                errors.push(
+                    'I20: status 为 closed 且 resolution 为 external_verified 时必须存在 verdict=resolved 的代码证据观察',
+                );
+            }
+        } else {
+            errors.push('I8: status 为 closed 时 resolution 必须为 approved 或 external_verified');
+        }
     }
-    if (meta.status !== 'approved' && meta.approval !== null) {
-        errors.push(`status 为 ${meta.status} 时 approval 必须为 null`);
-    }
-    if (meta.status === 'rejected' && meta.rejection === null) {
-        errors.push('status 为 rejected 时 rejection 不能为空');
-    }
-    if (meta.status !== 'rejected' && meta.rejection !== null) {
-        errors.push(`status 为 ${meta.status} 时 rejection 必须为 null`);
-    }
+
     if (meta.approval !== null && meta.rejection !== null) {
         errors.push('approval 与 rejection 互斥，不能同时非空');
     }
@@ -679,15 +773,6 @@ function validateApprovalRejectionAndCommitMessage(
             );
         }
         if (meta.status === 'rejected') {
-            const latestLifecycle = [...meta.decisions]
-                .reverse()
-                .find(
-                    (d) =>
-                        d.action === 'accept_as_is' ||
-                        d.action === 'resume_review' ||
-                        d.action === 'human_takeover' ||
-                        d.action === 'external_completed',
-                );
             if (!latestLifecycle || latestLifecycle.action !== 'accept_as_is') {
                 errors.push(
                     'I8: status 为 rejected 时 decisions[] 的最新生命周期处置必须为同步的 accept_as_is 记录',

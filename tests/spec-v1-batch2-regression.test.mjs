@@ -285,7 +285,7 @@ test('Batch 2: Git 基于 Base 临时索引合并拒绝非祖先 Base 且不唤�
         },
     );
     assert.equal(modeCCalled, false, '非祖先 Base 严禁唤起 Mode C');
-    assert.equal(outcome.status, 'FALLBACK_TO_PENDING', JSON.stringify(outcome));
+    assert.equal(outcome.status, 'FALLBACK_TO_OPEN', JSON.stringify(outcome));
     assert.equal(outcome.reason, 'PATCH_CONFLICT');
 });
 

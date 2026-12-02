@@ -1,6 +1,6 @@
 # dsh-code-review 团队说明
 
-> **文档说明**：面向研发与评审团队的工作流概览，基于 2026-12-01 修订的 [SPEC.md](SPEC.md)（`schema_version: 1`）。字段、状态机与错误码的权威定义以 `SPEC.md` 为准。
+> **文档说明**：面向研发与评审团队的工作流概览，基于 2026-12-02 修订的 [SPEC.md](SPEC.md)（`schema_version: 1`）。字段、状态机与错误码的权威定义以 `SPEC.md` 为准。
 
 ## 我们怎样用它
 
@@ -15,31 +15,31 @@
 
 1. **分阶段审查与收尾（不改业务代码）**
    - 发起全仓或目录审查后，总调度 Agent 串行委派独立的 `scan`（初审）、`verify`（逐条独立复核）与 `patch`（方案生成）子 Agent。各子阶段在项目真实工作目录中自主读文件、搜引用，历史决策由总调度通过 `queryAuditHistory` 按需查阅（严禁将既往拒绝理由透传给初审/复核以防确认偏见）。
-   - A 类明确可收敛问题交付置信度最高的 **1–2 个**互斥完整补丁，审查阶段**不应用补丁验证修复效果**；重大改动交付完整文字方案（`confirm`）；依赖前置问题关闭的记为 `deferred`。
+   - A 类明确可收敛问题交付置信度最高的 **1–2 个**互斥完整补丁，审查阶段**不应用补丁验证修复效果**；重大改动或受限于前置问题关闭的交付完整文字方案（`confirm`，存在前置依赖时记录 `depends_on`）。
    - 每个子阶段交接和整轮收尾前，Host 都会核验子进程已停止、强制还原全部非 `.ai-review/` 改动并清空 `.ai-review/.tmp/`，再将合法问题记录与纯索引 `audit.md` 原子提交到 `.ai-review/`。
 2. **人工审阅与决策**
-   - 审核人在工作台查看问题正文、代码证据、双方案差异、需人工判断项和明文 `gate_checks`，可发表总体或行内意见，必要时触发 Mode B 修订（追加不可变新补丁编号）或 Rebase。
+   - 审核人在工作台查看问题正文、代码证据、双方案差异、需人工判断项和明文 `gate_checks`，可发表总体或行内意见，必要时触发 Mode B 修订（追加不可变新补丁编号）或 Rebase；若存在未解决评论，批准时需在审批面板显式勾选确认跳过。
    - 审核人也可以选择不应用补丁：
      - **接受现状（`accept_as_is`）**：问题转 `rejected`，记录理由与类别，在阻止窗口内避免重复提报；
-     - **延期（`defer`）**：保持原状态并进入暂停态，可写复查日期或触发条件，后续可用 `resume_review` 恢复；
-     - **人工接手（`human_takeover`）**：团队在外部按常规流程提交修复，可补充修复线索并在完成后标为 `external_completed`（`awaiting_verification`），等待下轮审查独立复核。
+     - **延期（`defer`）**：保持 `status: open` 并在顶层写入 `pause` 暂停批准，可写复查日期或触发条件，后续可用 `resume_review` 解除；
+     - **人工接手（`human_takeover`）**：团队在外部按常规流程提交修复（`human_takeover / in_progress`），可补充修复线索并在完成后标为 `external_completed`（`human_takeover / awaiting`），等待下轮审查独立复核。
 3. **批准、基于基准合并与门禁交付**
    - 选定一个未封禁的 `(optionId, patchId)` 并覆盖全部 `human_decisions`（确认或填理由放弃）后，在页内审批面板确认批准。
    - **Host 确定性主导合并**：原生 Git 基于该补丁的 `base_revision` 构造临时补丁提交并执行原生三方合并；原生 SVN 通过项目外纯元数据影子 Git 执行同等合并（零全仓源码拷贝，不向 SVN 工作副本写入 `.git`）。
-   - 仅当合并真实冲突时，才按需唤起 **Mode C 冲突解决 Agent**（严禁修改 `.ai-review/` 或执行 VCS 提交/合并/切分支）。经结构化声明与 Host 范围硬护栏确认「保持获批方案」则继续门禁；若实质改变方案，则导出新补丁、中止合并还原工作区并退回 `pending` 重新人审。
-   - 逐条运行明文 `gate_checks`：全部通过后，将业务代码与更新后的 `review.md` 放入**同一个原子提交**（补丁文件永不删除），问题关闭为 `approved`；任一失败则立刻终止进程树、还原工作区、永久封禁该 `(option_id, patch_id)` 并转入 `repair_failed`，**绝不自动调用 AI 修正**。
+   - 仅当合并真实冲突时，才按需唤起 **Mode C 冲突解决 Agent**（严禁修改 `.ai-review/` 或执行 VCS 提交/合并/切分支）。经结构化声明与 Host 范围硬护栏确认「保持获批方案」则继续门禁；若实质改变方案，则导出新补丁、中止合并还原工作区并返回 `FALLBACK_TO_OPEN` 重新人审。
+   - 逐条运行明文 `gate_checks`：全部通过后，将业务代码与更新后的 `review.md` 放入**同一个原子提交**（补丁文件永不删除），问题关闭为 `closed (approved)`；任一失败则立刻终止进程树、还原工作区、永久封禁该 `(option_id, patch_id)` 并返回工具结果 `REPAIR_FAILED`（业务 `status` 保持 `open`），**绝不自动调用 AI 修正**。
 4. **查看结果与跨轮跟进**
    - 业务提交哈希由 Host 从 VCS 历史精确派生，无需二次回填提交；中央模式下继续跟踪远端推送交付状态。
-   - 下轮审查时，总调度通过 `queryAuditHistory` 查阅待跟进项（`awaiting_verification`、`defer`、`human_takeover`、`undecided`），对 `awaiting_verification` 项经独立 `verify` 核验后给出 `resolved` 或 `confirmed` 结论。
+   - 下轮审查时，总调度通过 `queryAuditHistory` 查阅待跟进项（`open` 含暂停项 `paused: true`、`human_takeover` 含 `verification: 'awaiting'`），对 `verification: 'awaiting'` 项经独立 `verify` 核验后给出 `resolved`（关闭为 `closed / external_verified`）或 `confirmed`（退回 `human_takeover / in_progress`）结论。
 
 ### 审核决定速览
 
 | 决定 | 审核人做什么 | 系统记录什么 |
 | --- | --- | --- |
-| 批准并交付 | 选定 1 个未封禁 `(optionId, patchId)`，覆盖全部人工判断项，核对明文门禁并确认 | Host 合并并跑通门禁后，将业务代码与 `review.md`（`approved` + 审批证据）放入单次原子提交，保留不可变补丁账本 |
+| 批准并交付 | 选定 1 个未封禁 `(optionId, patchId)`，覆盖全部人工判断项（若有未解决评论显式确认跳过），核对明文门禁并确认 | Host 合并并跑通门禁后，将业务代码与 `review.md`（`closed / approved` + 审批证据）放入单次原子提交，保留不可变补丁账本 |
 | 接受现状 | 执行 `accept_as_is` 并填写理由（可选分类） | 在原 `review.md` 追加 `decisions[]` 并同步 `rejection`（状态转 `rejected`），进入负向记忆阻止窗口 |
-| 延期 | 执行 `defer` 并填写理由（可选复查日期/条件） | 在原 `review.md` 追加 `decisions[]`，进入暂停态直至 `resume_review` |
-| 人工接手 | 执行 `human_takeover`，外部修复后可补线索并提交 `external_completed` | 在原 `review.md` 记录状态迁移（`human_takeover` → `awaiting_verification`），下轮覆盖到相关文件时独立复核 |
+| 延期 | 执行 `defer` 并填写理由（可选复查日期/条件） | 在原 `review.md` 追加 `decisions[]` 并同步顶层 `pause`，进入暂停态直至 `resume_review` |
+| 人工接手 | 执行 `human_takeover`，外部修复后可补线索并提交 `external_completed` | 在原 `review.md` 记录状态迁移（`human_takeover / in_progress` → `human_takeover / awaiting`），下轮覆盖到相关文件时独立复核 |
 
 ## 记录放在哪里
 

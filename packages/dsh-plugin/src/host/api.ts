@@ -53,7 +53,6 @@ import {
     handleCommentStatus,
     handleFindingDecision,
     handleRebase,
-    handleResume,
     handleReviewersInit,
     handleSync,
     handleTakeover,
@@ -383,10 +382,7 @@ export class ReviewApi implements ApiHost {
         return publishAuditStagesForSession(this, sessionId, publication, signal);
     }
 
-    async queryAuditHistory(
-        sessionId: string,
-        query?: AuditHistoryQueryParams | string,
-    ): Promise<unknown> {
+    async queryAuditHistory(sessionId: string, query?: AuditHistoryQueryParams): Promise<unknown> {
         await this.ready();
         return queryAuditHistoryForSession(this, sessionId, query);
     }
@@ -512,8 +508,6 @@ export class ReviewApi implements ApiHost {
                         return handleCommentStatus(this, req, res, url);
                     case 'POST /takeover':
                         return handleTakeover(this, req, res, url);
-                    case 'POST /resume':
-                        return handleResume(this, req, res, url);
                     case 'POST /finding/decision':
                         return handleFindingDecision(this, req, res, url);
                     case 'POST /approve':

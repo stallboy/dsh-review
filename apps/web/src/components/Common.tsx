@@ -3,10 +3,18 @@ import { useQuery } from '@tanstack/react-query';
 import {
     APPROVAL_STAGE_LABELS,
     APPROVAL_STAGE_STATUS_LABELS,
+    CANDIDATE_HEALTH_LABELS,
     COMMENT_STATUS_LABELS,
+    healthLabel,
+    ISSUE_RESOLUTION_LABELS,
+    ISSUE_VERIFICATION_LABELS,
     issueKindLabel,
     OUTCOME_LABELS,
+    outcomeLabel,
+    resolutionLabel,
     REVIEW_STATUS_LABELS,
+    reviewStatusLabel,
+    verificationLabel,
 } from '@dsh-review/protocol';
 import { request, type ProjectView, type Session } from '../api.js';
 import s from '../App.module.css';
@@ -15,14 +23,18 @@ export const UserContext = createContext<Session['user']>(null!);
 
 export const labels: Record<string, string> = {
     ...COMMENT_STATUS_LABELS,
-    ...REVIEW_STATUS_LABELS,
-    ...OUTCOME_LABELS,
     ...APPROVAL_STAGE_LABELS,
     ...APPROVAL_STAGE_STATUS_LABELS,
+    ...OUTCOME_LABELS,
+    ...REVIEW_STATUS_LABELS,
+    ...ISSUE_VERIFICATION_LABELS,
+    ...ISSUE_RESOLUTION_LABELS,
+    ...CANDIDATE_HEALTH_LABELS,
     repair: '补丁修复',
     confirm: '文字方案',
     online: '在线',
-    deferred: '已延期',
+    paused: '已暂停',
+    failed_attempt: '验证失败',
     queued: '排队中',
     dispatched: '已分派',
     accepted: '已受理',
@@ -52,20 +64,55 @@ export const message = (error: unknown): string =>
 export const candidateUrl = (projectId: string, id: string): string =>
     `/projects/${projectId}/candidates/${id.split('/').map(encodeURIComponent).join('/')}`;
 
+export type BadgeDomain =
+    | 'status'
+    | 'verification'
+    | 'resolution'
+    | 'health'
+    | 'outcome'
+    | 'kind'
+    | 'delivery';
+
 export function Badge({
     value,
     delivery = false,
     kind = false,
+    domain,
 }: {
     value: string;
     delivery?: boolean;
     kind?: boolean;
+    domain?: BadgeDomain;
 }) {
-    const text = kind
-        ? issueKindLabel(value)
-        : delivery && value === 'pending'
-          ? '待交付远端'
-          : label(value);
+    const resolvedDomain: BadgeDomain | undefined =
+        domain ?? (kind ? 'kind' : delivery ? 'delivery' : undefined);
+    let text: string;
+    switch (resolvedDomain) {
+        case 'status':
+            text = reviewStatusLabel(value);
+            break;
+        case 'verification':
+            text = verificationLabel(value);
+            break;
+        case 'resolution':
+            text = resolutionLabel(value);
+            break;
+        case 'health':
+            text = healthLabel(value);
+            break;
+        case 'outcome':
+            text = outcomeLabel(value);
+            break;
+        case 'kind':
+            text = issueKindLabel(value);
+            break;
+        case 'delivery':
+            text = value === 'pending' ? '待交付远端' : label(value);
+            break;
+        default:
+            text = label(value);
+            break;
+    }
     return <span className={`${s.badge} ${s[value] ?? ''}`}>{text}</span>;
 }
 

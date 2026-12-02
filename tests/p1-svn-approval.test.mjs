@@ -468,7 +468,7 @@ test('P1-04 (AC-APPROVE-01): 步骤 9 核验 preSvnMaxWcRev 与删除探针，�
     assert.ok(recoveryStore.blockerFor(wc), '门禁偷跑提交后必须持久化恢复阻塞');
     assert.match(
         call('cat', '-r', 'HEAD', '--', `.ai-review/${id1}/review.md`),
-        /^status: pending$/m,
+        /^status: open$/m,
         '严禁在业务已被偷跑提交后把 review.md 分裂为第二次提交关闭',
     );
 
@@ -530,10 +530,7 @@ test('P1-04 (AC-APPROVE-01): 步骤 9 核验 preSvnMaxWcRev 与删除探针，�
     assert.equal(outDelete.status, 'RECOVERY_REQUIRED', JSON.stringify(outDelete));
     assert.equal(outDelete.reason, 'SYNC_STATE_UNKNOWN');
     assert.match(outDelete.detail, /删除路径偷跑提交/);
-    assert.match(
-        call('cat', '-r', 'HEAD', '--', `.ai-review/${id2}/review.md`),
-        /^status: pending$/m,
-    );
+    assert.match(call('cat', '-r', 'HEAD', '--', `.ai-review/${id2}/review.md`), /^status: open$/m);
 });
 
 test('P1-05 (I19 / AC-RECOVERY-01): tryRestoreOwned 不吞掉还原异常且 approval SVN unavailable 分支未确认洁净绝不关闭写入窗口', async (t) => {
@@ -855,7 +852,7 @@ test('P1-06 (I19 / AC-REPAIR-ASSIST): SvnAdapter.exportWorkingTreeDiff 经外部
         },
     );
 
-    assert.equal(outMaterial.status, 'FALLBACK_TO_PENDING', JSON.stringify(outMaterial));
+    assert.equal(outMaterial.status, 'FALLBACK_TO_OPEN', JSON.stringify(outMaterial));
     assert.equal(outMaterial.reason, 'MATERIAL_CHANGE');
     assert.equal(outMaterial.newRevision, 2);
     assert.equal(

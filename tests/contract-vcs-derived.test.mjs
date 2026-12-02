@@ -22,14 +22,15 @@ const BUSINESS_REL = 'src/math.js';
 const PATCH_TEXT = patchFixture();
 const PATCH_SHA = sha256Hex(PATCH_TEXT);
 
-function reviewMarkdown(status, extraOverrides = {}) {
-    const approved = status === 'approved';
+function reviewMarkdown(kind, extraOverrides = {}) {
+    const approved = kind === 'approved';
     return reviewFixture('20261110-derive', {
         title: 'net: derive',
         commitMessage: 'net: derive',
         createdAt: '2026-11-05T09:00:00+08:00',
         updatedAt: approved ? '2026-11-05T10:00:00+08:00' : '2026-11-05T09:00:00+08:00',
-        status,
+        status: approved ? 'closed' : 'open',
+        resolution: approved ? 'approved' : 'null',
         patchText: PATCH_TEXT,
         patchSha256: PATCH_SHA,
         ...(approved
@@ -44,7 +45,7 @@ function reviewMarkdown(status, extraOverrides = {}) {
                       '    at: "2026-11-05T10:00:00+08:00"',
                       '    apply_mode: program_strict',
                       '    result: applied',
-                      '    restored: true',
+                      '    restored: false',
                       '    evidence: "gate ok"',
                   ].join('\n'),
                   approval: [

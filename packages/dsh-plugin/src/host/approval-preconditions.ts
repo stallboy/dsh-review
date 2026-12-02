@@ -5,6 +5,7 @@
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { blockingUnresolvedCommentsForOption } from '@dsh-review/protocol';
 import {
     buildCommitDetails,
     buildCommitSubject,
@@ -13,7 +14,7 @@ import {
 } from './commit-message.js';
 import { isRepoRelativePath, validateHumanDecisionsCoverage } from './invariants.js';
 export { validateHumanDecisionsCoverage };
-import { isDeferred, isPatchBanned, requireExplicitSelection, sha256Hex } from './issue-review.js';
+import { isPatchBanned, isPaused, requireExplicitSelection, sha256Hex } from './issue-review.js';
 import { isAiReviewPath, parsePatch } from './patch.js';
 import type { RepoRecoveryStore } from './recovery-store.js';
 import type { RunAgentResult } from './runner.js';
@@ -40,6 +41,7 @@ export interface ApproveInput {
     patchId: number;
     confirmedDecisions: string[];
     waivedDecisions: WaivedDecision[];
+    acknowledgeUnresolvedComments?: boolean;
     commitMessage?: string;
     commitDetail?: CommitMessageDetail;
     actor: string;
@@ -279,10 +281,10 @@ export async function validateApprovalPreconditions(
             error instanceof Error ? error.message : String(error),
         );
     }
-    if (meta.status !== 'pending') {
-        return abort('STATE_CONFLICT', `仅 pending 状态允许批准（当前为 ${meta.status}）`);
+    if (meta.status !== 'open') {
+        return abort('STATE_CONFLICT', `仅 open 状态允许批准（当前为 ${meta.status}）`);
     }
-    if (isDeferred(meta)) {
+    if (isPaused(meta)) {
         return abort(
             'STATE_CONFLICT',
             '该问题当前处于延期（defer）暂停态，请先执行 resume_review 解除暂停后再批准',
@@ -312,6 +314,15 @@ export async function validateApprovalPreconditions(
         return abort(
             'STATE_CONFLICT',
             `方案 ${option.id} 的补丁 #${String(patchEntry.id)} 曾因门禁验证失败被永久封禁，禁止再次直接批准`,
+        );
+    }
+
+    const blockingComments = blockingUnresolvedCommentsForOption(meta, option.id);
+    if (blockingComments.length > 0 && input.acknowledgeUnresolvedComments !== true) {
+        return abort(
+            'UNRESOLVED_COMMENTS',
+            `存在 ${String(blockingComments.length)} 条未解决评论，请先处理或显式确认跳过`,
+            { detail: blockingComments.map((c) => c.id).join(', ') },
         );
     }
 

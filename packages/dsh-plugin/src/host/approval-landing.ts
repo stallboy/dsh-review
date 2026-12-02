@@ -75,7 +75,7 @@ export async function landRepairFailureCommit(params: {
         vcs,
         probePaths: [relReviewPath],
         commitInput: {
-            message: `review(${candidate.id}): 门禁验证失败已还原，标记 repair_failed [skip ci]`,
+            message: `review(${candidate.id}): 门禁验证失败已还原，封禁补丁 #${String(patchEntry.id)} [skip ci]`,
             paths: [relReviewPath],
             verifyEntries: [{ path: relReviewPath, blobHash: expectedReviewBlob }],
         },
@@ -110,7 +110,7 @@ export async function landRepairFailureCommit(params: {
             reason: 'GATE_CHECK_FAILED',
             commitRevision: committed.commitRevision,
             gateResults,
-            message: `门禁验证失败，已还原业务改动并将问题置为 repair_failed（补丁 #${String(patchEntry.id)} 已永久封禁）`,
+            message: `门禁验证失败，已还原业务改动并永久封禁补丁 #${String(patchEntry.id)}（问题保持 open）`,
         };
     }
     if (committed.status === 'recovery_required') {
@@ -118,16 +118,16 @@ export async function landRepairFailureCommit(params: {
             status: 'RECOVERY_REQUIRED',
             jobId,
             reason: committed.reason,
-            detail: `已还原业务但提交 repair_failed 记录进入恢复态：${committed.detail}`,
-            message: `已还原业务但提交 repair_failed 记录失败，请人工确认：${committed.detail}`,
+            detail: `已还原业务但提交门禁失败记录进入恢复态：${committed.detail}`,
+            message: `已还原业务但提交门禁失败记录失败，请人工确认：${committed.detail}`,
         };
     }
     return {
         status: 'RECOVERY_REQUIRED',
         jobId,
         reason: 'COMMIT_OUTCOME_UNKNOWN',
-        detail: `已还原业务但提交 repair_failed 记录失败（已恢复 review.md）：${committed.errorOutput}`,
-        message: `已还原业务但未能写入 repair_failed 记录：${committed.errorOutput}`,
+        detail: `已还原业务但提交门禁失败记录失败（已恢复 review.md）：${committed.errorOutput}`,
+        message: `已还原业务但未能写入门禁失败记录：${committed.errorOutput}`,
     };
 }
 

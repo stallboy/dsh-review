@@ -433,7 +433,7 @@ test('Phase 2A: Mode C processTreeStopped=false 保留现场进 RECOVERY_REQUIRE
                 actor: 'tester',
             },
         );
-        assert.equal(outcome.status, 'FALLBACK_TO_PENDING', JSON.stringify(outcome));
+        assert.equal(outcome.status, 'FALLBACK_TO_OPEN', JSON.stringify(outcome));
         assert.equal(outcome.reason, 'MATERIAL_CHANGE');
         assert.equal((await vcs.ensureCleanWorkspace()).clean, true);
         await assert.rejects(readFile(path.join(root, 'src', 'helper.js')), { code: 'ENOENT' });

@@ -347,7 +347,7 @@ export async function finalizeIssueAudit(
             id,
             title: id,
             owner: '',
-            status: 'pending',
+            status: 'open',
             patch: '',
             baseRevision: input.baseRevision,
             patchStats: EMPTY_STATS,
@@ -407,9 +407,12 @@ export async function finalizeIssueAudit(
                 if (roundEvidencePaths.length > 0 && !scopeCovers(scope, roundEvidencePaths)) {
                     result.errors.push(`问题 ${id} 本轮观察证据路径超出审查范围 ${scope}`);
                 }
-                // I15：无 stageSeal 的手动收尾路径，强制要求 confirm/repair 问题具备本轮有效基线代码证据，并在固定基线上补齐行号与原文核验。
+                // I15：无 stageSeal 的手动收尾路径，强制要求无前置依赖的 confirm/repair 问题具备本轮有效基线代码证据，并在固定基线上补齐行号与原文核验。
                 if (!input.stageSeal) {
-                    if (meta.issueKind === 'confirm' || meta.issueKind === 'repair') {
+                    const requiresBaselineEvidence =
+                        meta.issueKind === 'repair' ||
+                        (meta.issueKind === 'confirm' && meta.dependsOn === null);
+                    if (requiresBaselineEvidence) {
                         const isNewIssue = !priorAny;
                         const isExistingUnverifiedRecordOnly =
                             Boolean(priorAny && !priorAny.parseError) &&
@@ -483,7 +486,7 @@ export async function finalizeIssueAudit(
                 result.errors.push(...(await store.validateFullCandidate(detail.candidate)));
 
                 // I4：新待审/本轮变更补丁必须通过只读预检，未变更的历史补丁仅验完整性与 sha256，不强求当前基线可应用。
-                if (meta.status !== 'resolved' && meta.status !== 'approved') {
+                if (meta.status !== 'closed') {
                     const priorMeta = priorAny && !priorAny.parseError ? priorAny.meta : null;
                     for (const option of meta.options) {
                         const patchEntry = meta.patches.find((p) => p.id === option.currentPatch);

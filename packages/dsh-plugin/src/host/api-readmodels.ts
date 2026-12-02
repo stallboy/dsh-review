@@ -14,7 +14,7 @@ import {
     type ApiResponse,
     type Runtime,
 } from './api-context.js';
-import { scopeMatchesPaths } from '@dsh-review/protocol';
+import { filterFindingViews } from '@dsh-review/protocol';
 import { AuditArchive } from './audit-archive.js';
 import { buildFindingView, isPatchBanned, resolveOptionSelection } from './issue-review.js';
 import { parsePatch } from './patch.js';
@@ -24,7 +24,6 @@ import { emptyStatusCounts } from './store.js';
 import {
     ApiError,
     type ApprovalCommitLookup,
-    type FindingDisposition,
     type OptionPatchCheck,
     type ReviewCandidate,
 } from './types.js';
@@ -190,7 +189,13 @@ export class ReadModelCaches {
         snapshotKey: string | null,
         source?: SharedCandidateSource,
     ): Promise<ApprovalCommitLookup | undefined> {
-        if (candidate.meta.status !== 'approved' || !candidate.meta.approval) return undefined;
+        if (
+            candidate.meta.status !== 'closed' ||
+            candidate.meta.resolution !== 'approved' ||
+            !candidate.meta.approval
+        ) {
+            return undefined;
+        }
         const approval = candidate.meta.approval;
         const cacheKey = [
             runtime.root,
@@ -374,10 +379,10 @@ export async function handleQueue(
         view?.source,
     );
 
-    // 填充 approved 派生提交与分方案 patchCheck 缓存（/queue 仅读缓存并异步调度未命中项，绝不同步阻塞！）
+    // 填充 closed (approved) 派生提交与分方案 patchCheck 缓存（/queue 仅读缓存并异步调度未命中项，绝不同步阻塞！）
     for (const item of items) {
-        if (item.local || item.status === 'broken') continue;
-        if (item.status === 'approved') {
+        if (item.local || item.health === 'broken') continue;
+        if (item.status === 'closed' && item.resolution === 'approved') {
             const [month, slug] = item.id.split('/');
             if (month && slug) {
                 const loaded = await runtime.store.loadCandidate(month, slug, view?.source);
@@ -395,11 +400,7 @@ export async function handleQueue(
                 }
             }
         }
-        if (
-            currentBase &&
-            item.options.length > 0 &&
-            ['pending', 'changes_requested', 'repair_failed'].includes(item.status)
-        ) {
+        if (currentBase && item.options.length > 0 && item.status === 'open') {
             for (const opt of item.options) {
                 const cached = caches.getPatchCheck(
                     runtime.root,
@@ -748,7 +749,7 @@ export async function handleAudits(
     sendJson(res, 200, { audits, errors });
 }
 
-/** SPEC §6.2：GET /findings 直接从同一共享快照的 review.md 派生，返回 id/findingId/recordRevision/owner/updatedAt/issueStatus/issueKind/dependsOn/deferred 等。 */
+/** SPEC §6.2：GET /findings 直接从同一共享快照的 review.md 派生，复用 protocol.filterFindingViews。 */
 export async function handleFindings(
     host: ApiHost,
     _req: ApiRequest,
@@ -756,32 +757,33 @@ export async function handleFindings(
     url: URL,
 ): Promise<void> {
     const scope = url.searchParams.get('scope')?.trim() || '.';
-    const findingIdFilter = url.searchParams.get('findingId')?.trim() || '';
-    const dispositionsParam = url.searchParams.get('dispositions')?.trim() || '';
-    const wantedDispositions = dispositionsParam
-        ? new Set(
-              dispositionsParam
-                  .split(',')
-                  .map((s) => s.trim())
-                  .filter(Boolean) as FindingDisposition[],
-          )
-        : null;
+    const statuses = url.searchParams.get('statuses')?.trim() || undefined;
+    const paused = url.searchParams.get('paused')?.trim() || undefined;
+    const verification = url.searchParams.get('verification')?.trim() || undefined;
+    const resolution = url.searchParams.get('resolution')?.trim() || undefined;
+    const owner = url.searchParams.get('owner')?.trim() || undefined;
+    const text = url.searchParams.get('text')?.trim() || undefined;
+    const findingId = url.searchParams.get('findingId')?.trim() || undefined;
 
     const runtime = await host.runtimeFor(url);
     const view = await sharedViewFor(runtime);
     const { candidates, errors } = await runtime.store.listSharedCandidates(view?.source);
 
-    const findings = candidates
-        .filter((c) => !c.parseError)
-        .filter((c) => !findingIdFilter || c.meta.findingId === findingIdFilter)
-        .filter((c) => scopeMatchesPaths(scope, c.meta.targetFiles))
-        .map((c) => buildFindingView(c))
-        .filter((item) => !wantedDispositions || wantedDispositions.has(item.disposition))
-        .sort(
-            (a, b) =>
-                (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0) ||
-                a.id.localeCompare(b.id),
-        );
+    const allViews = candidates.filter((c) => !c.parseError).map((c) => buildFindingView(c));
+    const findings = filterFindingViews(allViews, {
+        scope,
+        ...(statuses ? { statuses } : {}),
+        ...(paused ? { paused } : {}),
+        ...(verification ? { verification } : {}),
+        ...(resolution ? { resolution } : {}),
+        ...(owner ? { owner } : {}),
+        ...(text ? { text } : {}),
+        ...(findingId ? { findingId } : {}),
+    }).sort(
+        (a, b) =>
+            (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0) ||
+            a.id.localeCompare(b.id),
+    );
 
     sendJson(res, 200, { findings, errors });
 }

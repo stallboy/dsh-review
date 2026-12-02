@@ -77,7 +77,7 @@ test('P7: 已废止 POST /convert 与 POST /dismiss-finding 均返回 404（单�
     assert.equal(dismissRes.status, 404);
 });
 
-test('P7: confirm 与 deferred 纯文字问题直接作为一等候选存在于队列，并支持 /finding/decision 处置', async () => {
+test('P7: confirm 与带 depends_on 的纯文字问题直接作为一等候选存在于队列，并支持 /finding/decision 处置', async () => {
     const root = await createGitFixture();
     await writeCandidate(root, '20261104-pre', {
         review: {
@@ -91,7 +91,7 @@ test('P7: confirm 与 deferred 纯文字问题直接作为一等候选存在于�
     await writeCandidate(root, '20261104-dep', {
         review: {
             findingId: 'dep-item',
-            issueKind: 'deferred',
+            issueKind: 'confirm',
             dependsOn: 'pre-req',
             patches: ' []',
             options: ' []',
@@ -104,7 +104,7 @@ test('P7: confirm 与 deferred 纯文字问题直接作为一等候选存在于�
     const { base } = await startApi(root);
     const queue = await (await fetch(`${base}/queue`)).json();
     const dep = queue.items.find((i) => i.id.endsWith('20261104-dep'));
-    assert.equal(dep?.issueKind, 'deferred');
+    assert.equal(dep?.issueKind, 'confirm');
     assert.equal(dep?.dependsOn, 'pre-req');
     assert.equal(dep?.options.length, 0);
 
@@ -123,7 +123,7 @@ test('P7: confirm 与 deferred 纯文字问题直接作为一等候选存在于�
     });
     assert.equal(approveConfirm.status, 409);
 
-    // 人工接管并标记外部完成 -> awaiting_verification
+    // 人工接管并标记外部完成 -> human_takeover / awaiting
     const takeover = await fetch(`${base}/finding/decision`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -139,6 +139,7 @@ test('P7: confirm 与 deferred 纯文字问题直接作为一等候选存在于�
     assert.equal(takeover.status, 200);
     const tBody = await takeover.json();
     assert.equal(tBody.candidate.meta.status, 'human_takeover');
+    assert.equal(tBody.candidate.meta.verification, 'in_progress');
 
     const extDone = await fetch(`${base}/finding/decision`, {
         method: 'POST',
@@ -153,7 +154,9 @@ test('P7: confirm 与 deferred 纯文字问题直接作为一等候选存在于�
         }),
     });
     assert.equal(extDone.status, 200);
-    assert.equal((await extDone.json()).candidate.meta.status, 'awaiting_verification');
+    const extDoneBody = await extDone.json();
+    assert.equal(extDoneBody.candidate.meta.status, 'human_takeover');
+    assert.equal(extDoneBody.candidate.meta.verification, 'awaiting');
 });
 
 test('P7: /findings 聚合展示纯文字问题与人工接管状态，无需独立转换步骤', async () => {
@@ -165,7 +168,10 @@ test('P7: /findings 聚合展示纯文字问题与人工接管状态，无需独
             patches: ' []',
             options: ' []',
             commitMessage: null,
-            status: 'awaiting_verification',
+            status: 'human_takeover',
+            verification: 'awaiting',
+            decisions:
+                '\n  - action: external_completed\n    actor: tester\n    at: "2026-11-01T10:00:00+08:00"\n    reason: "已外部修复"',
         },
     });
     runCommand('git', ['add', '.ai-review'], root);
@@ -175,5 +181,6 @@ test('P7: /findings 聚合展示纯文字问题与人工接管状态，无需独
     const findings = await (await fetch(`${base}/findings`)).json();
     assert.equal(findings.findings.length, 1);
     assert.equal(findings.findings[0].findingId, 'f-x');
-    assert.equal(findings.findings[0].issueStatus, 'awaiting_verification');
+    assert.equal(findings.findings[0].status, 'human_takeover');
+    assert.equal(findings.findings[0].verification, 'awaiting');
 });

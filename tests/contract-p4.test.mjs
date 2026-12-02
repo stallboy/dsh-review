@@ -66,7 +66,10 @@ const meta = (over = {}) => ({
     owner: 'o',
     tags: [],
     ticket: null,
-    status: 'pending',
+    status: 'open',
+    pause: null,
+    verification: null,
+    resolution: null,
     targetFiles: ['b.js', 'a.js'],
     recordRevision: 1,
     patches: [],
@@ -161,7 +164,7 @@ test('P4: 窗口内完全重复被阻止；窗口外/换写法/自问题恢复�
         id: '2026-10/self',
         meta: meta({
             findingId: 'f-self',
-            status: 'pending',
+            status: 'open',
             targetFiles: ['a.js'],
             decisions: [
                 {
@@ -229,7 +232,7 @@ test('P4: queryAuditHistoryEnvelope 按拒绝/更新时间倒序分页并输出�
     assert.equal(env.truncated, true);
     assert.equal(env.nextOffset, 2);
     assert.deepEqual(env.availableModules, ['net']);
-    assert.equal(env.countsByDisposition.accept_as_is, 3);
+    assert.equal(env.countsByStatus.rejected, 3);
     assert.ok(env.untrustedDataNotice.length > 0);
     assert.deepEqual(
         env.items.map((e) => e.findingId),
@@ -259,7 +262,7 @@ test('P4: 队列标记 duplicateOf；自问题 resume_review 恢复不自标 dup
             findingId: 'net-new',
             title: 'net: 修复加法符号',
             commitMessage: 'net: 修复加法符号',
-            status: 'pending',
+            status: 'open',
         },
     });
     await writeFile(
@@ -330,7 +333,7 @@ test('P4: 已废止 POST /reopen 返回 404；改为在原问题上调用 /findi
     });
     assert.equal(ok.status, 200);
     const { candidate } = await ok.json();
-    assert.equal(candidate.meta.status, 'pending');
+    assert.equal(candidate.meta.status, 'open');
     assert.equal(candidate.meta.rejection, null);
     assert.equal(candidate.meta.decisions.at(-1).action, 'resume_review');
     assert.equal(candidate.meta.decisions.at(-1).reason, '此前拒绝为误判，方案已修正');

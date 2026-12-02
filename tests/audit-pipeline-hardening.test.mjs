@@ -14,7 +14,10 @@ import {
 } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
 import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
 import { runAuditSelfTest } from '../packages/dsh-plugin/dist/host/audit-self-test.js';
-import { DEFAULT_SETTINGS, normalizeNodeExecutionSettings } from '../packages/dsh-plugin/dist/host/settings.js';
+import {
+    DEFAULT_SETTINGS,
+    normalizeNodeExecutionSettings,
+} from '../packages/dsh-plugin/dist/host/settings.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
 import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
 import { ConnectionController } from '../packages/dsh-plugin/dist/connection/controller.js';
@@ -62,14 +65,10 @@ test('Batch 1：validateSnapshot 放行全仓审查 auditLease.targetPath="" 且
         collectedAt: '2026-12-02T00:00:00.000Z',
         currentBase: 'abc1234',
         counts: {
-            pending: 0,
-            changes_requested: 0,
-            repair_failed: 0,
+            open: 0,
             human_takeover: 0,
-            awaiting_verification: 0,
-            approved: 0,
-            resolved: 0,
             rejected: 0,
+            closed: 0,
         },
         queue: [],
         audits: [],
@@ -453,7 +452,12 @@ test('Batch 2：stageFallbackPolicy（on_failure / direct / never）、尾部错
         executor: async (req) => {
             runnerCalls.push(req.runner);
             if (req.runner === 'codex') {
-                return { ok: false, reason: 'auth', diagnostic: 'codex auth missing', executorUsed: 'codex' };
+                return {
+                    ok: false,
+                    reason: 'auth',
+                    diagnostic: 'codex auth missing',
+                    executorUsed: 'codex',
+                };
             }
             return {
                 ok: true,
@@ -462,11 +466,21 @@ test('Batch 2：stageFallbackPolicy（on_failure / direct / never）、尾部错
             };
         },
     });
-    const r1 = await session.runStage('scan', 'codex', { taskScope: ['.'] }, new AbortController().signal);
+    const r1 = await session.runStage(
+        'scan',
+        'codex',
+        { taskScope: ['.'] },
+        new AbortController().signal,
+    );
     assert.equal(r1.ok, false);
     assert.deepEqual(r1.circuitOpenRunners, ['codex']);
 
-    const r2 = await session.runStage('scan', 'codex', { taskScope: ['.'] }, new AbortController().signal);
+    const r2 = await session.runStage(
+        'scan',
+        'codex',
+        { taskScope: ['.'] },
+        new AbortController().signal,
+    );
     assert.equal(r2.ok, true);
     assert.equal(r2.executorUsed, 'dsh-subagent');
     assert.equal(r2.degradedFrom, 'codex');
@@ -616,7 +630,10 @@ test('Batch 3 & 4：对象入参、expectationIndexes 强校验、双轨 evidenc
                             ],
                             artifacts: [
                                 { path: artifactRel, summary: '端口 NaN 复现输出' },
-                                { path: `.ai-review/audits/${auditId}/evidence/missing.txt`, summary: '不存在文件' },
+                                {
+                                    path: `.ai-review/audits/${auditId}/evidence/missing.txt`,
+                                    summary: '不存在文件',
+                                },
                             ],
                         },
                         {
@@ -824,10 +841,20 @@ test('Batch 4：死线收缩阻断剩余不足 8 分钟时开启新 patch 子阶
         },
     });
 
-    const scanRes = await session.runStage('scan', 'dsh-subagent', { taskScope: ['.'] }, new AbortController().signal);
+    const scanRes = await session.runStage(
+        'scan',
+        'dsh-subagent',
+        { taskScope: ['.'] },
+        new AbortController().signal,
+    );
     assert.equal(scanRes.clock.shouldWrapUp, true);
 
-    await session.runStage('verify', 'dsh-subagent', { subjectId: 'lead-1' }, new AbortController().signal);
+    await session.runStage(
+        'verify',
+        'dsh-subagent',
+        { subjectId: 'lead-1' },
+        new AbortController().signal,
+    );
     const patchRes = await session.runStage(
         'patch',
         'dsh-subagent',
@@ -855,7 +882,14 @@ test('冒烟与核查补齐：Codex 严格 Schema 转换、桌面宿主懒探测
                     required: ['leadId'],
                 },
             },
-            artifacts: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } },
+            artifacts: {
+                type: 'array',
+                items: {
+                    type: 'object',
+                    properties: { path: { type: 'string' } },
+                    required: ['path'],
+                },
+            },
         },
         required: ['leads'],
     });
@@ -879,14 +913,10 @@ test('冒烟与核查补齐：Codex 严格 Schema 转换、桌面宿主懒探测
                 collectedAt: '2026-12-02T00:00:00.000Z',
                 currentBase: 'abc1234',
                 counts: {
-                    pending: 0,
-                    changes_requested: 0,
-                    repair_failed: 0,
+                    open: 0,
                     human_takeover: 0,
-                    awaiting_verification: 0,
-                    approved: 0,
-                    resolved: 0,
                     rejected: 0,
+                    closed: 0,
                 },
                 queue: [],
                 audits: [],
@@ -988,8 +1018,18 @@ test('冒烟与核查补齐：Codex 严格 Schema 转换、桌面宿主懒探测
     const hist = await session.queryHistory();
     assert.equal(typeof hist.clock?.remainingMinutes, 'number');
 
-    await session.runStage('scan', 'dsh-subagent', { taskScope: ['.'] }, new AbortController().signal);
-    const ver = await session.runStage('verify', 'dsh-subagent', { subjectId: 'l-verified' }, new AbortController().signal);
+    await session.runStage(
+        'scan',
+        'dsh-subagent',
+        { taskScope: ['.'] },
+        new AbortController().signal,
+    );
+    const ver = await session.runStage(
+        'verify',
+        'dsh-subagent',
+        { subjectId: 'l-verified' },
+        new AbortController().signal,
+    );
     assert.equal(ver.verdict, 'confirmed');
     assert.deepEqual(ver.artifacts, []);
     assert.deepEqual(ver.artifactErrors, []);
@@ -1044,12 +1084,26 @@ test('冒烟与核查补齐：Codex 严格 Schema 转换、桌面宿主懒探测
         method: 'POST',
         url: `/api/v1/projects/${project.projectId}/commands`,
         headers,
-        payload: { operation: 'audit', payload: { targetPath: '.', note: '' }, idempotencyKey: 'aud-1' },
+        payload: {
+            operation: 'audit',
+            payload: { targetPath: '.', note: '' },
+            idempotencyKey: 'aud-1',
+        },
     });
     assert.equal(cAudit.statusCode, 202);
     const auditCmdId = cAudit.json().command.commandId;
-    await app.inject({ method: 'POST', url: '/node-api/v1/commands/poll', headers: node.headers, payload: { instanceId: node.instanceId } });
-    await app.inject({ method: 'POST', url: `/node-api/v1/commands/${auditCmdId}/ack`, headers: node.headers, payload: { instanceId: node.instanceId } });
+    await app.inject({
+        method: 'POST',
+        url: '/node-api/v1/commands/poll',
+        headers: node.headers,
+        payload: { instanceId: node.instanceId },
+    });
+    await app.inject({
+        method: 'POST',
+        url: `/node-api/v1/commands/${auditCmdId}/ack`,
+        headers: node.headers,
+        payload: { instanceId: node.instanceId },
+    });
     await app.inject({
         method: 'POST',
         url: '/node-api/v1/events',
@@ -1062,7 +1116,11 @@ test('冒烟与核查补齐：Codex 严格 Schema 转换、桌面宿主懒探测
                     sequence: 1,
                     type: 'recovery_required',
                     result: {
-                        outcome: { status: 'RECOVERY_REQUIRED', reason: 'SYNC_STATE_UNKNOWN', auditId: '20261202-150002-repo' },
+                        outcome: {
+                            status: 'RECOVERY_REQUIRED',
+                            reason: 'SYNC_STATE_UNKNOWN',
+                            auditId: '20261202-150002-repo',
+                        },
                         delivery: { state: 'not_required' },
                     },
                 },
@@ -1083,12 +1141,26 @@ test('冒烟与核查补齐：Codex 严格 Schema 转换、桌面宿主懒探测
         method: 'POST',
         url: `/api/v1/projects/${project.projectId}/commands`,
         headers,
-        payload: { operation: 'audit-finalize', payload: { auditId: '20261202-150002-repo' }, idempotencyKey: 'fin-1' },
+        payload: {
+            operation: 'audit-finalize',
+            payload: { auditId: '20261202-150002-repo' },
+            idempotencyKey: 'fin-1',
+        },
     });
     assert.equal(cFin.statusCode, 202, cFin.body);
     const finCmdId = cFin.json().command.commandId;
-    await app.inject({ method: 'POST', url: '/node-api/v1/commands/poll', headers: node.headers, payload: { instanceId: node.instanceId } });
-    await app.inject({ method: 'POST', url: `/node-api/v1/commands/${finCmdId}/ack`, headers: node.headers, payload: { instanceId: node.instanceId } });
+    await app.inject({
+        method: 'POST',
+        url: '/node-api/v1/commands/poll',
+        headers: node.headers,
+        payload: { instanceId: node.instanceId },
+    });
+    await app.inject({
+        method: 'POST',
+        url: `/node-api/v1/commands/${finCmdId}/ack`,
+        headers: node.headers,
+        payload: { instanceId: node.instanceId },
+    });
     await app.inject({
         method: 'POST',
         url: '/node-api/v1/events',
@@ -1101,7 +1173,11 @@ test('冒烟与核查补齐：Codex 严格 Schema 转换、桌面宿主懒探测
                     sequence: 1,
                     type: 'result',
                     result: {
-                        outcome: { status: 'COMMITTED', commitRevision: 'abc1234', auditId: '20261202-150002-repo' },
+                        outcome: {
+                            status: 'COMMITTED',
+                            commitRevision: 'abc1234',
+                            auditId: '20261202-150002-repo',
+                        },
                         delivery: { state: 'delivered', commitRevision: 'abc1234' },
                     },
                 },
@@ -1110,7 +1186,11 @@ test('冒烟与核查补齐：Codex 严格 Schema 转换、桌面宿主懒探测
     });
 
     // 原 recovery_required 的 audit 指令应已自动收束为 completed，项目恢复无阻塞
-    const oldAuditRes = await app.inject({ method: 'GET', url: `/api/v1/commands/${auditCmdId}`, headers });
+    const oldAuditRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/commands/${auditCmdId}`,
+        headers,
+    });
     assert.equal(oldAuditRes.statusCode, 200, oldAuditRes.body);
     assert.equal(oldAuditRes.json().command.state, 'completed');
 });
@@ -1429,7 +1509,9 @@ test('ConnectionController /client-error 受控校验并记录前端崩溃诊断
     assert.equal(accepted.statusCode, 200);
     const updated = await controller.status();
     assert.ok(
-        updated.logs.some((line) => line.includes('前端渲染异常（central-web）：TypeError: demo crash')),
+        updated.logs.some((line) =>
+            line.includes('前端渲染异常（central-web）：TypeError: demo crash'),
+        ),
         `诊断日志应记录前端渲染异常：${JSON.stringify(updated.logs)}`,
     );
 });

@@ -46,7 +46,6 @@ export {
     handleCommentsBatch,
     handleCommentStatus,
     handleTakeover,
-    handleResume,
     handleFindingDecision,
     handleSync,
 } from './api-sync-writers.js';
@@ -215,8 +214,7 @@ async function verifyAndCommitModeBProposal(params: {
         }),
     ];
 
-    if (meta.status !== 'pending')
-        errors.push(`修订收尾后 status 必须为 pending，当前为 ${meta.status}`);
+    if (meta.status !== 'open') errors.push(`修订收尾后 status 必须为 open，当前为 ${meta.status}`);
     if (meta.approval !== null) errors.push('修订收尾后 approval 必须为 null');
     if (meta.patches.length !== beforePatchCount + 1) {
         errors.push(

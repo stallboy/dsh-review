@@ -177,8 +177,9 @@ async function writeQueueCandidate(root, slug, status, baseRevision) {
             tags: '[queue]',
             status,
             commitMessage: `${slug}: 队列过滤夹具`,
-            ...(status === 'approved'
+            ...(status === 'closed'
                 ? {
+                      resolution: 'approved',
                       recordRevision: 2,
                       repairAttempts: `[{id: 1, option_id: opt-a, patch_id: 1, base_revision: ${JSON.stringify(baseRevision)}, actor: tester, at: "2026-10-31T21:00:00+08:00", apply_mode: program_strict, result: applied, restored: false, evidence: "ok"}]`,
                       approval: `{option_id: opt-a, patch_id: 1, record_revision: 1, repair_attempt_id: 1, base_revision: ${JSON.stringify(baseRevision)}, patch_sha256: "${sha}", approved_by: tester, approved_at: "2026-10-31T21:00:00+08:00", gate_checks: ["node --version"], gate_results: [{command: "node --version", exit_code: 0, duration_ms: 1}], confirmed_decisions: [], waived_decisions: []}`,
@@ -191,20 +192,20 @@ async function writeQueueCandidate(root, slug, status, baseRevision) {
 test('API queue filters items but keeps owner-wide status counts', async () => {
     const root = await createGitFixture();
     const baseRevision = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
-    await writeQueueCandidate(root, 'pending-one', 'pending', baseRevision);
-    await writeQueueCandidate(root, 'approved-one', 'approved', baseRevision);
+    await writeQueueCandidate(root, 'pending-one', 'open', baseRevision);
+    await writeQueueCandidate(root, 'approved-one', 'closed', baseRevision);
     runCommand('git', ['add', '.ai-review'], root);
     runCommand('git', ['commit', '-q', '-m', 'fixture'], root);
     const server = await startApi(root);
     servers.push(server);
 
-    const filtered = await getJson(`${server.base}/queue?statuses=pending`);
+    const filtered = await getJson(`${server.base}/queue?statuses=open`);
     assert.deepEqual(
         filtered.items.map((item) => item.id),
         ['2026-10/pending-one'],
     );
-    assert.equal(filtered.counts.pending, 1);
-    assert.equal(filtered.counts.approved, 1);
+    assert.equal(filtered.counts.open, 1);
+    assert.equal(filtered.counts.closed, 1);
 
     const all = await getJson(`${server.base}/queue`);
     assert.equal(all.items.length, 2);
@@ -214,7 +215,7 @@ test('API queue filters items but keeps owner-wide status counts', async () => {
 test('API chains an overall comment into an AI fix job', async () => {
     const root = await createGitFixture();
     const baseRevision = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
-    await writeQueueCandidate(root, 'pending-one', 'pending', baseRevision);
+    await writeQueueCandidate(root, 'pending-one', 'open', baseRevision);
     runCommand('git', ['add', '.ai-review'], root);
     runCommand('git', ['commit', '-q', '-m', 'fixture candidate'], root);
     const server = await startApi(root, {}, { runner: 'manual' });
@@ -245,7 +246,7 @@ test('API chains an overall comment into an AI fix job', async () => {
     const detail = await getJson(
         `${server.base}/candidate?id=${encodeURIComponent('2026-10/pending-one')}`,
     );
-    assert.equal(detail.candidate.meta.status, 'changes_requested');
+    assert.equal(detail.candidate.meta.status, 'open');
     assert.equal(detail.candidate.meta.comments.length, 1);
     assert.equal(detail.candidate.meta.recordRevision, 2);
 

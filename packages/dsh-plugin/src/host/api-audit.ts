@@ -81,7 +81,7 @@ export function publishAuditStagesForSession(
 export function queryAuditHistoryForSession(
     host: ApiHost,
     sessionId: string,
-    query?: AuditHistoryQueryParams | string,
+    query?: AuditHistoryQueryParams,
 ): Promise<unknown> {
     const bound = host.auditCoordinator.getStageSession(sessionId);
     if (!bound) throw new Error('审查会话未绑定活跃阶段租约');

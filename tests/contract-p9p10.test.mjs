@@ -153,7 +153,7 @@ test('P10: 检出级写互斥——并发 /finding/decision 串行化，恰好�
     assert.equal(item?.status, 'rejected');
 });
 
-test('P10: approved 无可派生提交 → lookup unknown 仅诊断', async () => {
+test('P10: closed/approved 无可派生提交 → lookup unknown 仅诊断', async () => {
     const root = await createGitFixture();
     const patchText = patchFixture();
     const sha = sha256Hex(patchText);
@@ -162,7 +162,8 @@ test('P10: approved 无可派生提交 → lookup unknown 仅诊断', async () =
         review: {
             title: 'net: bf',
             commitMessage: 'net: bf',
-            status: 'approved',
+            status: 'closed',
+            resolution: 'approved',
             recordRevision: 2,
             createdAt: '2026-11-05T09:00:00+08:00',
             updatedAt: '2026-11-05T10:00:00+08:00',

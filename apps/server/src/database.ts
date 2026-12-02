@@ -131,7 +131,10 @@ export class CentralDatabase {
             )
             .get() as Row | undefined;
         const indexSql = indexRow ? rowStr(indexRow, 'sql') : '';
-        if (indexRow && (!indexSql.includes('recovery-clear') || !indexSql.includes('audit-finalize'))) {
+        if (
+            indexRow &&
+            (!indexSql.includes('recovery-clear') || !indexSql.includes('audit-finalize'))
+        ) {
             this.sql.exec('DROP INDEX IF EXISTS one_project_writer');
         }
         const clearIndexRow = this.sql

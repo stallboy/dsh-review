@@ -55,7 +55,7 @@ test('G10：未提交的本地草稿只作 local 诊断，不进入共享流程�
     const draft = queue.items.find((item) => item.id.endsWith('local-draft'));
     assert.equal(shared?.local, undefined, '已提交候选是共享事实');
     assert.equal(draft?.local, true, '未提交草稿只作 local 诊断');
-    assert.equal(queue.counts.pending, 1, 'local 不计入共享 KPI');
+    assert.equal(queue.counts.open, 1, 'local 不计入共享 KPI');
 });
 
 test('G10：详情读取 HEAD 同一快照——工作区手改不进入共享事实；改动候选标记 local', async () => {
@@ -71,7 +71,7 @@ test('G10：详情读取 HEAD 同一快照——工作区手改不进入共享�
     const queue = await (await fetch(`${base}/queue`)).json();
     const item = queue.items.find((entry) => entry.id.endsWith('shared-b'));
     assert.equal(item?.local, true, '存在本地改动的候选标记 local');
-    assert.equal(queue.counts.pending, 0, 'local 候选不计共享 KPI');
+    assert.equal(queue.counts.open, 0, 'local 候选不计共享 KPI');
 
     const detail = await (
         await fetch(`${base}/candidate?id=${encodeURIComponent('2026-11/20261109-shared-b')}`)
@@ -85,7 +85,7 @@ test('G10：详情读取 HEAD 同一快照——工作区手改不进入共享�
     await writeFile(reviewPath, original, 'utf8');
     const queue2 = await (await fetch(`${base}/queue`)).json();
     assert.equal(queue2.items.find((entry) => entry.id.endsWith('shared-b'))?.local, undefined);
-    assert.equal(queue2.counts.pending, 1);
+    assert.equal(queue2.counts.open, 1);
 });
 
 test('G8：非 Owner 的问题共享写返回 403；takeover 是唯一例外（AC-SECURITY-01 部分）', async () => {
@@ -140,7 +140,7 @@ test('G10：整个 .ai-review 未跟踪（首次审查）时本地候选仍可�
     const item = queue.items.find((entry) => entry.id.endsWith('first-audit'));
     assert.equal(item?.local, true, '整目录未跟踪的候选必须以 local 诊断出现在队列');
     assert.equal(item?.localOnly, true, 'local-only 标记必须区分“目录整体未进入共享快照”');
-    assert.equal(queue.counts.pending, 0, 'local 不计入共享 KPI');
+    assert.equal(queue.counts.open, 0, 'local 不计入共享 KPI');
 
     const detail = await fetch(
         `${base}/candidate?id=${encodeURIComponent('2026-11/20261112-first-audit')}`,
@@ -161,5 +161,5 @@ test('G10：整个 .ai-review 未跟踪（首次审查）时本地候选仍可�
     const sharedItem = shared.items.find((entry) => entry.id.endsWith('first-audit'));
     assert.equal(sharedItem?.local, undefined, '提交后是共享事实');
     assert.equal(sharedItem?.localOnly, undefined);
-    assert.equal(shared.counts.pending, 1);
+    assert.equal(shared.counts.open, 1);
 });

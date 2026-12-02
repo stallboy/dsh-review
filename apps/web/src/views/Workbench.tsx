@@ -17,13 +17,8 @@ export function Workbench() {
     const actionable = queue.filter(
         (item) =>
             !item.local &&
-            [
-                'pending',
-                'changes_requested',
-                'repair_failed',
-                'human_takeover',
-                'awaiting_verification',
-            ].includes(item.status),
+            item.health === 'ok' &&
+            (item.status === 'open' || item.status === 'human_takeover'),
     );
 
     return (

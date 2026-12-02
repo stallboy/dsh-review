@@ -93,7 +93,8 @@ export function ProjectPage() {
                             <strong>当前项目存在待核验恢复任务（写操作与新审查已阻塞）</strong>
                             <span>
                                 指令 {view.recoveryCommand.operation}（
-                                {view.recoveryCommand.commandId.slice(0, 8)}）需要确认旧执行停止并核验恢复。
+                                {view.recoveryCommand.commandId.slice(0, 8)}
+                                ）需要确认旧执行停止并核验恢复。
                             </span>
                             <div className={s.actions}>
                                 {view.recoveryCommand.operation === 'audit' &&

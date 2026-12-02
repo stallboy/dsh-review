@@ -132,7 +132,7 @@ export async function runModeCAssist(params: {
         return {
             kind: 'terminal',
             outcome: {
-                status: 'FALLBACK_TO_PENDING',
+                status: 'FALLBACK_TO_OPEN',
                 jobId,
                 reason: 'PATCH_CONFLICT',
                 ...(settings.runner === 'manual' ? { manualPrompt: modeCPrompt } : {}),
@@ -414,7 +414,7 @@ export async function runModeCAssist(params: {
         const mergedTargets = [...new Set([...candidate.meta.targetFiles, ...parsedNew.paths])];
         const nextMeta: ReviewFrontmatter = {
             ...candidate.meta,
-            status: 'pending',
+            status: 'open',
             baseRevision: preHead,
             targetFiles: mergedTargets,
             recordRevision: candidate.meta.recordRevision + 1,
@@ -483,7 +483,7 @@ export async function runModeCAssist(params: {
             return {
                 kind: 'terminal',
                 outcome: {
-                    status: 'FALLBACK_TO_PENDING',
+                    status: 'FALLBACK_TO_OPEN',
                     jobId,
                     reason: 'MATERIAL_CHANGE',
                     newRevision: nextMeta.recordRevision,

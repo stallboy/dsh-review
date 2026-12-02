@@ -223,7 +223,8 @@ test('D10：托管定时审查经真实轮询同步上游并走统一流水线�
         review: {
             findingId: 'approved-last-round',
             baseRevision: JSON.stringify(original),
-            status: 'approved',
+            status: 'closed',
+            resolution: 'approved',
             repairAttempts: `[{id: 1, option_id: opt-a, patch_id: 1, base_revision: ${JSON.stringify(original)}, actor: tester, at: "2026-11-01T11:00:00Z", apply_mode: program_strict, result: applied, restored: false, evidence: "ok"}]`,
             approval: `{option_id: opt-a, patch_id: 1, record_revision: 1, repair_attempt_id: 1, base_revision: ${JSON.stringify(original)}, patch_sha256: "${sha}", approved_by: tester, approved_at: "2026-11-01T11:00:00Z", gate_checks: ["node --version"], gate_results: [{command: "node --version", exit_code: 0, duration_ms: 10}], confirmed_decisions: [], waived_decisions: []}`,
         },

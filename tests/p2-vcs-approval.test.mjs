@@ -146,7 +146,7 @@ test('P2-07: deriveGitApprovalCommit 在某候选提交 listCommitPaths 截断/�
         reviewFixture('20261201-p2-derive', {
             findingId: 'p2-derive',
             baseRevision: JSON.stringify(base),
-            status: 'pending',
+            status: 'open',
             patchText,
             patchSha256: patchSha,
         }),
@@ -158,7 +158,8 @@ test('P2-07: deriveGitApprovalCommit 在某候选提交 listCommitPaths 截断/�
     const approvedMd = reviewFixture('20261201-p2-derive', {
         findingId: 'p2-derive',
         baseRevision: JSON.stringify(base),
-        status: 'approved',
+        status: 'closed',
+        resolution: 'approved',
         recordRevision: 2,
         patchText,
         patchSha256: patchSha,
@@ -209,14 +210,14 @@ test('P2-07: deriveGitApprovalCommit 在某候选提交 listCommitPaths 截断/�
         reviewFixture('20261201-p2-derive', {
             findingId: 'p2-derive',
             baseRevision: JSON.stringify(base),
-            status: 'pending',
+            status: 'open',
             patchText,
             patchSha256: patchSha,
         }),
         'utf8',
     );
     runCommand('git', ['add', relReview], root);
-    runCommand('git', ['commit', '-qm', 'reset pending'], root);
+    runCommand('git', ['commit', '-qm', 'reset open'], root);
 
     await writeFile(path.join(root, relReview), approvedMd, 'utf8');
     await writeFile(

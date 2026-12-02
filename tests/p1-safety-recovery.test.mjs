@@ -485,7 +485,10 @@ test('P1-10 / I11 / I14：assertAppendOnlyHistory 阻断伪造新增评论、跨
         owner: 'tester',
         tags: [],
         ticket: null,
-        status: 'pending',
+        status: 'open',
+        pause: null,
+        verification: null,
+        resolution: null,
         targetFiles: ['src/math.js'],
         recordRevision: 1,
         patches: [
@@ -674,7 +677,10 @@ test('P1-10 / I11 / I14：端到端 /candidate/finalize 拦截伪造新增评论
         owner: 'tester',
         tags: [],
         ticket: null,
-        status: 'pending',
+        status: 'open',
+        pause: null,
+        verification: null,
+        resolution: null,
         targetFiles: ['src/math.js'],
         recordRevision: 1,
         patches: [
@@ -924,7 +930,7 @@ test('P1-11 / I15：手动收尾拒绝 observations=[] 或仅 unverified+空证�
     });
     runCommand('git', ['clean', '-fd', '.ai-review'], root);
 
-    // 3) 正例：带有效 confirmed + 基线证据的 repair 问题 + 依赖它的 deferred 问题（无证据）-> COMMITTED
+    // 3) 正例：带有效 confirmed + 基线证据的 repair 问题 + 依赖它的 confirm 问题（无证据）-> COMMITTED
     const m3 = await api.invoke({
         method: 'POST',
         path: '/audit/session',
@@ -939,7 +945,7 @@ test('P1-11 / I15：手动收尾拒绝 observations=[] 或仅 unverified+空证�
     await writeSchemaCandidate(root, 'p1-11-valid-deferred', {
         review: {
             baseRevision: baseRev,
-            issueKind: 'deferred',
+            issueKind: 'confirm',
             dependsOn: JSON.stringify('p1-11-valid-repair'),
             commitMessage: 'null',
             observations: '[]',

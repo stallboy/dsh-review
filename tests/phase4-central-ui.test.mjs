@@ -823,10 +823,13 @@ test('Phase 4.1: CentralGateway 透传 Idempotency-Key 头，ManagedDelivery 优
 
 test('Phase 4.2: protocol/ui-logic 共享动作判定、人工判断覆盖与上下文行 LEFT 评论 / 重定位回退', () => {
     // 动作判定与理由必填
-    const perms = getFindingActionPermissions(
+    const permsOpen = getFindingActionPermissions(
         {
-            issueStatus: 'repair_failed',
-            deferred: false,
+            status: 'open',
+            pause: null,
+            verification: null,
+            hasFailedAttempt: true,
+            allOptionsBanned: true,
             options: [
                 {
                     optionId: 'o1',
@@ -841,10 +844,22 @@ test('Phase 4.2: protocol/ui-logic 共享动作判定、人工判断覆盖与上
         },
         true,
     );
-    assert.equal(perms.canResumeReview, false, '所有方案均被封禁的 repair_failed 不可恢复审核');
-    assert.equal(perms.canAcceptAsIs, true);
-    assert.equal(isFindingReasonRequired('human_takeover', 'awaiting_verification'), true);
-    assert.equal(isFindingReasonRequired('human_takeover', 'pending'), false);
+    assert.equal(permsOpen.canResumeReview, false, '未暂停的 open 问题无恢复审核按钮');
+    assert.equal(permsOpen.canAcceptAsIs, true);
+    const permsAwaiting = getFindingActionPermissions(
+        {
+            status: 'human_takeover',
+            pause: null,
+            verification: 'awaiting',
+        },
+        true,
+    );
+    assert.equal(permsAwaiting.canWithdrawCompletion, true);
+    assert.equal(permsAwaiting.canExternalCompleted, false);
+    assert.equal(permsAwaiting.canAddRepairHint, false);
+    assert.equal(permsAwaiting.canResumeReview, false);
+    assert.equal(isFindingReasonRequired('human_takeover', 'human_takeover', 'awaiting'), true);
+    assert.equal(isFindingReasonRequired('human_takeover', 'open', null), false);
 
     // human_decisions 覆盖校验
     const cov = evaluateHumanDecisions([{ id: 'd1' }, { id: 'd2' }, { id: 'd3' }], ['d1'], {
@@ -1298,7 +1313,10 @@ updated_at: '2026-11-18T00:00:00Z'
 owner: Alice
 tags: []
 ticket: null
-status: pending
+status: open
+pause: null
+verification: null
+resolution: null
 target_files: [a.txt]
 record_revision: 1
 patches:

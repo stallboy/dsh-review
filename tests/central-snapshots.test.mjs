@@ -54,7 +54,15 @@ test('快照按项目与单调序号同步，旧快照和其他节点不能覆�
         snapshotSequence: 2,
         vcsSnapshot: 'commit-2',
         collectedAt: '2026-11-16T06:00:00.000Z',
-        queue: [{ id: '2026-11/fix', title: '已同步候选', owner: '审核者甲', status: 'pending' }],
+        queue: [
+            {
+                id: '2026-11/fix',
+                title: '已同步候选',
+                owner: '审核者甲',
+                health: 'ok',
+                status: 'open',
+            },
+        ],
         findings: [],
         audits: [],
         errors: [],

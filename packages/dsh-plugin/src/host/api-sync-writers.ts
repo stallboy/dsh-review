@@ -620,39 +620,6 @@ export async function handleTakeover(
     sendJson(res, 200, { candidate: updated, commit: { success: true, commitRevision } });
 }
 
-export async function handleResume(
-    host: ApiHost,
-    req: ApiRequest,
-    res: ApiResponse,
-    url: URL,
-): Promise<void> {
-    const body = await readJson(req);
-    const id = stringField(body, 'id');
-    if (!id) throw new ApiError(400, 'bad_request', '缺少问题 id');
-    const guard = guardFrom(body);
-
-    const runtime = await host.runtimeFor(url);
-    const actor = await host.ownerFor(runtime.root);
-    const source = await sharedSourceFor(runtime);
-    const detail = await runtime.store.get(id, null, source);
-    if (detail.candidate.parseError)
-        throw new ApiError(409, 'conflict', `问题记录损坏：${detail.candidate.parseError}`);
-    runtime.store.checkGuard(detail.candidate.meta, guard);
-    assertOwner(detail.candidate.meta.owner, actor, '恢复待审核状态');
-
-    const backupText = await readSharedBackupText(runtime, detail.candidate, source);
-    const updated = await runtime.store.resume(id, guard, source);
-    const commitRevision = await commitSingleReviewWithRecovery(
-        host,
-        runtime,
-        updated,
-        backupText,
-        `review(${id}): 恢复为 pending [skip ci]`,
-    );
-
-    sendJson(res, 200, { candidate: updated, commit: { success: true, commitRevision } });
-}
-
 /** POST /finding/decision — 统一 {id, ...guard, action, ...}，更新原 review.md。 */
 export async function handleFindingDecision(
     host: ApiHost,

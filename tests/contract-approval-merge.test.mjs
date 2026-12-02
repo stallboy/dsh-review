@@ -175,13 +175,13 @@ test('Git 真实冲突保留先前提交和当前候选', async (t) => {
     const { root, approve, log } = await fixture(t, 'git', { sameLine: true });
     assert.equal((await approve('first')).status, 'COMMITTED');
     const result = await approve('second');
-    assert.equal(result.status, 'FALLBACK_TO_PENDING', JSON.stringify(result));
+    assert.equal(result.status, 'FALLBACK_TO_OPEN', JSON.stringify(result));
     assert.equal(result.reason, 'PATCH_CONFLICT');
     assert.match(await readFile(path.join(root, file), 'utf8'), /first edit/);
     assert.equal(log.filter((line) => line.includes('步骤 8')).length, 1);
 });
 
-test('Git 合并后的组合门禁失败只撤销本次修改并标记 repair_failed（永久封禁补丁）', async (t) => {
+test('Git 合并后的组合门禁失败只撤销本次修改并保持 open（永久封禁失败补丁）', async (t) => {
     const { root, approve, vcs } = await fixture(t, 'git', { failSecond: true });
     const first = await approve('first');
     assert.equal(first.status, 'COMMITTED');
@@ -201,6 +201,6 @@ test('Git 合并后的组合门禁失败只撤销本次修改并标记 repair_fa
         path.join(root, '.ai-review', '2026-11', 'second', 'review.md'),
         'utf8',
     );
-    assert.match(review, /^status: repair_failed$/m);
+    assert.match(review, /^status: open$/m);
     assert.match(review, /result: verification_failed/);
 });

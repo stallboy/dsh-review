@@ -31,7 +31,13 @@ function makeCandidate(overrides = {}) {
         dependsOn: null,
         priority: 'P1',
         owner: '审核者甲',
-        status: 'pending',
+        health: 'ok',
+        status: 'open',
+        pause: null,
+        verification: null,
+        resolution: null,
+        hasFailedAttempt: false,
+        allOptionsBanned: false,
         tags: ['security'],
         targetFiles: ['src/core/auth.ts'],
         ticket: 'T-100',
@@ -46,7 +52,6 @@ function makeCandidate(overrides = {}) {
         humanJudgmentDeclared: true,
         isBaseBehind: false,
         lastFeedback: '',
-        deferred: false,
         options: [],
         ...overrides,
     };
@@ -64,11 +69,14 @@ function makeFinding(overrides = {}) {
         module: 'src/core',
         auditType: 'bugfix',
         priority: 'P1',
-        issueStatus: 'pending',
+        status: 'open',
+        pause: null,
+        verification: null,
+        resolution: null,
+        hasFailedAttempt: false,
+        allOptionsBanned: false,
         issueKind: 'repair',
         dependsOn: null,
-        deferred: false,
-        disposition: 'undecided',
         baseRevision: 'abc123',
         targetFiles: ['src/core/auth.ts'],
         repairPlan: 'Add validation',
@@ -131,12 +139,12 @@ test('Batch4/Protocol：safeExternalHref 仅放行 http/https/mailto 并拦截 j
     assert.equal(safeExternalHref('   '), null);
 });
 
-test('Batch4/Protocol：filterQueueItems 与 filterFindingViews 支持多维筛选并按 owner 计算 8 态 counts', () => {
+test('Batch4/Protocol：filterQueueItems 与 filterFindingViews 支持多维筛选并按 owner 计算 4 态 counts', () => {
     const items = [
         makeCandidate({
             id: '2026-11/a',
             owner: 'alice',
-            status: 'pending',
+            status: 'open',
             tags: ['sec'],
             targetFiles: ['src/auth/a.ts'],
             createdAt: '2026-11-10T00:00:00Z',
@@ -144,7 +152,8 @@ test('Batch4/Protocol：filterQueueItems 与 filterFindingViews 支持多维筛�
         makeCandidate({
             id: '2026-11/b',
             owner: 'alice',
-            status: 'awaiting_verification',
+            status: 'human_takeover',
+            verification: 'awaiting',
             tags: ['perf'],
             targetFiles: ['src/db/b.ts'],
             createdAt: '2026-11-12T00:00:00Z',
@@ -152,7 +161,8 @@ test('Batch4/Protocol：filterQueueItems 与 filterFindingViews 支持多维筛�
         makeCandidate({
             id: '2026-11/c',
             owner: 'bob',
-            status: 'approved',
+            status: 'closed',
+            resolution: 'approved',
             tags: ['sec'],
             targetFiles: ['src/auth/c.ts'],
             createdAt: '2026-11-14T00:00:00Z',
@@ -160,34 +170,36 @@ test('Batch4/Protocol：filterQueueItems 与 filterFindingViews 支持多维筛�
     ];
     const filtered = filterQueueItems(items, {
         owner: 'alice',
-        statuses: 'pending',
+        statuses: 'open',
         tag: 'sec',
         dir: 'src/auth',
     });
     assert.equal(filtered.items.length, 1);
     assert.equal(filtered.items[0].id, '2026-11/a');
-    // counts 覆盖 owner=alice 的全部 8 态（不受 statuses 筛选截断）
-    assert.equal(filtered.counts.pending, 1);
-    assert.equal(filtered.counts.awaiting_verification, 1);
-    assert.equal(filtered.counts.approved, 0);
+    // counts 覆盖 owner=alice 的全部 4 态（不受 statuses 筛选截断）
+    assert.equal(filtered.counts.open, 1);
+    assert.equal(filtered.counts.human_takeover, 1);
+    assert.equal(filtered.counts.closed, 0);
 
     const findings = [
         makeFinding({
             id: '2026-11/a',
             owner: 'alice',
-            disposition: 'awaiting_verification',
+            status: 'human_takeover',
+            verification: 'awaiting',
             targetFiles: ['src/auth/a.ts'],
         }),
         makeFinding({
             id: '2026-11/b',
             owner: 'bob',
-            disposition: 'undecided',
+            status: 'open',
             targetFiles: ['src/db/b.ts'],
         }),
     ];
     const matchedFindings = filterFindingViews(findings, {
         scope: 'src/auth',
-        dispositions: 'awaiting_verification',
+        statuses: 'human_takeover',
+        verification: 'awaiting',
         owner: 'alice',
     });
     assert.equal(matchedFindings.length, 1);
@@ -216,21 +228,22 @@ test('Batch4/Central：/queue 与 /findings 支持全部查询参数，且 owner
                     makeCandidate({
                         id: '2026-11/mine',
                         owner: '审核者甲',
-                        status: 'pending',
+                        status: 'open',
                         tags: ['sec'],
                         targetFiles: ['src/auth/a.ts'],
                     }),
                     makeCandidate({
                         id: '2026-11/mine-wait',
                         owner: '审核者甲',
-                        status: 'awaiting_verification',
+                        status: 'human_takeover',
+                        verification: 'awaiting',
                         tags: ['ops'],
                         targetFiles: ['src/ops/b.ts'],
                     }),
                     makeCandidate({
                         id: '2026-11/other',
                         owner: '审核者乙',
-                        status: 'pending',
+                        status: 'open',
                         tags: ['sec'],
                         targetFiles: ['src/auth/c.ts'],
                     }),
@@ -239,13 +252,14 @@ test('Batch4/Central：/queue 与 /findings 支持全部查询参数，且 owner
                     makeFinding({
                         id: '2026-11/mine',
                         owner: '审核者甲',
-                        disposition: 'undecided',
+                        status: 'open',
                         targetFiles: ['src/auth/a.ts'],
                     }),
                     makeFinding({
                         id: '2026-11/mine-wait',
                         owner: '审核者甲',
-                        disposition: 'awaiting_verification',
+                        status: 'human_takeover',
+                        verification: 'awaiting',
                         targetFiles: ['src/ops/b.ts'],
                     }),
                 ],
@@ -256,7 +270,7 @@ test('Batch4/Central：/queue 与 /findings 支持全部查询参数，且 owner
     });
     assert.equal(snap.statusCode, 200, snap.body);
 
-    // 未传 owner 默认按登录者 reviewIdentity（审核者甲）过滤，且 counts 覆盖其名下 8 态
+    // 未传 owner 默认按登录者 reviewIdentity（审核者甲）过滤，且 counts 覆盖其名下 4 态
     const defaultQueue = (
         await app.inject({ url: `/api/v1/projects/${project.projectId}/queue`, headers })
     ).json();
@@ -266,13 +280,13 @@ test('Batch4/Central：/queue 与 /findings 支持全部查询参数，且 owner
         defaultQueue.items.map((x) => x.id),
         ['2026-11/mine', '2026-11/mine-wait'],
     );
-    assert.equal(defaultQueue.counts.pending, 1);
-    assert.equal(defaultQueue.counts.awaiting_verification, 1);
+    assert.equal(defaultQueue.counts.open, 1);
+    assert.equal(defaultQueue.counts.human_takeover, 1);
 
     // 传 owner="" 查询全部成员
     const allQueue = (
         await app.inject({
-            url: `/api/v1/projects/${project.projectId}/queue?owner=&statuses=pending&tag=sec&dir=src/auth`,
+            url: `/api/v1/projects/${project.projectId}/queue?owner=&statuses=open&tag=sec&dir=src/auth`,
             headers,
         })
     ).json();
@@ -280,12 +294,12 @@ test('Batch4/Central：/queue 与 /findings 支持全部查询参数，且 owner
         allQueue.items.map((x) => x.id),
         ['2026-11/mine', '2026-11/other'],
     );
-    assert.equal(allQueue.counts.pending, 2);
+    assert.equal(allQueue.counts.open, 2);
 
-    // /findings 支持 scope + dispositions=awaiting_verification
+    // /findings 支持 scope + statuses=human_takeover + verification=awaiting
     const findingsRes = (
         await app.inject({
-            url: `/api/v1/projects/${project.projectId}/findings?scope=src/ops&dispositions=awaiting_verification`,
+            url: `/api/v1/projects/${project.projectId}/findings?scope=src/ops&statuses=human_takeover&verification=awaiting`,
             headers,
         })
     ).json();
@@ -400,17 +414,17 @@ test('Batch4/Central：/tasks/:id/logs 返回规范增量字段并正确处理 s
 
 test('ReviewFix/P1-1+P1-2：filterQueueItems 排除 local/localOnly 计数，且插件前端 bundle 不再包含纯本地评审 API', async () => {
     const items = [
-        makeCandidate({ id: '2026-11/shared', owner: 'alice', status: 'pending' }),
-        makeCandidate({ id: '2026-11/local-view', owner: 'alice', status: 'pending', local: true }),
+        makeCandidate({ id: '2026-11/shared', owner: 'alice', status: 'open' }),
+        makeCandidate({ id: '2026-11/local-view', owner: 'alice', status: 'open', local: true }),
         makeCandidate({
             id: '2026-11/local-draft',
             owner: 'alice',
-            status: 'pending',
+            status: 'open',
             localOnly: true,
         }),
     ];
     const { counts } = filterQueueItems(items, { owner: 'alice' });
-    assert.equal(counts.pending, 1, 'local/localOnly 条目不得计入共享 KPI counts');
+    assert.equal(counts.open, 1, 'local/localOnly 条目不得计入共享 KPI counts');
 
     const bundle = await readFile(
         new URL('../packages/dsh-plugin/dist/client.js', import.meta.url),

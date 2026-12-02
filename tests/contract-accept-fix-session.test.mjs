@@ -140,7 +140,10 @@ test('§5.4：buildModeBPrompt 显式绑定方案与补丁且包含不可变账�
             owner: 'tester',
             tags: [],
             ticket: null,
-            status: 'changes_requested',
+            status: 'open',
+            pause: null,
+            verification: null,
+            resolution: null,
             targetFiles: ['src/math.js'],
             recordRevision: 2,
             patches: [
@@ -235,7 +238,10 @@ test('§4.5：提交信息规范单行由 Host 生成；人工补丁追加 @ pat
         owner: 'tester',
         tags: [],
         ticket: null,
-        status: 'pending',
+        status: 'open',
+        pause: null,
+        verification: null,
+        resolution: null,
         targetFiles: ['src/math.js'],
         recordRevision: 9,
         patches,
@@ -341,7 +347,10 @@ test('§4.5：简略信息只提交单行；详细信息在单行后空行分隔
             owner: 'tester',
             tags: [],
             ticket: null,
-            status: 'pending',
+            status: 'open',
+            pause: null,
+            verification: null,
+            resolution: null,
             targetFiles: ['src/math.js'],
             recordRevision: 1,
             patches: [
@@ -485,9 +494,16 @@ test('§4.5：/approve commitDetail=detailed 提交「单行 + 空行 + 事实�
         comments: [{ id: 'c1', content: '请补充说明' }],
     });
     const { base } = await startApi(root);
+    const blocked = await approveAndWait(base, {
+        ...guardFixture('2026-11/20261112-detailed'),
+        commitDetail: 'detailed',
+    });
+    assert.equal(blocked.httpStatus, 409);
+    assert.equal(blocked.body.error.details?.reason, 'UNRESOLVED_COMMENTS');
     const outcome = await approveAndWait(base, {
         ...guardFixture('2026-11/20261112-detailed'),
         commitDetail: 'detailed',
+        acknowledgeUnresolvedComments: true,
     });
     assert.equal(outcome.job.result.status, 'COMMITTED', JSON.stringify(outcome.job.result));
     const message = runCommand('git', ['log', '-1', '--format=%B'], root)
@@ -640,7 +656,10 @@ test('§4.5：SVN authorStats 用 svn log --xml 聚合作者，且正文不渲�
                 owner: 'tester',
                 tags: [],
                 ticket: null,
-                status: 'pending',
+                status: 'open',
+                pause: null,
+                verification: null,
+                resolution: null,
                 targetFiles: ['a.txt'],
                 recordRevision: 1,
                 patches: [

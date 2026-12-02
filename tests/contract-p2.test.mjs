@@ -34,7 +34,10 @@ function makeCandidate(overrides = {}) {
             owner: 'tester',
             tags: [],
             ticket: null,
-            status: 'pending',
+            status: 'open',
+            pause: null,
+            verification: null,
+            resolution: null,
             targetFiles: ['src/math.js'],
             recordRevision: 1,
             patches: [
@@ -112,9 +115,33 @@ test('P2: I3 反例——patches[].id 不连续 / record_revision 非正整数',
     assert.ok(quickReviewInvariants(bad2).some((e) => e.includes('record_revision')));
 });
 
-test('P2: I8 反例——approved 无 approval / rejected 缺 rejection.reason', () => {
-    const bad = makeCandidate({ meta: { status: 'approved', approval: null } });
+test('P2: I8/I20 反例——closed/approved 无 approval、状态子字段非法搭配、rejected 缺 reason', () => {
+    const bad = makeCandidate({
+        meta: { status: 'closed', resolution: 'approved', approval: null },
+    });
     assert.ok(quickReviewInvariants(bad).some((e) => e.includes('approval')));
+    const badMissingResolution = makeCandidate({
+        meta: { status: 'closed', resolution: null, approval: null },
+    });
+    assert.ok(quickReviewInvariants(badMissingResolution).some((e) => e.includes('resolution')));
+    const badMissingVerification = makeCandidate({
+        meta: { status: 'human_takeover', verification: null },
+    });
+    assert.ok(
+        quickReviewInvariants(badMissingVerification).some((e) => e.includes('verification')),
+    );
+    const badPauseWithoutDefer = makeCandidate({
+        meta: {
+            status: 'open',
+            pause: {
+                actor: 'tester',
+                at: '2026-11-04T11:00:00+08:00',
+                reason: '等下个版本',
+            },
+            decisions: [],
+        },
+    });
+    assert.ok(quickReviewInvariants(badPauseWithoutDefer).some((e) => e.includes('defer')));
     const bad2 = makeCandidate({
         meta: {
             status: 'rejected',
@@ -200,21 +227,23 @@ test('P2: I13 反例——时间缺时区偏移', () => {
     assert.ok(quickReviewInvariants(bad).some((e) => e.includes('时区')));
 });
 
-test('P2: I7 反例——deferred 缺 depends_on 或自指；非 deferred 携带 depends_on', () => {
-    const missingDep = makeCandidate({
-        meta: { issueKind: 'deferred', options: [], dependsOn: null },
-    });
-    assert.ok(quickReviewInvariants(missingDep).some((e) => e.includes('depends_on')));
+test('P2: I7 反例——confirm 自指 depends_on；repair 携带 depends_on；confirm 带 depends_on 正例通过', () => {
     const selfDep = makeCandidate({
-        meta: { issueKind: 'deferred', options: [], dependsOn: 'net-fix' },
+        meta: { issueKind: 'confirm', options: [], patches: [], dependsOn: 'net-fix' },
     });
     assert.ok(quickReviewInvariants(selfDep).some((e) => e.includes('自身')));
     const extraDep = makeCandidate({ meta: { issueKind: 'repair', dependsOn: 'other-id' } });
     assert.ok(quickReviewInvariants(extraDep).some((e) => e.includes('必须为 null')));
-    const okDeferred = makeCandidate({
-        meta: { issueKind: 'deferred', options: [], dependsOn: 'other-id', commitMessage: null },
+    const okConfirmDep = makeCandidate({
+        meta: {
+            issueKind: 'confirm',
+            options: [],
+            patches: [],
+            dependsOn: 'other-id',
+            commitMessage: null,
+        },
     });
-    assert.deepEqual(quickReviewInvariants(okDeferred), []);
+    assert.deepEqual(quickReviewInvariants(okConfirmDep), []);
 });
 
 test('P2: I4/I5 反例——补丁缺失 / SHA-256 篡改 / target_files 未覆盖补丁路径 / 孤立补丁', async () => {
@@ -255,7 +284,11 @@ test('P2: 队列 broken 隔离——违反不变量的候选标记 broken 且不
     await mkdir(badDir, { recursive: true });
     await writeFile(
         path.join(badDir, 'review.md'),
-        reviewFixture('20261104-net-bad', { status: 'approved', approval: ' null' }),
+        reviewFixture('20261104-net-bad', {
+            status: 'closed',
+            resolution: 'approved',
+            approval: 'null',
+        }),
         'utf8',
     );
     await writeFile(path.join(badDir, '001.patch'), PATCH_TEXT, 'utf8');
@@ -263,6 +296,10 @@ test('P2: 队列 broken 隔离——违反不变量的候选标记 broken 且不
     const { items } = await store.list({}, null);
     const good = items.find((item) => item.id.endsWith('net-good'));
     const bad = items.find((item) => item.id.endsWith('net-bad'));
+    assert.equal(good?.health, 'ok');
+    assert.equal(good?.status, 'open');
     assert.equal(good?.parseError, undefined);
+    assert.equal(bad?.health, 'broken');
+    assert.equal(bad?.status, null);
     assert.ok(bad?.parseError?.includes('approval'), bad?.parseError);
 });

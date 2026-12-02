@@ -3,6 +3,7 @@
  * 校验审批前置条件（并发守卫、状态、封禁、负向记忆、人工判断覆盖）并启动异步批准事务作业。
  */
 
+import { blockingUnresolvedCommentsForOption } from '@dsh-review/protocol';
 import {
     currentTrustedActor,
     guardFrom,
@@ -18,10 +19,10 @@ import {
 import { assertOwner } from './api-sync-writers.js';
 import { runApprovalTransaction, validateHumanDecisionsCoverage } from './approval.js';
 import { normalizeCommitDetail } from './commit-message.js';
-import { isDeferred, isPatchBanned, requireExplicitSelection } from './issue-review.js';
+import { isPatchBanned, isPaused, requireExplicitSelection } from './issue-review.js';
 import { ApiError, type WaivedDecision } from './types.js';
 
-/** POST /approve — 统一 {id, ...guard, optionId, patchId, confirmedDecisions?, waivedDecisions?, commitMessage?, commitDetail?}。 */
+/** POST /approve — 统一 {id, ...guard, optionId, patchId, confirmedDecisions?, waivedDecisions?, acknowledgeUnresolvedComments?, commitMessage?, commitDetail?}。 */
 export async function handleApprove(
     host: ApiHost,
     req: ApiRequest,
@@ -76,6 +77,19 @@ export async function handleApprove(
                     throw new ApiError(422, 'bad_request', 'commitMessage 必须是字符串');
                 })();
 
+    const acknowledgeUnresolvedComments =
+        body['acknowledgeUnresolvedComments'] === undefined
+            ? undefined
+            : typeof body['acknowledgeUnresolvedComments'] === 'boolean'
+              ? body['acknowledgeUnresolvedComments']
+              : (() => {
+                    throw new ApiError(
+                        422,
+                        'bad_request',
+                        'acknowledgeUnresolvedComments 必须是布尔值',
+                    );
+                })();
+
     const runtime = await host.runtimeFor(url);
     const actor = await host.ownerFor(runtime.root);
     const source = await sharedSourceFor(runtime);
@@ -86,10 +100,10 @@ export async function handleApprove(
 
     runtime.store.checkGuard(meta, guard);
     assertOwner(meta.owner, actor, '批准并交付');
-    if (meta.status !== 'pending') {
-        throw new ApiError(409, 'conflict', `仅 pending 状态允许批准（当前为 ${meta.status}）`);
+    if (meta.status !== 'open') {
+        throw new ApiError(409, 'conflict', `仅 open 状态允许批准（当前为 ${meta.status}）`);
     }
-    if (isDeferred(meta)) {
+    if (isPaused(meta)) {
         throw new ApiError(
             409,
             'conflict',
@@ -102,6 +116,18 @@ export async function handleApprove(
             409,
             'conflict',
             `方案 ${option.id} 的补丁 #${String(patch.id)} 曾验证失败已被永久封禁，禁止直接批准`,
+        );
+    }
+    const blockingComments = blockingUnresolvedCommentsForOption(meta, option.id);
+    if (blockingComments.length > 0 && acknowledgeUnresolvedComments !== true) {
+        throw new ApiError(
+            409,
+            'conflict',
+            `存在 ${String(blockingComments.length)} 条未解决评论，请先处理或显式确认跳过（acknowledgeUnresolvedComments: true）`,
+            {
+                reason: 'UNRESOLVED_COMMENTS',
+                unresolvedCommentIds: blockingComments.map((c) => c.id),
+            },
         );
     }
 
@@ -165,6 +191,9 @@ export async function handleApprove(
                     patchId: patch.id,
                     confirmedDecisions,
                     waivedDecisions,
+                    ...(acknowledgeUnresolvedComments !== undefined
+                        ? { acknowledgeUnresolvedComments }
+                        : {}),
                     ...(commitMessage !== undefined ? { commitMessage } : {}),
                     ...(commitDetail ? { commitDetail } : {}),
                     actor,

@@ -14,7 +14,10 @@ import type {
     IssueEvidence,
     IssueKind,
     IssueObservation,
+    IssueResolution,
+    IssueVerification,
     PatchEntry,
+    PauseInfo,
     RejectionInfo,
     RepairApplyMode,
     RepairAttempt,
@@ -42,18 +45,16 @@ export const AUDIT_TYPES: readonly AuditType[] = [
     'yagni',
 ];
 
-export const ISSUE_KINDS: readonly IssueKind[] = ['repair', 'confirm', 'deferred'];
+export const ISSUE_KINDS: readonly IssueKind[] = ['repair', 'confirm'];
 export const REVIEW_PRIORITIES: readonly ReviewPriority[] = ['P0', 'P1', 'P2', 'P3'];
 export const REVIEW_STATUS_LIST: readonly ReviewStatus[] = [
-    'pending',
-    'changes_requested',
-    'approved',
-    'rejected',
-    'repair_failed',
+    'open',
     'human_takeover',
-    'awaiting_verification',
-    'resolved',
+    'rejected',
+    'closed',
 ];
+export const ISSUE_VERIFICATION_LIST: readonly IssueVerification[] = ['in_progress', 'awaiting'];
+export const ISSUE_RESOLUTION_LIST: readonly IssueResolution[] = ['approved', 'external_verified'];
 export const COMMENT_STATUSES: readonly CommentStatus[] = ['unresolved', 'partial', 'resolved'];
 export const DECISION_ACTIONS: readonly IssueDecisionAction[] = [
     'accept_as_is',
@@ -87,6 +88,9 @@ export const TOP_LEVEL_KEY_ORDER = [
     'tags',
     'ticket',
     'status',
+    'pause',
+    'verification',
+    'resolution',
     'target_files',
     'record_revision',
     'patches',
@@ -587,6 +591,26 @@ function parseRejection(value: unknown): RejectionInfo {
     };
 }
 
+const PAUSE_KNOWN_KEYS = new Set<string>(['actor', 'at', 'reason', 'review_after', 'review_when']);
+
+function parsePauseInfo(value: unknown): PauseInfo {
+    if (!isPlainRecord(value)) throw new Error('pause 必须是对象或 null');
+    const reviewAfter = asOptionalUtcDate(value['review_after'], 'pause.review_after');
+    const reviewWhen =
+        value['review_when'] === undefined
+            ? undefined
+            : asString(value['review_when'], 'pause.review_when');
+    const extra = pickExtra(value, PAUSE_KNOWN_KEYS);
+    return {
+        actor: asString(value['actor'], 'pause.actor'),
+        at: asTimestamp(value['at'], 'pause.at'),
+        reason: asString(value['reason'], 'pause.reason'),
+        ...(reviewAfter !== undefined ? { reviewAfter } : {}),
+        ...(reviewWhen !== undefined ? { reviewWhen } : {}),
+        ...(extra ? { extra } : {}),
+    };
+}
+
 export function parseReviewMarkdown(text: string): {
     meta: ReviewFrontmatter;
     body: string;
@@ -626,6 +650,23 @@ export function parseReviewMarkdown(text: string): {
     if (!REVIEW_STATUS_LIST.includes(status)) {
         throw new Error(`字段 status 非法：${status}`);
     }
+    const pause = doc['pause'] === null ? null : parsePauseInfo(doc['pause']);
+    const rawVerification = asNullableString(doc['verification'], 'verification');
+    let verification: IssueVerification | null = null;
+    if (rawVerification !== null) {
+        if (!ISSUE_VERIFICATION_LIST.includes(rawVerification as IssueVerification)) {
+            throw new Error(`字段 verification 非法：${rawVerification}`);
+        }
+        verification = rawVerification as IssueVerification;
+    }
+    const rawResolution = asNullableString(doc['resolution'], 'resolution');
+    let resolution: IssueResolution | null = null;
+    if (rawResolution !== null) {
+        if (!ISSUE_RESOLUTION_LIST.includes(rawResolution as IssueResolution)) {
+            throw new Error(`字段 resolution 非法：${rawResolution}`);
+        }
+        resolution = rawResolution as IssueResolution;
+    }
 
     const rawPatches = doc['patches'];
     if (!Array.isArray(rawPatches)) throw new Error('字段 patches 必须是数组');
@@ -661,6 +702,9 @@ export function parseReviewMarkdown(text: string): {
         tags: normalizeTags(asStringArray(doc['tags'], 'tags')),
         ticket: asNullableString(doc['ticket'], 'ticket'),
         status,
+        pause,
+        verification,
+        resolution,
         targetFiles: asStringArray(doc['target_files'], 'target_files'),
         recordRevision: asNumber(doc['record_revision'], 'record_revision'),
         patches: rawPatches.map(parsePatchEntry),
@@ -729,6 +773,23 @@ export function serializeReviewMarkdown(meta: ReviewFrontmatter, body: string): 
         tags: normalizeTags(meta.tags),
         ticket: meta.ticket,
         status: meta.status,
+        pause:
+            meta.pause === null
+                ? null
+                : {
+                      actor: meta.pause.actor,
+                      at: meta.pause.at,
+                      reason: meta.pause.reason,
+                      ...(meta.pause.reviewAfter !== undefined
+                          ? { review_after: meta.pause.reviewAfter }
+                          : {}),
+                      ...(meta.pause.reviewWhen !== undefined
+                          ? { review_when: meta.pause.reviewWhen }
+                          : {}),
+                      ...(meta.pause.extra ?? {}),
+                  },
+        verification: meta.verification,
+        resolution: meta.resolution,
         target_files: meta.targetFiles,
         record_revision: meta.recordRevision,
         patches: meta.patches.map((entry) => ({

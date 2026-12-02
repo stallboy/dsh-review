@@ -36,6 +36,9 @@ const FULL_FM = [
     'tags: [net, concurrency]',
     'ticket: null',
     'status: rejected',
+    'pause: null',
+    'verification: null',
+    'resolution: null',
     'target_files:',
     '  - internal/net/session.go',
     'record_revision: 3',
@@ -99,7 +102,7 @@ const FULL_FM = [
     '',
 ].join('\n');
 
-test('P1: 全字段解析（28 顶层键 / patches / options / rejection / commit_message / human_decisions / side）', () => {
+test('P1: 全字段解析（31 顶层键 / patches / options / rejection / commit_message / human_decisions / side）', () => {
     const { meta } = parseReviewMarkdown(FULL_FM);
     assert.equal(meta.findingId, 'net-close-race');
     assert.equal(meta.module, 'net');
@@ -122,7 +125,7 @@ test('P1: 全字段解析（28 顶层键 / patches / options / rejection / commi
     assert.equal(meta.extra?.['custom_unknown_field'], 'keep-me');
 });
 
-test('P1: 往返序列化不丢字段且严格遵守 SPEC §3.3 28 键固定键序', () => {
+test('P1: 往返序列化不丢字段且严格遵守 SPEC §3.3 31 键固定键序', () => {
     const parsed = parseReviewMarkdown(FULL_FM);
     const out = serializeReviewMarkdown(parsed.meta, parsed.body);
     const reparsed = parseReviewMarkdown(out);
@@ -184,6 +187,9 @@ test('P1: 旧 schema_version 或缺少必填顶层字段必须报错，不得静
         'audit_type',
         'issue_kind',
         'priority',
+        'pause',
+        'verification',
+        'resolution',
         'record_revision',
         'approval_history',
         'commit_message',

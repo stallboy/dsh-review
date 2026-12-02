@@ -104,7 +104,8 @@ test('SPEC §5.5 Mode C 情况 A（equivalent）：冲突后由 Mode C 工作区
     );
     const shared = (await store.get(candidate.id, null, await GitHeadCandidateSource.create(root)))
         .candidate;
-    assert.equal(shared.meta.status, 'approved');
+    assert.equal(shared.meta.status, 'closed');
+    assert.equal(shared.meta.resolution, 'approved');
     assert.equal(shared.meta.repairAttempts.at(-1).applyMode, 'agent_assisted');
     assert.equal(shared.meta.repairAttempts.at(-1).result, 'applied');
 });
@@ -155,7 +156,7 @@ test('SPEC §5.5 Mode C 情况 A（material_change / 越界改动）：先导出
             waivedDecisions: [],
         },
     );
-    assert.equal(outcome.status, 'FALLBACK_TO_PENDING', JSON.stringify(outcome));
+    assert.equal(outcome.status, 'FALLBACK_TO_OPEN', JSON.stringify(outcome));
     assert.equal(outcome.reason, 'MATERIAL_CHANGE');
     assert.equal(
         await readFile(path.join(root, 'src', 'math.js'), 'utf8'),
@@ -164,7 +165,7 @@ test('SPEC §5.5 Mode C 情况 A（material_change / 越界改动）：先导出
     assert.equal((await vcs.ensureCleanWorkspace()).clean, true);
     const shared = (await store.get(candidate.id, null, await GitHeadCandidateSource.create(root)))
         .candidate;
-    assert.equal(shared.meta.status, 'pending');
+    assert.equal(shared.meta.status, 'open');
     assert.equal(shared.meta.patches.length, 2);
     assert.equal(shared.meta.options[0].currentPatch, 2);
 });
@@ -489,7 +490,7 @@ test('SPEC §5.5 Mode C 严禁残留未解决冲突标记与单父线性提交�
     }
 });
 
-test('SPEC §4.1–§4.2：repair_failed 永久封禁、评论保态、单方案禁止 resume_review、双方案解锁改选与全状态转移', async (t) => {
+test('SPEC §4.1–§4.2：门禁失败保持 open 并永久封禁补丁、评论保态、非暂停 open 禁 resume_review、双方案直接改选与全状态转移', async (t) => {
     const root = await createGitFixture();
     t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
     const baseRev = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
@@ -514,7 +515,10 @@ test('SPEC §4.1–§4.2：repair_failed 永久封禁、评论保态、单方案
         owner: 'tester',
         tags: [],
         ticket: null,
-        status: 'pending',
+        status: 'open',
+        pause: null,
+        verification: null,
+        resolution: null,
         targetFiles: ['src/math.js'],
         recordRevision: 1,
         patches: [
@@ -620,7 +624,7 @@ test('SPEC §4.1–§4.2：repair_failed 永久封禁、评论保态、单方案
         };
     };
 
-    // 单方案门禁失败 -> repair_failed -> 评论保态 -> defer + resume_review 保态 -> 再次 resume_review 409
+    // 单方案门禁失败 -> 保持 open（记录失败并永久封禁补丁）-> 评论保态 -> defer 写 pause + resume_review 解除 pause -> 非暂停 open 再调 resume_review 409
     const sg1 = await guardOf('2026-11/one-opt');
     const failOne = await waitJob(
         (
@@ -641,7 +645,7 @@ test('SPEC §4.1–§4.2：repair_failed 永久封禁、评论保态、单方案
     assert.equal(failOne.status, 'REPAIR_FAILED');
 
     const sg2 = await guardOf('2026-11/one-opt');
-    assert.equal(sg2.meta.status, 'repair_failed');
+    assert.equal(sg2.meta.status, 'open');
     const commented = await api.invoke({
         method: 'POST',
         path: '/comments',
@@ -649,15 +653,16 @@ test('SPEC §4.1–§4.2：repair_failed 永久封禁、评论保态、单方案
     });
     assert.equal(commented.status, 200);
     const sg3 = await guardOf('2026-11/one-opt');
-    assert.equal(sg3.meta.status, 'repair_failed', 'repair_failed 收到评论必须保持 repair_failed');
+    assert.equal(sg3.meta.status, 'open', 'open 收到评论必须保持 open');
 
-    // defer -> resume_review 解除延期仍保持 repair_failed
+    // defer -> resume_review 解除暂停回到非暂停 open
     const defRes = await api.invoke({
         method: 'POST',
         path: '/finding/decision',
         body: { id: '2026-11/one-opt', ...sg3, action: 'defer', reason: '稍后处理' },
     });
     assert.equal(defRes.status, 200);
+    assert.ok(defRes.body.finding.pause);
     const sg4 = await guardOf('2026-11/one-opt');
     const unDef = await api.invoke({
         method: 'POST',
@@ -665,24 +670,26 @@ test('SPEC §4.1–§4.2：repair_failed 永久封禁、评论保态、单方案
         body: { id: '2026-11/one-opt', ...sg4, action: 'resume_review', reason: '解除延期' },
     });
     assert.equal(unDef.status, 200);
-    assert.equal(unDef.body.finding.issueStatus, 'repair_failed');
+    assert.equal(unDef.body.finding.status, 'open');
+    assert.equal(unDef.body.finding.pause, null);
 
-    // 非延期单方案 repair_failed 无未失败方案，resume_review 必须 409
+    // 非暂停 open 调用 resume_review 必须 409
     const sg5 = await guardOf('2026-11/one-opt');
     const blockedResume = await api.invoke({
         method: 'POST',
         path: '/finding/decision',
-        body: { id: '2026-11/one-opt', ...sg5, action: 'resume_review', reason: '试图洗白' },
+        body: { id: '2026-11/one-opt', ...sg5, action: 'resume_review', reason: '无暂停不可恢复' },
     });
     assert.equal(blockedResume.status, 409);
 
-    // human_takeover -> external_completed -> awaiting_verification -> human_takeover（空 reason 422，非空 200）-> accept_as_is
+    // human_takeover -> external_completed -> (human_takeover, awaiting) -> human_takeover（空 reason 422，非空 200）-> accept_as_is
     const ht1 = await api.invoke({
         method: 'POST',
         path: '/finding/decision',
         body: { id: '2026-11/one-opt', ...sg5, action: 'human_takeover', reason: '转人工' },
     });
     assert.equal(ht1.status, 200);
+    assert.equal(ht1.body.finding.verification, 'in_progress');
     const sg6 = await guardOf('2026-11/one-opt');
     const extDone = await api.invoke({
         method: 'POST',
@@ -690,7 +697,8 @@ test('SPEC §4.1–§4.2：repair_failed 永久封禁、评论保态、单方案
         body: { id: '2026-11/one-opt', ...sg6, action: 'external_completed', reason: '已手动修' },
     });
     assert.equal(extDone.status, 200);
-    assert.equal(extDone.body.finding.issueStatus, 'awaiting_verification');
+    assert.equal(extDone.body.finding.status, 'human_takeover');
+    assert.equal(extDone.body.finding.verification, 'awaiting');
     const sg7 = await guardOf('2026-11/one-opt');
     const withdrawEmpty = await api.invoke({
         method: 'POST',
@@ -704,6 +712,7 @@ test('SPEC §4.1–§4.2：repair_failed 永久封禁、评论保态、单方案
         body: { id: '2026-11/one-opt', ...sg7, action: 'human_takeover', reason: '发现遗漏撤回' },
     });
     assert.equal(withdrawOk.status, 200);
+    assert.equal(withdrawOk.body.finding.verification, 'in_progress');
     const sg8 = await guardOf('2026-11/one-opt');
     const acceptFromHt = await api.invoke({
         method: 'POST',
@@ -717,10 +726,9 @@ test('SPEC §4.1–§4.2：repair_failed 永久封禁、评论保态、单方案
         },
     });
     assert.equal(acceptFromHt.status, 200);
-    assert.equal(acceptFromHt.body.finding.issueStatus, 'rejected');
+    assert.equal(acceptFromHt.body.finding.status, 'rejected');
 
-    // AC-MEMORY-01：自身从 rejected 合法 resume_review 恢复后，不与自己触发重复指纹拦截（在双方案中演示）
-    // 双方案：opt-fail 失败 -> repair_failed -> resume_review 解锁 -> opt-fail 仍永久封禁 -> opt-pass 成功批准！
+    // 双方案：opt-fail 失败 -> 保持 open（无需 resume_review）-> opt-fail 仍永久封禁 -> 直接改选 opt-pass 成功批准！
     const tg1 = await guardOf('2026-11/two-opt');
     const failTwo = await waitJob(
         (
@@ -740,15 +748,8 @@ test('SPEC §4.1–§4.2：repair_failed 永久封禁、评论保态、单方案
     );
     assert.equal(failTwo.status, 'REPAIR_FAILED');
     const tg2 = await guardOf('2026-11/two-opt');
-    const unlock = await api.invoke({
-        method: 'POST',
-        path: '/finding/decision',
-        body: { id: '2026-11/two-opt', ...tg2, action: 'resume_review', reason: '改选另一方案' },
-    });
-    assert.equal(unlock.status, 200);
-    assert.equal(unlock.body.finding.issueStatus, 'pending');
+    assert.equal(tg2.meta.status, 'open');
 
-    const tg3 = await guardOf('2026-11/two-opt');
     const retryBanned = await api.invoke({
         method: 'POST',
         path: '/approve',
@@ -756,7 +757,7 @@ test('SPEC §4.1–§4.2：repair_failed 永久封禁、评论保态、单方案
             id: '2026-11/two-opt',
             optionId: 'opt-fail',
             patchId: 1,
-            ...tg3,
+            ...tg2,
             confirmedDecisions: [],
             waivedDecisions: [],
         },
@@ -773,7 +774,7 @@ test('SPEC §4.1–§4.2：repair_failed 永久封禁、评论保态、单方案
                     id: '2026-11/two-opt',
                     optionId: 'opt-pass',
                     patchId: 2,
-                    ...tg3,
+                    ...tg2,
                     confirmedDecisions: [],
                     waivedDecisions: [],
                 },
@@ -1045,7 +1046,10 @@ test('对抗审查回归 P0-4 / P1-9：补丁重命名/符号链接模式拦截�
             owner: 'tester',
             tags: [],
             ticket: null,
-            status: 'pending',
+            status: 'open',
+            pause: null,
+            verification: null,
+            resolution: null,
             targetFiles: ['src/math.js'],
             recordRevision: 3,
             patches: [

@@ -178,7 +178,9 @@ export function extractReviewApproval(text: string | null): ApprovalInfo | null 
     if (!text) return null;
     try {
         const parsed = parseReviewMarkdown(text);
-        return parsed.meta.status === 'approved' ? parsed.meta.approval : null;
+        return parsed.meta.status === 'closed' && parsed.meta.resolution === 'approved'
+            ? parsed.meta.approval
+            : null;
     } catch {
         return null;
     }

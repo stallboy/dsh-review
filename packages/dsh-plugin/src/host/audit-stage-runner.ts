@@ -129,7 +129,9 @@ export function probeStageExecutors(
         executors.push({
             name: 'dsh-subagent',
             status: 'available',
-            ...(hostAvailable && !cliAvailable ? { reason: '通过 DSH 桌面宿主内建子会话提供' } : {}),
+            ...(hostAvailable && !cliAvailable
+                ? { reason: '通过 DSH 桌面宿主内建子会话提供' }
+                : {}),
         });
         availableRunners.push('dsh-subagent');
     } else {
@@ -176,7 +178,9 @@ export function toCodexStrictSchema(schema: Record<string, unknown>): Record<str
             const rawProps = src['properties'] as Record<string, unknown>;
             const requiredSet = new Set(
                 Array.isArray(src['required'])
-                    ? (src['required'] as unknown[]).filter((k): k is string => typeof k === 'string')
+                    ? (src['required'] as unknown[]).filter(
+                          (k): k is string => typeof k === 'string',
+                      )
                     : [],
             );
             const nextProps: Record<string, unknown> = {};
@@ -451,7 +455,8 @@ export async function executeAuditCli(request: StageRunRequest): Promise<StageRu
             return {
                 ok: false,
                 reason: 'unavailable',
-                diagnostic: '当前节点策略禁止降级使用本 Harness 子代理（stageFallbackPolicy=never）',
+                diagnostic:
+                    '当前节点策略禁止降级使用本 Harness 子代理（stageFallbackPolicy=never）',
             };
         }
         return runNativeHarnessSubagent(request);

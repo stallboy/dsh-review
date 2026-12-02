@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import Markdown from 'react-markdown';
 import {
+    blockingUnresolvedCommentsForOption,
     evaluateHumanDecisions,
     type OptionPatchCheck,
     type PatchEntry,
@@ -77,6 +78,7 @@ export function CandidatePage() {
     const [confirmed, setConfirmed] = useState<string[]>([]);
     const [waived, setWaived] = useState<Record<string, string>>({});
     const [approveOpen, setApproveOpen] = useState(false);
+    const [acknowledgeUnresolvedComments, setAcknowledgeUnresolvedComments] = useState(false);
     const [commitDetail, setCommitDetail] = useState<'simple' | 'detailed'>('detailed');
     const [diffFrom, setDiffFrom] = useState('0');
     const [draftVersion, setDraftVersion] = useState('');
@@ -105,10 +107,11 @@ export function CandidatePage() {
         };
     }, [draftKey]);
 
-    // 切换候选或方案时重置增量对比起点与账本预览，避免沿用旧候选的 patchId。
+    // 切换候选或方案时重置增量对比起点、账本预览与未解决评论确认勾选，避免沿用旧候选状态。
     useEffect(() => {
         setDiffFrom('0');
         setInspectedPatch(null);
+        setAcknowledgeUnresolvedComments(false);
     }, [id, optionId]);
 
     const value = candidate.data;
@@ -171,6 +174,7 @@ export function CandidatePage() {
         setWaived({});
         setDecisionVersion('');
         setApproveOpen(false);
+        setAcknowledgeUnresolvedComments(false);
         setApprovalVersion('');
         setSubmission(null);
     }, [draftKey]);
@@ -276,13 +280,11 @@ export function CandidatePage() {
             !run.isPending &&
             !pageStale,
     );
-    const commentable = Boolean(
-        meta && ['pending', 'changes_requested', 'repair_failed'].includes(meta.status),
-    );
+    const commentable = Boolean(meta && meta.status === 'open');
     const canApproveOption = Boolean(
         meta &&
-            meta.status === 'pending' &&
-            !finding?.deferred &&
+            meta.status === 'open' &&
+            !meta.pause &&
             selectedOption &&
             value?.selection &&
             !value.selectedPatchBanned &&
@@ -290,12 +292,15 @@ export function CandidatePage() {
     );
     const decisions = meta?.humanDecisions ?? [];
     const decisionCoverage = evaluateHumanDecisions(decisions, confirmed, waived);
+    const blockingComments =
+        meta && selectedOption ? blockingUnresolvedCommentsForOption(meta, selectedOption.id) : [];
     const reloadAndRebind = () => {
         if (draftStale) saveDraft('', null, '');
         setConfirmed([]);
         setWaived({});
         setDecisionVersion('');
         setApproveOpen(false);
+        setAcknowledgeUnresolvedComments(false);
         setApprovalVersion('');
         void project.refetch?.();
         void candidate.refetch?.();
@@ -303,7 +308,10 @@ export function CandidatePage() {
     const applyToCurrentVersion = () => {
         if (draftStale) saveDraft(comment, null, version);
         if (decisionStale) setDecisionVersion(version);
-        if (approvalStale) setApprovalVersion(approvalTarget);
+        if (approvalStale) {
+            setApprovalVersion(approvalTarget);
+            setAcknowledgeUnresolvedComments(false);
+        }
     };
     const comparison = useQuery({
         queryKey: [
@@ -342,7 +350,8 @@ export function CandidatePage() {
         !pageStale &&
         value?.candidate.humanJudgmentDeclared &&
         !value.validation.length &&
-        decisionCoverage.allCovered;
+        decisionCoverage.allCovered &&
+        (blockingComments.length === 0 || acknowledgeUnresolvedComments);
 
     const submitComment = (event: FormEvent) => {
         event.preventDefault();
@@ -413,8 +422,14 @@ export function CandidatePage() {
                 <>
                     <div className={`${s.candidateHeader} ${s.candidateHeaderSticky}`}>
                         <div className={s.actions}>
-                            <Badge value={meta.status} />
-                            {finding?.deferred && <Badge value="deferred" />}
+                            <Badge value={meta.status} domain="status" />
+                            {meta.pause && <Badge value="paused" />}
+                            {meta.verification && (
+                                <Badge value={meta.verification} domain="verification" />
+                            )}
+                            {meta.resolution && (
+                                <Badge value={meta.resolution} domain="resolution" />
+                            )}
                             <Badge value={meta.issueKind} kind />
                             <span>{meta.priority}</span>
                             <span>负责人 {meta.owner}</span>
@@ -422,7 +437,7 @@ export function CandidatePage() {
                             <span>{time(meta.updatedAt)}</span>
                         </div>
                         <div className={s.actions}>
-                            {!owner && !['approved', 'resolved'].includes(meta.status) && (
+                            {!owner && meta.status !== 'closed' && (
                                 <button
                                     disabled={!project.data?.writable || run.isPending || pageStale}
                                     onClick={() => {
@@ -444,8 +459,10 @@ export function CandidatePage() {
                                     onClick={() => {
                                         if (approveOpen) {
                                             setApproveOpen(false);
+                                            setAcknowledgeUnresolvedComments(false);
                                         } else {
                                             setApprovalVersion(approvalTarget);
+                                            setAcknowledgeUnresolvedComments(false);
                                             setApproveOpen(true);
                                         }
                                     }}
@@ -479,7 +496,13 @@ export function CandidatePage() {
                                     确认批准并交付代码（{value.selection?.optionId} / patch{' '}
                                     {value.selection?.patchId}）
                                 </h2>
-                                <button type="button" onClick={() => setApproveOpen(false)}>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setApproveOpen(false);
+                                        setAcknowledgeUnresolvedComments(false);
+                                    }}
+                                >
                                     收起
                                 </button>
                             </div>
@@ -520,6 +543,19 @@ export function CandidatePage() {
                                     ? `人工判断：${decisionCoverage.coveredCount}/${decisionCoverage.total} 项已覆盖（已确认 ${decisionCoverage.confirmedCount}，已填放弃理由 ${decisionCoverage.waivedCount}）。`
                                     : '无需额外人工判断。'}
                             </p>
+                            {blockingComments.length > 0 && (
+                                <label>
+                                    <input
+                                        type="checkbox"
+                                        checked={acknowledgeUnresolvedComments}
+                                        onChange={(event) =>
+                                            setAcknowledgeUnresolvedComments(event.target.checked)
+                                        }
+                                    />{' '}
+                                    我已核对并确认跳过 {blockingComments.length}{' '}
+                                    条未解决评论并继续批准
+                                </label>
+                            )}
                             {value.validation.map((error) => (
                                 <ErrorBox key={error} error={error} />
                             ))}
@@ -527,7 +563,10 @@ export function CandidatePage() {
                                 <small>
                                     {pageStale
                                         ? '该问题版本已变更，当前页面已锁定提交；请先在页面顶部重新加载并重绑后再批准。'
-                                        : '请覆盖全部人工判断项并确保节点在线、无过期状态与未决任务。'}
+                                        : blockingComments.length > 0 &&
+                                            !acknowledgeUnresolvedComments
+                                          ? '请勾选确认跳过未解决评论，或先处理/修订后再批准。'
+                                          : '请覆盖全部人工判断项并确保节点在线、无过期状态与未决任务。'}
                                 </small>
                             )}
                             <div className={s.actions}>
@@ -542,6 +581,10 @@ export function CandidatePage() {
                                                 confirmedDecisions:
                                                     decisionCoverage.confirmedDecisions,
                                                 waivedDecisions: decisionCoverage.waivedDecisions,
+                                                ...(blockingComments.length > 0 &&
+                                                acknowledgeUnresolvedComments
+                                                    ? { acknowledgeUnresolvedComments: true }
+                                                    : {}),
                                                 commitDetail,
                                             },
                                         });
@@ -549,7 +592,13 @@ export function CandidatePage() {
                                 >
                                     确认批准并交付
                                 </button>
-                                <button type="button" onClick={() => setApproveOpen(false)}>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setApproveOpen(false);
+                                        setAcknowledgeUnresolvedComments(false);
+                                    }}
+                                >
                                     返回检查
                                 </button>
                             </div>
@@ -618,7 +667,7 @@ export function CandidatePage() {
                             </div>
                         </Panel>
                     )}
-                    {meta.status === 'approved' && (
+                    {meta.status === 'closed' && meta.resolution === 'approved' && (
                         <div className={s.notice}>
                             <span>业务提交版本：{value.approvalCommitRevision ?? '尚未派生'}</span>
                             <small>
@@ -1087,14 +1136,6 @@ export function CandidatePage() {
                                     )}
                                     {hasDraft && (
                                         <small>请先提交审核意见草稿，再启动 AI 修订。</small>
-                                    )}
-                                    {meta.status === 'changes_requested' && (
-                                        <button
-                                            disabled={!writable}
-                                            onClick={() => run.mutate({ operation: 'resume' })}
-                                        >
-                                            恢复为待审核
-                                        </button>
                                     )}
                                     <small>
                                         当前登录身份：{user.reviewIdentity}

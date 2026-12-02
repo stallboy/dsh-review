@@ -50,7 +50,8 @@ async function writeCandidate(root, slug, extra = {}) {
             baseRevision: baseRev,
             createdAt: '2026-11-08T10:00:00+08:00',
             updatedAt: '2026-11-08T10:00:00+08:00',
-            status: extra.status ?? 'pending',
+            status: extra.status ?? 'open',
+            ...(extra.comments ? { comments: extra.comments } : {}),
             gateChecks: gates,
         },
     });
@@ -70,7 +71,7 @@ async function approveAndWait(base, payload) {
     if (response.status !== 202)
         return { httpStatus: response.status, body: await response.json() };
     const { jobId } = await response.json();
-    for (let i = 0; i < 100; i += 1) {
+    for (let i = 0; i < 300; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 200));
         const job = await (await fetch(`${base}/jobs/${jobId}`)).json();
         if (job.status === 'succeeded' || job.status === 'failed') return { httpStatus: 202, job };
@@ -140,14 +141,31 @@ test('切换本地评审仓库后，旧页面无法写入含同一候选的工�
     assert.equal(runCommand('git', ['rev-parse', 'HEAD'], first).stdout.trim(), head);
 });
 
-test('G19：changes_requested 不能批准——受理前 409 conflict', async () => {
+test('G19：非 open（如 human_takeover）或存在未确认跳过评论时不能批准——受理前 409 conflict', async () => {
     const root = await createGitFixture();
-    await writeCandidate(root, '20261108-cr', { status: 'changes_requested' });
+    await writeCandidate(root, '20261108-ht', { status: 'human_takeover' });
+    await writeCandidate(root, '20261108-unres', {
+        status: 'open',
+        comments:
+            '\n  - id: c1\n    revision: 1\n    file: ""\n    line: 0\n    author: tester\n    content: "请补充说明"\n    status: unresolved\n    created_at: "2026-11-08T10:05:00+08:00"',
+    });
     commitFixture(root);
     const { base } = await startApi(root);
-    const outcome = await approveAndWait(base, guardOf('20261108-cr'));
+    const outcome = await approveAndWait(base, guardOf('20261108-ht'));
     assert.equal(outcome.httpStatus, 409);
-    assert.match(outcome.body.error.message, /pending/);
+    assert.match(outcome.body.error.message, /open/);
+
+    const blocked = await approveAndWait(base, guardOf('20261108-unres'));
+    assert.equal(blocked.httpStatus, 409);
+    assert.equal(blocked.body.error.details?.reason, 'UNRESOLVED_COMMENTS');
+    assert.deepEqual(blocked.body.error.details?.unresolvedCommentIds, ['c1']);
+
+    const acked = await approveAndWait(base, {
+        ...guardOf('20261108-unres'),
+        acknowledgeUnresolvedComments: true,
+    });
+    assert.equal(acked.httpStatus, 202);
+    assert.equal(acked.job.result.status, 'COMMITTED', JSON.stringify(acked.job.result));
 });
 
 test('G26：门禁期间修改目标业务文件 → BUSINESS_CONTENT_CHANGED 并回滚', async () => {
@@ -167,7 +185,7 @@ test('G26：门禁期间修改目标业务文件 → BUSINESS_CONTENT_CHANGED �
     const detail = await (
         await fetch(`${base}/candidate?id=${encodeURIComponent('2026-11/20261108-mutate')}`)
     ).json();
-    assert.equal(detail.candidate.meta.status, 'pending');
+    assert.equal(detail.candidate.meta.status, 'open');
 });
 
 test('G26：门禁期间生成额外业务文件 → BUSINESS_CONTENT_CHANGED', async () => {
@@ -229,6 +247,6 @@ test('§5.5：请求体 commitMessage 首行与 title 不一致 → ABORTED / CO
         path.join(root, '.ai-review', '2026-11', '20261108-badmsg', 'review.md'),
         'utf8',
     );
-    assert.match(review, /status: pending/);
+    assert.match(review, /status: open/);
     assert.doesNotMatch(review, /完全不同的标题/);
 });

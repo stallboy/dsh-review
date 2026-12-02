@@ -67,7 +67,10 @@ async function fixture(t, failGate = false) {
         owner: 'audit-test',
         tags: [],
         ticket: null,
-        status: 'pending',
+        status: 'open',
+        pause: null,
+        verification: null,
+        resolution: null,
         targetFiles: ['src/math.js'],
         recordRevision: 5,
         patches: patches.map((patch, index) => ({
@@ -165,7 +168,8 @@ test('批准必须显式选择方案，选择 B 只应用 B 并保留全部历�
     assert.equal(result.status, 'COMMITTED', JSON.stringify(result));
     assert.equal(await readFile(path.join(f.root, 'src/math.js'), 'utf8'), proposed[1]);
     const { candidate } = await f.store.get(id, null);
-    assert.equal(candidate.meta.status, 'approved');
+    assert.equal(candidate.meta.status, 'closed');
+    assert.equal(candidate.meta.resolution, 'approved');
     assert.equal(candidate.meta.recordRevision, 6);
     assert.equal(candidate.meta.approval.optionId, 'b');
     assert.equal(candidate.meta.approval.patchId, 2);
@@ -187,7 +191,7 @@ test('批准必须显式选择方案，选择 B 只应用 B 并保留全部历�
     assert.equal(lookup.revision, result.commitRevision);
 });
 
-test('验证失败还原业务、提交失败记录并改变状态（永久封禁补丁），不再次调用 Agent', async (t) => {
+test('验证失败还原业务、提交失败记录并保持 open（永久封禁失败补丁），不再次调用 Agent', async (t) => {
     const f = await fixture(t, true);
     const result = await f.approve({ optionId: 'b', patchId: 2 });
     assert.equal(result.status, 'REPAIR_FAILED', JSON.stringify(result));
@@ -200,7 +204,7 @@ test('验证失败还原业务、提交失败记录并改变状态（永久封�
     assert.equal((await f.vcs.ensureCleanWorkspace()).clean, true);
     assert.equal(f.runnerCalls(), 0);
     const { candidate } = await f.store.get(id, null, await GitHeadCandidateSource.create(f.root));
-    assert.equal(candidate.meta.status, 'repair_failed');
+    assert.equal(candidate.meta.status, 'open');
     assert.equal(candidate.meta.approval, null);
     assert.deepEqual(
         candidate.meta.repairAttempts.map((item) => [
@@ -307,7 +311,8 @@ test('只修订方案 B 时保持 A001，将 B 推进到 003，记录版本单�
 
 test('已批准问题复发沿用原目录，转存 approval_history[] 并退役旧 option_id', async (t) => {
     const f = await fixture(t);
-    f.meta.status = 'approved';
+    f.meta.status = 'closed';
+    f.meta.resolution = 'approved';
     f.meta.recordRevision = 6;
     f.meta.repairAttempts = [
         {
@@ -378,7 +383,8 @@ test('已批准问题复发沿用原目录，转存 approval_history[] 并退役
     assert.equal(artifact.id, id);
     const meta = parseReviewMarkdown(artifact.review).meta;
     assert.equal(meta.schemaVersion, 1);
-    assert.equal(meta.status, 'pending');
+    assert.equal(meta.status, 'open');
+    assert.equal(meta.resolution, null);
     assert.equal(meta.approval, null);
     assert.equal(meta.approvalHistory.length, 1);
     assert.deepEqual(
@@ -391,6 +397,7 @@ test('已批准问题复发沿用原目录，转存 approval_history[] 并退役
 test('跨轮合并保留人工接手状态、人类评论与修复线索', async (t) => {
     const f = await fixture(t);
     f.meta.status = 'human_takeover';
+    f.meta.verification = 'in_progress';
     f.meta.decisions = [
         {
             action: 'human_takeover',
@@ -447,7 +454,8 @@ async function finalizePublication(f, output) {
 test('外部完成后按真实代码复查关闭原问题，历史补丁不重新应用', async (t) => {
     const f = await fixture(t);
     f.meta.owner = 'human-owner';
-    f.meta.status = 'awaiting_verification';
+    f.meta.status = 'human_takeover';
+    f.meta.verification = 'awaiting';
     f.meta.decisions.push({
         action: 'external_completed',
         actor: 'human-owner',
@@ -482,7 +490,9 @@ test('外部完成后按真实代码复查关闭原问题，历史补丁不重�
     const auditId = output.auditMeta.auditId;
     assert.equal(result.status, 'COMMITTED', JSON.stringify(result));
     const { candidate } = await f.store.get(id, null);
-    assert.equal(candidate.meta.status, 'resolved');
+    assert.equal(candidate.meta.status, 'closed');
+    assert.equal(candidate.meta.resolution, 'external_verified');
+    assert.equal(candidate.meta.verification, null);
     await assert.rejects(
         f.store.addComment(
             id,
@@ -493,7 +503,7 @@ test('外部完成后按真实代码复查关闭原问题，历史补丁不重�
             },
             { author: 'human-owner', content: '关闭后不可直接修改' },
         ),
-        /不允许|归档|resolved/,
+        /不允许|归档|closed/,
     );
     assert.equal(candidate.meta.observations.at(-1).verdict, 'resolved');
     assert.equal(candidate.meta.patches.length, 2);
@@ -564,7 +574,7 @@ test('外部反馈提案严格收尾并回到共享审核，旧 guard 不提交'
         shared.meta.options.map((option) => option.currentPatch),
         [1, 3],
     );
-    assert.equal(shared.meta.status, 'pending');
+    assert.equal(shared.meta.status, 'open');
     assert.equal(await readFile(path.join(f.root, 'src/math.js'), 'utf8'), original);
     assert.equal((await f.vcs.ensureCleanWorkspace()).clean, true);
 });
@@ -592,7 +602,8 @@ test('SVN 从保留历史补丁的 schema1 批准记录派生原业务提交', a
     runCommand('svn', ['add', 'src', '.ai-review'], root);
     runCommand('svn', ['commit', '-m', 'issue baseline'], root);
     runCommand('svn', ['update'], root);
-    meta.status = 'approved';
+    meta.status = 'closed';
+    meta.resolution = 'approved';
     meta.recordRevision += 1;
     meta.repairAttempts = [
         {
@@ -699,7 +710,8 @@ test('人工接管后的处置按共享 Owner 授权，旧路由 Owner 不能代
     assert.equal(takeover.status, 200, JSON.stringify(takeover));
     const completed = await decide('human-owner', 'external_completed');
     assert.equal(completed.status, 200, JSON.stringify(completed));
-    assert.equal(completed.body.finding.issueStatus, 'awaiting_verification');
+    assert.equal(completed.body.finding.status, 'human_takeover');
+    assert.equal(completed.body.finding.verification, 'awaiting');
     const shared = (await f.store.get(id, null, await GitHeadCandidateSource.create(f.root)))
         .candidate;
     assert.equal(shared.meta.owner, 'human-owner');

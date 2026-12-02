@@ -50,8 +50,19 @@ export function CandidateList({ items, loading }: { items: QueueItem[]; loading?
                         {item.parseError && <p className={s.dangerText}>{item.parseError}</p>}
                     </div>
                     <div className={s.end}>
-                        <Badge value={item.status} />
-                        {item.deferred && <Badge value="deferred" />}
+                        {item.health === 'broken' || !item.status ? (
+                            <Badge value="broken" domain="health" />
+                        ) : (
+                            <Badge value={item.status} domain="status" />
+                        )}
+                        {item.pause && <Badge value="paused" />}
+                        {item.verification && (
+                            <Badge value={item.verification} domain="verification" />
+                        )}
+                        {item.resolution && <Badge value={item.resolution} domain="resolution" />}
+                        {item.hasFailedAttempt && item.status === 'open' && (
+                            <Badge value="failed_attempt" />
+                        )}
                         {item.isBaseBehind && (
                             <span className={`${s.badge} ${s.stale}`}>基线落后</span>
                         )}

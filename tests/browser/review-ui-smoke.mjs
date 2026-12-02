@@ -51,9 +51,9 @@ import {QueryClient,QueryClientProvider} from '@tanstack/react-query';
 import {CandidatePage,FindingCard,UserContext} from './apps/web/src/App.tsx';
 const h=React.createElement;
 const patch=${JSON.stringify(patch)};
-const group={findingId:'fixture-finding',findingVersion:'stable-v2',title:'互斥方案',summary:'同一发现',disposition:'undecided',
+const group={findingId:'fixture-finding',findingVersion:'stable-v2',title:'互斥方案',summary:'同一发现',status:'open',pause:null,verification:null,resolution:null,hasFailedAttempt:false,allOptionsBanned:false,
     targetFiles:['a.ts'],baseRevision:'v1',repairPlan:'验证相关用例',options:[
-        {candidateId:'2026-11/demo',tradeoff:'甲方案',status:'pending'},{candidateId:'2026-11/other',tradeoff:'乙方案',status:'pending'}]};
+        {candidateId:'2026-11/demo',tradeoff:'甲方案',status:'open'},{candidateId:'2026-11/other',tradeoff:'乙方案',status:'open'}]};
 const textPlan={...group,findingId:'text-finding',findingVersion:'text-v2',title:'纯文字方案',options:[]};
 const status={controlToken:'control',configured:false,enabled:false,mode:'local',reviewIdentity:'',centerUrl:'',centralId:'',nodeId:'',phase:'stopped',nodeOnline:false,generation:1,hasCredentials:false,localAvailable:true,candidates:[],projects:[],logs:[]};
 window.test={status,writes:0,cleanups:[],errors:[],root:createRoot(document.getElementById('review-mount'))};
@@ -118,7 +118,7 @@ window.fetch=async(url,init={})=>{
         }};
     }else if(String(url).includes('/candidate?')){
         const id=new URL(String(url),location.href).searchParams.get('id')||'2026-11/demo';
-        value={data:{candidate:{id,meta:{title:id.endsWith('/other')?'乙方案候选':'Demo',owner:'张三',status:'pending',currentRevision:2,updatedAt:'2026-11-17T00:00:00Z',humanDecisions:[],comments:[],revisions:[{id:1},{id:2}],gateChecks:[],approval:null,...(test.reviewFindings?{findingId:group.findingId}:{})},sections:{...${JSON.stringify(sections)},...(test.emptySolution ? {solution:""} : {})},humanJudgmentDeclared:true,humanJudgment:[]},patchText:patch,comments:[],validation:[],isBaseBehind:false,...(test.reviewFindings?{finding:group}:{})}};
+        value={data:{candidate:{id,meta:{title:id.endsWith('/other')?'乙方案候选':'Demo',owner:'张三',status:'open',pause:null,verification:null,resolution:null,currentRevision:2,updatedAt:'2026-11-17T00:00:00Z',humanDecisions:[],comments:[],revisions:[{id:1},{id:2}],gateChecks:[],approval:null,...(test.reviewFindings?{findingId:group.findingId}:{})},sections:{...${JSON.stringify(sections)},...(test.emptySolution ? {solution:""} : {})},humanJudgmentDeclared:true,humanJudgment:[]},patchText:patch,comments:[],validation:[],isBaseBehind:false,...(test.reviewFindings?{finding:group}:{})}};
     }else if(String(url).includes('/diff?')) value={data:{unifiedDiff:patch}};
     else if(String(url).includes('/commands') && init.method==='POST'){test.approvalRequest=JSON.parse(init.body);value={command:{commandId:'new-approval'}};}
     else value={project:{projectId:'project-a',name:'Demo',target:'main',vcsType:'git'},writable:true,vcsSnapshot:'v1',freshness:'synced',online:true,snapshot:{findingWorkflow:true}};

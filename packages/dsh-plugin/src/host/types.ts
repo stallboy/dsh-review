@@ -4,11 +4,11 @@ import type {
     ApprovalStageEntry,
     ApprovalStageStatus,
     AuditType,
+    CandidateHealth,
     CandidateSummary,
     CommentAnchor,
     CommentSide,
     CommentStatus,
-    FindingDisposition,
     GateCheckResult,
     HumanDecision,
     HumanJudgmentItem,
@@ -17,13 +17,17 @@ import type {
     IssueEvidence,
     IssueFindingView,
     IssueKind,
+    IssueLifecycle,
     IssueObservation,
+    IssueResolution,
     IssueSelection,
+    IssueVerification,
     OptionPatchCheck,
     OptionSummary,
     PatchEntry,
     PatchFileStat,
     PatchStats,
+    PauseInfo,
     RejectionInfo,
     RepairApplyMode,
     RepairAttempt,
@@ -38,20 +42,20 @@ import type {
     SvnApprovalSource,
     WaivedDecision,
 } from '@dsh-review/protocol';
-import { REVIEW_STATUSES } from '@dsh-review/protocol';
+import { ISSUE_RESOLUTIONS, ISSUE_VERIFICATIONS, REVIEW_STATUSES } from '@dsh-review/protocol';
 
-export { REVIEW_STATUSES };
+export { ISSUE_RESOLUTIONS, ISSUE_VERIFICATIONS, REVIEW_STATUSES };
 export type {
     ApprovalInfo,
     ApprovalStage,
     ApprovalStageEntry,
     ApprovalStageStatus,
     AuditType,
+    CandidateHealth,
     CandidateSummary,
     CommentAnchor,
     CommentSide,
     CommentStatus,
-    FindingDisposition,
     GateCheckResult,
     HumanDecision,
     HumanJudgmentItem,
@@ -60,13 +64,17 @@ export type {
     IssueEvidence,
     IssueFindingView,
     IssueKind,
+    IssueLifecycle,
     IssueObservation,
+    IssueResolution,
     IssueSelection,
+    IssueVerification,
     OptionPatchCheck,
     OptionSummary,
     PatchEntry,
     PatchFileStat,
     PatchStats,
+    PauseInfo,
     RejectionInfo,
     RepairApplyMode,
     RepairAttempt,
@@ -167,6 +175,7 @@ export type ApprovalFallbackReason = 'PATCH_CONFLICT' | 'MATERIAL_CHANGE';
 export type ApprovalAbortReason =
     | 'CONCURRENCY_MISMATCH'
     | 'STATE_CONFLICT'
+    | 'UNRESOLVED_COMMENTS'
     | 'DUPLICATE_CANDIDATE'
     | 'DECISIONS_UNCONFIRMED'
     | 'COMMIT_MESSAGE_MISMATCH'
@@ -200,7 +209,7 @@ export type ApprovalOutcome =
           gateResults: GateCheckResult[];
       }
     | {
-          status: 'FALLBACK_TO_PENDING';
+          status: 'FALLBACK_TO_OPEN';
           jobId: string;
           reason: ApprovalFallbackReason;
           newRevision?: number;

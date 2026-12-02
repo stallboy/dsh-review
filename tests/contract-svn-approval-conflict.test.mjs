@@ -118,7 +118,7 @@ for (const [name, preset, diagnostic] of [
         const raw = svn('patch', '--dry-run', '--', directory + '/001.patch');
         assert.match(raw, diagnostic);
         const outcome = await approve();
-        assert.equal(outcome.status, 'FALLBACK_TO_PENDING', JSON.stringify(outcome));
+        assert.equal(outcome.status, 'FALLBACK_TO_OPEN', JSON.stringify(outcome));
         assert.equal(outcome.reason, 'PATCH_CONFLICT');
         assert.match(outcome.message, diagnostic);
         assert.ok(log.every((line) => !line.includes('步骤 8')));
@@ -126,7 +126,7 @@ for (const [name, preset, diagnostic] of [
         assert.equal(svn('status', '--no-ignore').trim(), '');
         if (preset !== 'missing')
             assert.equal(await readFile(path.join(root, file), 'utf8'), contents(preset));
-        assert.match(svn('cat', '-r', 'HEAD', directory + '/review.md'), /^status: pending$/m);
+        assert.match(svn('cat', '-r', 'HEAD', directory + '/review.md'), /^status: open$/m);
         assert.match(svn('cat', '-r', 'HEAD', directory + '/001.patch'), /second edit/);
     });
 }
@@ -139,7 +139,11 @@ test('SVN 完整应用后通过门禁并提交原生版本', async (t) => {
     assert.ok(log.some((line) => line.includes('步骤 8')));
     assert.match(
         svn('cat', '-r', outcome.commitRevision, directory + '/review.md'),
-        /^status: approved$/m,
+        /^status: closed$/m,
+    );
+    assert.match(
+        svn('cat', '-r', outcome.commitRevision, directory + '/review.md'),
+        /^resolution: approved$/m,
     );
 });
 
@@ -190,5 +194,5 @@ test('SVN 实际应用结果不确定时保留现场，跳过门禁和业务提�
     assert.ok(log.every((line) => !line.includes('步骤 8')));
     assert.equal(await readFile(concurrent, 'utf8'), 'external work');
     assert.equal(svn('info', '-r', 'HEAD', '--show-item', 'revision').trim(), revision);
-    assert.match(svn('cat', '-r', 'HEAD', directory + '/review.md'), /^status: pending$/m);
+    assert.match(svn('cat', '-r', 'HEAD', directory + '/review.md'), /^status: open$/m);
 });

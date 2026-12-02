@@ -1,18 +1,15 @@
 /**
- * 前后端与中央服务共享的队列 / 发现筛选及 8 状态聚合统计工具（SPEC §6.2 / §6.5）。
+ * 前后端与中央服务共享的队列 / 发现筛选及 4 业务状态聚合统计工具（SPEC §6.2 / §6.5）。
  */
 
 import {
     REVIEW_STATUSES,
-    type CandidateSummary,
-    type FindingDisposition,
-    type IssueFindingView,
+    type IssueResolution,
+    type IssueVerification,
     type ReviewStatus,
-} from './review.js';
+} from './domain.js';
+import type { CandidateSummary, IssueFindingView } from './views.js';
 
-/**
- * 队列列表筛选条件，供中央服务 `/api/v1` 查询、插件本地读模型与 Web 队列页共享传入 `filterQueueItems`。
- */
 export interface QueueFilterParams {
     owner?: string;
     statuses?: string | readonly string[];
@@ -23,12 +20,12 @@ export interface QueueFilterParams {
     createdBefore?: string;
 }
 
-/**
- * 问题发现视图筛选条件，供中央服务与 Web 工作台/发现页共享传入 `filterFindingViews`。
- */
 export interface FindingsFilterParams {
     scope?: string;
-    dispositions?: string | readonly string[];
+    statuses?: string | readonly string[];
+    paused?: boolean | string;
+    verification?: IssueVerification | string;
+    resolution?: IssueResolution | string;
     owner?: string;
     text?: string;
     findingId?: string;
@@ -36,14 +33,10 @@ export interface FindingsFilterParams {
 
 export function emptyReviewCounts(): Record<ReviewStatus, number> {
     return {
-        pending: 0,
-        changes_requested: 0,
-        repair_failed: 0,
+        open: 0,
         human_takeover: 0,
-        awaiting_verification: 0,
-        approved: 0,
         rejected: 0,
-        resolved: 0,
+        closed: 0,
     };
 }
 
@@ -79,7 +72,17 @@ function parseList(value: string | readonly string[] | undefined): string[] {
         .filter(Boolean);
 }
 
-/** 按负责人、状态、标签、目录（路径段前缀）、全文与创建时间区间筛选队列项，同时产出负责人维度全量 8 状态统计。 */
+function parseOptionalBoolean(value: boolean | string | undefined): boolean | undefined {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'string') {
+        const lowered = value.trim().toLowerCase();
+        if (lowered === 'true') return true;
+        if (lowered === 'false') return false;
+    }
+    return undefined;
+}
+
+/** 按负责人、4 业务状态、标签、目录（路径段前缀）、全文与创建时间区间筛选队列项，同时产出负责人维度全量 4 状态统计。 */
 export function filterQueueItems<T extends Partial<CandidateSummary>>(
     items: readonly T[],
     params: QueueFilterParams = {},
@@ -107,20 +110,20 @@ export function filterQueueItems<T extends Partial<CandidateSummary>>(
 
     for (const item of items) {
         if (owner && item.owner !== owner) continue;
+        const isBroken = item.health === 'broken';
         const status = item.status;
         if (
             !item.local &&
             !item.localOnly &&
+            !isBroken &&
             status &&
-            status !== 'broken' &&
             REVIEW_STATUSES.includes(status)
         ) {
             counts[status] += 1;
         }
 
-        // 保留 broken 诊断条目，避免用户开启状态筛选后丢失损坏记录告警。
-        if (statuses.size > 0 && status !== 'broken' && (!status || !statuses.has(status)))
-            continue;
+        // 保留 health === 'broken' 诊断条目，避免用户开启状态筛选后丢失损坏记录告警。
+        if (statuses.size > 0 && !isBroken && (!status || !statuses.has(status))) continue;
         if (tag && !(item.tags ?? []).some((t) => t.toLowerCase() === tag)) continue;
         if (hasDir) {
             const matchedPath =
@@ -150,13 +153,16 @@ export function filterQueueItems<T extends Partial<CandidateSummary>>(
     return { items: filtered, counts };
 }
 
-/** 按范围（some 交集）、处置态（含 awaiting_verification）、负责人、关键词与 findingId 筛选问题发现列表。 */
+/** 按范围（some 交集）、4 业务态与专属子态、负责人、关键词与 findingId 筛选问题发现列表。 */
 export function filterFindingViews<T extends Partial<IssueFindingView>>(
     findings: readonly T[],
     params: FindingsFilterParams = {},
 ): T[] {
     const scope = params.scope?.trim() || '.';
-    const dispositions = new Set(parseList(params.dispositions) as FindingDisposition[]);
+    const statuses = new Set(parseList(params.statuses) as ReviewStatus[]);
+    const paused = parseOptionalBoolean(params.paused);
+    const verification = (params.verification ?? '').trim();
+    const resolution = (params.resolution ?? '').trim();
     const owner = (params.owner ?? '').trim();
     const text = (params.text ?? '').trim().toLowerCase();
     const findingId = (params.findingId ?? '').trim();
@@ -165,8 +171,10 @@ export function filterFindingViews<T extends Partial<IssueFindingView>>(
         if (findingId && item.findingId !== findingId) return false;
         if (owner && item.owner !== owner) return false;
         if (scope !== '.' && !scopeMatchesPaths(scope, item.targetFiles ?? [])) return false;
-        if (dispositions.size > 0 && (!item.disposition || !dispositions.has(item.disposition)))
-            return false;
+        if (statuses.size > 0 && (!item.status || !statuses.has(item.status))) return false;
+        if (paused !== undefined && Boolean(item.pause) !== paused) return false;
+        if (verification && item.verification !== verification) return false;
+        if (resolution && item.resolution !== resolution) return false;
         if (text) {
             const hay =
                 `${item.id ?? ''} ${item.findingId ?? ''} ${item.title ?? ''} ${item.summary ?? ''}`.toLowerCase();

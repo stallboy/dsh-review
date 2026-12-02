@@ -116,7 +116,10 @@ async function prepareTwoOptionIssue(root) {
         owner: 'tester',
         tags: [],
         ticket: null,
-        status: 'pending',
+        status: 'open',
+        pause: null,
+        verification: null,
+        resolution: null,
         targetFiles: ['src/math.js'],
         recordRevision: 1,
         patches: [

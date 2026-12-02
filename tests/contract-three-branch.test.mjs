@@ -100,13 +100,15 @@ test('AC-RECOVERY-01：提交命令报错但提交已落地且 review.md 为 app
         path.join(root, '.ai-review', '2026-11', SLUG, 'review.md'),
         'utf8',
     );
-    assert.match(review, /status: approved/);
+    assert.match(review, /status: closed/);
+    assert.match(review, /resolution: approved/);
     const committedReview = runCommand(
         'git',
         ['show', `HEAD:.ai-review/2026-11/${SLUG}/review.md`],
         root,
     ).stdout;
-    assert.match(committedReview, /status: approved/);
+    assert.match(committedReview, /status: closed/);
+    assert.match(committedReview, /resolution: approved/);
 });
 
 test('AC-RECOVERY-01：提交命令报错但 HEAD 被并发提交推进且内容不匹配 → RECOVERY_REQUIRED，保留现场', async () => {
@@ -148,13 +150,14 @@ test('AC-RECOVERY-01：提交命令报错但 HEAD 被并发提交推进且内容
         path.join(root, '.ai-review', '2026-11', SLUG, 'review.md'),
         'utf8',
     );
-    assert.match(review, /status: approved/);
+    assert.match(review, /status: closed/);
+    assert.match(review, /resolution: approved/);
     const committedReview = runCommand(
         'git',
         ['show', `HEAD:.ai-review/2026-11/${SLUG}/review.md`],
         root,
     ).stdout;
-    assert.match(committedReview, /status: pending/);
+    assert.match(committedReview, /status: open/);
 });
 
 test('AC-RECOVERY-01：提交命令失败且 HEAD 未前进 → COMMIT_FAILED，恢复 review.md 与业务工作区', async () => {
@@ -186,7 +189,7 @@ test('AC-RECOVERY-01：提交命令失败且 HEAD 未前进 → COMMIT_FAILED，
         path.join(root, '.ai-review', '2026-11', SLUG, 'review.md'),
         'utf8',
     );
-    assert.match(review, /status: pending/, '必须恢复批准前的 review.md');
+    assert.match(review, /status: open/, '必须恢复批准前的 review.md');
     assert.match(await readFile(path.join(root, 'src', 'math.js'), 'utf8'), /a - b/);
     assert.equal(runCommand('git', ['status', '--porcelain', 'src'], root).stdout.trim(), '');
 });
@@ -217,5 +220,6 @@ test('AC-RECOVERY-01：提交失败且提交探针不可读 → RECOVERY_REQUIRE
         path.join(root, '.ai-review', '2026-11', SLUG, 'review.md'),
         'utf8',
     );
-    assert.match(review, /status: approved/);
+    assert.match(review, /status: closed/);
+    assert.match(review, /resolution: approved/);
 });

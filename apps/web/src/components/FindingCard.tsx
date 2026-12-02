@@ -49,19 +49,27 @@ export function FindingCard({
         canAcceptAsIs,
         canDefer,
         canHumanTakeover,
+        canWithdrawCompletion,
         canResumeReview,
         canAddRepairHint,
         canExternalCompleted,
     } = getFindingActionPermissions(finding, canAct);
-    const reasonRequired = isFindingReasonRequired(action, finding.issueStatus);
+    const reasonRequired = isFindingReasonRequired(action, finding.status, finding.verification);
 
     return (
         <Panel
             title={`${finding.priority} · ${finding.title}`}
             extra={
                 <div className={s.actions}>
-                    <Badge value={finding.issueStatus} />
-                    {finding.deferred && <Badge value="deferred" />}
+                    <Badge value={finding.status} domain="status" />
+                    {finding.pause && <Badge value="paused" />}
+                    {finding.verification && (
+                        <Badge value={finding.verification} domain="verification" />
+                    )}
+                    {finding.resolution && <Badge value={finding.resolution} domain="resolution" />}
+                    {finding.hasFailedAttempt && finding.status === 'open' && (
+                        <Badge value="failed_attempt" />
+                    )}
                     <Badge value={finding.issueKind} kind />
                     {finding.options.length === 0 && <span className={s.badge}>无补丁</span>}
                 </div>
@@ -73,14 +81,17 @@ export function FindingCard({
                 {finding.id !== selected && (
                     <Link to={candidateUrl(projectId, finding.id)}>查看问题详情、证据与历史 →</Link>
                 )}
-                {finding.decision?.reason && <p>处置说明：{finding.decision.reason}</p>}
-                {(finding.decision?.reviewAfter || finding.decision?.reviewWhen) && (
+                {finding.pause && (
                     <small>
-                        延期复查：
-                        {[finding.decision.reviewAfter, finding.decision.reviewWhen]
-                            .filter(Boolean)
-                            .join(' · ')}
+                        已暂停（{finding.pause.reason}
+                        {finding.pause.reviewAfter || finding.pause.reviewWhen
+                            ? ` · 复查：${[finding.pause.reviewAfter, finding.pause.reviewWhen].filter(Boolean).join(' / ')}`
+                            : ''}
+                        ）
                     </small>
+                )}
+                {finding.decision?.reason && !finding.pause && (
+                    <p>处置说明：{finding.decision.reason}</p>
                 )}
                 {finding.repairPlan && (
                     <details>
@@ -131,19 +142,17 @@ export function FindingCard({
                         <button
                             disabled={disabled}
                             onClick={() =>
-                                finding.issueStatus === 'awaiting_verification'
+                                canWithdrawCompletion
                                     ? setAction('human_takeover')
                                     : run.mutate({ action: 'human_takeover' })
                             }
                         >
-                            {finding.issueStatus === 'awaiting_verification'
-                                ? '撤回至人工接手'
-                                : '人工接手'}
+                            {canWithdrawCompletion ? '撤回至人工接手' : '人工接手'}
                         </button>
                     )}
                     {canResumeReview && (
                         <button disabled={disabled} onClick={() => setAction('resume_review')}>
-                            {finding.deferred ? '解除延期' : '恢复审核'}
+                            {finding.pause ? '解除延期' : '恢复审核'}
                         </button>
                     )}
                     {canAddRepairHint && (

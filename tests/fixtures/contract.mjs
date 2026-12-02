@@ -77,7 +77,10 @@ export function reviewFixture(slug, overrides = {}) {
         owner: 'tester',
         tags: '[]',
         ticket: 'null',
-        status: 'pending',
+        status: 'open',
+        pause: undefined,
+        verification: undefined,
+        resolution: undefined,
         targetFiles: `[${DEFAULT_PATCH_FILE}]`,
         recordRevision,
         patch: '001.patch',
@@ -184,6 +187,22 @@ export function reviewFixture(slug, overrides = {}) {
         }
     }
 
+    const pauseValue = base.pause !== undefined ? base.pause : 'null';
+    const verificationValue =
+        base.verification !== undefined
+            ? base.verification
+            : base.status === 'human_takeover'
+              ? 'in_progress'
+              : 'null';
+    const resolutionValue =
+        base.resolution !== undefined
+            ? base.resolution
+            : base.status === 'closed'
+              ? base.approval && base.approval !== 'null'
+                  ? 'approved'
+                  : 'external_verified'
+              : 'null';
+
     return [
         '---',
         `schema_version: ${String(base.schemaVersion)}`,
@@ -201,6 +220,9 @@ export function reviewFixture(slug, overrides = {}) {
         `tags: ${base.tags}`,
         `ticket: ${base.ticket}`,
         `status: ${base.status}`,
+        `pause:${String(pauseValue).startsWith('\n') ? '' : ' '}${pauseValue}`,
+        `verification: ${verificationValue}`,
+        `resolution: ${resolutionValue}`,
         `target_files: ${base.targetFiles}`,
         `record_revision: ${String(base.recordRevision)}`,
         patchesBlock,

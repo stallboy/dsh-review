@@ -61,7 +61,7 @@ test('§4.6：/findings 与 /audits 读 HEAD 共享快照，本地篡改不可�
     const root = await createGitFixture();
     await ensureReviewers(root);
     await writeCandidate(root, '20261110-finding-a', {
-        review: { findingId: 'f-shared', status: 'pending' },
+        review: { findingId: 'f-shared', status: 'open' },
     });
     const archive = new AuditArchive(root);
     const head = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
@@ -83,14 +83,16 @@ test('§4.6：/findings 与 /audits 读 HEAD 共享快照，本地篡改不可�
 
     const first = await (await fetch(`${base}/findings`)).json();
     assert.equal(first.findings.length, 1);
-    assert.equal(first.findings[0].issueStatus, 'pending');
+    assert.equal(first.findings[0].status, 'open');
 
     // 工作区本地篡改不得污染共享投影
     const reviewPath = path.join(root, '.ai-review', '2026-11', '20261110-finding-a', 'review.md');
     const shared = await readFile(reviewPath, 'utf8');
     await writeFile(
         reviewPath,
-        shared.replace('status: pending', 'status: human_takeover'),
+        shared
+            .replace('status: open', 'status: human_takeover')
+            .replace('verification: null', 'verification: in_progress'),
         'utf8',
     );
     const second = await (await fetch(`${base}/findings`)).json();
@@ -104,7 +106,8 @@ test('§4.6：/findings 与 /audits 读 HEAD 共享快照，本地篡改不可�
     commitAll(root, 'human takeover');
     const third = await (await fetch(`${base}/findings`)).json();
     assert.equal(third.findings.length, 1);
-    assert.equal(third.findings[0].issueStatus, 'human_takeover');
+    assert.equal(third.findings[0].status, 'human_takeover');
+    assert.equal(third.findings[0].verification, 'in_progress');
 
     // 未提交的新档案不进入共享 /audits
     await archive.writeAudit(
@@ -173,7 +176,7 @@ test('§4.6：负向记忆摘要注入只读共享快照（本地 rejected 草�
 
     assert.doesNotMatch(preview.prompt, /共享被拒方案/, 'SPEC §4.6 禁止向提示词预注入共享拒绝列表');
     assert.doesNotMatch(preview.prompt, /本地被拒方案/, '本地 rejected 草稿不得进入任何提示词统计');
-    assert.match(preview.prompt, /"acceptedAsIs": 1/, '仅共享 rejected 计入极简元数据 counts');
+    assert.match(preview.prompt, /"rejected": 1/, '仅共享 rejected 计入极简元数据 counts');
     assert.match(
         preview.prompt,
         /"blockingRejections": 1/,

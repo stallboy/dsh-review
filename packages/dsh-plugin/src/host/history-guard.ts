@@ -169,6 +169,21 @@ export function assertAppendOnlyHistory(
     }
 
     if (options.mode === 'mode_b') {
+        if (newMeta.status !== 'open') {
+            errors.push(`Mode B 必须保持 status 为 open（实际为 ${newMeta.status}）`);
+        }
+        if (!sameValue(newMeta.pause, oldMeta.pause)) {
+            errors.push('Mode B 严禁篡改或解除人工暂停（pause）');
+        }
+        if (newMeta.verification !== null) {
+            errors.push('Mode B 不得设置 verification');
+        }
+        if (newMeta.resolution !== null) {
+            errors.push('Mode B 不得设置 resolution');
+        }
+        if (newMeta.approval !== null || newMeta.rejection !== null) {
+            errors.push('Mode B 不得写入 approval 或 rejection');
+        }
         if (newMeta.approvalHistory.length !== oldMeta.approvalHistory.length) {
             errors.push('Mode B 不得新增或改动 approval_history[]');
         }
@@ -215,7 +230,7 @@ export function assertAppendOnlyHistory(
 
     if (options.mode === 'audit') {
         // I6：写入/重开/发布时对照历史 patches[] 与 approval_history[] 拦截退役 option_id 复用。
-        const isReopeningClosed = oldMeta.status === 'approved' || oldMeta.status === 'resolved';
+        const isReopeningClosed = oldMeta.status === 'closed';
         const retired = new Set<string>([
             ...retiredOptionIds(oldMeta),
             ...(isReopeningClosed ? oldMeta.options.map((o) => o.id) : []),
@@ -224,6 +239,14 @@ export function assertAppendOnlyHistory(
         for (const opt of newMeta.options) {
             if (retired.has(opt.id)) {
                 errors.push(`方案 option_id（${opt.id}）已在历史周期退役，不得复用`);
+            }
+        }
+        // I16：既有暂停中的 open 问题审查更新严禁静默解除 pause。
+        if (oldMeta.status === 'open' && oldMeta.pause !== null) {
+            if (newMeta.status !== 'open' || !sameValue(newMeta.pause, oldMeta.pause)) {
+                errors.push(
+                    '既有暂停中的 open 问题审查更新不得修改 status 或解除 pause，请交人工显式 resume_review',
+                );
             }
         }
         // SPEC §4.1：既有 rejected 问题追加新证据观察时，必须保持 status=rejected、原 rejection 与负向记忆指纹字段及既有方案/补丁冻结。

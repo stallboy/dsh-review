@@ -225,7 +225,7 @@ function renderIssueBody(input: {
     const optionLines =
         options.length === 0
             ? [
-                  `- **分类**：${finding.issueKind === 'deferred' ? `Deferred（前置依赖 \`${finding.dependsOn ?? ''}\`）` : 'B 类文字方案（无自动补丁）'}`,
+                  `- **分类**：${finding.dependsOn ? `B 类文字方案（前置依赖 \`${finding.dependsOn}\`，无自动补丁）` : 'B 类文字方案（无自动补丁）'}`,
                   finding.repairPlan.trim() || '- 详见问题分析与验收建议。',
               ]
             : [
@@ -343,13 +343,11 @@ export async function buildIssuePublication(
             if (finding.issueKind !== 'repair' && finding.proposals.length > 0) {
                 throw new Error(`${finding.issueKind} 问题 ${finding.findingId} 不得附带补丁方案`);
             }
-            if (
-                finding.issueKind === 'deferred' &&
-                (!finding.dependsOn || finding.dependsOn === finding.findingId)
-            ) {
-                throw new Error(
-                    `deferred 问题 ${finding.findingId} 必须提供合法非自身前置 depends_on`,
-                );
+            if (finding.dependsOn !== null && finding.dependsOn === finding.findingId) {
+                throw new Error(`问题 ${finding.findingId} 的前置 depends_on 不能等于自身`);
+            }
+            if (finding.issueKind === 'repair' && finding.dependsOn !== null) {
+                throw new Error(`repair 问题 ${finding.findingId} 的 depends_on 必须为 null`);
             }
         }
         const dirId = existing
@@ -459,7 +457,7 @@ export async function buildIssuePublication(
                 module: moduleName,
                 auditType: finding.auditType,
                 issueKind: finding.issueKind,
-                dependsOn: finding.issueKind === 'deferred' ? finding.dependsOn : null,
+                dependsOn: finding.issueKind === 'confirm' ? finding.dependsOn : null,
                 priority: finding.priority,
                 baseRevision: input.baseRevision,
                 createdAt: auditCreatedAt,
@@ -467,7 +465,10 @@ export async function buildIssuePublication(
                 owner: routing.owner,
                 tags: normalizedTags,
                 ticket: null,
-                status: 'pending',
+                status: 'open',
+                pause: null,
+                verification: null,
+                resolution: null,
                 targetFiles: mergedTargets,
                 recordRevision: 1,
                 patches,
@@ -509,7 +510,7 @@ export async function buildIssuePublication(
         } else {
             expectedReview = await readExpectedReviewText(repoRoot, existing, input.source);
             const prev = existing.meta;
-            const isReopeningClosed = prev.status === 'approved' || prev.status === 'resolved';
+            const isReopeningClosed = prev.status === 'closed';
             const nextApprovalHistory =
                 isReopeningClosed && prev.approval
                     ? [...prev.approvalHistory, prev.approval]
@@ -578,14 +579,21 @@ export async function buildIssuePublication(
                 }
             }
 
-            // 保持人工处置状态不被常规观察静默覆盖（仅已关闭重开或 awaiting_verification 回到 human_takeover）。
+            // 保持人工处置状态与既有 pause 不被常规观察静默覆盖（仅已关闭重开或 (human_takeover, awaiting) 打回到 in_progress）。
             let nextStatus: ReviewStatus = prev.status;
+            let nextPause = prev.pause;
+            let nextVerification = prev.verification;
+            let nextResolution = prev.resolution;
             let nextRejection = prev.rejection;
             if (isReopeningClosed) {
-                nextStatus = 'pending';
+                nextStatus = 'open';
+                nextPause = null;
+                nextVerification = null;
+                nextResolution = null;
                 nextRejection = null;
-            } else if (prev.status === 'awaiting_verification') {
+            } else if (prev.status === 'human_takeover' && prev.verification === 'awaiting') {
                 nextStatus = 'human_takeover';
+                nextVerification = 'in_progress';
             }
 
             const nextIssueKind: IssueKind = options.length > 0 ? 'repair' : finding.issueKind;
@@ -602,7 +610,7 @@ export async function buildIssuePublication(
                 module: moduleName,
                 auditType: finding.auditType,
                 issueKind: nextIssueKind,
-                dependsOn: nextIssueKind === 'deferred' ? finding.dependsOn : null,
+                dependsOn: nextIssueKind === 'confirm' ? finding.dependsOn : null,
                 priority: finding.priority,
                 baseRevision: input.baseRevision,
                 updatedAt: obsAt,
@@ -610,6 +618,9 @@ export async function buildIssuePublication(
                 owner: prev.owner,
                 tags: normalizedTags,
                 status: nextStatus,
+                pause: nextPause,
+                verification: nextVerification,
+                resolution: nextResolution,
                 targetFiles: mergedTargets,
                 recordRevision: prev.recordRevision + 1,
                 patches,
@@ -668,11 +679,17 @@ export async function buildIssuePublication(
         });
     }
 
-    // 处理外部人工完成项（awaiting_verification）的独立复核结论（I20）
+    // 处理外部人工完成项（status === 'human_takeover' && verification === 'awaiting'）的独立复核结论（I20）
     for (const reviewed of input.reviewedExternal) {
         if (seenFindingIds.has(reviewed.findingId)) continue;
         const existing = input.existingByFindingId.get(reviewed.findingId);
-        if (!existing || existing.meta.status !== 'awaiting_verification') continue;
+        if (
+            !existing ||
+            existing.meta.status !== 'human_takeover' ||
+            existing.meta.verification !== 'awaiting'
+        ) {
+            continue;
+        }
         if (
             (reviewed.verdict === 'resolved' || reviewed.verdict === 'confirmed') &&
             reviewed.evidence.length === 0
@@ -685,17 +702,24 @@ export async function buildIssuePublication(
             ...new Set([...existing.meta.targetFiles, ...reviewed.evidence.map((e) => e.path)]),
         ];
         const nextStatus: ReviewStatus =
+            reviewed.verdict === 'resolved' ? 'closed' : 'human_takeover';
+        const nextVerification =
             reviewed.verdict === 'resolved'
-                ? 'resolved'
+                ? null
                 : reviewed.verdict === 'confirmed'
-                  ? 'human_takeover'
-                  : 'awaiting_verification';
+                  ? ('in_progress' as const)
+                  : ('awaiting' as const);
+        const nextResolution =
+            reviewed.verdict === 'resolved' ? ('external_verified' as const) : null;
 
         const nextMeta: ReviewFrontmatter = {
             ...existing.meta,
             baseRevision: input.baseRevision,
             updatedAt: obsAt,
             status: nextStatus,
+            pause: null,
+            verification: nextVerification,
+            resolution: nextResolution,
             targetFiles: mergedTargets,
             recordRevision: existing.meta.recordRevision + 1,
             observations: [
@@ -710,7 +734,11 @@ export async function buildIssuePublication(
                 },
             ],
         };
-        const nextBody = `${existing.body.trimEnd()}\n\n## 记录版本 ${String(nextMeta.recordRevision)}\n- 外部完成项复核（审查 \`${input.auditId}\`）：结论 \`${reviewed.verdict}\`，状态置为 \`${nextStatus}\` — ${reviewed.reason}\n`;
+        const statusDesc =
+            nextStatus === 'closed'
+                ? `closed (${String(nextResolution)})`
+                : `human_takeover (${String(nextVerification)})`;
+        const nextBody = `${existing.body.trimEnd()}\n\n## 记录版本 ${String(nextMeta.recordRevision)}\n- 外部完成项复核（审查 \`${input.auditId}\`）：结论 \`${reviewed.verdict}\`，状态置为 \`${statusDesc}\` — ${reviewed.reason}\n`;
         const reviewText = serializeReviewMarkdown(nextMeta, nextBody);
         parseReviewMarkdown(reviewText);
 

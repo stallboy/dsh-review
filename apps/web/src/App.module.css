@@ -295,6 +295,7 @@
     font-weight: 500;
     white-space: nowrap;
 }
+.open,
 .pending,
 .queued,
 .accepted,
@@ -302,29 +303,32 @@
     color: #93610e;
     background: #fff4dc;
 }
-.changes_requested,
 .recovery_required,
 .conflict,
 .RECOVERY_REQUIRED,
+.FALLBACK_TO_OPEN,
 .stale {
     color: #9b5619;
     background: #fff0df;
 }
-.repair_failed,
+.failed_attempt,
+.REPAIR_FAILED,
 .broken,
 .ABORTED,
 .VALIDATION_FAILED {
     color: #b42318;
     background: #fdecec;
 }
-.human_takeover {
+.human_takeover,
+.in_progress {
     color: #5925dc;
     background: #f4f3ff;
 }
-.awaiting_verification {
+.awaiting {
     color: #175cd3;
     background: #eff8ff;
 }
+.closed,
 .approved,
 .delivered,
 .COMMITTED,
@@ -338,11 +342,12 @@
     color: #475467;
     background: #f2f4f7;
 }
+.external_verified,
 .resolved {
     color: #027a48;
     background: #ecfdf3;
 }
-.deferred {
+.paused {
     color: #7a2e0e;
     background: #fff6ed;
 }

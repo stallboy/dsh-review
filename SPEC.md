@@ -2,7 +2,7 @@
 
 > **文档状态**：首版正式目标契约（`schema_version: 1`）。本项目尚未正式发布，**不保留任何开发期旧格式（历史 v1/v2/v3）读写兼容或迁移逻辑**。
 > **规范优先级**：本文是实现与验收的唯一权威契约；协作、worktree 与验证纪律见 [AGENTS.md](AGENTS.md)。
-> **修订日期**：2026-12-01
+> **修订日期**：2026-12-02
 
 `dsh-code-review` 是 DeepSeek Harness（DSH）的代码审核插件与中央托管工作台，统一采用**中央托管架构**，支持**本机托管中央**（单机由插件自动拉起本地中央子进程）与**已有独立中央**两种部署拓扑。AI 在完整 Harness 环境下自主调查仓库，交付带代码证据的问题记录与可选修复补丁；人类在中央 Web UI 中审核并决定应用补丁、本次不修改或人工接手；DSH 插件本地仅保留中央连接、项目接入、节点执行配置管理、内嵌中央工作台与真实工作副本执行能力；获批补丁由节点优先程序性应用、复算门禁、原子提交并核验交付。
 
@@ -31,16 +31,16 @@
 3. **审查交付与不应用原则**：每个已确认问题必须提供修复建议；可收敛修复的明确问题推荐并生成置信度最高的 **1–2 个互斥完整补丁**，审查阶段不应用补丁验证修复效果；重大改动交付可直接交给外部执行人的完整文字方案（含步骤、利弊、推荐理由与验收条件）。
 4. **唯一问题记录与不可变补丁账本**：每个问题拥有跨轮稳定的 `finding_id` 与目录 `YYYY-MM/<slug>/`，由唯一一份 `review.md` 承载全部事实与历史。补丁在同目录递增编号（`001.patch`、`002.patch`…）且永不覆盖或删除；方案身份（`option_id`）、当前补丁与记录版本（`record_revision`）彼此独立。每轮 `audit.md` 仅作问题索引与覆盖记录。
 5. **人审后的基于基准合并与辅助解冲突**：一次“审查”包含审查阶段（可多轮，不应用补丁）与可选的修复阶段，所有待审补丁均立足于自身记录的基准高度 `Base`（`patches[].base_revision`）。人类显式选定方案与补丁并批准后，由 **Host 确定性主导合并**：原生 Git 基于 `Base` 构造临时补丁提交并执行原生三方合并合入当前工作区；原生 SVN 通过项目外纯元数据影子 Git 执行同等合并（零全仓源码拷贝，不向 SVN 目录写入 `.git`）。仅当合并产生真实冲突时，才允许唤起修复 Agent（Mode C）在项目工作区解决冲突（严禁修改 `.ai-review/`，严禁自行执行 VCS `commit / merge / push / 切分支`）。保持获批方案（经 Agent 结构化声明 + Host 范围硬护栏核验）则继续门禁并单次原子提交落回原生 VCS；实质改变方案则导出新补丁、中止合并还原后重新人审。**业务代码真正提交落入原生 VCS 之前，绝不在 `.ai-review/` 或中央服标为完成。**
-6. **修复结果与失败处理**：合并且实际门禁全部通过后落地提交到原生 VCS 并直接关闭问题（`approved`），不追加成功复核 Agent；验证失败时绝不自动调用 Agent 修正，先停止进程树并中止合并还原本次业务改动，追加失败与还原记录，问题转为 `repair_failed`（待人工处理），该失败补丁永久封禁不可再次直接批准。
-7. **外部人工处理与代码证据闭环**：人类可接手问题在外部修复（`human_takeover`）并反馈完成（`awaiting_verification`）；仅当后续审查以实际代码证据独立确认问题已消失时，才转为 `resolved` 关闭。该路径与程序修复验证通过直接 `approved` 关闭各自独立。
+6. **修复结果与失败处理**：合并且实际门禁全部通过后落地提交到原生 VCS 并直接关闭问题（`status: closed`、`resolution: approved`），不追加成功复核 Agent；验证失败时绝不自动调用 Agent 修正，先停止进程树并中止合并还原本次业务改动，追加失败与还原记录至 `repair_attempts[]`，**工具执行结果返回 `REPAIR_FAILED`，问题业务 `status` 保持 `open`**，该失败 `(option_id, patch_id)` 永久封禁不可再次直接批准。
+7. **外部人工处理与代码证据闭环**：人类可接手问题在外部修复（`status: human_takeover`、`verification: in_progress`）并反馈完成（`verification: awaiting`）；仅当后续审查以实际代码证据独立确认问题已消失时，才转为 `status: closed`、`resolution: external_verified` 关闭。该路径与程序修复验证通过直接 `closed (approved)` 关闭各自独立。
 
 ### 0.2 三大执行阶段与三类修复模式
 
 | 执行阶段 | 对应模式与场景 | 工具与写入边界 | 完成与关闭条件 |
 | --- | --- | --- | --- |
 | **1. 审查与人审前提案** | 全仓/定时审查；**Mode A**（审查初始提案）；**Mode B**（人审前评论修订、Rebase） | 完整 Harness 本地读写/搜索/命令能力，采用「软引导 + Host 强还原」策略（优先写 `.ai-review/` 与 `.ai-review/.tmp/`，不硬拦截项目目录写入）；**禁止**应用待审补丁验证修复效果，**禁止**执行 VCS `commit / push / 切换分支`。 | Host 确认执行停止、取证已归档、所有非 `.ai-review/` 改动与 `.ai-review/.tmp/` 已彻底还原与清空、数据与补丁只读预检通过后提交 `.ai-review/`。不宣称业务已修复。 |
-| **2. 人审后获批修复** | Host 基于 `Base` 构造临时补丁提交并合并；**Mode C**（合并冲突时的工作区冲突解决）；实际门禁与原生 VCS 原子提交 | Host 基于 `Base` 构造临时补丁提交并执行三方合并（不切换当前工作分支）；仅在真实冲突时唤起 Mode C 在项目工作区解冲突（完整本地读写/搜索/诊断能力，**严禁篡改 `.ai-review/`，严禁自行执行 VCS `commit / merge / push / 切分支`**）。 | Host 核验未实质改变获批方案（结构化声明 + 范围硬护栏）、实际门禁全部通过并完成原生 VCS 单次原子提交 → 直接 `approved` 关闭；门禁失败中止合并还原并记 `repair_failed`（还原或提交结果不明进 `RECOVERY_REQUIRED`）；实质变化导出新补丁还原后重新人审。 |
-| **3. 外部人工处理** | `human_takeover`、补充修复线索、`external_completed` | 人类在外部环境实施修改；本系统只记录交接、线索与完成反馈。 | 必须经后续审查在代码基线上独立复核并核验代码证据后转为 `resolved`；不能仅凭人类反馈或提交链接关闭。 |
+| **2. 人审后获批修复** | Host 基于 `Base` 构造临时补丁提交并合并；**Mode C**（合并冲突时的工作区冲突解决）；实际门禁与原生 VCS 原子提交 | Host 基于 `Base` 构造临时补丁提交并执行三方合并（不切换当前工作分支）；仅在真实冲突时唤起 Mode C 在项目工作区解冲突（完整本地读写/搜索/诊断能力，**严禁篡改 `.ai-review/`，严禁自行执行 VCS `commit / merge / push / 切分支`**）。 | Host 核验未实质改变获批方案（结构化声明 + 范围硬护栏）、实际门禁全部通过并完成原生 VCS 单次原子提交 → 直接 `closed (approved)` 关闭；门禁失败中止合并还原、写 `repair_attempts[]` 永久封禁该补丁并返回工具结果 `REPAIR_FAILED`（业务 `status` 保持 `open`；还原或提交结果不明进 `RECOVERY_REQUIRED`）；实质变化导出新补丁还原后返回 `FALLBACK_TO_OPEN` 重新人审。 |
+| **3. 外部人工处理** | `human_takeover`、补充修复线索、`external_completed` | 人类在外部环境实施修改；本系统只记录交接、线索与完成反馈。 | 必须经后续审查在代码基线上独立复核并核验代码证据后转为 `closed (external_verified)`；不能仅凭人类反馈或提交链接关闭。 |
 
 ### 0.3 端到端工作流
 
@@ -48,41 +48,38 @@
 flowchart TD
     AUDIT["AI 分阶段审查仓库<br/>(总调度 → 初审 → 独立复核 → 方案)"] --> TRIAGE{"已确认问题的分流"}
     TRIAGE -->|"A 类 (repair)"| CAND["Mode A：生成 1–2 个互斥完整补丁<br/>(审查阶段不应用)"]
-    TRIAGE -->|"B 类 (confirm)"| TEXT["记录完整文字方案<br/>(0 补丁)"]
-    TRIAGE -->|"Deferred (deferred)"| TEXT
-    CAND --> QUEUE["人类审核队列与详情"]
+    TRIAGE -->|"B 类 (confirm，可选前置 depends_on)"| TEXT["记录完整文字方案<br/>(0 补丁)"]
+    CAND --> QUEUE["人类审核队列与详情 (status: open)"]
     TEXT --> QUEUE
 
-    QUEUE -->|"评论 / 修订 / Rebase"| REV["Mode B：生成所选方案的新完整补丁<br/>(追加账本，回 pending)"]
+    QUEUE -->|"评论 / 修订 / Rebase"| REV["Mode B：生成所选方案的新完整补丁<br/>(追加账本，保持 open)"]
     REV --> QUEUE
 
-    QUEUE -->|"显式选定方案与补丁并批准"| APPLY["Host 基于 Base 构造临时补丁提交并合并<br/>(原生 Git 分支合并 / SVN 外部影子 Git 合并)"]
+    QUEUE -->|"显式选定未封禁方案与补丁并批准"| APPLY["Host 基于 Base 构造临时补丁提交并合并<br/>(原生 Git 分支合并 / SVN 外部影子 Git 合并)"]
     APPLY -->|"无冲突合并成功"| GATE["在仓库根目录执行全部实际门禁"]
     APPLY -->|"合并冲突"| ASSIST["Mode C：工作区冲突解决<br/>(禁改 .ai-review，禁 commit/merge/push)"]
-    ASSIST -->|"实质变化或业务越界"| NEWPATCH["先导出新补丁、再中止合并还原业务<br/>提交 .ai-review 回 pending 重新人审"]
+    ASSIST -->|"实质变化或业务越界"| NEWPATCH["先导出新补丁、再中止合并还原业务<br/>提交 .ai-review (FALLBACK_TO_OPEN) 重新人审"]
     NEWPATCH --> QUEUE
     ASSIST -->|"声明 equivalent 且通过 Host 硬护栏"| GATE
 
     GATE -->|"门禁全部通过"| COMMIT["单次原子提交至原生 VCS（业务 + review.md）<br/>(保留全部历史补丁)"]
-    COMMIT --> APPROVED["approved 关闭<br/>(不追加成功复核)"]
-    GATE -->|"门禁失败"| FAIL["停止进程树、中止合并还原业务<br/>写入 repair_attempts，永久封禁该补丁"]
-    FAIL --> RFAIL["repair_failed (待人工处理)"]
+    COMMIT --> APPROVED["closed (resolution: approved)<br/>(不追加成功复核)"]
+    GATE -->|"门禁失败"| FAIL["停止进程树、中止合并还原业务<br/>写入 repair_attempts，永久封禁该补丁<br/>工具结果 REPAIR_FAILED，业务保持 open"]
+    FAIL --> QUEUE
 
-    RFAIL -->|"评论后显式发起修订/Rebase"| REV
-    RFAIL -->|"人工接手"| HUMAN["human_takeover"]
-    RFAIL -->|"本次不修改"| REJ["rejected (accept_as_is)"]
-    RFAIL -->|"延期"| DEFER["保持 repair_failed + defer 暂停"]
-    RFAIL -->|"存在另一未失败方案时 resume_review"| QUEUE
+    QUEUE -->|"延期 (defer)"| PAUSED["open (pause 非空，暂停批准)"]
+    PAUSED -->|"解除暂停 (resume_review)"| QUEUE
 
-    QUEUE -->|"人工接手"| HUMAN
-    HUMAN -->|"放弃修复 (accept_as_is)"| REJ
-    HUMAN -->|"反馈外部处理完成"| WAIT["awaiting_verification"]
-    WAIT -->|"后续审查独立代码证据确认"| RESOLVED["resolved 关闭"]
+    QUEUE -->|"人工接手"| HUMAN["human_takeover (verification: in_progress)"]
+    HUMAN -->|"放弃修复 (accept_as_is)"| REJ["rejected (accept_as_is)"]
+    HUMAN -->|"反馈外部处理完成"| WAIT["human_takeover (verification: awaiting)"]
+    WAIT -->|"后续审查独立代码证据确认"| RESOLVED["closed (resolution: external_verified)"]
     WAIT -->|"复核确认仍存在 / 人工撤回完成"| HUMAN
 
     QUEUE -->|"本次不修改"| REJ
     REJ -.->|"实质变化的新代码证据"| AUDIT
     APPROVED -.->|"后续正常扫描发现复发新证据"| AUDIT
+    RESOLVED -.->|"后续正常扫描发现复发新证据"| AUDIT
 ```
 
 ---
@@ -158,9 +155,8 @@ flowchart TD
 
 | 分类（`issue_kind`） | 判定标准 | 审查产物 |
 | --- | --- | --- |
-| **`repair`（A 类）** | 问题确定、修法收敛、影响可控、可声明有效 `gate_checks`，无需重大业务或架构拍板 | 推荐置信度最高的 **1–2 个互斥方案**并生成完整补丁；仅做只读预检，不应用补丁验证修复效果。 |
-| **`confirm`（B 类）** | 涉及业务语义取舍、跨模块重大重构、公开协议/数据迁移，或无法安全确定自动化修法 | `options: []`、`patches: []`；在 `review.md` 写入可供外部执行人直接实施的完整文字方案、利弊与验收条件。 |
-| **`deferred`（延迟）** | 明确依赖另一个 `finding_id` 先行解决，当前不宜生成顺序依赖补丁 | `options: []`、`patches: []`；在 Frontmatter 明确记录 `depends_on: <前置 finding_id>`，正文说明依赖与后续建议。 |
+| **`repair`（A 类）** | 问题确定、修法收敛、影响可控、可声明有效 `gate_checks`，无需重大业务或架构拍板 | 推荐置信度最高的 **1–2 个互斥方案**并生成完整补丁（`depends_on: null`）；仅做只读预检，不应用补丁验证修复效果。 |
+| **`confirm`（B 类）** | 涉及业务语义取舍、跨模块重大重构、公开协议/数据迁移、无法安全确定自动化修法，或明确依赖另一 `finding_id` 先行解决（此时额外声明 `depends_on: <前置 finding_id>`，禁止生成顺序依赖补丁链） | `options: []`、`patches: []`；在 `review.md` 写入可供外部执行人直接实施的完整文字方案、利弊、验收条件及可选前置依赖说明。 |
 
 > 补丁生成失败不得抹掉已确认的问题：必须降级交付完整文字方案（`confirm`），不能将“修复困难”伪装成“问题证据不足”。
 
@@ -169,30 +165,30 @@ flowchart TD
 同轮审查中所有 A 类补丁必须独立基于审查开始时固定的同一业务基线：
 1. **互不重叠则拆分**：不同模块、不同文件，或同文件中上下文与逻辑均独立的修复，分别建立独立问题记录。
 2. **同处耦合则合并方案**：同一根因必须同时修改同一函数或结构体时，在同一问题的单个方案内表达；不得仅因文件路径重叠把不同根因合并为一个 `finding_id`。
-3. **跨问题强依赖则 `deferred`**：禁止生成必须按先后顺序依次应用的补丁链。
+3. **跨问题强依赖则 `confirm` + `depends_on`**：禁止生成必须按先后顺序依次应用的补丁链。
 4. **同问题备选方案互斥**：同一问题内的 1–2 个方案允许触及相同文件，各自独立基于同一基线生成完整补丁并写入同一问题目录的 `patches[]`，通过 `options[]` 显式区分。
 
 ### 2.3 人工审核循环
 
 审核人进入问题详情页后可执行：
-1. **审阅与评论**：查看证据、根因、文字方案、方案对比、人工判断项、门禁命令与代码差异；在允许评论的状态下提交总体评论或绑定具体 `(option_id, patch_id, file, line, side)` 的行内评论。`pending` 新增未解决评论变为 `changes_requested`；`repair_failed` 新增评论保持 `repair_failed`。
-2. **提案修订与 Rebase（Mode B）**：针对显式选定的 `(option_id, patch_id)` 发起修订（进程 Runner `ai-fix`）或 `rebase`。Host 校验后追加新的补丁编号、更新该方案的 `current_patch` 并推进 `record_revision`，保留另一方案及全部历史，状态回到 `pending`。
-3. **核心人工处置（`POST /finding/decision`）**：
-   - **接受并应用**（`POST /approve`，需 `status == pending`、未处于 `defer`、所选补丁未进入失败封禁名单）：绑定 `optionId`、`patchId`、完整 guard 与人工判断项覆盖，触发 §5.5 批准事务；
-   - **本次不修改（`accept_as_is`）**：填写理由，状态转为 `rejected` 并同步写入 `rejection`，保留补丁与全部历史；
-   - **延期（`defer`）**：填写理由与可选复查日期/条件，保持原状态但暂停批准，需显式 `resume_review` 解除暂停；
-   - **人工接手（`human_takeover`）**：转交外部修复，期间可补充修复线索（`add_repair_hint`）、转放弃（`accept_as_is`），外部完成后反馈 `external_completed` 进入 `awaiting_verification`，等待后续审查以代码证据确认后关闭为 `resolved`。
+1. **审阅与评论**：查看证据、根因、文字方案、方案对比、人工判断项、门禁命令与代码差异；在 `status == open` 时提交总体评论或绑定具体 `(option_id, patch_id, file, line, side)` 的行内评论。新增评论保持 `status: open` 并推进 `record_revision`（不切换主状态）。
+2. **提案修订与 Rebase（Mode B）**：在 `status == open` 时针对显式选定的 `(option_id, patch_id)` 发起修订（进程 Runner `ai-fix`）或 `rebase`。Host 校验后追加新的补丁编号、更新该方案的 `current_patch` 并推进 `record_revision`，保留另一方案、既有 `pause` 与全部历史，保持 `status: open`。
+3. **核心人工处置（`POST /finding/decision`）与批准**：
+   - **接受并应用**（`POST /approve`，需 `status == open`、`pause == null`、所选补丁未进入失败封禁名单；若存在当前周期未解决总体评论或所选方案未解决行内评论须显式传 `acknowledgeUnresolvedComments: true`）：绑定 `optionId`、`patchId`、完整 guard 与人工判断项覆盖，触发 §5.5 批准事务；
+   - **本次不修改（`accept_as_is`）**：填写理由，状态转为 `rejected` 并同步写入 `rejection`（同时清空 `pause` / `verification`），保留补丁与全部历史；
+   - **延期（`defer`）**：仅 `status == open` 允许，填写理由与可选复查日期/条件，写入 `decisions[]` 并同步设置顶层 `pause` 暂停批准，需显式 `resume_review` 解除暂停；
+   - **人工接手（`human_takeover`）**：转交外部修复（`status: human_takeover`、`verification: in_progress`），期间可补充修复线索（`add_repair_hint`）、转放弃（`accept_as_is`）或恢复审核（`resume_review`）；外部完成后反馈 `external_completed` 切至 `verification: awaiting`，等待后续审查以代码证据确认后关闭为 `status: closed`、`resolution: external_verified`。
 
 ### 2.4 批准、修复与关闭闭环
 
 批准后由 Host 执行完整事务（详述见 §5.5）：
-1. 锁内重检 guard、状态、延期暂停态、失败补丁封禁名单、人工判断项精确覆盖、提交信息与负向记忆重复；
+1. 锁内重检 guard、状态（`status == open` 且 `pause == null`）、失败补丁封禁名单、阻塞未解决评论确认（`acknowledgeUnresolvedComments`）、人工判断项精确覆盖、提交信息与负向记忆重复；
 2. 检查干净工作区、按配置同步并重绑共享快照；
 3. **Host 基于 `Base` 程序优先合并**所选补丁：原生 Git 基于该补丁的 `base_revision` 构造临时补丁提交并执行 `merge --no-commit --no-ff` 合入当前工作区；原生 SVN 通过项目外纯元数据影子 Git 执行同等合并（严格应用 → 原生 Git 三方合并及等价核对）；
-4. 若合并产生冲突且启用自动辅助，保留工作区标准冲突标记并唤起修复 Agent（Mode C，在项目目录解决冲突，禁改 `.ai-review/`，禁执行 VCS `commit / merge / push / 切分支`）；Host 按工作区实际变更核验结构化声明与范围硬护栏：保持获批方案则继续门禁，实质变化或仅业务文件越界则先导出新补丁再中止合并还原回到 `pending` 重审，严重违例则还原报错；
+4. 若合并产生冲突且启用自动辅助，保留工作区标准冲突标记并唤起修复 Agent（Mode C，在项目目录解决冲突，禁改 `.ai-review/`，禁执行 VCS `commit / merge / push / 切分支`）；Host 按工作区实际变更核验结构化声明与范围硬护栏：保持获批方案则继续门禁，实质变化或仅业务文件越界则先导出新补丁再中止合并还原，返回 `FALLBACK_TO_OPEN` 重新人审，严重违例则还原报错；
 5. 在仓库根目录执行所选方案的全部 `gate_checks`：
-   - **全部通过**：再次核对 guard、`HEAD` 与业务内容快照，单次原子提交业务代码与 `review.md` 至原生 VCS（保留全部补丁，删临时补丁引用；中央 Git 模式随后推送并核验远端 `delivered`），状态置 `approved` 直接关闭，**不追加成功复核 Agent**；
-   - **任一失败**：停止并清理进程树，中止合并并还原本次业务改动、提交失败与还原记录至 `repair_attempts[]`、置 `status = repair_failed` 并永久封禁该失败补丁，**绝不自动调用 Agent 修正**；若进程树未确认停止或还原/提交结果不明，保留现场进 `RECOVERY_REQUIRED`。
+   - **全部通过**：再次核对 guard、`HEAD` 与业务内容快照，单次原子提交业务代码与 `review.md` 至原生 VCS（保留全部补丁，删临时补丁引用；中央 Git 模式随后推送并核验远端 `delivered`），置 `status = closed`、`resolution = approved` 直接关闭，**不追加成功复核 Agent**；
+   - **任一失败**：停止并清理进程树，中止合并并还原本次业务改动、提交失败与还原记录至 `repair_attempts[]` 永久封禁该 `(option_id, patch_id)`，**工具作业结果返回 `REPAIR_FAILED`，问题业务 `status` 保持 `open`**，**绝不自动调用 Agent 修正**；若进程树未确认停止或还原/提交结果不明，保留现场进 `RECOVERY_REQUIRED`。
 
 ---
 
@@ -263,9 +259,9 @@ shadow_git:
 ```text
 schema_version, finding_id, title, module, audit_type, issue_kind, depends_on,
 priority, base_revision, created_at, updated_at, owner, tags, ticket, status,
-target_files, record_revision, patches, options, observations, decisions,
-repair_attempts, comments, human_decisions, approval, approval_history,
-rejection, commit_message
+pause, verification, resolution, target_files, record_revision, patches,
+options, observations, decisions, repair_attempts, comments, human_decisions,
+approval, approval_history, rejection, commit_message
 ```
 *(未知顶层键追加于末尾)*
 
@@ -276,8 +272,8 @@ rejection, commit_message
 | `title` | 非空 string | 格式 `<小写模块标志>: <中文标题>`，前缀必须与 `module` 一致。 |
 | `module` | 非空 string | 小写模块标志（如 `net`、`auth`），用于筛选、路由与负向记忆分组；严禁硬编码为固定占位值。 |
 | `audit_type` | enum | `bugfix / delete / shrink / reuse / merge / split / stdlib / native / yagni`。 |
-| `issue_kind` | enum | `repair`（有可应用方案）/ `confirm`（纯文字重大方案）/ `deferred`（等待前置问题）。 |
-| `depends_on` | string \| null | `issue_kind == deferred` 时为非空前置 `finding_id` 且不得等于自身 `finding_id`；其余类型固定 `null`。 |
+| `issue_kind` | enum | `repair`（有可应用补丁方案）/ `confirm`（纯文字方案，可选附带 `depends_on` 前置依赖）。 |
+| `depends_on` | string \| null | 仅 `issue_kind == confirm` 时可为非空前置 `finding_id`（不得等于自身 `finding_id`）；`issue_kind == repair` 时固定 `null`。 |
 | `priority` | enum | `P0 / P1 / P2 / P3`，按实际影响定级。 |
 | `base_revision` | 非空 string | 最近一次独立核验该问题的业务 VCS 版本号（YAML 裸数字不得隐式转为字符串）。 |
 | `created_at` | ISO-8601 string | 首次创建时间（含 `Z` 或 `±HH:MM`），建立后不可变。 |
@@ -285,19 +281,22 @@ rejection, commit_message
 | `owner` | 非空 string | 当前共享负责人。 |
 | `tags` | string[] | 每项 trim 后转 ASCII 小写、丢弃空串并去重。 |
 | `ticket` | string \| null | 关联工单号，无则为 `null`。 |
-| `status` | enum | `pending / changes_requested / approved / rejected / repair_failed / human_takeover / awaiting_verification / resolved`。 |
+| `status` | enum | **4 个纯业务主状态**：`open / human_takeover / rejected / closed`。 |
+| `pause` | PauseInfo \| null | 仅 `status == open` 且处于人工 `defer` 暂停时非空（`{actor, at, reason, review_after?, review_when?}`，且与 `decisions[]` 最新 `defer` 同步）；其余状态固定 `null`。 |
+| `verification` | enum \| null | 仅 `status == human_takeover` 时必填：`in_progress`（外部人工修复中）或 `awaiting`（已提交 `external_completed` 等待下轮独立代码证据复核）；其余状态固定 `null`。 |
+| `resolution` | enum \| null | 仅 `status == closed` 时必填：`approved`（补丁合并且门禁通过原子提交关闭）或 `external_verified`（外部修复经独立代码证据确认关闭）；其余状态固定 `null`。 |
 | `target_files` | 非空 string[] | 问题相关业务路径（唯一、相对、正斜杠），必须覆盖所有当前有效方案补丁的触及路径以及全部非冻结观察的证据路径（`status == rejected` 期间因冻结负向记忆指纹而在拒绝后追加的观察证据路径不受此覆盖强制约束，允许保留历史相关路径）；所有已确认问题均须非空。 |
 | `record_revision` | 正整数 | 问题记录版本，从 `1` 开始，每次有效共享写入加 1（纯文字问题初始也为 `1`），与补丁编号独立。 |
 | `patches` | PatchEntry[] | 不可变补丁账本；纯文字问题为 `[]`。 |
-| `options` | OptionEntry[] | 0–2 个当前有效互斥方案；`issue_kind == repair` 时为 1–2 项，`confirm / deferred` 时为 `[]`。 |
+| `options` | OptionEntry[] | 0–2 个当前有效互斥方案；`issue_kind == repair` 时为 1–2 项，`confirm` 时为 `[]`。 |
 | `observations` | Observation[] | 追加式审查观察记录，不得删除历史观察。 |
 | `decisions` | DecisionEntry[] | Host 追加式人工处置记录，按发生顺序保留。 |
 | `repair_attempts` | RepairAttempt[] | Host 追加式获批修复执行记录（成功与失败还原均落盘）。 |
 | `comments` | CommentEntry[] | 总体评论与行内评论列表，不得篡改人类原文。 |
 | `human_decisions` | HumanDecision[] | AI 无法自证的业务/架构/兼容性取舍项；无则为 `[]`。 |
-| `approval` | Approval \| null | 当前处于 `approved` 时必填非空，其他状态为 `null`。 |
-| `approval_history` | Approval[] | 既往关闭周期的历史批准快照，默认 `[]`。已 `approved` 问题因新代码证据重开时，必须将原 `approval` 追加至此数组后再清空 `approval: null`。 |
-| `rejection` | Rejection \| null | 当前处于 `rejected`（`accept_as_is`）时必填非空，其他状态为 `null`；历史拒绝理由同时永久留存于 `decisions[]`。 |
+| `approval` | Approval \| null | 当且仅当 `status == closed && resolution == approved` 时必填非空，其他状态与 `external_verified` 均为 `null`。 |
+| `approval_history` | Approval[] | 既往关闭周期的历史批准快照，默认 `[]`。已 `closed (approved)` 问题因新代码证据重开时，必须将原 `approval` 追加至此数组后再清空 `approval: null` 与 `resolution: null`。 |
+| `rejection` | Rejection \| null | 当且仅当 `status == rejected`（`accept_as_is`）时必填非空，其他状态为 `null`；历史拒绝理由同时永久留存于 `decisions[]`。 |
 | `commit_message` | string \| null | 当 `options` 非空及批准前必填非空多行字符串，且首行必须与 `title` 完全一致；纯文字零补丁问题可为 `null`（若填写非 `null` 字符串，仍须非空且首行等于 `title`）。 |
 
 > **时间戳解析规范**：所有时间戳必须含时区（`Z` 或 `±HH:MM`）。解析器接受 YAML 裸日期时间对象并统一规范化为 UTC `Z`；所有比较、排序、过滤按时间戳瞬时值执行，禁止按字符串字典序比较。
@@ -333,7 +332,7 @@ rejection, commit_message
 - `action`：`accept_as_is / defer / human_takeover / add_repair_hint / external_completed / resume_review`；
 - `actor`：Host 确认的操作者；
 - `at`：发生时间（ISO-8601）；
-- `reason`：说明文字（`human_takeover` 从开放态转入时可写 `""`，从 `awaiting_verification` 撤回完成反馈及其他全部动作必填非空）；
+- `reason`：说明文字（`human_takeover` 从开放态转入时可写 `""`，从 `(human_takeover, awaiting)` 撤回完成反馈及其他全部动作必填非空）；
 - `review_after`（可选，仅 `defer`）：UTC 日期 `YYYY-MM-DD`；
 - `review_when`（可选，仅 `defer`）：非空文字复查触发条件；
 - `category`（可选，仅 `accept_as_is`）：`false_positive / intentional_design / high_risk / out_of_scope`（未知值原样保留并按 `unspecified` 处理）；
@@ -392,7 +391,7 @@ rejection, commit_message
 ```
 
 - 结论先行，要点简洁（单条原则上不超过 2 句或 120 字）；
-- `# 当前修复方案` 对纯文字问题（`confirm`/`deferred`）必须写清问题定位、建议步骤、利弊权衡、推荐理由、验收条件及前置依赖，足以直接复制给外部工程师实施；
+- `# 当前修复方案` 对纯文字问题（`confirm`，含声明了 `depends_on` 的前置依赖项）必须写清问题定位、建议步骤、利弊权衡、推荐理由、验收条件及前置依赖，足以直接复制给外部工程师实施；
 - `# 需人工判断项` 以 `- **<短标签>**：<内容>` 呈现，与 `human_decisions` 呼应；无判断项时整节只写 `- 无`，严禁凑数；
 - `# 验证证据` 必须严格区分「问题取证实验」「补丁只读预检」与「获批后实际门禁」，原始日志摘要不超过 10 行，严禁把预检写成已修复；
 - `# 审核记录` 按 `## 记录版本 N` 顺序追加观察、方案身份、所用补丁、相对上次的变化及逐条评论回应，不得删改历史记录。
@@ -415,7 +414,10 @@ updated_at: "2026-11-26T07:15:00.000Z"
 owner: zhangsan
 tags: [net, concurrency, bug]
 ticket: null
-status: pending
+status: open
+pause: null
+verification: null
+resolution: null
 target_files:
   - internal/net/session.go
   - internal/net/session_test.go
@@ -529,7 +531,7 @@ commit_message: |
 - 方案修订：修订 `mutex-guard`，新增 `003.patch`（`channel-actor` 保持 `002.patch` 不变），将重复 Close 幂等判断收敛进同一锁内，评论 `c1` 标记为 `resolved`。
 ```
 
-#### 完整示例 B：Deferred 纯文字零补丁问题 `review.md`
+#### 完整示例 B：带前置依赖的纯文字零补丁问题 `review.md`
 
 ```markdown
 ---
@@ -538,7 +540,7 @@ finding_id: auth-remove-legacy-adapter
 title: "auth: 移除旧版 Token 适配层"
 module: auth
 audit_type: delete
-issue_kind: deferred
+issue_kind: confirm
 depends_on: auth-token-protocol-isolation
 priority: P2
 base_revision: "116f46fc380cdf8d19eeed20f78c762b1027d503"
@@ -547,7 +549,10 @@ updated_at: "2026-11-26T06:35:00.000Z"
 owner: zhangsan
 tags: [auth, cleanup]
 ticket: null
-status: pending
+status: open
+pause: null
+verification: null
+resolution: null
 target_files:
   - src/host/auth/legacy.ts
 record_revision: 1
@@ -647,7 +652,7 @@ issues:
 
 ## 优先级总览
 - **[P1]** `2026-11/net-close-race`（repair）— `net: 修复连接关闭竞态`
-- **[P2]** `2026-11/auth-remove-legacy-adapter`（deferred）— `auth: 移除旧版 Token 适配层`
+- **[P2]** `2026-11/auth-remove-legacy-adapter`（confirm，前置依赖 `auth-token-protocol-isolation`）— `auth: 移除旧版 Token 适配层`
 
 ## 历史问题复查
 - 无适用待核验外部完成项。
@@ -675,62 +680,58 @@ Host 在收尾时必须 upsert 上述 `<!-- ai-review:audit-verification -->` �
 
 ### 4.1 状态转移矩阵
 
-问题拥有 8 个规范状态；执行中的 apply / merge / gate 属于 Job 瞬态进度，不增加问题状态。
+问题拥有 **4 个纯业务主状态**（`open / human_takeover / rejected / closed`）与严格按态互斥的顶层子字段（`pause`、`verification`、`resolution`）；执行中的 apply / merge / gate 属于工具作业瞬态进度，不增加业务状态；文件解析损坏属于只读诊断字段 `health: 'broken'`，不混入业务状态。
 
-**两条防绕过铁律**：
-1. **单入口批准**：全系统仅当 `status == pending`、当前未处于 `defer` 暂停态、且所选 `(option_id, patch_id)` 有效且未被封禁时，才允许 `/approve`。
-2. **失败补丁永久封禁**：凡在 `repair_attempts[]` 中记录过 `result == verification_failed` 的具体 `(option_id, patch_id)`，**永久禁止再次作为批准目标**（不受基线变化或多步状态流转影响；只有经 Mode B 产出新编号 `patch_id` 后才能重新审批）。
+**三条防绕过铁律**：
+1. **单入口批准**：全系统仅当 `status == open`、`pause == null`、所选 `(option_id, patch_id)` 有效且未被封禁时，才允许 `/approve`。
+2. **未解决评论显式确认**：当存在当前周期的未解决总体评论（`file == "" && status != "resolved" && revision > max(approval_history[].record_revision, 0)`）或所选方案的未解决行内评论（`option_id == selected.optionId && status != "resolved"`）时，`/approve` 必须显式传 `acknowledgeUnresolvedComments: true`，否则拒绝（`409 conflict` / `UNRESOLVED_COMMENTS`）。
+3. **失败补丁永久封禁**：凡在 `repair_attempts[]` 中记录过 `result == verification_failed` 的具体 `(option_id, patch_id)`，**永久禁止再次作为批准目标**（不受基线变化或多步状态流转影响；只有经 Mode B 产出新编号 `patch_id` 后才能重新审批）。
 
-| 原状态 | 触发动作与必要前置条件 | 新状态 | 附带落盘规则 |
+| 原状态（含子态） | 触发动作与必要前置条件 | 新状态（含子态） | 附带落盘规则 |
 | --- | --- | --- | --- |
-| *(新建)* | 独立复核 `confirmed` 且 Host 校验通过 | `pending` | `record_revision = 1`，写入初始观察与可选方案/补丁 |
-| `pending` | 新增未解决人类评论 | `changes_requested` | 推进 `record_revision` |
-| `changes_requested` | 新增人类评论 | `changes_requested` | 推进 `record_revision` |
-| `repair_failed` | 新增人类评论 | `repair_failed` | 推进 `record_revision`，**保持 `repair_failed`，不得变为 `changes_requested`** |
-| `pending` / `changes_requested` / `repair_failed` | Mode B 提案修订（`ai-fix` / `candidate-finalize`）或手动 `rebase` 交付新补丁并校验通过 | `pending` | 追加补丁账本、更新所选方案 `current_patch`（新 `patch_id`）、推进 `record_revision` |
-| `changes_requested` | Owner 显式调用 `/resume`（不生成新补丁） | `pending` | 推进 `record_revision` |
-| `pending` | 批准 → 程序/等价辅助应用 → 全部门禁通过 → 落地提交 | `approved`（已关闭） | 写 `approval` 与成功 `repair_attempts`，保留全部补丁，不追加复核 |
-| `pending` | 批准 → Mode C 辅助实质改变方案或业务文件越界 | `pending` | 先导出新补丁、再还原业务改动、提交 `.ai-review/`，旧批准失效，重新人审 |
-| `pending` | 批准 → 应用后门禁验证失败 → 已还原且记录提交成功 | `repair_failed`（待人工） | 追加 `verification_failed`（`restored: true`）至 `repair_attempts` 并永久封禁该 `(option_id, patch_id)`，**绝不自动调 Agent** |
-| `pending` / `changes_requested` / `repair_failed` / `human_takeover` | 人工选择 `accept_as_is`（非空理由） | `rejected` | 同步写 `decisions[]`、`status: rejected`、`rejection`；保留全部补丁 |
-| `pending` / `changes_requested` / `repair_failed` | 人工选择 `defer`（非空理由，可选日期/条件） | 保持原状态 | 写入 `decisions[]` 标记延期暂停，暂停批准直至显式 `resume_review` 解除 |
-| `pending` / `changes_requested` / `repair_failed` | 人工选择 `human_takeover` | `human_takeover` | 写入 `decisions[]`；期间可追加 `add_repair_hint` |
-| `human_takeover` | 人工提交 `external_completed`（非空说明） | `awaiting_verification` | 写入 `decisions[]`；不直接关闭 |
-| `awaiting_verification` | 人工提交 `human_takeover`（非空理由，撤回误点的外部完成） | `human_takeover` | 写入 `decisions[]` |
-| `awaiting_verification` | 后续独立复核以真实代码证据证明解决（`verdict: resolved`） | `resolved`（已关闭） | 追加 `observations[]` |
-| `awaiting_verification` | 后续独立复核确认问题仍存在（`verdict: confirmed`） | `human_takeover` | 追加 `observations[]` |
-| `awaiting_verification` | 后续审查未覆盖或证据不足（`verdict: unverified`） | `awaiting_verification` | 保持待核验 |
-| 处于 `defer` 暂停态的开放问题 | 人工显式 `resume_review`（非空理由） | **保持 `defer` 前原状态** | 仅解除延期暂停（`repair_failed` 仍为 `repair_failed`，不可借此洗白为 `pending`） |
-| `rejected` / `human_takeover` | 人工显式 `resume_review`（非空理由） | `pending` 或 `repair_failed` | 清空 `rejection: null`（保留 `decisions[]`）。若为纯文字或至少存在一个未失败的当前方案 `current_patch` → 迁为 `pending`；若全部当前方案补丁均已被封禁 → 迁为 `repair_failed` |
-| 未延期的 `repair_failed` | 人工显式 `resume_review`（非空理由，**仅当存在另一未失败方案的 `current_patch` 时合法**） | `pending` | 仅用于双方案问题中改选另一未失败方案审批；原失败补丁仍保持永久封禁。单方案或双方案均已失败时返回 409 `conflict` |
-| `approved` / `resolved` | 后续正常审查发现实质新代码证据再次确认同一问题 | `pending`（沿原记录重开） | 若原状态为 `approved`，将 `approval` 移入 `approval_history[]` 后置 `approval: null`；**原 `options[]` 整体清空（含往期未合入的旧备选方案），原 `option_id` 视为已退役不得复用**，旧补丁账本仍永久保留；重开后若为 `repair` 须使用新 `option_id` 并产出新编号补丁 |
+| *(新建)* | 独立复核 `confirmed` 且 Host 校验通过 | `open`（`pause: null`） | `record_revision = 1`，写入初始观察与可选方案/补丁 |
+| `open` | 新增人类评论 | `open`（保持原 `pause`） | 推进 `record_revision`，**不切换主状态** |
+| `open` | Mode B 提案修订（`ai-fix` / `candidate-finalize`）或手动 `rebase` 交付新补丁并校验通过 | `open`（保持原 `pause`） | 追加补丁账本、更新所选方案 `current_patch`（新 `patch_id`）、推进 `record_revision`；严禁篡改 `pause` |
+| `open`（`pause: null`） | 批准 → 程序/等价辅助应用 → 全部门禁通过 → 落地提交 | `closed`（`resolution: approved`） | 写 `approval` 与成功 `repair_attempts`，保留全部补丁，不追加复核 |
+| `open`（`pause: null`） | 批准 → Mode C 辅助实质改变方案或业务文件越界 | `open`（`pause: null`） | 先导出新补丁、再还原业务改动、提交 `.ai-review/`，工具结果返 `FALLBACK_TO_OPEN`，旧批准失效重新人审 |
+| `open`（`pause: null`） | 批准 → 应用后门禁验证失败 → 已还原且记录提交成功 | `open`（`pause: null`） | 追加 `verification_failed`（`restored: true`）至 `repair_attempts` 并永久封禁该 `(option_id, patch_id)`，工具结果返 `REPAIR_FAILED`，**绝不自动调 Agent** |
+| `open` / `(human_takeover, in_progress)` | 人工选择 `accept_as_is`（非空理由） | `rejected` | 同步写 `decisions[]`、`status: rejected`、`rejection` 并置 `pause: null` / `verification: null`；保留全部补丁 |
+| `open`（`pause: null`） | 人工选择 `defer`（非空理由，可选日期/条件） | `open`（`pause: PauseInfo`） | 写入 `decisions[]` 并同步写入顶层 `pause`，暂停批准直至显式 `resume_review` 解除 |
+| `open` | 人工选择 `human_takeover` | `human_takeover`（`verification: in_progress`） | 写入 `decisions[]`、清空 `pause: null`；期间可追加 `add_repair_hint` |
+| `(human_takeover, in_progress)` | 人工提交 `external_completed`（非空说明） | `human_takeover`（`verification: awaiting`） | 写入 `decisions[]`；不直接关闭 |
+| `(human_takeover, awaiting)` | 人工提交 `human_takeover`（非空理由，撤回误点的外部完成） | `human_takeover`（`verification: in_progress`） | 写入 `decisions[]` |
+| `(human_takeover, awaiting)` | 后续独立复核以真实代码证据证明解决（`verdict: resolved`） | `closed`（`resolution: external_verified`） | 追加 `observations[]`，清空 `verification: null`（`approval: null`） |
+| `(human_takeover, awaiting)` | 后续独立复核确认问题仍存在（`verdict: confirmed`） | `human_takeover`（`verification: in_progress`） | 追加 `observations[]` |
+| `(human_takeover, awaiting)` | 后续审查未覆盖或证据不足（`verdict: unverified`） | `human_takeover`（`verification: awaiting`） | 保持待核验 |
+| `open`（`pause != null`） | 人工显式 `resume_review`（非空理由） | `open`（`pause: null`） | 解除暂停；既有 `repair_attempts[]` 封禁名单不变 |
+| `rejected` / `(human_takeover, in_progress)` | 人工显式 `resume_review`（非空理由） | `open`（`pause: null`） | 清空 `rejection: null` 与 `verification: null`（保留 `decisions[]`）；既有 `repair_attempts[]` 封禁名单不变 |
+| `closed`（`approved` / `external_verified`） | 后续正常审查发现实质新代码证据再次确认同一问题 | `open`（沿原记录重开） | 若原 `resolution == approved`，将 `approval` 移入 `approval_history[]` 后置 `approval: null`；统一置 `resolution: null`、`pause: null`、`verification: null`；**原 `options[]` 整体清空（含往期未合入的旧备选方案），原 `option_id` 视为已退役不得复用**，旧补丁账本仍永久保留；重开后若为 `repair` 须使用新 `option_id` 并产出新编号补丁 |
 
-**评论状态允许边界**：仅 `pending`、`changes_requested`、`repair_failed` 允许调用 `/comments` 与 `/comments/batch`；其余 5 种状态返回 409 `conflict`（`human_takeover` 期间使用 `add_repair_hint` 记录线索）。
+**评论状态允许边界**：仅 `status == open` 允许调用 `/comments` 与 `/comments/batch`；其余 3 种状态返回 409 `conflict`（`(human_takeover, in_progress)` 期间使用 `add_repair_hint` 记录线索）。
 
-**`defer` 暂停态判定规则（无时钟漂移）**：扫描 `decisions[]` 中最后一条影响暂停态的记录（`defer` 或 `resume_review` / 状态切换类处置）：最后一条为 `defer` 即处于暂停态，绝不因服务器时钟跨过 `review_after` 而静默解除暂停；`review_after` 与 `review_when` 用于 UI 到期提醒和定时审查自动纳入复查，解除暂停必须由人类显式执行 `resume_review`。
+**`pause`（人工 `defer` 暂停态）与无时钟漂移规则**：顶层 `pause` 仅在 `status == open` 时可非空，且与 `decisions[]` 中最新一条非 `add_repair_hint` 的生命周期处置保持强一致（最新为 `defer` 当且仅当 `pause != null`）。绝不因服务器时钟跨过 `review_after` 而静默清空 `pause`；`review_after` 与 `review_when` 仅用于 UI 到期提醒和定时审查自动纳入复查，解除暂停必须由人类显式执行 `resume_review`。
 
 **其余流转纪律**：
-- `changes_requested` 是显式流程状态，不是“存在未解决评论”的派生值；`pending` 允许含未解决评论。
-- `/resume` 仅用于将 `changes_requested` 转回 `pending`，不得用于 `repair_failed` 或替代 `/finding/decision`。
-- 普通“问题仍存在”的常规观察不得覆盖 `repair_failed`、`defer` 或 `rejected`（`accept_as_is`）。当后续审查针对既有 `rejected` 问题发现**实质变化的新代码证据**时，Host 必须**保持 `status: rejected` 与原 `rejection` 不变，并冻结负向记忆指纹字段（`module`、`target_files`、`audit_type`、`title`）及既有 `options`/`patches`**，仅追加一条携带新代码证据与既往拒绝理由对照的 `observations[]` 及 `# 审核记录`，交由人工决定是否显式执行 `resume_review` 恢复审核。
-- `approved` 与 `resolved` 对普通写入口（评论、批准、处置、提案修订）只读，仅允许后续正常审查凭新代码证据沿原记录重开。
+- 系统不存在 `changes_requested` / `repair_failed` 主状态，也不提供独立的 `/resume` 接口；未解决评论通过 `/approve` 的 `acknowledgeUnresolvedComments` 保护，门禁失败补丁通过 `repair_attempts[]` 永久封禁。
+- 普通“问题仍存在”的常规观察不得解除 `open.pause`、不得覆盖 `rejected`（`accept_as_is`）、也不得抹除既有 `repair_attempts[]`。当后续审查针对既有 `rejected` 问题发现**实质变化的新代码证据**时，Host 必须**保持 `status: rejected` 与原 `rejection` 不变，并冻结负向记忆指纹字段（`module`、`target_files`、`audit_type`、`title`）及既有 `options`/`patches`**，仅追加一条携带新代码证据与既往拒绝理由对照的 `observations[]` 及 `# 审核记录`，交由人工决定是否显式执行 `resume_review` 恢复审核。
+- `closed`（含 `approved` 与 `external_verified`）对普通写入口（评论、批准、处置、提案修订）只读，仅允许后续正常审查凭新代码证据沿原记录重开。
 
 ### 4.2 人工处置动作规范（`POST /finding/decision`）
 
 所有人工处置由当前共享 `owner` 授权执行，写入原 `review.md` 并推进 `record_revision` 与 `updated_at`：
 
-| `action` | 合法前置状态 | 必填参数 | 落盘效果 |
+| `action` | 合法前置状态（含子态） | 必填参数 | 落盘效果 |
 | --- | --- | --- | --- |
-| `accept_as_is` | `pending`、`changes_requested`、`repair_failed`、`human_takeover` | 非空 `reason`；可选 `category` | 追加 `decisions[]`（含 Host 合并当前各方案补丁提取的 `related_symbols`），同步置 `status = rejected` 且填充顶层 `rejection`；保留全部补丁。 |
-| `defer` | `pending`、`changes_requested`、`repair_failed` | 非空 `reason`；可选 `reviewAfter`（UTC `YYYY-MM-DD`）、`reviewWhen` | 追加 `decisions[]`，保持原状态并标记暂停批准。 |
-| `human_takeover` | `pending`、`changes_requested`、`repair_failed`、`awaiting_verification` | 从 `awaiting_verification` 撤回时必填非空 `reason`，其余可选（缺省 `""`） | 追加 `decisions[]`，置 `status = human_takeover`。 |
-| `add_repair_hint` | `human_takeover` | 非空 `hint`（存入 `reason`） | 追加 `decisions[]` 记录 PR/提交/验证线索；不切换状态、不关闭问题。 |
-| `external_completed` | `human_takeover` | 非空 `reason`（完成说明） | 追加 `decisions[]`，置 `status = awaiting_verification`。 |
-| `resume_review` | 处于 `defer` 的开放态；或未延期的 `rejected`、`human_takeover`、以及存在另一未失败方案的 `repair_failed` | 非空 `reason` | 追加 `decisions[]`：解除 `defer` 时保持原状态；其余按 §4.1 规则清空 `rejection: null` 并迁至 `pending`（有可用未失败方案或纯文字）或 `repair_failed`（所有方案补丁均已失败封禁）。单方案或全失败的 `repair_failed` 返回 409 `conflict`。 |
+| `accept_as_is` | `open`、`(human_takeover, in_progress)`（禁止 `awaiting`） | 非空 `reason`；可选 `category` | 追加 `decisions[]`（含 Host 合并当前各方案补丁提取的 `related_symbols`），同步置 `status = rejected`、`rejection` 非空、`pause = null`、`verification = null`；保留全部补丁。 |
+| `defer` | `open`（且当前 `pause == null`） | 非空 `reason`；可选 `reviewAfter`（UTC `YYYY-MM-DD`）、`reviewWhen` | 追加 `decisions[]`，保持 `status = open` 并同步设置顶层 `pause` 暂停批准。 |
+| `human_takeover` | `open`、`(human_takeover, awaiting)`（禁止已是 `in_progress`） | 从 `awaiting` 撤回时必填非空 `reason`，从 `open` 转入可选（缺省 `""`） | 追加 `decisions[]`，置 `status = human_takeover`、`verification = in_progress`、`pause = null`。 |
+| `add_repair_hint` | `(human_takeover, in_progress)`（禁止 `awaiting`） | 非空 `hint`（存入 `reason`） | 追加 `decisions[]` 记录 PR/提交/验证线索；不切换状态、不关闭问题。 |
+| `external_completed` | `(human_takeover, in_progress)`（禁止 `awaiting`） | 非空 `reason`（完成说明） | 追加 `decisions[]`，置 `verification = awaiting`；不直接关闭。 |
+| `resume_review` | `open`（`pause != null`）、`rejected`、`(human_takeover, in_progress)`（禁止 `awaiting` 及未暂停的 `open`） | 非空 `reason` | 追加 `decisions[]`：解除 `open.pause`（置 `null`）或将 `rejected` / `(human_takeover, in_progress)` 恢复为 `open`（同时清空 `rejection: null` / `verification: null`）。 |
 
 ### 4.3 评论状态与人工判断项
 
-- **评论三态**：`unresolved`（人类提出初始态）、`partial`（部分采纳或采用替代方案并说明理由）、`resolved`（已完整处理）。AI 生成新补丁版本时可更新评论状态并逐条回应；人类可经 `/comment-status` 任意在三态间调整。评论状态变更不自动推导问题状态。
+- **评论三态**：`unresolved`（人类提出初始态）、`partial`（部分采纳或采用替代方案并说明理由）、`resolved`（已完整处理）。AI 生成新补丁版本时可更新评论状态并逐条回应；人类可经 `/comment-status` 任意在三态间调整。评论状态变更不自动推导问题状态；批准时按 §4.1 铁律 #2 拦截当前周期的未解决总体评论与所选方案未解决行内评论（`status != "resolved"`），须由人类显式传入 `acknowledgeUnresolvedComments: true` 跳过。
 - **人工判断项精确覆盖校验**：批准时 Host 必须校验：
   1. `confirmedDecisions` 与 `waivedDecisions[].id` 中的每个 ID 均属于当前 `human_decisions`；
   2. 两集合互不相交，且并集严格等于当前 `human_decisions` 的全集；
@@ -742,8 +743,8 @@ Host 在收尾时必须 upsert 上述 `<!-- ai-review:audit-verification -->` �
 每次批准落地均为单次原子提交，`review.md` 不写入自身提交哈希，业务提交版本由 Host 从 VCS 历史只读派生（批准 Job 立即响应的 `commitRevision` 取自当次提交返回值）。
 
 针对某一具体批准快照 `S`（当前 `approval` 或 `approval_history[]` 某项），候选提交 `C` 必须**同时满足**以下 4 项条件：
-1. `C` 中的 `review.md` 状态为 `approved`，且其 `approval` 与待定位快照 `S` 的绑定身份（`option_id`、`patch_id`、`record_revision`、`patch_sha256`、`repair_attempt_id`、`approved_at`、`base_revision`）完全一致；
-2. `C` 的所有父提交中，同一 `review.md` 不存在、不为 `approved`，或其 `approval` 不同于 `S`（证明 `C` 是该次批准的状态迁移提交）；
+1. `C` 中的 `review.md` 处于 `status == closed && resolution == approved`，且其 `approval` 与待定位快照 `S` 的绑定身份（`option_id`、`patch_id`、`record_revision`、`patch_sha256`、`repair_attempt_id`、`approved_at`、`base_revision`）完全一致；
+2. `C` 的所有父提交中，同一 `review.md` 不存在、不处于 `status == closed && resolution == approved`，或其 `approval` 不同于 `S`（证明 `C` 是该次批准的状态迁移提交）；
 3. `C` 的变更列表同时包含该 `review.md` 以及所选方案交付范围内的至少一个业务路径改动（排除纯元数据提交）；
 4. 保留全部 `.patch` 文件（不要求删除补丁）。
 
@@ -784,12 +785,12 @@ Host 在收尾时必须 upsert 上述 `<!-- ai-review:audit-verification -->` �
 - **阻止窗口**：由 `reviewers.yml` 的 `rejection_memory_days` 控制（默认 30 天），按解析后的拒绝时间戳（`rejection.rejected_at` 或最新 `accept_as_is` 决定时间，绝不使用 `updated_at`）计算。
 - **阻止与豁免**：
   - 窗口内同指纹活跃问题仍可浏览，但队列必须标出 `duplicateOf`；审批受理前返回 409 `conflict`，批准 Job 受理后在锁内、同步后、门禁后三处复检，命中返回 `ABORTED / DUPLICATE_CANDIDATE`（附 `duplicateOf`）；
-  - **发布前置拦截**：总调度调用 `publishAuditArtifacts` 发布**新发现**时，Host 必须前置执行同指纹查重，命中窗口内拒绝记录时直接拒绝发布并返回原拒绝记录详情（含 `id`、`findingId`、`rejectedAt`、`reason`、`category`），既阻止纯文字问题（`confirm`/`deferred`）绕过审批拦截，也避免重复污染仓库提交；
+  - **发布前置拦截**：总调度调用 `publishAuditArtifacts` 发布**新发现**时，Host 必须前置执行同指纹查重，命中窗口内拒绝记录时直接拒绝发布并返回原拒绝记录详情（含 `id`、`findingId`、`rejectedAt`、`reason`、`category`），既阻止纯文字问题（`confirm`）绕过审批拦截，也避免重复污染仓库提交；
   - **自问题合法恢复豁免**：同一问题因人工显式 `resume_review` 恢复时，不被该问题自身的历史 `accept_as_is` 永久阻断审批（旧理由仍须在详情与历史查询工具中完整呈现）；但若存在**其他问题**的窗口内同指纹拒绝记录，仍照常阻止；
   - 语义相近但指纹不同的问题不自动硬阻断，由总调度经工具查阅历史决策结合当前代码证据与人审处理。
 - **工具按需查阅（严禁提示词预注入）**：
-  - Host **不得**将历史拒绝列表或全量历史问题数组预注入总调度提示词（`taskJson.history` 仅提供极简元数据 `{counts: {open, awaitingVerification, dueDeferred, humanTakeover, acceptedAsIs, blockingRejections}, knownModules: string[], windowDays: number}`），改为在提示词中明确提醒总调度通过受租约约束的 **`queryAuditHistory`** 工具按需读取历史决策；
-  - `queryAuditHistory` 必须支持参数 `{disposition?, hasRejectionHistory?, module?, pathPrefix?, findingId?, limit? (默认 50，上限 100), offset? (默认 0)}`（`disposition` 规范枚举见 §6.2；缺省且未传 `hasRejectionHistory` 时默认排除已关闭项 `applied`/`resolved`；显式传 `hasRejectionHistory: true` 时返回全部存在历史 `accept_as_is` 决策的记录，含已恢复或已关闭项，通过 `lastRejection.active` 区分当前是否仍为 `rejected`），历史范围匹配采用**有交集即命中**（`scopeOverlaps / some`，避免局部审查遗漏跨目录历史决策），按决策/更新时间倒序返回结构化分页信封 `{total, returned, truncated, nextOffset, windowDays, availableModules, countsByDisposition, untrustedDataNotice, items}`；
+  - Host **不得**将历史拒绝列表或全量历史问题数组预注入总调度提示词（`taskJson.history` 仅提供极简元数据 `{counts: {open, paused, duePaused, humanTakeover, awaitingVerification, rejected, blockingRejections}, knownModules: string[], windowDays: number}`，其中 `open` 仅计未暂停开放项、`humanTakeover` 仅计 `verification == in_progress`），改为在提示词中明确提醒总调度通过受租约约束的 **`queryAuditHistory`** 工具按需读取历史决策；
+  - `queryAuditHistory` 必须支持参数 `{status?, paused?, verification?, hasRejectionHistory?, module?, pathPrefix?, findingId?, limit? (默认 50，上限 100), offset? (默认 0)}`（`status` 取 4 业务态 `open | human_takeover | rejected | closed`；`paused` 对应人工 `defer` 暂停项；缺省且未传 `findingId` 与 `hasRejectionHistory: true` 时默认排除已关闭项 `status == closed`；显式传 `hasRejectionHistory: true` 时返回全部存在历史 `accept_as_is` 决策的记录，含已恢复或已关闭项，通过 `lastRejection.active` 区分当前是否仍为 `rejected`），历史范围匹配采用**有交集即命中**（`scopeOverlaps / some`，避免局部审查遗漏跨目录历史决策），按决策/更新时间倒序返回结构化分页信封 `{total, returned, truncated, nextOffset, windowDays, availableModules, countsByStatus, followUpCounts: {paused, duePaused, awaitingVerification}, untrustedDataNotice, items}`；
   - 列表视图必须紧凑脱敏（省略长篇 `repairPlan` 与 `repairAttempts[].evidence`，仅单查 `findingId` 时返回全文；截断超长 `title`/`reason` 并规范化 `category`），且每条存在历史拒绝的记录必须附带与 Host 硬阻止逻辑同源的独立 `lastRejection` 对象（`{rejectedAt, actor, reason, category, relatedSymbols, inBlockingWindow, active}`）——**不因超过 30 天而隐藏，也不因 `resume_review` 丢失**；
   - 审查会话内共享快照不可变，`queryAuditHistory` 应在会话内缓存共享问题列表，避免多次调用重复全仓校验 SHA-256。
 
@@ -805,7 +806,7 @@ Host 在收尾时必须 upsert 上述 `<!-- ai-review:audit-verification -->` �
 | **本地视图** | 未纳入 `HEAD`，或存在未提交增/删/改/暂存 | unversioned，或存在本地修改/增删/替换/属性改动 | 仅作为显著标注 `local` 的诊断信息；不参与共享裁决与 KPI |
 
 - **单快照一致性**：每次读取必须绑定明确 VCS 快照（Git 绑定 `HEAD` commit；本地 SVN 绑定 `.ai-review/` 已版本化路径的 revision；托管 SVN 绑定远端同步 revision）。同一问题的 `review.md` 与所有引用补丁必须整体来自同一快照；任一相关文件存在本地改动时，整个问题退化为 `local`（若目录整体未进共享快照，标记 `localOnly: true`，不可进入详情与审批）。
-- **`broken` 恢复**：解析失败或违反不变量的问题标记 `broken` 并展示 `parseError`，单个 `broken` 不得拖垮整份队列；不参与批准与负向记忆。唯一恢复方式是 Owner 人工修复并通过一次仅含该问题目录的显式提交形成新共享事实；AI 不得自动改写 `broken` 文件。
+- **`health: 'broken'` 恢复**：解析失败或违反不变量的问题在读模型中标记 `health: 'broken'`（`status: null`）并展示 `parseError`，单个损坏项不得拖垮整份队列；不参与批准与负向记忆。唯一恢复方式是 Owner 人工修复并通过一次仅含该问题目录的显式提交形成新共享事实；AI 不得自动改写损坏文件。
 
 ### 5.2 VCS 适配器与基于基准的三方合并
 
@@ -813,7 +814,7 @@ Host 在收尾时必须 upsert 上述 `<!-- ai-review:audit-verification -->` �
 | --- | --- |
 | **工作区检查** | 返回**完整未截断**的真实脏文件清单（含未追踪文件与插件专属临时目录 `.ai-review/.tmp/`，展示消息可摘要截断，但供护栏核验的 `dirtyPaths` 严禁截断；业务仓库自带且已被 VCS 忽略的根目录 `.tmp/` 不视为脏工作区，Host 亦不清理），由调用方按阶段判定。 |
 | **同步与基线** | 支持同步远端取得最新基线与读取本地当前基线。Git 在 `baseBranch` 非空时同步该分支（且须核验或对齐当前分支基线），否则使用当前分支 upstream（无远端/upstream 时明确跳过取当前 `HEAD`）；SVN 忽略 `baseBranch`。同步命令超时或中断返回 `uncertain`（进 `RECOVERY_REQUIRED / SYNC_STATE_UNKNOWN`）。 |
-| **基于 `Base` 的临时补丁分支与合并** | 优先尝试严格应用（`program_strict`，无合并态与临时引用）；若需基于基线合并（如前序补丁已合入或存在上下文漂移），Host 先核验基准 `Base`（`patches[].base_revision`）有效且为当前基线祖先（Git 须 `git merge-base --is-ancestor <Base> <preHead>`；不可达或非祖先直接返 `FALLBACK_TO_PENDING / PATCH_CONFLICT`，不唤起 Mode C），再立足 `Base` 构造临时补丁提交 `P_k`（使用临时 `GIT_INDEX_FILE` + `git read-tree <Base>` 仅检出补丁触及文件严格应用后 `write-tree` + `commit-tree`，**零整仓检出、不动当前工作区无关文件时间戳**；若补丁连自身 `Base` 都无法严格应用则返 `ABORTED / INVALID_CANDIDATE`），随后执行原生 `git merge --no-commit --no-ff <P_k>` 合入当前项目工作区（原生 Git 直接以当前工作分支为目标；原生 SVN 通过 §5.2.1 外部纯元数据影子 Git 执行同等合并）。无冲突后 Host 核验合并结果（无残留冲突标记、变更路径 `⊆ approvedPatchPaths`、无空结果或额外越界修改）；存在真实合并冲突时保留工作区标准冲突标记并转入 §5.5 Mode C 或 `PATCH_CONFLICT` 分支。 |
+| **基于 `Base` 的临时补丁分支与合并** | 优先尝试严格应用（`program_strict`，无合并态与临时引用）；若需基于基线合并（如前序补丁已合入或存在上下文漂移），Host 先核验基准 `Base`（`patches[].base_revision`）有效且为当前基线祖先（Git 须 `git merge-base --is-ancestor <Base> <preHead>`；不可达或非祖先直接返 `FALLBACK_TO_OPEN / PATCH_CONFLICT`，不唤起 Mode C），再立足 `Base` 构造临时补丁提交 `P_k`（使用临时 `GIT_INDEX_FILE` + `git read-tree <Base>` 仅检出补丁触及文件严格应用后 `write-tree` + `commit-tree`，**零整仓检出、不动当前工作区无关文件时间戳**；若补丁连自身 `Base` 都无法严格应用则返 `ABORTED / INVALID_CANDIDATE`），随后执行原生 `git merge --no-commit --no-ff <P_k>` 合入当前项目工作区（原生 Git 直接以当前工作分支为目标；原生 SVN 通过 §5.2.1 外部纯元数据影子 Git 执行同等合并）。无冲突后 Host 核验合并结果（无残留冲突标记、变更路径 `⊆ approvedPatchPaths`、无空结果或额外越界修改）；存在真实合并冲突时保留工作区标准冲突标记并转入 §5.5 Mode C 或 `PATCH_CONFLICT` 分支。 |
 | **范围还原** | 按本次尝试前快照精确中止合并（若存在合并态则 `merge --abort`）、还原业务改动与 VCS 状态、清理本次尝试后新增的未追踪业务文件并删除临时补丁引用，保留 `.ai-review/` 与范围外既有内容；归属无法证明或进程树未确认停止时保留现场并进入 `RECOVERY_REQUIRED`，绝不无差别清空工作区。 |
 | **版本间差异** | `resolutionMode` 取 `same_base_direct`（两补丁同基线直接对比）、`cross_base_3way_clean`（跨基线三方合并干净对齐后对比）或 `cross_base_hunk_fallback`（跨基线冲突时降级按 hunk 片段展示；SVN 可固定降级）。 |
 | **原子提交** | 仅提交明确指定的业务路径与 `review.md`，**永不删除补丁文件**；逐路径核对暂存 blob、模式与删除集合，防过滤器或外部改动夹带。Git 在三方合并路径下须先清理 `MERGE_HEAD / MERGE_MSG / MERGE_MODE` 使落地提交为**单父线性原子提交**（非指向临时 `P_k` 的双父合并提交），原子提交本身只 `commit`，随后由托管交付层按 §9.7 核验远端交付。SVN 在提交前须将新增/删除/重命名路径显式登记到 SVN 调度（`svn add --parents` / `svn delete --force`），提交成功后再推进外部影子 Git 记录新 `svnRev`。 |
@@ -839,7 +840,7 @@ VCS 子进程统一超时 180 秒，输出采用有界流式缓冲（上限 8 Mi
    - 若项目工作副本根目录**同时存在 `.svn` 与 `.git`**（如 SVN 项目某时刻引入原生 Git），`vcsType: "auto"` 必须阻断并提示用户在设置/节点配置中显式指定 `vcsType: "svn"` 或 `"git"`；处于显式 `svn` 模式时，所有影子 Git 命令强制携带 `--git-dir=<shadowDir>/repo.git --work-tree=<svnRoot>`，物理无视项目内 `.git`。
 4. **运行时同步、按需重建 `Base`、SVN 调度与还原**：
    - **常规路径**：首次审查在 `Base` 高度建立基准提交并记录 `svnRev → gitCommit` 映射；批准前若当前 SVN 版本高于上次记录，先将纳入范围的增量变更同步为影子 Git 主分支的新提交（保持与 `Base` 的祖先链），再用临时索引从 `patch.base_revision` 构造 `P_k` 并执行 `git --git-dir=... --work-tree=<svnRoot> merge --no-commit --no-ff <P_k>`；
-   - **影子 Git 重建/跨机按需恢复 `Base`**：若因目录被删、首次迁移版本机等原因导致 `patch.base_revision` 尚未存在于 `svnRev → gitCommit`，Host 核验 `patches[].svn_approval_source`（`uuid` 与 `relative_url`）与当前工作副本一致后，按需拉取补丁触及文件（含重命名源与目标）在 `patch.base_revision` 时的版本（`svn cat -r <Base>`）构建合成基准提交 `Base`，再以当前工作副本对应文件构建子提交 `Current`（确保 `merge-base(Current, P_k) = Base`）执行同等合并；若 `svn_approval_source` 不匹配则返 `FALLBACK_TO_PENDING / PATCH_CONFLICT`，远端历史不可达则返 `ABORTED / SYNC_FAILED`；
+   - **影子 Git 重建/跨机按需恢复 `Base`**：若因目录被删、首次迁移版本机等原因导致 `patch.base_revision` 尚未存在于 `svnRev → gitCommit`，Host 核验 `patches[].svn_approval_source`（`uuid` 与 `relative_url`）与当前工作副本一致后，按需拉取补丁触及文件（含重命名源与目标）在 `patch.base_revision` 时的版本（`svn cat -r <Base>`）构建合成基准提交 `Base`，再以当前工作副本对应文件构建子提交 `Current`（确保 `merge-base(Current, P_k) = Base`）执行同等合并；若 `svn_approval_source` 不匹配则返 `FALLBACK_TO_OPEN / PATCH_CONFLICT`，远端历史不可达则返 `ABORTED / SYNC_FAILED`；
    - **落地与还原**：门禁通过后、执行原生 `svn commit` 前，Host 必须将合并或 Mode C 产生的新增/删除/重命名业务路径显式登记到 SVN 调度（`svn add --parents` / `svn delete --force`），提交成功后再推进影子 Git 记录新 `svnRev`；门禁失败、违例或中止时，执行 `git merge --abort` + `svn revert` **并删除本次尝试后新增的未追踪业务文件**，确保彻底还原。
 
 ### 5.3 门禁执行器
@@ -855,7 +856,7 @@ Host 必须按**任务意图与批准上下文**绑定 Runner，严禁混用提�
 
 | 任务意图 | 触发入口 | 权限与行为 | 收尾契约 |
 | --- | --- | --- | --- |
-| **审查与提案修订（Mode A / Mode B）** | 审查调度、`ai-fix`、`rebase`、`comments(autoFix)` | 完整 Harness 本地读写，采用「软引导 + Host 强还原」策略（提示词指引优先写 `.ai-review/` 与 `.ai-review/.tmp/`，不硬拦截项目目录写入；禁止应用待审补丁验证修复、禁止 VCS commit/push/切分支）。绑定原 guard、`optionId`、`patchId`，仅处理总体及所选方案评论。 | Host 确认进程/子任务停止、还原全部非 `.ai-review/` 改动并清理 `.ai-review/.tmp/`、校验新补丁与只读预检后，仅提交 `.ai-review/`，状态回 `pending`。 |
+| **审查与提案修订（Mode A / Mode B）** | 审查调度、`ai-fix`、`rebase`、`comments(autoFix)` | 完整 Harness 本地读写，采用「软引导 + Host 强还原」策略（提示词指引优先写 `.ai-review/` 与 `.ai-review/.tmp/`，不硬拦截项目目录写入；禁止应用待审补丁验证修复、禁止 VCS commit/push/切分支）。绑定原 guard、`optionId`、`patchId`，仅处理总体及所选方案评论。 | Host 确认进程/子任务停止、还原全部非 `.ai-review/` 改动并清理 `.ai-review/.tmp/`、校验新补丁与只读预检后，仅提交 `.ai-review/`，保持 `status: open` 与原有 `pause`。 |
 | **获批冲突解决（Mode C）** | 批准事务中 Host 基于 `Base` 合并产生冲突且 `autoFixOnFailure=true` | 绑定本次批准快照、所选补丁、目标基线与工作区标准冲突标记；在绑定项目根目录给予完整本地读写/搜索/诊断能力以解决冲突，**严禁修改 `.ai-review/`，严禁自行执行 VCS `commit / merge / push / 切分支`**。 | 必须输出结构化 JSON `{verdict: "equivalent" \| "material_change", summary: string}`，交 Host 按 §5.5 工作区与范围硬护栏核验。绝不响应门禁失败。 |
 
 **多执行器优先与可配置降级策略**：
@@ -864,7 +865,7 @@ Host 必须按**任务意图与批准上下文**绑定 Runner，严禁混用提�
 
 **执行器通道类型**：
 - `dsh`（默认）：`dshCommand` 非空时作为命令前缀，否则自动探测 `dsh`；追加 `--profile headless --json -`，提示词经 stdin 投递，流式解析 JSON 事件流（不得以最终结构化结果大小上限截断正常多轮工具事件流）。
-- `manual`：不启动进程；提案返回 `MANUAL_REQUIRED`，批准应用受阻返回 `FALLBACK_TO_PENDING / PATCH_CONFLICT`。
+- `manual`：不启动进程；提案返回 `MANUAL_REQUIRED`，批准应用受阻返回 `FALLBACK_TO_OPEN / PATCH_CONFLICT`。
 - `external`：执行 `externalCommand`，提示词经 stdin 投递，所需凭据仅经 Host credentials 服务解析。
 
 **提案修订执行方式（Mode B，绝不具获批修复授权）**：
@@ -874,7 +875,7 @@ Host 必须按**任务意图与批准上下文**绑定 Runner，严禁混用提�
 
 批准请求必须携带完整 `ConcurrencyGuard`、显式 `optionId`、`patchId` 以及精确覆盖的判断项处理集合；进入业务写入前持久化本次尝试上下文、工作副本快照与提交探针信息。最多允许 3 次提交尝试（`MAX_COMMIT_RETRIES = 2`）；重试前必须在**已证明上次无业务提交**后还原到尝试前快照：
 
-1. **锁内重读共享事实与 guard**：核验 `status == pending`、当前未处于 `defer` 暂停态、guard 三字段匹配、`optionId`/`patchId` 等于当前方案有效补丁且 `sha256` 匹配、且该 `(optionId, patchId)` **不在 `repair_attempts[]` 的 `verification_failed` 永久封禁名单中**；不符返回 `ABORTED / CONCURRENCY_MISMATCH` 或 `STATE_CONFLICT`。执行 §4.6 重复检查，命中返回 `ABORTED / DUPLICATE_CANDIDATE`。
+1. **锁内重读共享事实与 guard**：核验 `status == open`、`pause == null`、guard 三字段匹配、`optionId`/`patchId` 等于当前方案有效补丁且 `sha256` 匹配、且该 `(optionId, patchId)` **不在 `repair_attempts[]` 的 `verification_failed` 永久封禁名单中**；不符返回 `ABORTED / CONCURRENCY_MISMATCH` 或 `STATE_CONFLICT`。核验 §4.1 阻塞未解决评论（当前周期未解决总体评论或所选方案未解决行内评论）：存在且未传 `acknowledgeUnresolvedComments: true` 时返回 `ABORTED / UNRESOLVED_COMMENTS`。执行 §4.6 重复检查，命中返回 `ABORTED / DUPLICATE_CANDIDATE`。
 2. **人工判断项校验**：按 §4.3 精确核验，失败返回 `ABORTED / DECISIONS_UNCONFIRMED`。
 3. **提交信息校验**：若请求提供 `commitMessage`，替换并校验非空且首行等于 `title`；不符返回 `ABORTED / COMMIT_MESSAGE_MISMATCH`。
 4. **问题与补丁完整性校验**：全部适用不变量通过，否则返回 `ABORTED / INVALID_CANDIDATE`。
@@ -882,20 +883,20 @@ Host 必须按**任务意图与批准上下文**绑定 Runner，严禁混用提�
 6. **同步与基线重绑**：若 `syncBeforeApprove == true`，先同步远端（可安全恢复失败返回 `ABORTED / SYNC_FAILED`；基线状态不明返回 `RECOVERY_REQUIRED / SYNC_STATE_UNKNOWN`）。同步后重新绑定共享快照并重跑步骤 1–4。
 7. **基于 `Base` 合并所选补丁与冲突核验**：
    - Host 先记录尝试前 VCS 状态快照 `preVcsState`（Git 为 `(preHead, preBranch)`；SVN 为 `(preSvnRev, preSvnUrl, preShadowGitHead)`）、`approvedPatchPaths` 与 `preAiReviewDigest`，其中 **`approvedPatchPaths` 严格定义为所选获批源补丁自身触及的业务文件集合（含重命名源与目标，绝不使用问题顶层 `target_files`）**；
-   - 执行 §5.2 程序性合并（严格应用 → 校验 `Base` 祖先链后构造临时补丁提交 `P_k` 并执行原生 Git / SVN 外部影子 Git 三方合并 `merge --no-commit --no-ff`）。若 `Base` 不可达/非祖先直接返 `FALLBACK_TO_PENDING / PATCH_CONFLICT`，若补丁连自身 `Base` 均无法应用直接返 `ABORTED / INVALID_CANDIDATE`（两种情况均不唤起 Mode C）；
+   - 执行 §5.2 程序性合并（严格应用 → 校验 `Base` 祖先链后构造临时补丁提交 `P_k` 并执行原生 Git / SVN 外部影子 Git 三方合并 `merge --no-commit --no-ff`）。若 `Base` 不可达/非祖先直接返 `FALLBACK_TO_OPEN / PATCH_CONFLICT`，若补丁连自身 `Base` 均无法应用直接返 `ABORTED / INVALID_CANDIDATE`（两种情况均不唤起 Mode C）；
    - 仅当合并产生真实冲突（工作区存在标准冲突标记）时：
-     - 未启用 `autoFixOnFailure` 或 Runner 为 `manual`：确认无提交、中止合并并还原部分改动、清理临时补丁引用后返回 `FALLBACK_TO_PENDING / PATCH_CONFLICT`；
+     - 未启用 `autoFixOnFailure` 或 Runner 为 `manual`：确认无提交、中止合并并还原部分改动、清理临时补丁引用后返回 `FALLBACK_TO_OPEN / PATCH_CONFLICT`；
      - 启用辅助：在项目目录保留标准合并冲突标记并唤起修复 Agent（Mode C，仅允许在工作区解决冲突，严禁修改 `.ai-review/`，严禁自行执行 VCS `commit / merge / push / 切分支 / svn switch / svn update`）。Mode C 退出后，Host 必须先确认进程树完全停止（若 `processTreeStopped === false` 则严禁还原，保留现场返 `RECOVERY_REQUIRED / RESTORE_INCOMPLETE`），随后核验 `postVcsState === preVcsState`（Git `HEAD` 与分支未变；SVN URL、基线版本与远端未发生偷跑提交，且影子 Git `HEAD` 未变），解析结构化 JSON `{verdict, summary}` 并按工作区实际变化确定性处置：
        - **硬护栏全过**（`postVcsState === preVcsState`、无残留冲突标记、工作区业务 diff 非空、全部业务改动路径 `⊆ approvedPatchPaths`、无禁止路径与 symlink 逃逸、`.ai-review/` 相对 `preAiReviewDigest` 零改动、`verdict == "equivalent"`）→ 记录业务快照进入步骤 8；
-       - **`material_change` 或仅业务文件越界**（`postVcsState === preVcsState`、无禁止路径、无 `.ai-review/` 篡改、无残留冲突、diff 非空）→ **先**相对原基线导出包含新增未追踪文件、删除、重命名与二进制差异的完整 Unified Diff（如经临时索引 / `git add -N`）并计算 `sha256`（新账本项 `author: ai`，`base_revision` 必须写**原生 VCS 基线**即 Git `preHead` 或 SVN `preSvnRev`，绝不写影子 Git SHA），**再**中止合并并完整还原业务工作区（含清除新增未追踪文件），经只读预检后更新 `target_files`/账本/`current_patch`/`record_revision` 并仅提交 `.ai-review/`，原批准失效，返回 `FALLBACK_TO_PENDING`（`reason: "MATERIAL_CHANGE"`，`newRevision`）；
+       - **`material_change` 或仅业务文件越界**（`postVcsState === preVcsState`、无禁止路径、无 `.ai-review/` 篡改、无残留冲突、diff 非空）→ **先**相对原基线导出包含新增未追踪文件、删除、重命名与二进制差异的完整 Unified Diff（如经临时索引 / `git add -N`）并计算 `sha256`（新账本项 `author: ai`，`base_revision` 必须写**原生 VCS 基线**即 Git `preHead` 或 SVN `preSvnRev`，绝不写影子 Git SHA），**再**中止合并并完整还原业务工作区（含清除新增未追踪文件），经只读预检后更新 `target_files`/账本/`current_patch`/`record_revision`（保持 `status: open`）并仅提交 `.ai-review/`，原批准失效，返回 `FALLBACK_TO_OPEN`（`reason: "MATERIAL_CHANGE"`，`newRevision`）；
        - **严重违例或输出不可解析**（`postVcsState !== preVcsState`、触犯禁止路径、篡改 `.ai-review/`、空 diff、残留未解决冲突标记或非合法 JSON）→ 中止合并并还原工作区（含清除新增未追踪文件）与 `.ai-review/` 至尝试前快照（无法完整还原或 SVN 已发生远端偷跑提交进 `RECOVERY_REQUIRED / RESTORE_INCOMPLETE`），**不生成新补丁**，返回 `ABORTED / RUNNER_FAILED`。
    - 对实际待交付业务内容记录存在性、内容哈希与文件模式快照。
 8. **执行实际门禁**：按 §5.3 顺序在项目根目录执行所选方案的全部 `gate_checks`。**任一门禁失败时绝不调用 Agent**：
    - 终止并等待完整进程树退出；
-   - 若进程树已确认停止：中止合并并按尝试前快照还原全部业务改动（含清除新增未追踪文件）与临时补丁引用，写入 `repair_attempts[]`（`result: verification_failed, restored: true`），置 `status = repair_failed` 并永久封禁该 `(option_id, patch_id)`，仅提交 `review.md`，返回 `REPAIR_FAILED`；
+   - 若进程树已确认停止：中止合并并按尝试前快照还原全部业务改动（含清除新增未追踪文件）与临时补丁引用，写入 `repair_attempts[]`（`result: verification_failed, restored: true`）永久封禁该 `(option_id, patch_id)`，**保持 `status = open`**，仅提交 `review.md`，返回工具结果 `REPAIR_FAILED`；
    - 若进程树未确认停止、还原失败或失败记录提交结果不明：保留现场并返回 `RECOVERY_REQUIRED`（`RESTORE_INCOMPLETE` 或 `COMMIT_OUTCOME_UNKNOWN`，绝不伪报 `restored: true`）。
 9. **门禁后二次防篡改核验**：重读共享事实与 guard、复检 §4.6 重复；校验 `postVcsState === preVcsState`，重算完整未截断脏路径列表与业务内容快照，确认与步骤 7 完全一致且无额外业务文件改动、`.ai-review/` 零改动（防止门禁或外部进程自行提交或夹带未审代码）；不一致返回 `ABORTED / BUSINESS_CONTENT_CHANGED` 并中止合并还原。
-10. **落地单次原子提交**：写入 `approval`、成功 `repair_attempts`（`result: applied, restored: false`），推进 `record_revision` 与 `updated_at`，置 `status = approved`，**保留全部补丁**；将已核验业务内容与更新后的 `review.md` 作为**单次原子提交**写入原生 VCS（Git 在三方合并路径下先清理 `MERGE_HEAD / MERGE_MSG / MERGE_MODE` 打单父线性提交并删临时补丁引用；SVN 先完成新增/删除/重命名路径的 `svn add / delete` 调度再提交，提交至远端成功后同步推进外部影子 Git 记录新 `svnRev`）。**真正提交落入原生 VCS 之前，`.ai-review/` 与中央服均不得标记该条目为完成。**
+10. **落地单次原子提交**：写入 `approval`、成功 `repair_attempts`（`result: applied, restored: false`），推进 `record_revision` 与 `updated_at`，置 `status = closed`、`resolution = approved`，**保留全部补丁**；将已核验业务内容与更新后的 `review.md` 作为**单次原子提交**写入原生 VCS（Git 在三方合并路径下先清理 `MERGE_HEAD / MERGE_MSG / MERGE_MODE` 打单父线性提交并删临时补丁引用；SVN 先完成新增/删除/重命名路径的 `svn add / delete` 调度再提交，提交至远端成功后同步推进外部影子 Git 记录新 `svnRev`）。**真正提交落入原生 VCS 之前，`.ai-review/` 与中央服均不得标记该条目为完成。**
     - 提交失败分类：确认撞车且无提交 → 中止合并还原到尝试前快照重试（耗尽返回 `ABORTED / MAX_RETRIES_EXCEEDED`）；确认非撞车失败且无提交 → 撤销暂存并还原返回 `ABORTED / COMMIT_FAILED`（还原不完整进 `RECOVERY_REQUIRED`）；超时/断连/结果不明 → 探测 VCS（SVN 须含远端探针）核对内容（存在则 `COMMITTED`，证明不存在才还原返 `COMMIT_FAILED`，仍不明返 `RECOVERY_REQUIRED / COMMIT_OUTCOME_UNKNOWN`）。
 11. **返回结果**：立即返回本次原生 VCS 业务提交的 `commitRevision`；后续读取按 §4.4 派生，绝不产生仅用于回填哈希的第二次提交。
 
@@ -906,9 +907,9 @@ Host 必须按**任务意图与批准上下文**绑定 Runner，严禁混用提�
 | `status` | 特有字段与语义 |
 | --- | --- |
 | `COMMITTED` | 必含非空 `commitRevision`（业务提交已确认落入原生 VCS 并关闭问题）。 |
-| `REPAIR_FAILED` | 必含 `reason: 'GATE_CHECK_FAILED'` 与失败记录的 `commitRevision`（业务已还原，状态转为 `repair_failed`）。 |
-| `FALLBACK_TO_PENDING` | 必含 `reason: 'PATCH_CONFLICT' \| 'MATERIAL_CHANGE'`；可含 `newRevision`（已提交新提案时）与 `manualPrompt`。 |
-| `ABORTED` | 必含 `reason`：`CONCURRENCY_MISMATCH / STATE_CONFLICT / DUPLICATE_CANDIDATE / DECISIONS_UNCONFIRMED / COMMIT_MESSAGE_MISMATCH / INVALID_CANDIDATE / DIRTY_WORKSPACE / SYNC_FAILED / BUSINESS_CONTENT_CHANGED / COMMIT_FAILED / MAX_RETRIES_EXCEEDED / RUNNER_FAILED`；可含 `detail`。 |
+| `REPAIR_FAILED` | 必含 `reason: 'GATE_CHECK_FAILED'` 与失败记录的 `commitRevision`（业务已还原，失败补丁永久封禁，问题业务 `status` 保持 `open`）。 |
+| `FALLBACK_TO_OPEN` | 必含 `reason: 'PATCH_CONFLICT' \| 'MATERIAL_CHANGE'`；可含 `newRevision`（已提交新提案时）与 `manualPrompt`。 |
+| `ABORTED` | 必含 `reason`：`CONCURRENCY_MISMATCH / STATE_CONFLICT / UNRESOLVED_COMMENTS / DUPLICATE_CANDIDATE / DECISIONS_UNCONFIRMED / COMMIT_MESSAGE_MISMATCH / INVALID_CANDIDATE / DIRTY_WORKSPACE / SYNC_FAILED / BUSINESS_CONTENT_CHANGED / COMMIT_FAILED / MAX_RETRIES_EXCEEDED / RUNNER_FAILED`；可含 `detail`。 |
 | `RECOVERY_REQUIRED` | 必含 `reason: 'COMMIT_OUTCOME_UNKNOWN' \| 'SYNC_STATE_UNKNOWN' \| 'RESTORE_INCOMPLETE'` 与非空 `detail`，保持写阻塞待人工核验。 |
 
 Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`；仅未捕获内部异常为 `failed`。Client 必须按 `job.result.status` 判定真实业务结果。
@@ -936,7 +937,7 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 - **Job 形状与上限**：类型 `approve / ai_fix / audit`；外层状态 `running / succeeded / failed`；最小字段 `{id, type, status, startedAt, finishedAt?, stage?, stages?, log, result?, error?}`。其中 `approve` Job 应上报结构化阶段字段 `stage: ApprovalStage`（`workspace_check / sync / apply / agent_assist / gate_checks / commit / deliver`）及 `stages?: Array<{stage: ApprovalStage, status: 'pending' | 'running' | 'completed' | 'skipped' | 'failed', startedAt?: string, finishedAt?: string, detail?: string}>`（中央 Web UI 渲染 6 步进度条时将 `commit` 与 `deliver` 合并为第 6 步“落地提交/交付”；均为可选字段，向后兼容）。最多保留 40 个 Job（淘汰最早完成项），单 Job 最多保留 4000 行日志；日志查询采用单调递增的绝对行序号（`since / logOffset / totalLogLines / earliestLogOffset / logResetRequired`），截断时提示重置而非丢行。
 - **互斥纪律**：所有共享写与工作区事务经同一进程内 repo 锁串行；长时间审查通过**持久化审查租约**实现互斥（等待会话投递不长期占 repo 锁）。存在活动审查租约时禁止 `approve / ai-fix / rebase / sync` 等常规写操作；新审查要求无任何运行中 Job 或未释放租约。
 - **取消幂等**：取消仅请求停止，不篡改既成事实。确认进程及子任务停止并探测 VCS 后按真相返回：`COMMITTED` / `REPAIR_FAILED` / `VALIDATION_FAILED` / `ABORTED` / `RECOVERY_REQUIRED`。持久化审查租约不随取消自动释放，须按 §5.6 / §9.6 核验后收尾或释放。
-- **Rebase（`rebase`）**：在 `ai_fix` Job 内执行 Mode B，绑定原 guard、`optionId`、`patchId`，允许状态为 `pending`、`changes_requested` 或人类显式发起的 `repair_failed`（绝不对 `repair_failed` 自动触发）；核验工作区干净且**有效业务基线**已变化后，直接在最新业务基线生成所选方案的新完整补丁（不应用旧补丁、不跑修复门禁），经只读预检后提交 `.ai-review/`，状态回 `pending` 重新人审。
+- **Rebase（`rebase`）**：在 `ai_fix` Job 内执行 Mode B，绑定原 guard、`optionId`、`patchId`，允许状态为 `open`（含含失败封禁补丁的开放项，绝不因门禁失败自动触发）；核验工作区干净且**有效业务基线**已变化后，直接在最新业务基线生成所选方案的新完整补丁（不应用旧补丁、不跑修复门禁），经只读预检后提交 `.ai-review/`，保持 `status: open`（及原 `pause`）重新人审。
 - **有效业务基线判定**：
   - 若 `patch.base_revision === currentBase`，判定业务基线未变；
   - 否则比较两版本间的变更路径并排除 `.ai-review/`（Git：`git diff --name-only <base> <current> -- . ":(exclude).ai-review"`；SVN：检查 `(base : current]` 内是否存在非 `.ai-review/` 路径）；
@@ -958,7 +959,7 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 
 | 参数名 | 含义 | 示例值 | 主要使用场景 |
 | --- | --- | --- | --- |
-| `id`（即目录 ID / `candidateId`） | 问题目录相对标识 `YYYY-MM/<slug>` | `"2026-11/net-close-race"` | **全部 11 个问题写操作**与 `candidate`、`patch`、`diff` 查询 |
+| `id`（即目录 ID / `candidateId`） | 问题目录相对标识 `YYYY-MM/<slug>` | `"2026-11/net-close-race"` | **全部 9 个问题写操作**与 `candidate`、`patch`、`diff` 查询 |
 | `findingId` | 跨轮稳定的逻辑问题 ID | `"net-close-race"` | `GET /findings` 筛选、`depends_on` 依赖引用、跨轮历史关联 |
 | `optionId` | 问题内的稳定方案 ID | `"mutex-guard"` | 方案选择、行内评论、`approve`、`ai-fix`、`rebase`、`diff` |
 | `patchId` | 补丁账本中的正整数编号 | `3`（对应 `003.patch`） | 显式绑定所选补丁、`diff` 区间、`from`/`to` |
@@ -966,7 +967,7 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 
 - **外部 HTTP 入口与编码**：业务读写统一由中央服务 `/api/v1` 对外暴露（节点协议前缀 `/node-api/v1`，插件本地仅暴露连接管理 `/dsh-code-review/connection` 与同源网关 `/dsh-code-review/central`；旧纯本地 `/dsh-code-review/api` 不再对外暴露）。JSON 请求与响应（`Content-Type: application/json`），响应头含 `cache-control: no-store`，请求体上限 2 MiB（超限 413 `bad_request`）。
 - **显式方案绑定**：`approve`、`ai-fix`、`rebase`、行内 `comments` 及 `candidate-finalize` 必须显式携带 `optionId` 与 `patchId`；过时的当前方案选择必须拒绝，不静默替换。总体评论不要求方案选择；纯文字问题不得伪造补丁选择。
-- **统一乐观锁 guard**：全部 11 个问题共享写操作均携带 `expectedRevision`（即 `record_revision`）、`expectedOwner`、`expectedUpdatedAt`（不再存在单独的 `expectedFindingVersion`）。受理前/锁内不符返回 409 `stale`（`details` 含最新三值）；异步执行期不符写入 `result = ABORTED / CONCURRENCY_MISMATCH`。
+- **统一乐观锁 guard**：全部 9 个问题共享写操作均携带 `expectedRevision`（即 `record_revision`）、`expectedOwner`、`expectedUpdatedAt`（不再存在单独的 `expectedFindingVersion`）。受理前/锁内不符返回 409 `stale`（`details` 含最新三值）；异步执行期不符写入 `result = ABORTED / CONCURRENCY_MISMATCH`。
 - **响应与错误码**：同步读返回 200；写指令受理与按需回源返回 202（不代表业务完成）。错误体统一为 `{error: {code, message, details?}}`：
 
 | HTTP | `error.code` | 含义 |
@@ -983,17 +984,17 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 
 ### 6.2 项目读模型接口（挂载于 `/api/v1/projects/:projectId/...`）
 
-> **`queue` 与 `findings` 的分工**：`queue` 面向前端审核工作台队列，包含 `local` 诊断条目、全量 8 状态计数、审查租约横幅与分方案 `patchCheck` 缓存；`findings` 面向按目录 `scope` 与处置筛选的纯共享问题视图，供外部查询与总调度读取跨轮历史问题。
+> **`queue` 与 `findings` 的分工**：`queue` 面向前端审核工作台队列，包含 `local` 诊断条目、`health: 'ok' | 'broken'` 损坏诊断、全量 4 状态计数、审查租约横幅与分方案 `patchCheck` 缓存；`findings` 面向按目录 `scope` 与 4 业务态/子态筛选的纯共享问题视图，供外部查询与总调度读取跨轮历史问题。
 
 | 读模型 | 查询参数 | 语义与返回契约 |
 | --- | --- | --- |
-| `GET .../queue` | `owner=&statuses=&tag=&dir=&text=&createdAfter=&createdBefore=` | 返回 `{items, errors, currentBase, counts, auditLease?, ...}`。`owner` 缺省当前操作者、显式空值查全部；`counts` 必须包含全部 8 个规范状态键，按当前非 `local` 共享问题在 `statuses` 筛选前统计；`localOnly: true` 不可进详情；`approved` 项附 `approvalCommitRevision` 与 `approvalCommitLookup`。**按方案预检策略**：`patchCheck` 按 `(candidateId, recordRevision, optionId, patchId, base)` 分方案独立缓存并携带 `optionId/patchId/checkedBase/checkedAt`；`queue` 仅读缓存（未命中返回 `unknown` 并由节点低优先级异步填充，严禁请求内同步批量跑预检）。 |
+| `GET .../queue` | `owner=&statuses=&tag=&dir=&text=&createdAfter=&createdBefore=` | 返回 `{items, errors, currentBase, counts, auditLease?, ...}`。`owner` 缺省当前操作者、显式空值查全部；`counts` 必须包含全部 4 个业务状态键（`open / human_takeover / rejected / closed`），按当前非 `local` 且 `health == 'ok'` 共享问题在 `statuses` 筛选前统计；每项含 `health: 'ok' \| 'broken'`、`status: ReviewStatus \| null`、`pause`、`verification`、`resolution`、`hasFailedAttempt`、`allOptionsBanned`；`localOnly: true` 不可进详情；`status == closed && resolution == approved` 项附 `approvalCommitRevision` 与 `approvalCommitLookup`。**按方案预检策略**：`patchCheck` 按 `(candidateId, recordRevision, optionId, patchId, base)` 分方案独立缓存并携带 `optionId/patchId/checkedBase/checkedAt`；`queue` 仅读缓存（未命中返回 `unknown` 并由节点低优先级异步填充，严禁请求内同步批量跑预检）。 |
 | `GET .../candidate` | `id=&optionId=&patchId=` | `{candidate, currentBase, isBaseBehind, patchCheck, approvalCommitRevision?, approvalCommitLookup?, patchText, patchStats, patchPaths, comments, validation, revisionStats}`。纯文字问题无补丁不报 `broken`；未命中 `patchCheck` 缓存时可同步预检所选补丁并写回缓存。 |
 | `GET .../patch` | `id=&name=` | `{name, text}`；`name` 必须是 `patches[]` 中的真实文件名，全部历史补丁均可读。 |
 | `GET .../diff` | `id=&optionId=&patchId=&from=&to=` | `optionId` 指定方案；`to` 缺省取 `patchId`，两者均缺省则取该方案 `current_patch`（不得用 `record_revision` 推算）；`from` 缺省或等于 `to` 返回 `full`，否则返回同方案两补丁间的 `incremental` 与 `resolutionMode`。 |
 | `GET .../reviewers` | — | `{config, valid, errors}`。 |
 | `GET .../audits` | — | `{audits, errors}`，仅共享目录式档案（单份档案按 `audit` 回源查询读取）。 |
-| `GET .../findings` | `scope=&dispositions=&findingId=` | 直接从同一共享快照的 `review.md` 派生，只读查询按 `target_files` 与 `scope` 采用**有交集即命中（`some`）**并规范化 `./` 前缀（写侧 `audit.md.issues` 归属校验仍保持 `every`）；每项含 `id`（目录 ID）、`findingId`、`recordRevision`、`owner`、`updatedAt`、`issueStatus`、`issueKind`、`dependsOn`、`deferred`（boolean）、`disposition`、方案、处置、复查条件与线索。`disposition` 规范枚举 7 值：`undecided`（开放且未延期：`pending / changes_requested / repair_failed`）、`defer`（处于 `defer` 暂停态，优先于 `undecided`）、`accept_as_is`（`rejected`）、`human_takeover`、`awaiting_verification`、`applied`（`approved`）、`resolved`。 |
+| `GET .../findings` | `scope=&statuses=&paused=&verification=&resolution=&owner=&text=&findingId=` | 直接从同一共享快照的 `review.md` 派生，Host 与中央服务统一复用 `@dsh-review/protocol` 的 `filterFindingViews`；只读查询按 `target_files` 与 `scope` 采用**有交集即命中（`some`）**并规范化 `./` 前缀（写侧 `audit.md.issues` 归属校验仍保持 `every`）；每项含 `id`（目录 ID）、`findingId`、`recordRevision`、`owner`、`updatedAt`、`status`（4 业务态）、`pause`、`verification`、`resolution`、`issueKind`（`repair \| confirm`）、`dependsOn`、`hasFailedAttempt`、`allOptionsBanned`、方案、处置、复查条件与线索。不再存在 `disposition` 派生枚举。 |
 
 ### 6.3 项目写操作（统一经 `POST /api/v1/projects/:projectId/commands`）
 
@@ -1007,18 +1008,17 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 | `audit-release` | `{auditId, confirmStopped: true}` | 仅已取消/超时/重启降级为 `releasable` 的租约可用，核验停止与业务工作区干净后释放。 |
 | `recovery-clear` | `{confirmWorkspaceChecked?: true}` | 在 repo 锁内解除持久化 `RECOVERY_REQUIRED` 写阻塞（显式传 `confirmWorkspaceChecked: false` 返回 422 `bad_request`；不受项目 `RECOVERY_REQUIRED` 与 `auditLease` 阻塞），**必须同时核验业务工作区干净、`.ai-review/` 无未提交改动且无未完成 VCS 合并/变基态**，任一不满足返回 409 `conflict`。 |
 | `candidate-finalize` | `{id, optionId, patchId}`（`patchId` 为修订前的原补丁编号） | 校验并仅提交外部 Mode B 修订产生的新补丁与 `review.md`。 |
-| `comments` | `{id, content, revision?, optionId?, patchId?, file?, line?, side?, anchor?, autoFix?}` | 仅允许 `pending / changes_requested / repair_failed`；`revision` 缺省为提交前当前 `record_revision`（越界返回 422）；行内须明确方案与补丁；`autoFix` 仅触发 Mode B 提案修订。 |
+| `comments` | `{id, content, revision?, optionId?, patchId?, file?, line?, side?, anchor?, autoFix?}` | 仅允许 `status == open`；`revision` 缺省为提交前当前 `record_revision`（越界返回 422）；行内须明确方案与补丁；`autoFix` 仅触发 Mode B 提案修订。 |
 | `comments-batch` | `{id, optionId?, patchId?, comments: [...], autoFix?}` | 可混装总体与行内评论，全有或全无、一次共享提交；顶层 `optionId`/`patchId` 作为 `autoFix: true` 的必填目标方案（并可作缺省行内方案默认值）；仅推进一次 `record_revision`。 |
 | `comment-status` | `{id, commentId, status}` | 更新单条评论状态并推进 `record_revision`。 |
 | `takeover` | `{id, owner?}` | 唯一允许非 Owner 执行的问题共享写；`owner` 缺省当前操作者，支持显式转派给其他合法 `reviewIdentity`。 |
-| `resume` | `{id}` | 仅 Owner 将 `changes_requested` 转 `pending`，不用于 `repair_failed`。 |
 | `finding-decision` | `{id, action, reason?, category?, reviewAfter?, reviewWhen?, hint?}` | 按 §4.2 更新原 `review.md`，由当前共享 Owner 授权。 |
-| `approve` | `{id, optionId, patchId, confirmedDecisions?, waivedDecisions?, commitMessage?, commitDetail?}` | 启动 §5.5 批准事务，最终以 `ApprovalOutcome` 与远端交付状态为准。 |
-| `ai-fix` | `{id, optionId, patchId}` | Mode B 提案修订（须至少一条总体或该方案未解决评论，允许 `pending / changes_requested` 及人类显式发起的 `repair_failed`）。 |
-| `rebase` | `{id, optionId, patchId}` | Mode B 新基线提案修订（允许 `pending / changes_requested` 及人类手动发起的 `repair_failed`）。 |
+| `approve` | `{id, optionId, patchId, confirmedDecisions?, waivedDecisions?, acknowledgeUnresolvedComments?, commitMessage?, commitDetail?}` | 启动 §5.5 批准事务（存在阻塞未解决评论时须传 `acknowledgeUnresolvedComments: true`），最终以 `ApprovalOutcome` 与远端交付状态为准。 |
+| `ai-fix` | `{id, optionId, patchId}` | Mode B 提案修订（仅允许 `status == open`，须至少一条总体或该方案未解决评论；绝不因门禁失败自动触发）。 |
+| `rebase` | `{id, optionId, patchId}` | Mode B 新基线提案修订（仅允许 `status == open`；绝不因门禁失败自动触发）。 |
 | `sync` | `{}` | 在 repo 锁内串行执行 VCS 同步；同步基线结果不明时按 §8.3 持久化 `RECOVERY_REQUIRED`。 |
 
-> 废止端点与能力：旧纯本地 HTTP 接口 `/dsh-code-review/api`（含 `PUT /settings`、`POST /audit/manual`、`GET /audit/prompt`、`GET /fix-prompt`、`POST /fix-session`、`POST /fix-session/release`、`GET /client-entry`）以及历史 `/reject`、`/archive-stale`、`/reopen`、`/convert`、`/dismiss-finding`、`/manual-revision` 均不属于本契约，不再提供。
+> 废止端点与能力：旧纯本地 HTTP 接口 `/dsh-code-review/api`（含 `PUT /settings`、`POST /audit/manual`、`GET /audit/prompt`、`GET /fix-prompt`、`POST /fix-session`、`POST /fix-session/release`、`GET /client-entry`）以及历史 `/resume`、`/reject`、`/archive-stale`、`/reopen`、`/convert`、`/dismiss-finding`、`/manual-revision` 均不属于本契约，不再提供。
 
 ### 6.4 节点本地执行配置
 
@@ -1044,20 +1044,20 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 
 ### 6.5 中央 Web Client 契约
 
-- **队列页**：默认筛选当前操作者、全部状态。卡片清晰区分记录版本（`record_revision`）与各方案的变更规模及分方案 `patchCheck` 诊断（纯文字问题标注无补丁，不伪造补丁号）；使用不同徽标区分 `stale`、`duplicate`、`local`、`repair_failed`、`awaiting_verification` 与基线冲突；`local` 不计共享 KPI，`localOnly` 不可进详情；存在 `auditLease` 时展示阻塞横幅（`releasable` 同时提供收尾与确认停止后释放入口）。无批量批准。
+- **队列页**：默认筛选当前操作者、全部状态；状态汇总芯片收口为 4 个业务主状态（`open` / `human_takeover` / `rejected` / `closed`）。卡片清晰区分记录版本（`record_revision`）与各方案的变更规模及分方案 `patchCheck` 诊断（纯文字问题标注无补丁，不伪造补丁号）；使用独立徽标区分 `health: 'broken'`（记录损坏）、`pause`（暂停中含复查日期/条件）、`hasFailedAttempt` / `allOptionsBanned`（验证失败）、`verification: 'awaiting'`（待复查验证）、`resolution`（已批准 / 外部已验证）、`stale`、`duplicate`、`local` 与基线冲突；`local` 与 `broken` 不计共享 KPI，`localOnly` 不可进详情；存在 `auditLease` 时展示阻塞横幅（`releasable` 同时提供收尾与确认停止后释放入口）。无批量批准。
 - **详情页决策顺序**：
-  1. 问题、影响、根因、分类（A/B/Deferred 及前置依赖）与文字方案；
+  1. 问题、影响、根因、分类（`repair` / `confirm` 及可选前置依赖 `depends_on`）与文字方案；
   2. 方案切换器（0–2 个互斥方案，明确标出已因门禁失败封禁的补丁）及不可变补丁账本浏览；
   3. 人工判断项高亮卡（严格读取 Frontmatter `human_decisions`，支持逐项确认或填写放弃理由）；
-  4. **完整门禁命令列表**（全部明文展示，**采用页内展开审批确认面板**，不设全屏遮罩弹窗、不设白名单弹窗、不设额外门禁勾选框，点击「确认批准并交付」即确认执行）、验证证据与未覆盖风险；
+  4. **完整门禁命令列表**（全部明文展示，**采用页内展开审批确认面板**，不设全屏遮罩弹窗、不设白名单弹窗、不设额外门禁勾选框；若存在当前周期未解决总体评论或所选方案未解决行内评论，展示必勾选确认项传入 `acknowledgeUnresolvedComments: true`，且在切换问题/方案、收起面板或版本重载重绑时强制重置为未勾选；点击「确认批准并交付」即确认执行）、验证证据与未覆盖风险；
   5. 全量/同方案补丁增量差异（支持文件独立折叠、全部展开/收起）、文件树与区分 `option_id + patch_id + file + line + side` 的行内评论（跨补丁优先按位置匹配、再用 `anchor.snippet` 重定位、失败回退原补丁视图且不改写原评论）；
   6. 历史审核记录与历史批准/修复尝试。
 - **状态与交互边界**：
-  - 顶部粘性头显示标题、状态、方案切换与接管按钮；非 Owner 只读仅可接管；guard 变化时展示过期横幅并锁定草稿。
-  - `repair_failed` 页面明确展示失败日志与还原结论，提供「人工接手」「本次不修改」「延期」「评论后修订新提案/Rebase」入口；仅当存在另一未失败方案时显示「恢复审核以改选其他方案（`resume_review`）」入口；绝不提供自动重试按钮。
-  - `human_takeover` 提供线索录入、「外部处理完成」与「本次不修改」入口；`awaiting_verification` 标注等待后续审查代码证据核验（并提供撤回完成回到接手入口），不显示为已解决。
-  - `approved` / `resolved` 对普通写操作只读，展示派生业务提交版本与 `approvalCommitLookup` 诊断（`ambiguous`/`unknown` 仅提示，不显示失败）。
-  - 批准进度页基于中央结构化进度事件（`stage` / `stages`）依次展示**工作区检查、同步、基于基准合并、必要 Mode C 冲突解决、实际门禁与落地提交/交付** 6 步进度条（向下兼容无结构化阶段字段的旧节点），按 `ApprovalOutcome` 与远端交付状态准确呈现 `COMMITTED / REPAIR_FAILED / FALLBACK_TO_PENDING / ABORTED / RECOVERY_REQUIRED`，日志轮询使用绝对偏移并响应 `logResetRequired`。
+  - 顶部粘性头显示标题、状态与子态徽章、方案切换与接管按钮；非 Owner 只读仅可接管；guard 变化时展示过期横幅并锁定草稿。
+  - `open` 存在门禁失败尝试时明确展示失败日志与还原结论，失败方案标红封禁禁选，提供「人工接手」「本次不修改」「延期」「评论后修订新提案/Rebase」入口，双方案中另一未封禁方案可直接选批，绝不提供自动重试按钮。
+  - `(human_takeover, in_progress)` 提供线索录入、「外部处理完成」「本次不修改」与「恢复审核」入口；`(human_takeover, awaiting)` 标注等待后续审查代码证据核验（仅提供撤回完成回到接手入口并必填理由），不显示为已解决。
+  - `closed`（`approved` / `external_verified`）对普通写操作只读，`approved` 展示派生业务提交版本与 `approvalCommitLookup` 诊断（`ambiguous`/`unknown` 仅提示，不显示失败）。
+  - 批准进度页基于中央结构化进度事件（`stage` / `stages`）依次展示**工作区检查、同步、基于基准合并、必要 Mode C 冲突解决、实际门禁与落地提交/交付** 6 步进度条（向下兼容无结构化阶段字段的旧节点），按 `ApprovalOutcome` 与远端交付状态准确呈现 `COMMITTED / REPAIR_FAILED / FALLBACK_TO_OPEN / ABORTED / RECOVERY_REQUIRED`，日志轮询使用绝对偏移并响应 `logResetRequired`。
 
 ---
 
@@ -1079,18 +1079,18 @@ Host 必须在每次启动及阶段派发时，将本章及 §0–§4 中全部�
 
 ### 7.2 Auditor：总调度与分阶段审查
 
-1. **建立地图与主动查历史**：阅读构建配置、入口、核心数据流与现有测试，理解运行环境与预期负载；当任务上下文显示存在历史问题时，先调用 `queryAuditHistory` 查阅当前范围内的待跟进项（`awaiting_verification`、`defer`、`human_takeover`、`undecided`）。
+1. **建立地图与主动查历史**：阅读构建配置、入口、核心数据流与现有测试，理解运行环境与预期负载；当任务上下文显示存在历史问题时，先调用 `queryAuditHistory` 查阅当前范围内的待跟进项（`open`、暂停中 `paused: true`、`human_takeover` 与 `verification: 'awaiting'`）。
 2. **初审调查**：自主读取全仓与搜索（报告 `scope` 仅限制正式问题归属，不限制跨目录阅读调用方与测试），形成带具体场景的线索。**严禁将历史 `accept_as_is` 拒绝理由透传进 `scan` 约束**，防止确认偏见漏报复发问题。
 3. **逐条独立复核**：为每条线索委派独立上下文的复核 Agent，不传递初审推理、等级、修法或历史拒绝理由；仅 `confirmed` 且通过 Host 基线核验的结论进入后续去重与方案阶段。
-4. **历史拒绝核对与方案分流**：对已核验的发现，按 `pathPrefix`/`module` 调用 `queryAuditHistory(hasRejectionHistory=true)` 核对历史拒绝决策（含拒绝日期、原因、相关符号与 `inBlockingWindow`），避开已接受现状的无新证据重复提报；随后委派独立方案 Agent，按 §2.1–§2.2 交付 1–2 个互斥完整补丁（`repair`），或完整文字方案（`confirm` / `deferred` + `depends_on`）。跨轮更新必须显式使用派发传入的 `finding_id` 与 `option_id`。
-5. **写入记录与索引**：每个问题维护唯一 `review.md` 与递增补丁，不改写人类评论与决定（对已 `rejected` 问题按 §4.1 冻结指纹与既有方案仅追加实质新证据观察）；`audit.md` 仅索引目录 ID、优先级总览与覆盖限制。
+4. **历史拒绝核对与方案分流**：对已核验的发现，按 `pathPrefix`/`module` 调用 `queryAuditHistory(hasRejectionHistory=true)` 核对历史拒绝决策（含拒绝日期、原因、相关符号与 `inBlockingWindow`），避开已接受现状的无新证据重复提报；随后委派独立方案 Agent，按 §2.1–§2.2 交付 1–2 个互斥完整补丁（`repair`），或完整文字方案（`confirm`，存在未关闭前置问题时声明 `depends_on`）。跨轮更新必须显式使用派发传入的 `finding_id` 与 `option_id`。
+5. **写入记录与索引**：每个问题维护唯一 `review.md` 与递增补丁，不改写人类评论与决定（对已 `rejected` 问题按 §4.1 冻结指纹与既有方案仅追加实质新证据观察，对 `open` 且 `pause != null` 问题保留原有 `pause`）；`audit.md` 仅索引目录 ID、优先级总览与覆盖限制。
 
 **9 类 `audit_type` 定义**：`bugfix`（有具体触发案例的缺陷修复）、`delete`（经全仓证据确认的死代码/无用能力删除）、`shrink`（保留职责前提下收缩实现）、`reuse`（复用既有实现消除重复）、`merge`（合并必须同步演进的强耦合实现）、`split`（按真实职责边界拆分）、`stdlib`（标准库替代手写）、`native`（平台原生能力替代手写）、`yagni`（消除单实现接口或纯透传包装等过度设计）。
 
 ### 7.3 Fixer：三模式严格分离
 
 - **Mode A（初始提案）**：仅为复核确认的问题分析根因、生成 1–2 个互斥完整补丁或文字方案，声明 `gate_checks`，绝不应用补丁检验修复效果。
-- **Mode B（人审前意见修订 / Rebase）**：绑定原 guard、`option_id`、`patch_id`，只处理总体与所选方案未解决评论；在目标基线直接生成所选方案的新完整补丁，追加账本编号并保留另一方案及全部历史；不应用旧补丁、不跑修复门禁，收尾回 `pending` 待人审。
+- **Mode B（人审前意见修订 / Rebase）**：绑定原 guard、`option_id`、`patch_id`，只处理总体与所选方案未解决评论；在目标基线直接生成所选方案的新完整补丁，追加账本编号并保留另一方案、原 `pause` 及全部历史；不应用旧补丁、不跑修复门禁，保持 `status: open` 待人审。
 - **Mode C（人审后合并冲突解决）**：仅在 Host 基于 `Base` 发起合并产生真实冲突且原批准有效时运行，在绑定项目根目录拥有完整本地读写/搜索/诊断能力以解决工作区中的标准冲突标记，**严禁修改 `.ai-review/`，严禁自行执行 VCS `commit / merge / push / 切分支`**。完成后必须输出合法结构化 JSON `{verdict, summary}`：
   - `verdict: "equivalent"`（仅解决合并冲突或上下文适配，未改变获批行为、范围与验收条件）→ 交 Host 按 §5.5 工作区范围硬护栏核验后继续门禁；
   - `verdict: "material_change"`（必须改变业务逻辑、影响范围或验收条件）→ 交 Host 先导出新补丁、再中止合并还原业务改动并回人审。
@@ -1103,8 +1103,8 @@ Host 必须在每次启动及阶段派发时，将本章及 §0–§4 中全部�
 | **所有阶段** | 问题与方案身份、必填字段、历史保留与证据真实性正确；无凭据泄露；执行器与子进程树停止可核验。 |
 | **审查 / Mode A / Mode B** | 正式问题经独立复核；已按两阶段纪律经 `queryAuditHistory` 查阅历史且未向 `scan`/`verify` 透传拒绝偏见；`record_revision` 与补丁号独立；有效方案 ≤2 且补丁 `sha256` 与只读预检通过；未应用待审补丁、未宣称修复门禁通过；取证已归档、所有非 `.ai-review/` 改动已彻底还原且 `.ai-review/.tmp/` 已清空；未执行 VCS commit/push/切分支。 |
 | **Mode C（合并冲突解决）** | 绑定原批准上下文；未修改 `.ai-review/`、未执行 VCS `commit / merge / push / 切分支`；工作区无残留冲突标记；输出合法 JSON（`verdict`、`summary`）；不在成功路径自行还原已适配业务改动。 |
-| **获批修复收尾（Host）** | 成功须范围硬护栏与门禁全过、`HEAD` 与快照未篡改、单次原子提交落回原生 VCS（中央 Git 还须远端交付核验）后关闭；失败须进程树清理、中止合并还原业务、落盘 `repair_failed` 永久封禁该补丁且零 Agent 重试；进程树未停、还原失败或提交结果不明保留 `RECOVERY_REQUIRED`。 |
-| **外部人工处理复查** | 严格区分 `external_completed`（待核验）与有代码证据的 `resolved`（关闭）。 |
+| **获批修复收尾（Host）** | 成功须范围硬护栏与门禁全过、`HEAD` 与快照未篡改、单次原子提交落回原生 VCS（中央 Git 还须远端交付核验）后关闭为 `closed (approved)`；失败须进程树清理、中止合并还原业务、写入 `repair_attempts[]` 永久封禁该补丁并返回工具结果 `REPAIR_FAILED`（业务保持 `open`）且零 Agent 重试；进程树未停、还原失败或提交结果不明保留 `RECOVERY_REQUIRED`。 |
+| **外部人工处理复查** | 严格区分 `external_completed`（`(human_takeover, awaiting)`）与有代码证据的 `closed (external_verified)`。 |
 
 ---
 
@@ -1186,7 +1186,7 @@ Host 必须在每次启动及阶段派发时，将本章及 §0–§4 中全部�
 
 ### 9.8 HTTP 与持久化
 
-- 用户 API 前缀 `/api/v1`：项目级**只读查询端点**逐一挂载于 `/api/v1/projects/:projectId/...`（`/queue`、`/candidate`、`/patch`、`/diff`、`/audits`、`/findings`、`/reviewers`，其中 `/findings?scope=` 采用 `some` 有交集匹配，`/queue` 附带 `auditLease?`）；项目级**写操作**统一经指令信封端点 `POST /api/v1/projects/:projectId/commands` 提交（携带 `operation`、`payload`、`guard`、`idempotencyKey`，若请求同时带 `Idempotency-Key` 头则须与 body `idempotencyKey` 一致否则返回 422 `bad_request`；规范 `operation` 包含 `comments`、`comments-batch`、`comment-status`、`takeover`、`resume`、`finding-decision`、`approve`、`ai-fix`、`rebase`、`candidate-finalize`、`audit`、`audit-finalize`、`audit-release`、`reviewers-init`、`recovery-clear`（不受项目 `recovery_required` 写阻塞拦截）、`sync`，业务语义与 §6 对齐），另设定时计划管理 `/api/v1/projects/:projectId/audit-plans` 与节点自检 `POST /api/v1/test`。节点 API 前缀 `/node-api/v1`，分别鉴权。同源内嵌网关必须透传 `Idempotency-Key` 请求头。写操作受理与详情回源返回 202；版本、绑定、幂等或占用冲突返回 409；明确区分节点不可用与资源不存在。
+- 用户 API 前缀 `/api/v1`：项目级**只读查询端点**逐一挂载于 `/api/v1/projects/:projectId/...`（`/queue`、`/candidate`、`/patch`、`/diff`、`/audits`、`/findings`、`/reviewers`，其中 `/findings?scope=` 采用 `some` 有交集匹配，`/queue` 附带 `auditLease?`）；项目级**写操作**统一经指令信封端点 `POST /api/v1/projects/:projectId/commands` 提交（携带 `operation`、`payload`、`guard`、`idempotencyKey`，若请求同时带 `Idempotency-Key` 头则须与 body `idempotencyKey` 一致否则返回 422 `bad_request`；规范 `operation` 包含 `comments`、`comments-batch`、`comment-status`、`takeover`、`finding-decision`、`approve`、`ai-fix`、`rebase`、`candidate-finalize`、`audit`、`audit-finalize`、`audit-release`、`reviewers-init`、`recovery-clear`（不受项目 `recovery_required` 写阻塞拦截）、`sync`，业务语义与 §6 对齐），另设定时计划管理 `/api/v1/projects/:projectId/audit-plans` 与节点自检 `POST /api/v1/test`。节点 API 前缀 `/node-api/v1`，分别鉴权。同源内嵌网关必须透传 `Idempotency-Key` 请求头。写操作受理与详情回源返回 202；版本、绑定、幂等或占用冲突返回 409；明确区分节点不可用与资源不存在。
 - 中央数据库持久化账号、节点、项目、绑定、指令、事件与查询视图，附件存受控数据目录；节点运行时记录、租约与未确认回报存于本机 `DSH_HOME` 独立目录，严禁进入被审仓库。
 
 ### 9.9 正式发布后的双向滚动升级
@@ -1217,9 +1217,9 @@ Host 必须在每次启动及阶段派发时，将本章及 §0–§4 中全部�
   - `DELETE` 同路径（返回 `{deleted: true}`）。
 - **调度窗口**：自计划时刻起最多等待 30 分钟；手动任务优先于未受理定时任务；过期未受理自动结束并记跳过。跨午夜归属起始本地日期；夏令时（DST）重复时刻取首次，不存在时刻当日跳过；窗口起止须可表示为四位年份 UTC 时间戳。修改/停用/删除计划仅撤回尚未受理的指令。
 - **统一执行流水线**：定时指令以 `projectId + planId + 本地日期` 生成唯一幂等键，由中央系统身份构造 `scheduledAudit: {scheduledAt, expiresAt}` 信封（用户请求禁止伪造），`note` 注入审查关注点。节点持锁预检完整检出、干净工作区与有效 `reviewers.yml` 后持久化租约并同步快照，**完全复用总调度与受租约阶段工具**（不设独立历史复查旁路）：
-  1. 先覆盖本轮范围内的开放问题、到期/满足条件的 `defer` 项及 `awaiting_verification` 项；
+  1. 先覆盖本轮范围内的开放问题、到期/满足条件的 `open (pause != null)` 暂停项及 `(human_takeover, awaiting)` 项；
   2. 再执行全仓审查；
-  3. **严禁主动复查已程序修复关闭的 `approved` 问题**（仅在正常全仓扫描发现新代码证据时沿原记录重开）；外部完成项仅凭独立代码证据关闭为 `resolved`，仍存在回 `human_takeover`，未覆盖保持 `awaiting_verification`。
+  3. **严禁主动复查已程序修复关闭的 `closed (approved)` 问题**（仅在正常全仓扫描发现新代码证据时沿原记录重开）；外部完成项仅凭独立代码证据关闭为 `closed (external_verified)`，仍存在回 `(human_takeover, in_progress)`，未覆盖保持 `(human_takeover, awaiting)`。
   4. 收尾写入 `trigger: scheduled` 的 `audit.md` 并更新问题记录，全部补丁等待人工审核，随后按 §9.7 远端交付。
 
 ### 9.12 节点审查流程自检
@@ -1271,9 +1271,9 @@ Host 必须在每次启动及阶段派发时，将本章及 §0–§4 中全部�
 | **I3** | 独立版本与账本 | `record_revision` 为独立正整数；`patches[].id` 与 `repair_attempts[].id` 各自从 `1` 连续递增，补丁文件名与 `patches[].id` 一致，不要求与 `record_revision` 相等。 |
 | **I4** | 补丁不可变与摘要 | `patches[]` 中每项文件真实存在、`sha256` 必填且与文件原始字节严格一致，永不覆盖或删除；纯文字问题允许空账本。新待审补丁须通过只读预检，历史补丁不强求当前基线可应用。 |
 | **I5** | 目标路径覆盖 | `target_files` 非空、唯一且合法，必须覆盖所有当前有效方案补丁的触及路径以及全部非冻结观察的证据路径（`status == rejected` 期间因冻结负向记忆指纹而在拒绝后追加的观察证据路径不受此覆盖强制约束）。 |
-| **I6** | 方案互斥与名额 | `options[]` 长度在 `0..2`：`repair` 为 `1..2`，`confirm`/`deferred` 为 `0`。`option_id` 唯一稳定、退役不复用（无状态读校验核验 `approval_history[].option_id` 与 `current_patch` 不复用，往期未获批备选 `option_id` 的退役不复用在写入/重开/发布时对照历史 `patches[]` 强制拦截）；`current_patch` 指向本方案真实账本项（且非 `approval_history[]` 中已随往期批准落地的旧补丁）；每项 `gate_checks` 非空。修订仅追加补丁、不破坏另一方案。 |
-| **I7** | 分类与依赖 | `issue_kind` 为 `repair / confirm / deferred`；`depends_on` 仅在 `deferred` 时为非空 `finding_id` 且不得自依赖，其余固定 `null`；禁止产生顺序应用补丁链。 |
-| **I8** | 状态与快照同步 | 当前 `status == approved` 当且仅当 `approval != null`；`status == rejected` 当且仅当 `rejection != null`（且与最新有效 `accept_as_is` 决定同步）；两者互斥。重开时原 `approval` 必须转存 `approval_history[]`，旧历史与决定永不丢失。 |
+| **I6** | 方案互斥与名额 | `options[]` 长度在 `0..2`：`repair` 为 `1..2`，`confirm` 为 `0`。`option_id` 唯一稳定、退役不复用（无状态读校验核验 `approval_history[].option_id` 与 `current_patch` 不复用，往期未获批备选 `option_id` 的退役不复用在写入/重开/发布时对照历史 `patches[]` 强制拦截）；`current_patch` 指向本方案真实账本项（且非 `approval_history[]` 中已随往期批准落地的旧补丁）；每项 `gate_checks` 非空。修订仅追加补丁、不破坏另一方案。 |
+| **I7** | 分类与依赖 | `issue_kind` 为 `repair / confirm`；`depends_on` 仅在 `confirm` 时可为非空 `finding_id` 且不得自依赖，`repair` 固定 `null`；禁止产生顺序应用补丁链。 |
+| **I8** | 状态与专属子字段同步 | 4 业务主状态与专属顶层字段严格双向互斥：`open` 仅允许 `pause`（非空当且仅当 `decisions[]` 最新非 `add_repair_hint` 处置为 `defer` 且字段同步）；`human_takeover` 必填 `verification`（`awaiting` 时最新处置须为 `external_completed`）；`rejected` 当且仅当 `rejection != null`（与最新 `accept_as_is` 同步）；`closed` 必填 `resolution`（`approved` 当且仅当 `approval != null`；`external_verified` 须 `approval == null` 且存在 `verdict == resolved` 观察）。重开时原 `approval` 必须转存 `approval_history[]`，旧历史与决定永不丢失。 |
 | **I9** | 批准与提交信息 | 当前 `approval.gate_checks` 等于所选方案门禁，`gate_results` 顺序一一对应、退出码全为 `0`、耗时非负有限；须绑定 `option_id / patch_id / record_revision / patch_sha256 / repair_attempt_id / base_revision` 及对应成功 `repair_attempts`。`approval_history[]` 仅校验历史快照自身结构完整与引用补丁/尝试存在，不要求与当前 `options[]` 一致。有方案或批准前 `commit_message` 非空且首行等于 `title`；纯文字零补丁允许 `null`。 |
 | **I10** | 人工判断精确覆盖 | `human_decisions[].id` 唯一非空；批准时 `confirmed_decisions` 与 `waived_decisions` 互不相交、内部无重、并集精确等于当前 `human_decisions`，每项 waive 理由非空。 |
 | **I11** | 评论归属与锚点 | `comments[].id` 唯一，`revision` 指向评论提交前的已有 `record_revision`。行内评论必填真实归属一致的 `option_id / patch_id`、非空 `file`、`line > 0`、合法 `side`（可选合法 `anchor`）；总体评论固定 `file=""`、`line=0` 且省略 `side / anchor / option_id / patch_id`。严禁混用不同方案的行内意见。 |
@@ -1281,11 +1281,11 @@ Host 必须在每次启动及阶段派发时，将本章及 §0–§4 中全部�
 | **I13** | 时间戳单调与 UTC | 所有时间戳含时区且可解析；每次共享写入（含审查发布）严格递增 `updated_at`；`audit_id` 14 位时间戳与 `created_at` 的 UTC 秒级时刻一致。 |
 | **I14** | 往返保真与不可篡改 | 未知顶层与嵌套键在读写往返中完整保留；补丁原始字节不做规范化；已有观察、人类评论原文与人工决定不得被自动覆盖或改写。 |
 | **I15** | 档案纯索引 | `audit.md` 的 `issues[]` 仅保存唯一、真实存在且证据落在 `scope` 内的目录 ID（`YYYY-MM/<slug>`），正文仅含唯一插件核验块，不复制可编辑问题/方案/处置事实。 |
-| **I16** | 状态机与补丁封禁 | `changes_requested` 不由未解决评论派生；`repair_failed` 新增评论保持 `repair_failed`；`/resume` 仅适用于 `changes_requested`；凡曾 `verification_failed` 的 `(option_id, patch_id)` 永久禁止再次作为批准目标；单方案或全失败的 `repair_failed` 禁止 `resume_review` 退回 `pending`。 |
+| **I16** | 状态机、评论保护与补丁封禁 | 仅 `status == open` 且 `pause == null` 允许 `/approve`；存在当前周期未解决总体评论或所选方案未解决行内评论时，须显式传 `acknowledgeUnresolvedComments: true` 否则拒绝；凡曾 `verification_failed` 的 `(option_id, patch_id)` 永久禁止再次作为批准目标；`(human_takeover, awaiting)` 仅允许带非空理由的 `human_takeover` 撤回；Mode B 与审查更新严禁篡改既有 `open.pause`。 |
 | **I17** | 审查完整 Harness | 总调度委派独立初审、复核与方案 Agent，共享真实项目 cwd 与完整 Harness 能力（不预裁源码、不以最终 JSON 上限拒绝工具事件流）；外部执行器不可用时可降级至本 Harness 独立子代理。 |
 | **I18** | 审查不应用与强还原 | 审查及 Mode A/B 提案不应用待审补丁验证修复、不执行修复门禁、不建修复基线副本、不执行 VCS 历史写操作；遵循「软引导 + Host 强还原」策略（优先写 `.ai-review/` 与 `.ai-review/.tmp/`），由 Agent 将有效证据归档至 `evidence/`，Host 在每个子阶段交接及整轮收尾前核验进程停止、校验证据并彻底还原全部非 `.ai-review/` 改动且清空 `.ai-review/.tmp/`（不占用或清理业务仓自带且被 VCS 忽略的 `.tmp/`）。 |
-| **I19** | 获批合并与冲突解决边界 | 批准由 Host 基于 `patches[].base_revision` 构造临时补丁提交并执行原生 Git / SVN 外部纯元数据影子 Git 三方合并；仅在合并真实冲突时唤起 Mode C 在项目工作区解决冲突（禁改 `.ai-review/`，禁执行 VCS `commit / merge / push / 切分支 / svn switch / svn update`）。`equivalent` 须过 Host 范围硬护栏（`postVcsState === preVcsState`、无残留冲突、净改动 `⊆ approvedPatchPaths`）方可直接门禁并单次原子提交落回原生 VCS；否则先导出新补丁再中止合并还原重审，严重违例直接还原报 `RUNNER_FAILED`。成功直接关闭不加复核；门禁失败中止合并还原记 `repair_failed` 且零 Agent 重试；进程树未确认停止或还原/提交结果不明进 `RECOVERY_REQUIRED`。 |
-| **I20** | 外部处理证据关闭 | `human_takeover`、`add_repair_hint`、`external_completed`（`awaiting_verification`）与后续独立代码证据确认的 `resolved` 严格分离；反馈完成本身绝不关闭问题。 |
+| **I19** | 获批合并与冲突解决边界 | 批准由 Host 基于 `patches[].base_revision` 构造临时补丁提交并执行原生 Git / SVN 外部纯元数据影子 Git 三方合并；仅在合并真实冲突时唤起 Mode C 在项目工作区解决冲突（禁改 `.ai-review/`，禁执行 VCS `commit / merge / push / 切分支 / svn switch / svn update`）。`equivalent` 须过 Host 范围硬护栏（`postVcsState === preVcsState`、无残留冲突、净改动 `⊆ approvedPatchPaths`）方可直接门禁并单次原子提交落回原生 VCS；否则先导出新补丁再中止合并还原返 `FALLBACK_TO_OPEN` 重审，严重违例直接还原报 `RUNNER_FAILED`。成功直接关闭为 `closed (approved)` 不加复核；门禁失败中止合并还原、写 `repair_attempts[]` 永久封禁该补丁并返工具结果 `REPAIR_FAILED`（业务保持 `open`）且零 Agent 重试；进程树未确认停止或还原/提交结果不明进 `RECOVERY_REQUIRED`。 |
+| **I20** | 外部处理证据关闭 | `(human_takeover, in_progress)`、`add_repair_hint`、`external_completed`（`(human_takeover, awaiting)`）与后续独立代码证据确认的 `closed (external_verified)` 严格分离；反馈完成本身绝不关闭问题。 |
 
 ### 10.2 标准验证命令与验收追踪矩阵
 
@@ -1302,15 +1302,15 @@ node scripts/run-tests.ts
 | --- | --- |
 | `AC-DATA-01` | `schema_version: 1` 必填/nullable、固定键序、`issue_kind`/`depends_on`/`approval_history`/`patches[].sha256`/`repair_attempts[].id`、小写 `slug`、未知嵌套键往返、非 `1` 版本拒绝；`I1`–`I16` 正反例全覆盖。 |
 | `AC-READ-01` | Git 与 SVN 未提交/修改内容仅标 `local`；同问题文件绑定同一 VCS 快照；`localOnly` 拒绝进详情；`broken` 仅经显式修复提交恢复。 |
-| `AC-STATE-01` | 覆盖 §4.1 全部 8 状态流转与防绕过：`accept_as_is` 同步写三字段并支持从 `human_takeover` 转入；`repair_failed` 评论保持 `repair_failed`、失败补丁永久封禁不受基线漂移或多步流转影响；双方案支持 `resume_review` 改选未失败方案；`defer` 解除恢复原状态；`approved`/`resolved` 重开清空旧活跃方案（`options[]`）、永久保留不可变补丁账本并转存 `approval_history`。 |
+| `AC-STATE-01` | 覆盖 §4.1 全部 4 主状态与子态流转及防绕过：`accept_as_is` 同步写 `status/rejection/decisions` 并支持从 `(human_takeover, in_progress)` 转入；未解决评论批准拦截与 `acknowledgeUnresolvedComments: true` 放行（跨周期重开不误拦往期总体评论）；失败补丁永久封禁不受基线漂移或多步流转影响、双方案另一未封禁方案可直接选批；`defer` 写入顶层 `pause` 且 `resume_review` 解除；`closed (approved / external_verified)` 重开清空旧活跃方案（`options[]`）、永久保留不可变补丁账本并转存 `approval_history`。 |
 | `AC-LOCK-01` | 冻结时钟与时钟回拨下所有写入口（含审查发布）均严格递增 `updated_at`；统一 `ConcurrencyGuard` 三字段任一变化均检测并拒写。 |
 | `AC-DECISION-01` | 精确覆盖 `human_decisions` 可批准；遗漏、未知、重复、交叉与空 waive 理由均拒绝。 |
 | `AC-APPROVE-01` | 同步重绑快照并重跑前置检查；门禁前后 `HEAD`、完整未截断脏文件表、业务快照、索引与提交树逐路径一致；全部批准均为单次原子提交落回原生 VCS 且不删补丁；提交版本由 §4.4 派生，多轮重开再批准不误报歧义；`ambiguous`/`unknown` 仅诊断。 |
 | `AC-APPROVE-MERGE-01` | 基于 `patches[].base_revision` 构造临时索引补丁提交并执行原生 Git / SVN 外部纯元数据影子 Git 三方合并；SVN 影子 Git 存放于项目外、按 `shadow_git.include_paths` 跳过大资源目录、不向 SVN 目录写 `.git`、`.svn` 与 `.git` 共存时 `auto` 阻断；Git/SVN 同文件独立修改支持任意顺序批准；非重叠变更自动合并，重叠冲突转 Mode C 或 `PATCH_CONFLICT`。 |
-| `AC-REPAIR-ASSIST` | 合并冲突唤起 Mode C（项目工作区解冲突、禁改 `.ai-review/`、禁 `commit/merge/push/切分支/svn switch/svn update`）：① `equivalent` 且 `postVcsState === preVcsState`、无冲突标记、改动 `⊆ approvedPatchPaths` 直接门禁并单次原子提交关闭；② `material_change` 或仅业务文件越界先导出新补丁（`base_revision` 写原生 VCS 基线）再中止合并还原回 `pending`；③ 擅自提交/切分支、触犯禁止路径、篡改 `.ai-review/` 或非法 JSON 直接还原报 `RUNNER_FAILED` 不出新补丁；④ 进程树未确认停止进入 `RECOVERY_REQUIRED / RESTORE_INCOMPLETE`。 |
-| `AC-REPAIR-FAILURE` | 无冲突合并与 Mode C 解决冲突后门禁失败均终止并等待进程树退出、中止合并还原业务改动、落盘 `repair_failed` 并永久封禁该补丁；即使 `autoFixOnFailure=true` 也零次调用 Agent；进程树未确认停止或还原/提交结果不明进 `RECOVERY_REQUIRED`。 |
+| `AC-REPAIR-ASSIST` | 合并冲突唤起 Mode C（项目工作区解冲突、禁改 `.ai-review/`、禁 `commit/merge/push/切分支/svn switch/svn update`）：① `equivalent` 且 `postVcsState === preVcsState`、无冲突标记、改动 `⊆ approvedPatchPaths` 直接门禁并单次原子提交关闭；② `material_change` 或仅业务文件越界先导出新补丁（`base_revision` 写原生 VCS 基线）再中止合并还原返 `FALLBACK_TO_OPEN`；③ 擅自提交/切分支、触犯禁止路径、篡改 `.ai-review/` 或非法 JSON 直接还原报 `RUNNER_FAILED` 不出新补丁；④ 进程树未确认停止进入 `RECOVERY_REQUIRED / RESTORE_INCOMPLETE`。 |
+| `AC-REPAIR-FAILURE` | 无冲突合并与 Mode C 解决冲突后门禁失败均终止并等待进程树退出、中止合并还原业务改动、写入 `repair_attempts[]` 永久封禁该补丁并返回 `REPAIR_FAILED`（业务保持 `open`）；即使 `autoFixOnFailure=true` 也零次调用 Agent；进程树未确认停止或还原/提交结果不明进 `RECOVERY_REQUIRED`。 |
 | `AC-RECOVERY-01` | Git 与 SVN（含远端探针）提交超时/中断模拟已提交、已证明未提交、结果不明三分支；`RECOVERY_REQUIRED` 阻断全部写操作、`sync` 与全部审查控制操作；`sync` 不明持久化阻塞；`recovery-clear` 必须同时核验业务区与 `.ai-review/` 干净且无进行中合并态才解锁；取消已提交任务返回真相，不明返回 `RECOVERY_REQUIRED`；浅克隆与 Merge 派生不阻塞。 |
-| `AC-API-01` | 全部读写操作覆盖 400/403/404/409/412/422 边界；全部 11 个问题写操作统一 `{id, ...guard}`；`findings?scope=` 统一 `some` 匹配；`reviewers-init`、`recovery-clear` 可用；废止的纯本地端点与旧端点不可达；任务日志绝对偏移与截断重置及可选 `stage`；批量评论全有或全无；分方案 `patchCheck` 异步预检与 8 状态 `counts`。 |
+| `AC-API-01` | 全部读写操作覆盖 400/403/404/409/412/422 边界；全部 9 个问题写操作统一 `{id, ...guard}`；`findings` 统一复用 `filterFindingViews` 与 `some` 匹配；`reviewers-init`、`recovery-clear` 可用；废止的纯本地端点与 `/resume` 等旧端点不可达；任务日志绝对偏移与截断重置及可选 `stage`；批量评论全有或全无；分方案 `patchCheck` 异步预检与 4 状态 `counts`。 |
 | `AC-SECURITY-01` | 路径穿越、绝对路径、反斜杠、VCS 管理路径、二进制/重命名越界、禁止目录与符号链接逃逸均拒绝；批准页内展开面板完整明文展示门禁命令（无白名单弹窗、无遮罩弹窗）。 |
 | `AC-AUDIT-01` | 同秒档案不覆盖、UTC 时间一致、唯一核验块；`audit.md.issues` 为 `YYYY-MM/<slug>` 且证据全部落在 `scope` 内（`every`）、不复制事实；纯文字/Deferred/既有问题更新均可发布；既有 `rejected` 问题追加实质新证据观察时冻结指纹字段与原方案；任何配置下审查均不跑修复门禁。 |
 | `AC-ROUTING-01` | `paths`/`tags` AND 逻辑、无效规则、去重、决胜与 `default_owner` 全覆盖；缺失 `reviewers.yml` 在审查启动前前置阻断并可通过 `/reviewers/init` 初始化；已有问题保留当前共享 Owner；`max_anti_patterns` 等历史未知键向后忽略。 |
@@ -1321,8 +1321,8 @@ node scripts/run-tests.ts
 | `AC-ISSUE-OPTIONS` | `A001/B002` 后修订 `A003`，记录版本独立、B 不变、原字节 `sha256` 校验；派发携带身份且登记前拦截缺失/错误 `optionId`，修正重交不占死 2 个方案名额。 |
 | `AC-ISSUE-APPROVAL` | 显式绑定 `optionId`、`patchId`、`record_revision` 与 `sha256`；拒绝过时选择、已封禁失败补丁与纯文字申请程序应用；批准关闭后同问题其他备选不可再批。 |
 | `AC-ISSUE-HISTORY` | 程序修复成功直接关闭不加复核、保留全部补丁，Git/SVN 正确派生业务提交；重开后再次批准可分别定位。 |
-| `AC-ISSUE-EXTERNAL` | `human_takeover` → `add_repair_hint` → `external_completed`（`awaiting_verification`）→ 后续独立代码证据 `resolved` 全链路留痕；支持 `human_takeover → accept_as_is` 与 `awaiting_verification → human_takeover` 撤回；反馈本身不关闭。 |
-| `AC-UI-01` | 中央 Web 队列分方案 `patchCheck`、8 状态 `counts`、`auditLease` 横幅（含收尾与释放）与徽标；详情按决策顺序展示、Frontmatter 判断项、页内展开审批确认面板（无遮罩弹窗与额外 `gateConsent` 勾选、全量明文门禁）、失败补丁封禁标识、`repair_failed` 无自动重试按钮、派生提交、6 步结构化进度条与 `ApprovalOutcome` / 远端交付状态准确渲染。 |
+| `AC-ISSUE-EXTERNAL` | `(human_takeover, in_progress)` → `add_repair_hint` → `external_completed`（`verification: awaiting`）→ 后续独立代码证据 `closed (external_verified)` 全链路留痕；支持 `(human_takeover, in_progress) → accept_as_is` 与 `(human_takeover, awaiting) → human_takeover` 撤回；反馈本身不关闭。 |
+| `AC-UI-01` | 中央 Web 队列分方案 `patchCheck`、4 状态 `counts`、`health: 'broken'` 损坏告警、`auditLease` 横幅（含收尾与释放）与子态徽标；详情按决策顺序展示、Frontmatter 判断项、页内展开审批确认面板（无遮罩弹窗与额外 `gateConsent` 勾选、全量明文门禁、未解决评论必勾选确认）、失败补丁封禁标识与无自动重试按钮、派生提交、6 步结构化进度条与 `ApprovalOutcome` / 远端交付状态准确渲染。 |
 | `AC-PROMPT-01` | 提示词完整展开适用规则无内部章节引用；Mode A/B/C 权限与提示词严格分离；不预注入历史拒绝列表，覆盖两阶段 `queryAuditHistory` 纪律、9 类 `audit_type`、「软引导 + Host 强还原」指引与不可信仓库内容防护。 |
 | `AC-RUNNER-01` | `dsh / manual / external` 与 `stageExecutors`（含 `[]` 强制禁用外部 CLI）降级本 Harness 子代理、有限超时、取消与主进程退出后后代进程树清理均验证。 |
 | `AC-RETRY-01` | 非撞车返回 `COMMIT_FAILED`，真实撞车耗尽返回 `MAX_RETRIES_EXCEEDED`，重试前还原，受理后新重复返回 `DUPLICATE_CANDIDATE`，`sync` 与事务互斥。 |

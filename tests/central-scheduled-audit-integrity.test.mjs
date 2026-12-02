@@ -38,7 +38,8 @@ test('D10：loadAuditHistory 过滤 approved 不进入待查列表，保留 awai
         review: {
             findingId: 'approved-item',
             baseRevision: JSON.stringify(base),
-            status: 'approved',
+            status: 'closed',
+            resolution: 'approved',
             recordRevision: 2,
             repairAttempts: `[{id: 1, option_id: opt-a, patch_id: 1, base_revision: ${JSON.stringify(base)}, actor: tester, at: "2026-11-17T09:00:00Z", apply_mode: program_strict, result: applied, restored: false, evidence: "ok"}]`,
             approval: `{option_id: opt-a, patch_id: 1, record_revision: 1, repair_attempt_id: 1, base_revision: ${JSON.stringify(base)}, patch_sha256: "${sha}", approved_by: tester, approved_at: "2026-11-17T09:00:00Z", gate_checks: ["node --version"], gate_results: [{command: "node --version", exit_code: 0, duration_ms: 1}], confirmed_decisions: [], waived_decisions: []}`,
@@ -48,7 +49,8 @@ test('D10：loadAuditHistory 过滤 approved 不进入待查列表，保留 awai
         review: {
             findingId: 'awaiting-item',
             baseRevision: JSON.stringify(base),
-            status: 'awaiting_verification',
+            status: 'human_takeover',
+            verification: 'awaiting',
             decisions:
                 '[{action: human_takeover, actor: tester, at: "2026-11-17T09:00:00Z", reason: "人工"}, {action: external_completed, actor: tester, at: "2026-11-17T10:00:00Z", reason: "已修"}]',
         },
@@ -239,7 +241,7 @@ test('SPEC §5.3 软引导 + Host 强还原：定时扫描退出前强制还原�
     );
 });
 
-test('定时审查使用受信 reviewers.yml，并将合法 schema1 候选以 pending 交付', async (t) => {
+test('定时审查使用受信 reviewers.yml，并将合法 schema1 候选以 open 交付', async (t) => {
     const { git, result, remoteHead } = await setup(t, 'trusted-reviewers');
     assert.equal(result.outcome.status, 'COMMITTED', JSON.stringify(result.outcome));
     assert.equal(result.delivery.state, 'delivered');
@@ -249,7 +251,7 @@ test('定时审查使用受信 reviewers.yml，并将合法 schema1 候选以 pe
     assert.deepEqual(report.meta.issues, ['2026-10/20261031-math-fix']);
     assert.match(
         git('show', 'HEAD:.ai-review/2026-10/20261031-math-fix/review.md'),
-        /status: pending/,
+        /status: open/,
     );
     assert.match(git('show', 'HEAD:src/math.js'), /=> a - b/);
 });

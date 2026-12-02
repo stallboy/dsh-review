@@ -178,7 +178,10 @@ function candidateFixture() {
         recordRevision: 2,
         updatedAt: 'now',
         owner: '张三',
-        status: 'pending',
+        status: 'open',
+        pause: null,
+        verification: null,
+        resolution: null,
         issueKind: 'repair',
         priority: 'P2',
         comments: [],
@@ -281,6 +284,7 @@ function candidateFixture() {
         time: (item) => item,
         s: {},
         evaluateHumanDecisions: protocol.evaluateHumanDecisions,
+        blockingUnresolvedCommentsForOption: protocol.blockingUnresolvedCommentsForOption,
     });
     vm.runInContext(script, context);
     const nodes = (node) =>

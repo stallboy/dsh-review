@@ -16,11 +16,12 @@ import {
     validateSafeBusinessPath,
 } from './invariants.js';
 import {
+    allOptionsBanned,
     applyIssueDecision,
     bannedOptionPatches,
     COMMENTABLE_STATUSES,
     formatPatchFilename,
-    isDeferred,
+    hasFailedAttempt,
     nextUpdatedAt,
     resolveOptionSelection,
     type IssueDecisionRequest,
@@ -186,14 +187,10 @@ export interface BusinessBaseCheck {
 
 export function emptyStatusCounts(): Record<ReviewStatus, number> {
     return {
-        pending: 0,
-        changes_requested: 0,
-        approved: 0,
-        rejected: 0,
-        repair_failed: 0,
+        open: 0,
         human_takeover: 0,
-        awaiting_verification: 0,
-        resolved: 0,
+        rejected: 0,
+        closed: 0,
     };
 }
 
@@ -213,7 +210,10 @@ function emptyFrontmatter(): ReviewFrontmatter {
         owner: '',
         tags: [],
         ticket: null,
-        status: 'pending',
+        status: 'open',
+        pause: null,
+        verification: null,
+        resolution: null,
         targetFiles: [],
         recordRevision: 1,
         patches: [],
@@ -532,7 +532,13 @@ export class ReviewStore {
                     dependsOn: meta.dependsOn,
                     priority: meta.priority,
                     owner: meta.owner,
-                    status: 'broken',
+                    health: 'broken',
+                    status: null,
+                    pause: null,
+                    verification: null,
+                    resolution: null,
+                    hasFailedAttempt: false,
+                    allOptionsBanned: false,
                     tags: meta.tags,
                     ticket: meta.ticket,
                     currentRevision: meta.recordRevision,
@@ -546,7 +552,6 @@ export class ReviewStore {
                     humanJudgmentDeclared: candidate.humanJudgmentDeclared,
                     isBaseBehind: false,
                     lastFeedback: '',
-                    deferred: false,
                     options: [],
                     parseError: candidate.parseError,
                     ...flags,
@@ -595,9 +600,7 @@ export class ReviewStore {
                 ? `${lastComment.author}: ${lastComment.content.slice(0, 80)}`
                 : '';
             const updatedMs = Date.parse(meta.updatedAt);
-            const isActiveOpen = ['pending', 'changes_requested', 'repair_failed'].includes(
-                meta.status,
-            );
+            const isActiveOpen = meta.status === 'open';
             const isStale =
                 !flags.local &&
                 isActiveOpen &&
@@ -625,7 +628,13 @@ export class ReviewStore {
                 dependsOn: meta.dependsOn,
                 priority: meta.priority,
                 owner: meta.owner,
+                health: 'ok',
                 status: meta.status,
+                pause: meta.pause ? { ...meta.pause } : null,
+                verification: meta.verification,
+                resolution: meta.resolution,
+                hasFailedAttempt: hasFailedAttempt(meta),
+                allOptionsBanned: allOptionsBanned(meta),
                 tags: [...meta.tags],
                 targetFiles: [...meta.targetFiles],
                 ticket: meta.ticket,
@@ -640,7 +649,6 @@ export class ReviewStore {
                 humanJudgmentDeclared: candidate.humanJudgmentDeclared,
                 isBaseBehind: behind,
                 lastFeedback,
-                deferred: isDeferred(meta),
                 options: optionSummaries,
                 ...(isStale ? { isStale: true } : {}),
                 ...(duplicateOf ? { duplicateOf } : {}),
@@ -1000,12 +1008,10 @@ export class ReviewStore {
             added.push(comment);
         }
 
-        // SPEC §4.1：pending 新增未解决评论变 changes_requested；repair_failed 保持 repair_failed！
-        const nextStatus: ReviewStatus =
-            meta.status === 'pending' ? 'changes_requested' : meta.status;
+        // SPEC §4.1：新增评论保持 status: open（不切换主状态，审批时通过 acknowledgeUnresolvedComments 保护）。
         const nextMeta: ReviewFrontmatter = {
             ...meta,
-            status: nextStatus,
+            status: 'open',
             recordRevision: meta.recordRevision + 1,
             updatedAt: at,
             comments: allComments,
@@ -1070,41 +1076,13 @@ export class ReviewStore {
         this.assertWritableSharedCandidate(detail);
         const meta = detail.candidate.meta;
         this.checkGuard(meta, guard);
-        if (meta.status === 'approved' || meta.status === 'resolved') {
+        if (meta.status === 'closed') {
             throw new ApiError(409, 'conflict', `已关闭状态（${meta.status}）不允许接管`);
         }
         const at = nextUpdatedAt(meta.updatedAt, now);
         const nextMeta: ReviewFrontmatter = {
             ...meta,
             owner,
-            recordRevision: meta.recordRevision + 1,
-            updatedAt: at,
-        };
-        return this.write({ ...detail.candidate, meta: nextMeta }, { touchUpdatedAt: false });
-    }
-
-    /** SPEC §4.1：/resume 仅用于 Owner 将 changes_requested 转回 pending，不得用于 repair_failed。 */
-    async resume(
-        id: string,
-        guard: ConcurrencyGuard,
-        source?: CandidateSource,
-        now: Date = new Date(),
-    ): Promise<ReviewCandidate> {
-        const detail = await this.get(id, null, source);
-        this.assertWritableSharedCandidate(detail);
-        const meta = detail.candidate.meta;
-        this.checkGuard(meta, guard);
-        if (meta.status !== 'changes_requested') {
-            throw new ApiError(
-                409,
-                'conflict',
-                `/resume 仅适用于 changes_requested 状态（当前为 ${meta.status}）`,
-            );
-        }
-        const at = nextUpdatedAt(meta.updatedAt, now);
-        const nextMeta: ReviewFrontmatter = {
-            ...meta,
-            status: 'pending',
             recordRevision: meta.recordRevision + 1,
             updatedAt: at,
         };
@@ -1157,7 +1135,10 @@ export class ReviewStore {
         const at = nextUpdatedAt(candidate.meta.updatedAt, input.now ?? new Date());
         const nextMeta: ReviewFrontmatter = {
             ...candidate.meta,
-            status: 'approved',
+            status: 'closed',
+            pause: null,
+            verification: null,
+            resolution: 'approved',
             recordRevision: candidate.meta.recordRevision + 1,
             updatedAt: at,
             repairAttempts: [...candidate.meta.repairAttempts, input.attempt],
@@ -1176,7 +1157,7 @@ export class ReviewStore {
         const at = nextUpdatedAt(candidate.meta.updatedAt, now);
         const nextMeta: ReviewFrontmatter = {
             ...candidate.meta,
-            status: 'repair_failed',
+            status: 'open',
             recordRevision: candidate.meta.recordRevision + 1,
             updatedAt: at,
             repairAttempts: [...candidate.meta.repairAttempts, attempt],

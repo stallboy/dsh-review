@@ -206,7 +206,7 @@ test('Git 在提交探针时切换到同 SHA 的另一分支，审批不推进�
     assert.equal(second.status, 'RECOVERY_REQUIRED', JSON.stringify(second));
     assert.equal(call('rev-parse', original).trim(), first.commitRevision);
     assert.equal(call('rev-parse', 'refs/heads/same-sha-after-gates').trim(), first.commitRevision);
-    assert.match(call('show', 'HEAD:.ai-review/2026-11/second/review.md'), /^status: pending$/m);
+    assert.match(call('show', 'HEAD:.ai-review/2026-11/second/review.md'), /^status: open$/m);
 });
 
 test('Git 审批保留状态干净但尚未完成的用户合并', async (t) => {

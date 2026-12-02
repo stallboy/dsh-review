@@ -369,7 +369,7 @@ test('Phase 2B: 真机 SVN 外部影子 Git 乱序合并（含新增/删除/二�
         },
     });
     assert.equal(modeCCalled, false);
-    assert.equal(resMismatch.status, 'FALLBACK_TO_PENDING', JSON.stringify(resMismatch));
+    assert.equal(resMismatch.status, 'FALLBACK_TO_OPEN', JSON.stringify(resMismatch));
     assert.equal(resMismatch.reason, 'PATCH_CONFLICT');
 });
 

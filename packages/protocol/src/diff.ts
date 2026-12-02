@@ -3,7 +3,8 @@
  * 零运行时依赖（仅标准 TextEncoder/TextDecoder），可同时在 Node、plugin client（esbuild IIFE）与 central web（Vite）中直接复用。
  */
 
-import type { PatchFileStat, PatchStats, ReviewComment } from './review.js';
+import type { ReviewComment } from './domain.js';
+import type { PatchFileStat, PatchStats } from './views.js';
 
 /** 统一差异中单行的语义类型：上下文、新增、删除或 hunk/二进制元信息行。 */
 export type UnifiedDiffLineKind = 'context' | 'add' | 'del' | 'meta';

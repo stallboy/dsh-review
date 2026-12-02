@@ -116,7 +116,9 @@ export function Tasks() {
                       operation === 'recover'
                           ? {
                                 confirmStopped,
-                                ...(discardUnpublishedAudit ? { discardUnpublishedAudit: true } : {}),
+                                ...(discardUnpublishedAudit
+                                    ? { discardUnpublishedAudit: true }
+                                    : {}),
                             }
                           : {},
                   ),
@@ -325,7 +327,8 @@ export function Tasks() {
                                                     setDiscardUnpublishedAudit(event.target.checked)
                                                 }
                                             />
-                                            同时放弃并清理本轮未交付的审查中间目录（仅限本轮 .ai-review/audits 与 .ai-review/.tmp）
+                                            同时放弃并清理本轮未交付的审查中间目录（仅限本轮
+                                            .ai-review/audits 与 .ai-review/.tmp）
                                         </label>
                                     )}
                                     <div className={s.actions}>

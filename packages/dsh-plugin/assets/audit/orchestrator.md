@@ -19,10 +19,10 @@ Host 绑定本轮基线、范围、可用执行器与截止时间。用户关注
 ## 1. 查阅待跟进历史、覆盖历史项并派发初审（`scan`）
 
 - 将 `focus` 拆成可核对的覆盖目标，记录每条 `extraRequirements` 的原始索引与适用阶段。
-- **阶段一历史查阅**：当 `history.counts` 任一计数大于 0 时，先调用 `queryAuditHistory` 查阅本轮范围内的待跟进项（`awaiting_verification`、`defer`、`human_takeover`、`undecided`；支持按 `module`、`pathPrefix`、`limit`、`offset` 分页翻阅，必要时用 `findingId` 查看单条全文），**严禁主动复查已程序修复关闭的 `approved` / `resolved` 问题**（仅在正常全仓扫描发现新代码证据时沿原记录重开）。
-- **定时审查前置顺序（`trigger == "scheduled"`）**：完全复用总调度与受租约阶段工具，不设独立历史复查旁路。若本轮范围内存在开放问题（`open > 0`）、到期/带条件延期项（`dueDeferred > 0`）或待核验外部完成项（`awaitingVerification > 0`）：
+- **阶段一历史查阅**：当 `history.counts` 任一计数大于 0 时，先调用 `queryAuditHistory` 查阅本轮范围内的待跟进项（`status="open"` 含暂停项 `paused=true`、`status="human_takeover"` 含 `verification="awaiting"`；支持按 `module`、`pathPrefix`、`limit`、`offset` 分页翻阅，必要时用 `findingId` 查看单条全文），**严禁主动复查已程序修复关闭的 `closed`（`approved` / `external_verified`）问题**（仅在正常全仓扫描发现新代码证据时沿原记录重开）。
+- **定时审查前置顺序（`trigger == "scheduled"`）**：完全复用总调度与受租约阶段工具，不设独立历史复查旁路。若本轮范围内存在开放问题（`open > 0`）、到期/带条件暂停项（`duePaused > 0`）或待核验外部完成项（`awaitingVerification > 0`）：
   1. 必须先调用 `queryAuditHistory` 梳理全部历史待跟进项；
-  2. 对本轮范围内的全部 `awaiting_verification` 外部完成项，**先于全仓 `scan` 逐条派发独立 `runAuditStage(stage="verify", subjectId="<findingId>")`** 完成当前基线代码证据核验（同时规划开放问题与到期 `defer` 项的本轮跟进覆盖）；外部完成项仅凭独立代码证据关闭为 `resolved`，仍存在退回 `human_takeover`（结论 `confirmed`），未覆盖保持 `awaiting_verification`（结论 `unverified` 并附具体理由）；
+  2. 对本轮范围内的全部 `(human_takeover, awaiting)` 外部完成项，**先于全仓 `scan` 逐条派发独立 `runAuditStage(stage="verify", subjectId="<findingId>")`** 完成当前基线代码证据核验（同时规划开放问题与到期暂停项的本轮跟进覆盖）；外部完成项仅凭独立代码证据关闭为 `closed (external_verified)`（结论 `resolved`），仍存在退回 `human_takeover (in_progress)`（结论 `confirmed`），未覆盖保持 `human_takeover (awaiting)`（结论 `unverified` 并附具体理由）；
   3. 完成上述历史待跟进项前置覆盖后，**再派发全仓初审（`scan`）**。
 - **手动审查（`trigger == "manual"`）**：完成阶段一历史查阅后即可直接派发 `scan`，再逐条对初审线索与待核验外部完成项派发独立 `verify`。
 - 通过 `runAuditStage(stage="scan")` 派发初审：要求子 Agent 在当前工作目录自主建立代码地图，识别实际入口、主业务链、关键状态变化与保护逻辑，按目标场景收集线索，报告 `coverage` 与 `limits`。报告 `scope` 仅限制正式问题归属，不限制读取范围。
@@ -31,10 +31,10 @@ Host 绑定本轮基线、范围、可用执行器与截止时间。用户关注
 
 ## 2. 逐条派发独立复核（`verify`）
 
-- 为每条拟纳入正式结论的新线索（以及手动审查中尚未核验的 `awaiting_verification` 外部完成项；定时审查中 `awaiting_verification` 项须在第 1 步先于全仓 `scan` 优先派发），单独派发 `runAuditStage(stage="verify")`。
+- 为每条拟纳入正式结论的新线索（以及手动审查中尚未核验的 `human_takeover (awaiting)` 外部完成项；定时审查中此类待核验项须在第 1 步先于全仓 `scan` 优先派发），单独派发 `runAuditStage(stage="verify")`。
 - 优先选择与该线索初审不同的可用执行器（若外部执行器不可用，自动选用本 Harness 独立子代理 `dsh-subagent`）；同一执行器也由 Host 独立拉起全新上下文。
 - Host 只向复核子 Agent 提供中性场景、线索导航与适用业务预期，绝不传递初审推理、拟定等级、修法或历史拒绝理由。
-- 只有 Host 返回 `confirmed` 且通过基线行号/原文核验的线索才能纳入正式发现；`refuted`、`insufficient_evidence` 与未执行项如实写入覆盖说明。对 `awaiting_verification` 项须经独立 `verify` 核验后方可在 `reviewedFindings` 中给出 `resolved` / `confirmed` 结论。
+- 只有 Host 返回 `confirmed` 且通过基线行号/原文核验的线索才能纳入正式发现；`refuted`、`insufficient_evidence` 与未执行项如实写入覆盖说明。对 `human_takeover (awaiting)` 项须经独立 `verify` 核验后方可在 `reviewedFindings` 中给出 `resolved` / `confirmed` 结论。
 
 ## 3. 历史拒绝核对、定级分流与派发方案（`patch`）
 
@@ -44,8 +44,7 @@ Host 绑定本轮基线、范围、可用执行器与截止时间。用户关注
   - Host 在 `publishAuditArtifacts` 时同样会对新发现前置执行阻止窗口内的确定性指纹查重。
 - 根据已核验的触发条件、实际后果与影响范围定级（P0–P3），按生效规则分流为：
   - `repair`（A 类，可局部收敛且能自证修复）：交付置信度最高的 1–2 个互斥完整补丁方案；
-  - `confirm`（B 类，需人类拍板或无法安全自证）：零补丁，交付可直接交给外部执行人的完整文字方案；
-  - `deferred`（受限于前置问题先落地）：零补丁，声明稳定前置 `dependsOn`（禁止形成顺序应用补丁链）。
+  - `confirm`（B 类，需人类拍板、无法安全自证，或受限于未关闭前置问题先落地）：零补丁，交付可直接交给外部执行人的完整文字方案；存在前置依赖时声明稳定前置 `dependsOn`（禁止形成顺序应用补丁链）。
 - 派发 `runAuditStage(stage="patch")` 时：
   - 每个方案限定具体 `allowedPaths`、`acceptance` 与非空 `gateCommands`（命令在获批后以明文展示并运行，无额外白名单拦截）；
   - 同一 `subjectId` 最多允许 2 个互斥完整方案，且各自指定稳定且未退役的 `optionId`（跨轮更新既有问题时必须显式复用既有 `findingId` 与目标 `optionId` 或新有效 `optionId`）；
@@ -57,7 +56,7 @@ Host 绑定本轮基线、范围、可用执行器与截止时间。用户关注
   - `scan` 返回大量线索时，立即结合剩余窗口估算可执行核验条数，优先核验高风险（P0/P1/P2）线索，对同模块/同根因弱线索可使用 `verify.task.items`（1–3 条小批量）提速，其余线索如实记入 `coverage` 说明未核验；
   - 当 `clock.shouldWrapUp == true`（剩余不足 25 分钟）时，立即停止新的可选 `verify`/`patch` 扩展，整理已确认发现调用 `publishAuditArtifacts`；剩余不足 10 分钟时 Host 将拒绝新派发 `patch`。
 - 若外部专业执行器认证或调用失败（返回的 `circuitOpenRunners` 标明本轮已熔断），切勿重复派发同一失败执行器，改选其他可用执行器或按节点降级策略处理；若全部确认发现来自单执行器自审自核，在 `coverage` 中如实披露独立性降级。
-- 至少完成一次初审（且当本轮范围存在历史记录时已至少调用一次 `queryAuditHistory`）并结束全部子阶段后，调用 `publishAuditArtifacts` 交付全部已确认发现、覆盖说明、额外要求验证状态与历史复查结论（含对 `awaiting_verification` 项经独立复核的 `resolved` / `confirmed` / `unverified` 核验）。当 `trigger == "scheduled"` 时，`reviewedFindings` 必须覆盖本轮范围内的全部 `awaiting_verification` 项（`resolved` / `confirmed` 须经独立 `verify`，或显式 `unverified` 附具体理由）；存在开放或到期延期项时，`history` 必须交代跟进结果或未覆盖理由。
+- 至少完成一次初审（且当本轮范围存在历史记录时已至少调用一次 `queryAuditHistory`）并结束全部子阶段后，调用 `publishAuditArtifacts` 交付全部已确认发现、覆盖说明、额外要求验证状态与历史复查结论（含对 `human_takeover (awaiting)` 项经独立复核的 `resolved` / `confirmed` / `unverified` 核验）。当 `trigger == "scheduled"` 时，`reviewedFindings` 必须覆盖本轮范围内的全部待核验外部完成项（`resolved` / `confirmed` 须经独立 `verify`，或显式 `unverified` 附具体理由）；存在开放或到期暂停项时，`history` 必须交代跟进结果或未覆盖理由。
 - Host 核验全部 `schema_version: 1` 不变量（含唯一 `review.md`、纯索引 `audit.md`、只读补丁预检、非 `.ai-review/` 零残留与 `.ai-review/.tmp/` 已清空）并执行统一归档提交。最终汇报必须以 Host 返回的 `overview`、`reportPath` 与提交状态为准。
 
 ## 工具参数速查（直接传结构化 JSON 对象，严禁随意添加未列出的键）
@@ -73,5 +72,5 @@ Host 绑定本轮基线、范围、可用执行器与截止时间。用户关注
     `{ "items": [{ "subjectId": "L002", "scenario": "...", "navigation": { "path": "..." }, "expectationIndexes": [] }] }`
   - `patch.task`：`{ "subjectId": "L001", "auditType": "bugfix", "allowedPaths": ["packages/foo/src/bar.ts"], "acceptance": ["验收条件1", "验收条件2"], "gateCommands": ["npm test"], "optionId": "l001-fix", "approach": "可选思路" }`
     - `allowedPaths`、`acceptance`、`gateCommands` 均必须是**字符串数组**。
-- `queryAuditHistory`：只读分页查询历史，参数均为可选：`{ disposition?, hasRejectionHistory?, module?, pathPrefix?, findingId?, limit? (默认 50，上限 100), offset? (默认 0) }`；`disposition` 取 `undecided | accept_as_is | defer | human_takeover | awaiting_verification | applied | resolved`。返回 `{ total, returned, truncated, nextOffset, windowDays, availableModules, countsByDisposition, untrustedDataNotice, items }`。
-- `publishAuditArtifacts`：`publication` 直接传对象，包含 `findings`、`coverage`、`requirements`、`history` 与可选 `reviewedFindings`。每条 finding 包含 `subjectId`、`title`、`module?`、`auditType?`、`tags?`、`priority`、`kind`（`repair | confirm | deferred`）、`summary?`、`rootCause?`、`decision?`、`dependsOn?`、`repairPlan` 与既有问题原 `findingId?`。
+- `queryAuditHistory`：只读分页查询历史，参数均为可选：`{ status?, paused?, verification?, hasRejectionHistory?, module?, pathPrefix?, findingId?, limit? (默认 50，上限 100), offset? (默认 0) }`；`status` 取 `open | human_takeover | rejected | closed`（缺省排除 `closed`），`paused` 为布尔值（对应人工 `defer` 暂停项），`verification` 取 `in_progress | awaiting`。返回 `{ total, returned, truncated, nextOffset, windowDays, availableModules, countsByStatus, followUpCounts, untrustedDataNotice, items }`。
+- `publishAuditArtifacts`：`publication` 直接传对象，包含 `findings`、`coverage`、`requirements`、`history` 与可选 `reviewedFindings`。每条 finding 包含 `subjectId`、`title`、`module?`、`auditType?`、`tags?`、`priority`、`kind`（`repair | confirm`）、`summary?`、`rootCause?`、`decision?`、`dependsOn?`、`repairPlan` 与既有问题原 `findingId?`。

@@ -84,7 +84,7 @@ export async function runAuditChannel(prompt, { empty = false } = {}) {
             subjectId: 'future-fix',
             title: '等待政策落地',
             priority: 'P1',
-            kind: 'Deferred',
+            kind: 'confirm',
             decision: '',
             dependsOn: 'policy-fix',
             findingId: 'future-fix',
@@ -105,7 +105,7 @@ export async function runAuditChannel(prompt, { empty = false } = {}) {
     const response = await invoke({ operation: 'publishAuditArtifacts', publication });
     assert.deepEqual(
         response.result.overview.map((item) => item.priority + '/' + item.issueKind),
-        ['P0/confirm', 'P1/deferred', 'P2/repair'],
+        ['P0/confirm', 'P1/confirm', 'P2/repair'],
     );
     return response.result;
 }

@@ -104,7 +104,7 @@ export function Queue() {
         }
         if (hasQueueOnlyFilter) return false;
         if (owner && finding.owner !== owner) return false;
-        if (status && finding.issueStatus !== status) return false;
+        if (status && finding.status !== status) return false;
         if (dirFilter) {
             const matchedDir =
                 scopeMatchesPaths(dirFilter, finding.targetFiles) ||

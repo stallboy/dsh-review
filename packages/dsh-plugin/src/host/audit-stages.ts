@@ -39,7 +39,7 @@ import {
 import { debugLog } from './debug-log.js';
 import { AUDIT_TYPES, ISSUE_KINDS, REVIEW_PRIORITIES } from './frontmatter.js';
 import { FINDING_ID_PATTERN, OPTION_ID_PATTERN } from './invariants.js';
-import { retiredOptionIds } from './issue-review.js';
+import { bannedOptionPatches, retiredOptionIds } from './issue-review.js';
 import {
     buildIssuePublication,
     ensureModuleTitlePrefix,
@@ -341,10 +341,16 @@ const ALLOWED_VERIFY_BATCH_ITEM_KEYS = new Set([
 ]);
 const ALLOWED_NAVIGATION_KEYS = new Set(['path', 'line', 'symbol']);
 
-function parseExpectationIndexes(raw: unknown, maxLen: number, field = 'verify.expectationIndexes'): number[] {
+function parseExpectationIndexes(
+    raw: unknown,
+    maxLen: number,
+    field = 'verify.expectationIndexes',
+): number[] {
     if (raw === undefined) return [];
     if (!Array.isArray(raw)) {
-        throw new Error(`${field} 必须是整数下标数组（对应 extraRequirements 索引，无额外要求传 []）`);
+        throw new Error(
+            `${field} 必须是整数下标数组（对应 extraRequirements 索引，无额外要求传 []）`,
+        );
     }
     const result: number[] = [];
     for (let i = 0; i < raw.length; i += 1) {
@@ -412,7 +418,7 @@ export class AuditStageSession {
     private readonly leads = new Map<string, LeadRecord>();
     private readonly verified = new Map<string, VerifiedLead>();
     private readonly verifiedExternal = new Map<string, VerifiedExternalReview>();
-    /** 记录本轮已尝试独立 verify 的 awaiting_verification 项（含失败/证据不足，防止定时审查死锁 scan）。 */
+    /** 记录本轮已尝试独立 verify 的待核验外部完成项（human_takeover + verification=awaiting，含失败/证据不足，防止定时审查死锁 scan）。 */
     private readonly attemptedExternalVerifications = new Set<string>();
     private readonly proposalsBySubject = new Map<string, RegisteredProposal[]>();
     private readonly failedRunners = new Map<AuditExecutor, string>();
@@ -558,7 +564,10 @@ export class AuditStageSession {
             return {
                 subjectId: record.subjectId,
                 title: oneLine(
-                    lead?.impact || lead?.entry || record.reason || `已核验问题 ${record.subjectId}`,
+                    lead?.impact ||
+                        lead?.entry ||
+                        record.reason ||
+                        `已核验问题 ${record.subjectId}`,
                 ).slice(0, 120),
                 priority: lead?.priorityHint ?? 'P2',
                 kind: hasProposals ? 'repair' : 'confirm',
@@ -671,7 +680,7 @@ export class AuditStageSession {
         });
     }
 
-    async queryHistory(rawQuery?: AuditHistoryQueryParams | string): Promise<unknown> {
+    async queryHistory(rawQuery?: AuditHistoryQueryParams): Promise<unknown> {
         const params = parseAuditHistoryQueryParams(rawQuery);
         const history = await this.getHistory();
         this.historyQueryCount += 1;
@@ -1102,14 +1111,14 @@ export class AuditStageSession {
         };
 
         if (stage === 'scan') {
-            // AC-CENTRAL-SCHEDULE-06 / SPEC §9.11：定时审查存在待跟进历史项时，须先查历史并对范围内 awaiting_verification 项派发独立 verify，再进入全仓 scan。
+            // AC-CENTRAL-SCHEDULE-06 / SPEC §9.11：定时审查存在待跟进历史项时，须先查历史并对范围内 (human_takeover, awaiting) 项派发独立 verify，再进入全仓 scan。
             if (this.options.trigger === 'scheduled') {
                 const history = await this.getHistory();
-                const { open, dueDeferred, awaitingVerification } = history.summary.counts;
-                const hasFollowUpHistory = open > 0 || dueDeferred > 0 || awaitingVerification > 0;
+                const { open, duePaused, awaitingVerification } = history.summary.counts;
+                const hasFollowUpHistory = open > 0 || duePaused > 0 || awaitingVerification > 0;
                 if (hasFollowUpHistory && this.historyQueryCount === 0) {
                     throw new Error(
-                        `定时审查范围存在待跟进历史项（开放 ${String(open)}、到期延期 ${String(dueDeferred)}、待核验外部完成 ${String(awaitingVerification)}），派发全仓 scan 前必须先调用 queryAuditHistory 查阅并覆盖历史待跟进项`,
+                        `定时审查范围存在待跟进历史项（开放 ${String(open)}、到期暂停 ${String(duePaused)}、待核验外部完成 ${String(awaitingVerification)}），派发全仓 scan 前必须先调用 queryAuditHistory 查阅并覆盖历史待跟进项`,
                     );
                 }
                 if (history.awaitingVerification.length > 0) {
@@ -1118,7 +1127,7 @@ export class AuditStageSession {
                         .filter((fid) => !this.attemptedExternalVerifications.has(fid));
                     if (pendingAwaiting.length > 0) {
                         throw new Error(
-                            `定时审查派发全仓 scan 前必须先对本轮范围内的待核验外部完成项（awaiting_verification）派发独立 verify：尚未核验 ${pendingAwaiting.join(', ')}`,
+                            `定时审查派发全仓 scan 前必须先对本轮范围内的待核验外部完成项（human_takeover / awaiting）派发独立 verify：尚未核验 ${pendingAwaiting.join(', ')}`,
                         );
                     }
                 }
@@ -1241,7 +1250,11 @@ export class AuditStageSession {
 
             // 支持同模块/同根因 1–3 条线索小批量独立核验（verify.items），减少单 cwd 串行子代理冷启动开销
             if (task['items'] !== undefined) {
-                if (!Array.isArray(task['items']) || task['items'].length === 0 || task['items'].length > 3) {
+                if (
+                    !Array.isArray(task['items']) ||
+                    task['items'].length === 0 ||
+                    task['items'].length > 3
+                ) {
                     throw new Error('verify.items 必须是长度为 1–3 的对象数组');
                 }
                 if (task['subjectId'] !== undefined) {
@@ -1259,13 +1272,11 @@ export class AuditStageSession {
                         );
                     }
                     const sid =
-                        typeof itemObj['subjectId'] === 'string'
-                            ? itemObj['subjectId'].trim()
-                            : '';
+                        typeof itemObj['subjectId'] === 'string' ? itemObj['subjectId'].trim() : '';
                     const lead = this.leads.get(sid);
                     if (!lead) {
                         throw new Error(
-                            `verify.items[${String(idx)}].subjectId 必须是已登记的初审线索（批量核验不支持 awaiting_verification 外部完成项）：${sid}`,
+                            `verify.items[${String(idx)}].subjectId 必须是已登记的初审线索（批量核验不支持待核验外部完成项）：${sid}`,
                         );
                     }
                     if (seenBatchIds.has(sid)) {
@@ -1441,11 +1452,13 @@ export class AuditStageSession {
                     ? (history.byFindingId.get(subjectId) ?? history.byDirId.get(subjectId))
                     : undefined;
             const isAwaitingExternal = Boolean(
-                awaitingCandidate && awaitingCandidate.meta.status === 'awaiting_verification',
+                awaitingCandidate &&
+                    awaitingCandidate.meta.status === 'human_takeover' &&
+                    awaitingCandidate.meta.verification === 'awaiting',
             );
             if (!lead && !isAwaitingExternal) {
                 throw new Error(
-                    `verify.subjectId 未在初审阶段登记且非待核验（awaiting_verification）历史问题：${subjectId}`,
+                    `verify.subjectId 未在初审阶段登记且非待核验（human_takeover / awaiting）历史问题：${subjectId}`,
                 );
             }
 
@@ -1736,7 +1749,7 @@ export class AuditStageSession {
         const retiredSet = existing
             ? new Set<string>([
                   ...retiredOptionIds(existing.meta),
-                  ...(existing.meta.status === 'approved' || existing.meta.status === 'resolved'
+                  ...(existing.meta.status === 'closed'
                       ? existing.meta.options.map((o) => o.id)
                       : []),
                   ...existing.meta.approvalHistory.map((h) => h.optionId),
@@ -1784,6 +1797,8 @@ export class AuditStageSession {
                           id: existing.id,
                           findingId: existing.meta.findingId,
                           status: existing.meta.status,
+                          pause: existing.meta.pause,
+                          verification: existing.meta.verification,
                           guard: {
                               expectedRevision: existing.meta.recordRevision,
                               expectedOwner: existing.meta.owner,
@@ -1794,6 +1809,16 @@ export class AuditStageSession {
                               existing.meta.options.map((o) => [o.id, o.currentPatch]),
                           ),
                           retiredOptionIds: [...retiredSet],
+                          bannedOptionPatches: [...bannedOptionPatches(existing.meta)],
+                          recentFailedAttempts: existing.meta.repairAttempts
+                              .filter((a) => a.result === 'verification_failed')
+                              .slice(-3)
+                              .map((a) => ({
+                                  optionId: a.optionId,
+                                  patchId: a.patchId,
+                                  at: a.at,
+                                  evidence: a.evidence.slice(0, 300),
+                              })),
                       }
                     : null,
             });
@@ -1857,10 +1882,7 @@ export class AuditStageSession {
                     diagnostic: `同轮已登记过 optionId=${optionId} 的方案，互斥备选须使用不同 optionId；未占用额外名额`,
                 };
             }
-            if (
-                existing &&
-                !(existing.meta.status === 'approved' || existing.meta.status === 'resolved')
-            ) {
+            if (existing && existing.meta.status !== 'closed') {
                 const mergedOptionIds = new Set([
                     ...existing.meta.options.map((o) => o.id),
                     ...existingProposals.map((p) => p.proposal.optionId),
@@ -2110,11 +2132,7 @@ export class AuditStageSession {
 
             const rawKind = typeof item['kind'] === 'string' ? item['kind'].trim() : '';
             const issueKind: IssueKind =
-                rawKind === 'A' || rawKind === 'repair'
-                    ? 'repair'
-                    : rawKind === 'Deferred' || rawKind === 'deferred'
-                      ? 'deferred'
-                      : 'confirm';
+                rawKind === 'A' || rawKind === 'repair' ? 'repair' : 'confirm';
             if (!ISSUE_KINDS.includes(issueKind)) throw new Error(`非法分类：${rawKind}`);
 
             const priority = (
@@ -2143,12 +2161,14 @@ export class AuditStageSession {
                 typeof item['dependsOn'] === 'string' && item['dependsOn'].trim()
                     ? item['dependsOn'].trim()
                     : null;
+            const unresolvedDependsOn =
+                dependsOnRaw && !history.closedFindingIds.has(dependsOnRaw) ? dependsOnRaw : null;
 
-            // 若前置依赖尚未关闭，即使产出了提案也不允许作为 repair 发布，降级保留为 deferred 文字方案
-            let finalKind = effectiveKind;
+            // 若前置依赖尚未关闭，即使产出了提案也不允许作为 repair 发布，降级保留为带 depends_on 的 confirm 文字方案
+            let finalKind: IssueKind = effectiveKind;
             let finalProposals = effectiveKind === 'repair' ? registeredProposals : [];
-            if (dependsOnRaw && !history.closedFindingIds.has(dependsOnRaw)) {
-                finalKind = 'deferred';
+            if (unresolvedDependsOn) {
+                finalKind = 'confirm';
                 finalProposals = [];
             }
             // SPEC §4.1：既有 rejected 问题追加新证据观察时冻结既有方案/补丁，不附加新补丁
@@ -2220,7 +2240,7 @@ export class AuditStageSession {
                 ...(explicitModule ? { module: explicitModule } : {}),
                 auditType,
                 issueKind: finalKind,
-                dependsOn: finalKind === 'deferred' ? dependsOnRaw : null,
+                dependsOn: finalKind === 'confirm' ? unresolvedDependsOn : null,
                 priority,
                 reason: verified.reason,
                 problemSummary: oneLine(String(item['summary'] ?? verified.reason)),
@@ -2250,7 +2270,7 @@ export class AuditStageSession {
                 const requestedVerdict: ReviewedExternalFindingInput['verdict'] =
                     status === 'resolved'
                         ? 'resolved'
-                        : status === 'pending' || status === 'confirmed'
+                        : status === 'confirmed'
                           ? 'confirmed'
                           : 'unverified';
                 const verifiedExt = this.verifiedExternal.get(findingId);
@@ -2289,7 +2309,7 @@ export class AuditStageSession {
                 if (this.options.trigger === 'scheduled') {
                     if (status !== 'unverified') {
                         throw new Error(
-                            `定时审查中外部完成项 ${findingId} 的 reviewedFindings.status 非法：${String(status ?? '(空)')}（须为 resolved / confirmed / pending / unverified）`,
+                            `定时审查中外部完成项 ${findingId} 的 reviewedFindings.status 非法：${String(status ?? '(空)')}（须为 resolved / confirmed / unverified）`,
                         );
                     }
                     const rawReason =
@@ -2316,7 +2336,7 @@ export class AuditStageSession {
             }
         }
 
-        // AC-CENTRAL-SCHEDULE-06 / SPEC §9.11：定时审查发布前须核验全部范围内 awaiting_verification 项与开放/到期 defer 项均已留痕交代。
+        // AC-CENTRAL-SCHEDULE-06 / SPEC §9.11：定时审查发布前须核验全部范围内待核验外部完成项（human_takeover + verification=awaiting）与开放/到期暂停项均已留痕交代。
         if (this.options.trigger === 'scheduled') {
             if (history.awaitingVerification.length > 0) {
                 const coveredIds = new Set(reviewedExternal.map((item) => item.findingId));
@@ -2330,11 +2350,11 @@ export class AuditStageSession {
                 }
             }
             if (
-                (history.summary.counts.open > 0 || history.summary.counts.dueDeferred > 0) &&
+                (history.summary.counts.open > 0 || history.summary.counts.duePaused > 0) &&
                 historyLines.length === 0
             ) {
                 throw new Error(
-                    `定时审查范围存在开放或到期延期历史项（开放 ${String(history.summary.counts.open)}、到期延期 ${String(history.summary.counts.dueDeferred)}），发布前必须在 history 中交代跟进结果或未覆盖理由`,
+                    `定时审查范围存在开放或到期暂停历史项（开放 ${String(history.summary.counts.open)}、到期暂停 ${String(history.summary.counts.duePaused)}），发布前必须在 history 中交代跟进结果或未覆盖理由`,
                 );
             }
         }

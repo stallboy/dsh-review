@@ -196,14 +196,6 @@ export const ROUTES: readonly RouteDefinition[] = [
     },
     {
         method: 'POST',
-        path: '/resume',
-        category: 'repo_write',
-        blockedByActiveAudit: true,
-        blockedByRecovery: true,
-        requiresRepoLock: true,
-    },
-    {
-        method: 'POST',
         path: '/finding/decision',
         category: 'repo_write',
         blockedByActiveAudit: true,

@@ -134,17 +134,20 @@ export function registerAuditStageTools(
                 parameters: {
                     type: 'object',
                     properties: {
-                        disposition: {
+                        status: {
                             type: 'string',
-                            enum: [
-                                'undecided',
-                                'accept_as_is',
-                                'defer',
-                                'human_takeover',
-                                'awaiting_verification',
-                                'applied',
-                                'resolved',
-                            ],
+                            enum: ['open', 'human_takeover', 'rejected', 'closed'],
+                            description: '按 4 业务主状态筛选（缺省排除 closed）',
+                        },
+                        paused: {
+                            type: 'boolean',
+                            description:
+                                '是否处于人工 defer 暂停态（仅 status=open 项可能为 true）',
+                        },
+                        verification: {
+                            type: 'string',
+                            enum: ['in_progress', 'awaiting'],
+                            description: '按 human_takeover 外部修复核验子态筛选',
                         },
                         hasRejectionHistory: { type: 'boolean' },
                         module: { type: 'string' },

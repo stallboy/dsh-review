@@ -387,7 +387,7 @@ export async function runApprovalTransaction(
                         emitStage('apply', 'failed', gitMerged.detail);
                         emitStage('agent_assist', 'skipped');
                         return finalizeOutcome({
-                            status: 'FALLBACK_TO_PENDING',
+                            status: 'FALLBACK_TO_OPEN',
                             jobId,
                             reason: 'PATCH_CONFLICT',
                             message: `补丁基准不是当前基线祖先，无法三方合并（${gitMerged.detail}），已退回待审核`,
@@ -419,7 +419,7 @@ export async function runApprovalTransaction(
                             emitStage('apply', 'failed', gitMerged.detail);
                             emitStage('agent_assist', 'skipped');
                             return finalizeOutcome({
-                                status: 'FALLBACK_TO_PENDING',
+                                status: 'FALLBACK_TO_OPEN',
                                 jobId,
                                 reason: 'PATCH_CONFLICT',
                                 message: `补丁三方合并未产生有效业务变更（${gitMerged.detail}），已退回待审核`,
@@ -451,7 +451,7 @@ export async function runApprovalTransaction(
                             return finalizeOutcome(abort('RUNNER_FAILED', '批准任务已取消'));
                         }
                         return finalizeOutcome({
-                            status: 'FALLBACK_TO_PENDING',
+                            status: 'FALLBACK_TO_OPEN',
                             jobId,
                             reason: 'PATCH_CONFLICT',
                             message: `Git 三方合并不可用（${gitMerged.detail}），已退回待审核`,
@@ -493,7 +493,7 @@ export async function runApprovalTransaction(
                         emitStage('apply', 'failed', shadowMerged.detail);
                         emitStage('agent_assist', 'skipped');
                         return finalizeOutcome({
-                            status: 'FALLBACK_TO_PENDING',
+                            status: 'FALLBACK_TO_OPEN',
                             jobId,
                             reason: 'PATCH_CONFLICT',
                             message: `补丁程序性应用受阻（${conflictMessage.slice(0, 300)}）；SVN 影子 Git 基线或来源不匹配（${shadowMerged.detail}），已退回待审核`,
@@ -536,7 +536,7 @@ export async function runApprovalTransaction(
                             emitStage('apply', 'failed', shadowMerged.detail);
                             emitStage('agent_assist', 'skipped');
                             return finalizeOutcome({
-                                status: 'FALLBACK_TO_PENDING',
+                                status: 'FALLBACK_TO_OPEN',
                                 jobId,
                                 reason: 'PATCH_CONFLICT',
                                 message: `SVN 影子 Git 三方合并未产生有效业务变更（${shadowMerged.detail}），已退回待审核`,
@@ -567,7 +567,7 @@ export async function runApprovalTransaction(
                             return finalizeOutcome(abort('RUNNER_FAILED', '批准任务已取消'));
                         }
                         return finalizeOutcome({
-                            status: 'FALLBACK_TO_PENDING',
+                            status: 'FALLBACK_TO_OPEN',
                             jobId,
                             reason: 'PATCH_CONFLICT',
                             message: `SVN 影子 Git 三方合并不可用（${shadowMerged.detail}），已退回待审核`,
@@ -595,7 +595,7 @@ export async function runApprovalTransaction(
                     emitStage('apply', 'failed', conflictMessage);
                     emitStage('agent_assist', 'skipped');
                     return finalizeOutcome({
-                        status: 'FALLBACK_TO_PENDING',
+                        status: 'FALLBACK_TO_OPEN',
                         jobId,
                         reason: 'PATCH_CONFLICT',
                         message: `补丁程序性应用受阻（${conflictMessage.slice(0, 300)}），已退回待审核`,
@@ -631,8 +631,7 @@ export async function runApprovalTransaction(
                 if (assist.kind === 'terminal') {
                     emitStage(
                         'agent_assist',
-                        assist.outcome.status === 'FALLBACK_TO_PENDING' &&
-                            !settings.autoFixOnFailure
+                        assist.outcome.status === 'FALLBACK_TO_OPEN' && !settings.autoFixOnFailure
                             ? 'skipped'
                             : 'failed',
                         assist.outcome.message,
@@ -697,7 +696,9 @@ export async function runApprovalTransaction(
                 gateResults.every((r) => r.passed && r.exitCode === 0);
             if (!allGatesPassed) {
                 emitStage('gate_checks', 'failed', '门禁验证未通过');
-                log('门禁验证失败：绝不自动调用 Agent，开始还原业务并记录 repair_failed');
+                log(
+                    '门禁验证失败：绝不自动调用 Agent，开始还原业务并记录 verification_failed（保持 status=open）',
+                );
                 const rev = await revertAndVerifyClean({
                     vcs,
                     preHead,

@@ -116,7 +116,10 @@ async function prepareTwoOptionIssue(root) {
         owner: 'tester',
         tags: [],
         ticket: null,
-        status: 'pending',
+        status: 'open',
+        pause: null,
+        verification: null,
+        resolution: null,
         targetFiles: ['src/math.js'],
         recordRevision: 1,
         patches: [
@@ -206,12 +209,12 @@ test('schema1 /findings 读共享快照，支持 scope 与 disposition 筛选，
         assert.equal(res.status, 200);
         return res.json();
     };
-    const original = await read('?scope=src&dispositions=human_takeover');
+    const original = await read('?scope=src&statuses=human_takeover');
     assert.equal(original.findings.length, 1);
     assert.deepEqual(original.findings[0].repairHints, ['PR 42']);
     assert.equal(original.findings[0].options.length, 2);
     assert.deepEqual((await read('?scope=docs')).findings, []);
-    assert.deepEqual((await read('?dispositions=applied')).findings, []);
+    assert.deepEqual((await read('?statuses=closed')).findings, []);
 
     // 1) 未提交的新增本地草稿不可见
     const localDraftDir = path.join(root, '.ai-review', '2026-11', 'local-draft-only');
@@ -222,11 +225,11 @@ test('schema1 /findings 读共享快照，支持 scope 与 disposition 筛选，
         'utf8',
     );
     await writeFile(path.join(localDraftDir, '001.patch'), patchFixture(), 'utf8');
-    assert.deepEqual(await read('?scope=src&dispositions=human_takeover'), original);
+    assert.deepEqual(await read('?scope=src&statuses=human_takeover'), original);
 
     // 2) 本地未提交篡改原共享问题会将其降级为 local，不泄露本地内容到共享投影
     await writeFile(path.join(root, '.ai-review', id, 'review.md'), '本地未提交草稿', 'utf8');
-    assert.deepEqual((await read('?scope=src&dispositions=human_takeover')).findings, []);
+    assert.deepEqual((await read('?scope=src&statuses=human_takeover')).findings, []);
 });
 
 test('同一问题的两个备选方案并发审批只产生一次业务提交', async () => {
@@ -339,7 +342,10 @@ test('文字方案（confirm）可人工接手、补充线索，旧 guard 拒绝
         owner: 'tester',
         tags: [],
         ticket: null,
-        status: 'pending',
+        status: 'open',
+        pause: null,
+        verification: null,
+        resolution: null,
         targetFiles: ['src/math.js'],
         recordRevision: 1,
         patches: [],
@@ -378,7 +384,8 @@ test('文字方案（confirm）可人工接手、补充线索，旧 guard 拒绝
     });
     const body = await received.json();
     assert.equal(received.status, 200, JSON.stringify(body));
-    assert.equal(body.finding.disposition, 'human_takeover');
+    assert.equal(body.finding.status, 'human_takeover');
+    assert.equal(body.finding.verification, 'in_progress');
     assert.equal(
         (
             await post(base, '/finding/decision', {
@@ -675,10 +682,11 @@ test('§4.3/§13：必填 Frontmatter 字段缺省、null 或类型错误必须�
     );
 });
 
-test('§4.3/§13 I7/I8：approved 候选缺少门禁和判断项快照必须 broken', () => {
+test('§4.3/§13 I7/I8：closed/approved 候选缺少门禁和判断项快照必须 broken', () => {
     const parsed = parseReviewMarkdown(
         reviewFixture('20261111-approval-snapshot', {
-            status: 'approved',
+            status: 'closed',
+            resolution: 'approved',
             approval:
                 '{option_id: opt-a, patch_id: 1, record_revision: 1, repair_attempt_id: 1, base_revision: "1", patch_sha256: "' +
                 'a'.repeat(64) +

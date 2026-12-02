@@ -154,7 +154,7 @@ export function buildModeBPrompt(input: BuildModeBPromptInput): string {
         '- 优先在 `.ai-review/` 与 `.ai-review/.tmp/` 目录工作；如需临时取证可读取或短时修改项目文件，但退出前必须将有效证据归档至 `.ai-review/.../evidence/` 并彻底还原所有非 `.ai-review/` 改动、清空 `.ai-review/.tmp/`。',
         '- **严禁**应用待审补丁验证修复效果或宣称门禁已通过（修复门禁留待人工批准后由 Host 在仓库根目录实际执行）。',
         '- **严禁**执行 `git commit / svn commit / git push / 切换分支`。',
-        '- 更新 `review.md`（`schema_version: 1`）时：保持固定顶层键序，计算并写入新补丁原字节 64 位小写 `sha256`，更新所选方案 `current_patch` 为新补丁编号，合并新补丁触及路径至 `target_files`，将 `status` 设为 `pending`，严格递增 `record_revision` 与 `updated_at`，保留原人类评论原文并更新处理后的评论状态，在 `# 审核记录` 末尾追加新版本说明。',
+        '- 更新 `review.md`（`schema_version: 1`）时：保持固定顶层键序，计算并写入新补丁原字节 64 位小写 `sha256`，更新所选方案 `current_patch` 为新补丁编号，合并新补丁触及路径至 `target_files`，保持 `status` 为 `open` 且严禁改动 `pause` / `verification` / `resolution` / `approval` / `rejection`，严格递增 `record_revision` 与 `updated_at`，保留原人类评论原文并更新处理后的评论状态，在 `# 审核记录` 末尾追加新版本说明。',
         '',
         `## 当前方案既有补丁（${patchEntry.patch}，仅供参考）`,
         '```diff',

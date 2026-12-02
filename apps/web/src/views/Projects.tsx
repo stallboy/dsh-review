@@ -129,9 +129,8 @@ export function Projects() {
                                 {view.snapshot?.queue.filter(
                                     (item) =>
                                         !item.local &&
-                                        ['pending', 'changes_requested', 'repair_failed'].includes(
-                                            item.status,
-                                        ),
+                                        item.health === 'ok' &&
+                                        item.status === 'open',
                                 ).length ?? 0}
                                 <small>待处理问题</small>
                             </strong>

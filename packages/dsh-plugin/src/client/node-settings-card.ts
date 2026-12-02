@@ -157,13 +157,16 @@ export function createNodeSettingsEditor(
                             value: draft.stageFallbackPolicy ?? 'on_failure',
                             onChange: (event: { target: { value: string } }) =>
                                 patch({
-                                    stageFallbackPolicy: event.target
-                                        .value as NonNullable<
+                                    stageFallbackPolicy: event.target.value as NonNullable<
                                         NodeExecutionSettings['stageFallbackPolicy']
                                     >,
                                 }),
                         },
-                        h('option', { value: 'on_failure' }, 'on_failure（失败后降级为本 Harness 子代理，默认）'),
+                        h(
+                            'option',
+                            { value: 'on_failure' },
+                            'on_failure（失败后降级为本 Harness 子代理，默认）',
+                        ),
                         h('option', { value: 'direct' }, 'direct（直接降级使用本 Harness 子代理）'),
                         h('option', { value: 'never' }, 'never（禁止自动降级，失败直接报错）'),
                     ),

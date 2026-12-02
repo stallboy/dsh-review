@@ -129,11 +129,11 @@ test('P2-01a / AC-CENTRAL-08：validateManagedResult 拦截缺失或非法 reaso
         'REPAIR_FAILED',
     );
 
-    // 2) FALLBACK_TO_PENDING 必须为 PATCH_CONFLICT 或 MATERIAL_CHANGE
+    // 2) FALLBACK_TO_OPEN 必须为 PATCH_CONFLICT 或 MATERIAL_CHANGE
     assert.throws(
         () =>
             validateManagedResult('approve', {
-                outcome: { status: 'FALLBACK_TO_PENDING' },
+                outcome: { status: 'FALLBACK_TO_OPEN' },
                 delivery: { state: 'not_required' },
             }),
         /PATCH_CONFLICT.*MATERIAL_CHANGE/,
@@ -141,24 +141,24 @@ test('P2-01a / AC-CENTRAL-08：validateManagedResult 拦截缺失或非法 reaso
     assert.throws(
         () =>
             validateManagedResult('approve', {
-                outcome: { status: 'FALLBACK_TO_PENDING', reason: 'UNEXPECTED' },
+                outcome: { status: 'FALLBACK_TO_OPEN', reason: 'UNEXPECTED' },
                 delivery: { state: 'not_required' },
             }),
         /PATCH_CONFLICT.*MATERIAL_CHANGE/,
     );
     assert.equal(
         validateManagedResult('approve', {
-            outcome: { status: 'FALLBACK_TO_PENDING', reason: 'PATCH_CONFLICT' },
+            outcome: { status: 'FALLBACK_TO_OPEN', reason: 'PATCH_CONFLICT' },
             delivery: { state: 'not_required' },
         }).outcome.status,
-        'FALLBACK_TO_PENDING',
+        'FALLBACK_TO_OPEN',
     );
     assert.equal(
         validateManagedResult('approve', {
-            outcome: { status: 'FALLBACK_TO_PENDING', reason: 'MATERIAL_CHANGE', newRevision: 2 },
+            outcome: { status: 'FALLBACK_TO_OPEN', reason: 'MATERIAL_CHANGE', newRevision: 2 },
             delivery: { state: 'not_required' },
         }).outcome.status,
-        'FALLBACK_TO_PENDING',
+        'FALLBACK_TO_OPEN',
     );
 
     // 3) 严禁误杀线上合法 RECOVERY_REQUIRED / ABORTED 上报（无 detail 的 NODE_RESTARTED / RECOVERY_EXCEPTION / EXECUTION_EXCEPTION）

@@ -11,19 +11,19 @@ DeepSeek Harness（DSH）代码评审插件与中央托管工作台，遵循单�
 
 1. **分阶段审查（Audit Repo）**
    - 总调度 Agent 在项目真实工作目录的完整 Harness Agent Loop 中按序派发独立 `scan`（初审）、`verify`（逐条独立复核）与 `patch`（方案生成）子阶段；外部专业执行器（如 Codex、Claude Code）可用时优先调起，不可用时自动降级为当前 Harness 独立子代理 `dsh-subagent`。
-   - **两阶段按需历史查阅**：总调度通过受租约约束的 `queryAuditHistory` 工具读取待跟进历史（`awaiting_verification` / `defer` / `human_takeover` / `undecided`），严禁将历史 `accept_as_is` 拒绝理由透传给 `scan` 或 `verify`；待独立复核成立后再查既往拒绝记录。
+   - **两阶段按需历史查阅**：总调度通过受租约约束的 `queryAuditHistory` 工具读取待跟进历史（`status="open"` 含暂停项 `paused=true`、`status="human_takeover"` 含 `verification="awaiting"`），严禁将历史 `accept_as_is` 拒绝理由透传给 `scan` 或 `verify`；待独立复核成立后再查既往拒绝记录。
    - **软引导 + Host 强还原**：Agent 优先在 `.ai-review/` 与 `.ai-review/.tmp/` 工作并将有效取证材料归档到 `evidence/`；Host 在子阶段交接及收尾前核验进程树停止，强制还原全部非 `.ai-review/` 改动并清空 `.ai-review/.tmp/`。
-   - **审查阶段不应用补丁**：A 类（`repair`）交付置信度最高的 **1–2 个**互斥完整补丁，仅做只读预检、不应用验证；B 类（`confirm`）交付可直接交给外部执行人的文字方案；Deferred（`deferred`）记录稳定前置 `depends_on`。
+   - **审查阶段不应用补丁**：A 类（`repair`）交付置信度最高的 **1–2 个**互斥完整补丁，仅做只读预检、不应用验证；B 类（`confirm`）交付可直接交给外部执行人的文字方案（受限于前置问题时声明稳定 `depends_on`）。
 2. **审核与处置**
-   - 审核人按行或总体发表意见（支持单条与批量提交、按原文锚点跨版本重定位与左/右侧上下文行评论），可触发 Mode B 提案修订（追加不可变新补丁编号）或 Rebase，或执行人工处置：`accept_as_is`（`rejected` + 负向记忆）、`defer`（暂停态，可设复查日期/条件）、`human_takeover`（人工接手）、`add_repair_hint`、`external_completed`（`awaiting_verification`）、`resume_review`。
-   - 8 个规范状态：`pending`、`changes_requested`、`repair_failed`、`human_takeover`、`awaiting_verification`、`approved`、`resolved`、`rejected`。
+   - 审核人按行或总体发表意见（支持单条与批量提交、按原文锚点跨版本重定位与左/右侧上下文行评论），可触发 Mode B 提案修订（追加不可变新补丁编号）或 Rebase，或执行人工处置：`accept_as_is`（`rejected` + 负向记忆）、`defer`（`open` 下写入顶层 `pause` 暂停，可设复查日期/条件）、`human_takeover`（`human_takeover / in_progress` 人工接手）、`add_repair_hint`、`external_completed`（`human_takeover / awaiting`）、`resume_review`。
+   - 4 个纯业务主状态：`open`（可选顶层 `pause` 暂停）、`human_takeover`（子态 `verification: in_progress | awaiting`）、`rejected`、`closed`（子态 `resolution: approved | external_verified`）；未解决评论通过批准时的显式 `acknowledgeUnresolvedComments` 保护，门禁失败补丁由 `repair_attempts[]` 永久封禁。
    - 仅共享 `owner` 可执行写入，其余成员只读（可通过 `takeover` 接管）；所有写接口强制校验 `expectedRevision + expectedOwner + expectedUpdatedAt` 乐观锁。
 3. **基于基准的确定性合并与审批交付**
    - 人类在页内展开的审批面板显式选定 `(optionId, patchId)`、覆盖全部 `human_decisions`（确认或填写理由放弃）并确认后，由 **Host 主导合并**：
      - **原生 Git**：从 `patches[].base_revision` 构造临时补丁提交并执行原生三方合并；
      - **原生 SVN**：在项目外纯元数据影子 Git（`shadowGitRoot`）执行同等三方合并，绝不向 SVN 目录写入 `.git`、不做全仓源码拷贝。
-   - 仅当真实产生合并冲突时，才按需唤起 **Mode C 冲突解决 Agent**（严禁改 `.ai-review/` 或执行 VCS `commit / merge / push / 切分支`）；结构化声明 + Host 范围硬护栏判定「保持方案」则继续门禁，判定「实质改变」则导出新补丁、还原工作区并退回 `pending` 重新人审。
-   - 合并后逐条运行明文 `gate_checks`：全部通过后将业务代码与 `review.md` 放入**单次原子提交**（补丁文件永不删除），直接进入 `approved`；任一失败则先终止进程树并还原工作区，永久封禁该 `(option_id, patch_id)` 并转入 `repair_failed`，**绝不自动调用 AI 修正**。
+   - 仅当真实产生合并冲突时，才按需唤起 **Mode C 冲突解决 Agent**（严禁改 `.ai-review/` 或执行 VCS `commit / merge / push / 切分支`）；结构化声明 + Host 范围硬护栏判定「保持方案」则继续门禁，判定「实质改变」则导出新补丁、还原工作区并返回 `FALLBACK_TO_OPEN` 重新人审。
+   - 合并后逐条运行明文 `gate_checks`：全部通过后将业务代码与 `review.md` 放入**单次原子提交**（补丁文件永不删除），直接进入 `closed (approved)`；任一失败则先终止进程树并还原工作区，永久封禁该 `(option_id, patch_id)`、返回工具结果 `REPAIR_FAILED`（业务 `status` 保持 `open`），**绝不自动调用 AI 修正**。
 
 ## 数据契约（`schema_version: 1`）
 
@@ -71,7 +71,7 @@ npm run build
 
 ## 外部接口概览
 
-- **中央用户 API（`/api/v1`）**：项目只读视图（`queue`、`candidate`、`patch`、`diff`、`audits`、`findings`、`reviewers`）、统一项目写指令信封 `POST /api/v1/projects/:projectId/commands`（`reviewers-init`、`audit`、`audit-finalize`、`audit-release`、`recovery-clear`、`candidate-finalize`、`comments`、`comments-batch`、`comment-status`、`takeover`、`resume`、`finding-decision`、`approve`、`ai-fix`、`rebase`、`sync`）、定时审查计划 `/api/v1/projects/:projectId/audit-plans` 与节点自检 `POST /api/v1/test`。
+- **中央用户 API（`/api/v1`）**：项目只读视图（`queue`、`candidate`、`patch`、`diff`、`audits`、`findings`、`reviewers`）、统一项目写指令信封 `POST /api/v1/projects/:projectId/commands`（`reviewers-init`、`audit`、`audit-finalize`、`audit-release`、`recovery-clear`、`candidate-finalize`、`comments`、`comments-batch`、`comment-status`、`takeover`、`finding-decision`、`approve`、`ai-fix`、`rebase`、`sync`）、定时审查计划 `/api/v1/projects/:projectId/audit-plans` 与节点自检 `POST /api/v1/test`。
 - **节点协议（`/node-api/v1`）**：节点注册、心跳、快照上报、按需回源查询与指令执行回报。
 - **插件本地管理与网关**：`/dsh-code-review/connection`（中央连接、项目接入与节点本地执行配置）与 `/dsh-code-review/central`（同源内嵌中央工作台网关）；原纯本地 `/dsh-code-review/api` 已废止。
 

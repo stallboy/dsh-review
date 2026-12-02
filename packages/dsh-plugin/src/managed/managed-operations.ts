@@ -66,7 +66,6 @@ const routes: Record<Exclude<Operation, 'audit-self-test'>, string> = {
     'comments-batch': '/comments/batch',
     'comment-status': '/comment-status',
     takeover: '/takeover',
-    resume: '/resume',
     'finding-decision': '/finding/decision',
     'reviewers-init': '/reviewers/init',
     rebase: '/rebase',
@@ -1126,7 +1125,10 @@ export class ManagedOperations {
                                 } else {
                                     diagnostic = `工作副本仅残留本轮未交付审查目录（.ai-review/audits/${lease.auditId}/），未触及业务代码。如需保留请先人工备份，或勾选「同时清理本轮未交付审查目录」后重新核验恢复。`;
                                     return {
-                                        outcome: { ...unknownResult(diagnostic).outcome, ...session },
+                                        outcome: {
+                                            ...unknownResult(diagnostic).outcome,
+                                            ...session,
+                                        },
                                         delivery: { state: 'unknown' },
                                     };
                                 }

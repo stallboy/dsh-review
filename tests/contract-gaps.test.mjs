@@ -44,7 +44,7 @@ const guard = (over = {}) => ({
     ...over,
 });
 
-async function writeCandidate(root, slug, status = 'pending') {
+async function writeCandidate(root, slug, status = 'open') {
     const base = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
     const patchText = [
         'diff --git a/src/math.js b/src/math.js',

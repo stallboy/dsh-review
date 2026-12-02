@@ -123,7 +123,8 @@ test('修复：I9——approval 快照与所选方案 gate_checks 不一致标 b
         reviewFixture('snap', {
             title: 'net: snap',
             commitMessage: 'net: snap',
-            status: 'approved',
+            status: 'closed',
+            resolution: 'approved',
             recordRevision: 2,
             patchText,
             patchSha256: sha,
@@ -209,7 +210,7 @@ test('修复：duplicateOf 候选被阻止批准；broken 候选详情可读', a
             findingId: 'dup-add-bug',
             title: 'net: 修复加法',
             commitMessage: 'net: 修复加法',
-            status: 'pending',
+            status: 'open',
             updatedAt: '2026-11-04T10:00:00+08:00',
         },
     });
@@ -259,7 +260,8 @@ test('修复：approval 不再保存 commit_revision——派生 unknown 仅诊�
         review: {
             title: 'net: bf',
             commitMessage: 'net: bf',
-            status: 'approved',
+            status: 'closed',
+            resolution: 'approved',
             recordRevision: 2,
             updatedAt: '2026-11-04T11:00:00+08:00',
             patchText,

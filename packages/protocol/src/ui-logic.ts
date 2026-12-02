@@ -1,38 +1,50 @@
 /**
  * 本地插件与中央 Web 共享的纯 UI 业务判定与文案工具（零 Node 依赖）。
- * 覆盖 8 状态与结果中文标签、发现流转动作权限、人工判断覆盖校验、行内评论按 (file, line, side) 匹配与跨补丁重定位回退。
+ * 覆盖 4 业务态/子态与结果中文标签、发现流转动作权限、阻塞未解决评论判定、人工判断覆盖校验、行内评论按 (file, line, side) 匹配与跨补丁重定位回退。
  */
 
 import { relocateInlineComments, type UnifiedDiffFile, type UnifiedDiffLine } from './diff.js';
 import type {
-    ApprovalStage,
-    ApprovalStageStatus,
     CommentAnchor,
     CommentStatus,
     HumanDecision,
-    IssueFindingView,
     IssueKind,
+    IssueResolution,
+    IssueVerification,
     ReviewComment,
+    ReviewFrontmatter,
     ReviewStatus,
     WaivedDecision,
-} from './review.js';
+} from './domain.js';
+import type { ApprovalStage, ApprovalStageStatus } from './execution.js';
+import type { CandidateHealth, IssueFindingView } from './views.js';
 
-export const REVIEW_STATUS_LABELS: Readonly<Record<ReviewStatus | 'broken', string>> = {
-    pending: '待审核',
-    changes_requested: '待修订',
-    repair_failed: '修复失败',
+export const REVIEW_STATUS_LABELS: Readonly<Record<ReviewStatus, string>> = {
+    open: '开放中',
     human_takeover: '人工接手',
-    awaiting_verification: '待复查验证',
-    approved: '已批准',
     rejected: '已接受现状',
-    resolved: '已解决',
+    closed: '已关闭',
+};
+
+export const ISSUE_VERIFICATION_LABELS: Readonly<Record<IssueVerification, string>> = {
+    in_progress: '外部修复中',
+    awaiting: '待复查验证',
+};
+
+export const ISSUE_RESOLUTION_LABELS: Readonly<Record<IssueResolution, string>> = {
+    approved: '已批准交付',
+    external_verified: '外部已验证',
+};
+
+export const CANDIDATE_HEALTH_LABELS: Readonly<Record<CandidateHealth, string>> = {
+    ok: '正常',
     broken: '记录损坏',
 };
 
 export const OUTCOME_LABELS: Readonly<Record<string, string>> = {
     COMMITTED: '已提交',
     REPAIR_FAILED: '修复失败，已还原',
-    FALLBACK_TO_PENDING: '退回待审核',
+    FALLBACK_TO_OPEN: '退回待审核',
     ABORTED: '已中止',
     RECOVERY_REQUIRED: '需要恢复',
     SUCCEEDED: '已完成',
@@ -77,11 +89,25 @@ export const COMMENT_STATUS_LABELS: Readonly<Record<CommentStatus, string>> = {
 export const ISSUE_KIND_LABELS: Readonly<Record<IssueKind, string>> = {
     repair: '补丁修复',
     confirm: '文字方案',
-    deferred: '前置依赖延期',
 };
 
-export function reviewStatusLabel(status: string): string {
+export function reviewStatusLabel(status: string | null | undefined): string {
+    if (!status) return CANDIDATE_HEALTH_LABELS.broken;
     return (REVIEW_STATUS_LABELS as Record<string, string>)[status] ?? status;
+}
+
+export function verificationLabel(verification: string | null | undefined): string {
+    if (!verification) return '';
+    return (ISSUE_VERIFICATION_LABELS as Record<string, string>)[verification] ?? verification;
+}
+
+export function resolutionLabel(resolution: string | null | undefined): string {
+    if (!resolution) return '';
+    return (ISSUE_RESOLUTION_LABELS as Record<string, string>)[resolution] ?? resolution;
+}
+
+export function healthLabel(health: string): string {
+    return (CANDIDATE_HEALTH_LABELS as Record<string, string>)[health] ?? health;
 }
 
 export function outcomeLabel(status: string): string {
@@ -104,66 +130,61 @@ export function issueKindLabel(kind: string): string {
     return (ISSUE_KIND_LABELS as Record<string, string>)[kind] ?? kind;
 }
 
-/**
- * 问题发现卡片上各人工处置按钮的可用性判定结果，由 `getFindingActionPermissions` 计算并供 Web `FindingCard` 消费。
- */
 export interface FindingActionPermissions {
     closed: boolean;
-    canResumeFromRepairFailed: boolean;
     canAcceptAsIs: boolean;
     canDefer: boolean;
     canHumanTakeover: boolean;
+    canWithdrawCompletion: boolean;
     canResumeReview: boolean;
     canAddRepairHint: boolean;
     canExternalCompleted: boolean;
 }
 
-/** 按 AC-STATE-01 / I16 状态流转约束计算问题发现卡片可执行的操作权限。 */
+/**
+ * 按 SPEC §4.1–§4.2 / I16 计算问题发现可执行的操作权限，
+ * 严格区分 (human_takeover, in_progress) 与 (human_takeover, awaiting)。
+ */
 export function getFindingActionPermissions(
-    finding: Pick<IssueFindingView, 'issueStatus' | 'deferred' | 'options'>,
+    finding: Pick<IssueFindingView, 'status' | 'pause' | 'verification'>,
     canAct: boolean,
 ): FindingActionPermissions {
-    const closed = finding.issueStatus === 'approved' || finding.issueStatus === 'resolved';
-    const canResumeFromRepairFailed = finding.options.some((option) => !option.banned);
-    const canAcceptAsIs =
-        canAct &&
-        !closed &&
-        ['pending', 'changes_requested', 'repair_failed', 'human_takeover'].includes(
-            finding.issueStatus,
-        );
-    const canDefer =
-        canAct &&
-        !closed &&
-        ['pending', 'changes_requested', 'repair_failed'].includes(finding.issueStatus) &&
-        !finding.deferred;
-    const canHumanTakeover =
-        canAct &&
-        !closed &&
-        ['pending', 'changes_requested', 'repair_failed', 'awaiting_verification'].includes(
-            finding.issueStatus,
-        );
+    const closed = finding.status === 'closed';
+    const isOpen = finding.status === 'open';
+    const isTakeoverInProgress =
+        finding.status === 'human_takeover' && finding.verification === 'in_progress';
+    const isTakeoverAwaiting =
+        finding.status === 'human_takeover' && finding.verification === 'awaiting';
+
+    const canAcceptAsIs = canAct && (isOpen || isTakeoverInProgress);
+    const canDefer = canAct && isOpen && finding.pause === null;
+    const canWithdrawCompletion = canAct && isTakeoverAwaiting;
+    const canHumanTakeover = canAct && (isOpen || isTakeoverAwaiting);
     const canResumeReview =
         canAct &&
-        !closed &&
-        (finding.deferred ||
-            finding.issueStatus === 'rejected' ||
-            finding.issueStatus === 'human_takeover' ||
-            (finding.issueStatus === 'repair_failed' && canResumeFromRepairFailed));
-    const canAddRepairHint = canAct && finding.issueStatus === 'human_takeover';
-    const canExternalCompleted = canAct && finding.issueStatus === 'human_takeover';
+        ((isOpen && finding.pause !== null) ||
+            finding.status === 'rejected' ||
+            isTakeoverInProgress);
+    const canAddRepairHint = canAct && isTakeoverInProgress;
+    const canExternalCompleted = canAct && isTakeoverInProgress;
+
     return {
         closed,
-        canResumeFromRepairFailed,
         canAcceptAsIs,
         canDefer,
         canHumanTakeover,
+        canWithdrawCompletion,
         canResumeReview,
         canAddRepairHint,
         canExternalCompleted,
     };
 }
 
-export function isFindingReasonRequired(action: string, issueStatus: ReviewStatus): boolean {
+export function isFindingReasonRequired(
+    action: string,
+    status: ReviewStatus,
+    verification?: IssueVerification | null,
+): boolean {
     return (
         [
             'accept_as_is',
@@ -172,13 +193,43 @@ export function isFindingReasonRequired(action: string, issueStatus: ReviewStatu
             'add_repair_hint',
             'external_completed',
         ].includes(action) ||
-        (action === 'human_takeover' && issueStatus === 'awaiting_verification')
+        (action === 'human_takeover' && status === 'human_takeover' && verification === 'awaiting')
     );
 }
 
 /**
- * 审批面板中 `human_decisions` 的覆盖校验汇总，由 `evaluateHumanDecisions` 计算并决定能否提交批准。
+ * SPEC §4.1 铁律 #2 / I16：计算批准指定方案时被视为阻塞的未解决评论：
+ * - 当前周期的未解决总体评论（file === '' && status !== 'resolved' && revision > max(approvalHistory[].recordRevision, 0)），
+ *   避免历史已批准周期前的总体评论在重开后造成幽灵拦截；
+ * - 所选方案的未解决行内评论（optionId === selectedOptionId && status !== 'resolved'）。
  */
+export function blockingUnresolvedCommentsForOption<
+    T extends Pick<ReviewComment, 'id' | 'revision' | 'file' | 'optionId' | 'status'>,
+>(
+    meta: {
+        comments: readonly T[];
+        approvalHistory: readonly Pick<
+            ReviewFrontmatter['approvalHistory'][number],
+            'recordRevision'
+        >[];
+    },
+    optionId: string,
+): T[] {
+    let maxHistoricRevision = 0;
+    for (const historic of meta.approvalHistory) {
+        if (historic.recordRevision > maxHistoricRevision) {
+            maxHistoricRevision = historic.recordRevision;
+        }
+    }
+    return meta.comments.filter((comment) => {
+        if (comment.status === 'resolved') return false;
+        if (!comment.file) {
+            return comment.revision > maxHistoricRevision;
+        }
+        return comment.optionId === optionId;
+    });
+}
+
 export interface HumanDecisionCoverage {
     total: number;
     confirmedCount: number;
@@ -223,9 +274,6 @@ export function evaluateHumanDecisions(
     };
 }
 
-/**
- * 单文件行内评论按差异位置分区后的结果，由 `partitionFileInlineComments` 生成并供 Web `Diff` 组件渲染评论气泡与回退区。
- */
 export interface InlineCommentPartition<T> {
     byKey: Map<string, T[]>;
     relocatedIds: Set<string>;

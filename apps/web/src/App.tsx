@@ -72,10 +72,7 @@ class WebErrorBoundary extends Component<WebErrorBoundaryProps, WebErrorBoundary
                         >
                             重试当前页面
                         </button>
-                        <button
-                            type="button"
-                            onClick={() => window.location.reload()}
-                        >
+                        <button type="button" onClick={() => window.location.reload()}>
                             刷新工作台
                         </button>
                     </div>

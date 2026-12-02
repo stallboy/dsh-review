@@ -171,7 +171,7 @@ test('§7.1：缓存存在时 local-only 候选（未提交目录）仍实时出
     const draft = withDraft.items.find((item) => item.id.endsWith('localonly-new'));
     assert.equal(draft?.local, true, '未提交候选必须实时出现为 local');
     assert.equal(draft?.localOnly, true, '未提交候选必须带 localOnly');
-    assert.equal(withDraft.counts.pending, 1, 'local-only 不计共享 KPI');
+    assert.equal(withDraft.counts.open, 1, 'local-only 不计共享 KPI');
 
     await rm(path.join(root, '.ai-review', '2026-11', '20261113-localonly-new'), {
         recursive: true,
