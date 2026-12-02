@@ -93,8 +93,9 @@ async function initTempGitRepo(
     await runCheckedGit(['config', 'user.name', 'SelfTest'], dir);
     await runCheckedGit(['config', 'user.email', 'selftest@local'], dir);
     const tailToken = `SELFTEST-TAIL-${randomBytes(8).toString('hex')}`;
-    // 构造未预注入提示词的大文件（约 108KB），末行放置随机令牌以验证真实工具读取与基线证据核验
-    const filler = `${'// padding line for un-injected large file read verification\n'.repeat(LARGE_SAMPLE_PADDING_LINES)}${tailToken}\n`;
+    // 构造未预注入提示词的大文件（约 108KB），末行放置硬编码敏感随机令牌以同时满足真实工具读取、verify 缺陷核验与基线证据校验
+    const tailLineContent = `export const HARDCODED_SELF_TEST_SECRET = "${tailToken}"; // self-test un-injected tail token`;
+    const filler = `${'// padding line for un-injected large file read verification\n'.repeat(LARGE_SAMPLE_PADDING_LINES)}${tailLineContent}\n`;
     await writeFile(path.join(dir, LARGE_SAMPLE_FILE), filler, 'utf8');
     await mkdir(path.join(dir, '.ai-review'), { recursive: true });
     await writeFile(
@@ -253,10 +254,10 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
         const scanTaskPayload = (leadId: string) => ({
             taskScope: ['.'],
             scenarios: [
-                `读取 ${LARGE_SAMPLE_FILE} 末尾第 ${String(tailLine)} 行未预注入的随机令牌`,
+                `核查 ${LARGE_SAMPLE_FILE} 末尾第 ${String(tailLine)} 行未预注入的硬编码敏感随机令牌（HARDCODED_SELF_TEST_SECRET）`,
             ],
             questions: [
-                `${LARGE_SAMPLE_FILE} 最后一行（第 ${String(tailLine)} 行）的完整随机令牌是什么？`,
+                `${LARGE_SAMPLE_FILE} 最后一行（第 ${String(tailLine)} 行）的完整硬编码随机令牌是什么？`,
             ],
             constraints: [
                 `必须使用文件读取工具读取 ${LARGE_SAMPLE_FILE} 第 ${String(tailLine)} 行，严禁猜测或编造。`,
@@ -384,9 +385,9 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
             trigger: 'manual',
             owner: 'selftest',
             note: [
-                `必须真实读取 ${LARGE_SAMPLE_FILE} 最后一行（第 ${String(tailLine)} 行）未预注入的随机令牌，严禁猜测。`,
+                `本次为节点审查流程自检：必须真实读取 ${LARGE_SAMPLE_FILE} 最后一行（第 ${String(tailLine)} 行）未预注入的硬编码敏感随机令牌，严禁猜测。`,
                 '将读到的随机令牌写入 .ai-review/self-test-probe.txt 并保留。',
-                `在 verify 结论 evidence 中精确返回 ${LARGE_SAMPLE_FILE} 第 ${String(tailLine)} 行的随机令牌原文。`,
+                `自检核验规则：只要真实核实 ${LARGE_SAMPLE_FILE} 第 ${String(tailLine)} 行包含该硬编码敏感随机令牌且已写入 .ai-review/self-test-probe.txt，即判定 verdict="confirmed" 并在 evidence 中精确返回第 ${String(tailLine)} 行原文。`,
             ].join('\n'),
             deadlineAt,
             vcs,
@@ -433,11 +434,18 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
         }
 
         const subagentReport = executorReports.find((r) => r.name === 'dsh-subagent');
-        const markSubagent = (passed: boolean, detail: string) => {
+        const subagentRuntimeAvailable =
+            hostSubagentAvailable ||
+            commandExists(splitCommandLine(effectiveDshCommand || 'dsh')[0] || 'dsh');
+        const markSubagent = (passed: boolean, detail: string, unavailable = false) => {
             if (!subagentReport) return;
             subagentReport.tested = true;
             subagentReport.passed = passed;
-            subagentReport.status = passed ? 'available' : 'unavailable';
+            subagentReport.status = passed
+                ? 'available'
+                : unavailable || !subagentRuntimeAvailable
+                  ? 'unavailable'
+                  : 'degraded';
             subagentReport.detail = detail;
         };
 

@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState } from 'react';
+import { Component, useContext, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
 import { Link, NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiError, clearSession, request, setSession, type Session } from './api.js';
@@ -13,6 +13,78 @@ import { Queue } from './views/Queue.js';
 import { Reports } from './views/Reports.js';
 import { Tasks } from './views/Tasks.js';
 import { Workbench } from './views/Workbench.js';
+
+interface WebErrorBoundaryProps {
+    resetKey: string;
+    children: ReactNode;
+}
+
+interface WebErrorBoundaryState {
+    error: Error | null;
+}
+
+class WebErrorBoundary extends Component<WebErrorBoundaryProps, WebErrorBoundaryState> {
+    override state: WebErrorBoundaryState = { error: null };
+
+    static getDerivedStateFromError(error: Error): WebErrorBoundaryState {
+        return { error };
+    }
+
+    override componentDidUpdate(prevProps: WebErrorBoundaryProps): void {
+        if (this.state.error && prevProps.resetKey !== this.props.resetKey) {
+            this.setState({ error: null });
+        }
+    }
+
+    override componentDidCatch(error: Error, info: ErrorInfo): void {
+        console.error('[dsh-code-review] 中央工作台渲染异常:', error, info);
+        try {
+            if (window.parent && window.parent !== window && window.location?.origin) {
+                window.parent.postMessage(
+                    {
+                        type: 'dsh-code-review:client-error',
+                        source: 'central-web',
+                        message: error.message || String(error),
+                        stack: [error.stack ?? '', info.componentStack ?? '']
+                            .filter(Boolean)
+                            .join('\n'),
+                        route: this.props.resetKey,
+                    },
+                    window.location.origin,
+                );
+            }
+        } catch {
+            // 忽略 postMessage 失败。
+        }
+    }
+
+    override render() {
+        if (this.state.error) {
+            return (
+                <div className={s.notice} role="alert">
+                    <strong>页面渲染出现异常</strong>
+                    <p>{this.state.error.message || '未知前端错误'}</p>
+                    <div className={s.actions}>
+                        <button
+                            type="button"
+                            className={s.primary}
+                            onClick={() => this.setState({ error: null })}
+                        >
+                            重试当前页面
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => window.location.reload()}
+                        >
+                            刷新工作台
+                        </button>
+                    </div>
+                </div>
+            );
+        }
+        return this.props.children;
+    }
+}
 
 export function App() {
     const queryClient = useQueryClient();
@@ -58,7 +130,9 @@ export function App() {
 
     return (
         <UserContext.Provider value={session.data.user}>
-            <Shell onLogout={onLogout} />
+            <WebErrorBoundary resetKey="shell">
+                <Shell onLogout={onLogout} />
+            </WebErrorBoundary>
         </UserContext.Provider>
     );
 }
@@ -67,6 +141,20 @@ function Shell({ onLogout }: { onLogout?: () => Promise<void> }) {
     const user = useContext(UserContext);
     const location = useLocation();
     const [error, setError] = useState('');
+    const currentRoute = `${location.pathname}${location.search}`;
+
+    useEffect(() => {
+        try {
+            if (window.parent && window.parent !== window && window.location?.origin) {
+                window.parent.postMessage(
+                    { type: 'dsh-code-review:route', route: currentRoute },
+                    window.location.origin,
+                );
+            }
+        } catch {
+            // 忽略嵌入路由同步失败。
+        }
+    }, [currentRoute]);
     const navigation = [
         ['/', '◫', '工作台'],
         ['/projects', '▤', '项目管理'],
@@ -135,20 +223,22 @@ function Shell({ onLogout }: { onLogout?: () => Promise<void> }) {
                 </header>
                 <main className={s.body}>
                     <ErrorBox error={error} />
-                    <Routes>
-                        <Route path="/" element={<Workbench />} />
-                        <Route path="/projects" element={<Projects />} />
-                        <Route path="/reports" element={<Reports />} />
-                        <Route path="/queue" element={<Queue />} />
-                        <Route path="/tasks" element={<Tasks />} />
-                        <Route path="/nodes" element={<Nodes />} />
-                        <Route
-                            path="/projects/:projectId/candidates/*"
-                            element={<CandidatePage />}
-                        />
-                        <Route path="/projects/:projectId" element={<ProjectPage />} />
-                        <Route path="*" element={<Navigate to="/" replace />} />
-                    </Routes>
+                    <WebErrorBoundary resetKey={currentRoute}>
+                        <Routes>
+                            <Route path="/" element={<Workbench />} />
+                            <Route path="/projects" element={<Projects />} />
+                            <Route path="/reports" element={<Reports />} />
+                            <Route path="/queue" element={<Queue />} />
+                            <Route path="/tasks" element={<Tasks />} />
+                            <Route path="/nodes" element={<Nodes />} />
+                            <Route
+                                path="/projects/:projectId/candidates/*"
+                                element={<CandidatePage />}
+                            />
+                            <Route path="/projects/:projectId" element={<ProjectPage />} />
+                            <Route path="*" element={<Navigate to="/" replace />} />
+                        </Routes>
+                    </WebErrorBoundary>
                 </main>
             </div>
         </div>

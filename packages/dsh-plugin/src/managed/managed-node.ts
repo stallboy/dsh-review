@@ -149,7 +149,7 @@ export class ManagedNode {
     private readonly shutdown = new AbortController();
     private readonly active = new Map<
         string,
-        { projectId: string; controller: AbortController; promise: Promise<void> }
+        { projectId: string; operation: string; controller: AbortController; promise: Promise<void> }
     >();
     private readonly background = new Map<string, { projectId: string; promise: Promise<void> }>();
     private readonly lastSync = new Map<string, number>();
@@ -518,7 +518,12 @@ export class ManagedNode {
                     this.lastSync.delete(saved.command.projectId);
                 })
                 .finally(() => this.active.delete(id));
-            this.active.set(id, { projectId: project.projectId, controller, promise });
+            this.active.set(id, {
+                projectId: project.projectId,
+                operation: 'recover',
+                controller,
+                promise,
+            });
         }
         for (const query of poll.queries) {
             if (poll.commands.some((command) => command.projectId === query.projectId)) continue;
@@ -585,9 +590,22 @@ export class ManagedNode {
             )) {
                 if (poll.commands.some((command) => command.projectId === project.projectId))
                     continue;
-                if ([...this.active.values()].some((task) => task.projectId === project.projectId))
+                const projectActive = [...this.active.values()].filter(
+                    (task) => task.projectId === project.projectId,
+                );
+                // 写变更类操作期间跳过快照避免中态竞态；只读长审查（audit）与隔离临时目录自检（audit-self-test）期间保留 15s 低频只读快照以维持同步状态与 auditLease 可见性。
+                if (
+                    projectActive.some(
+                        (task) =>
+                            task.operation !== 'audit' && task.operation !== 'audit-self-test',
+                    )
+                )
                     continue;
-                if (this.clock().getTime() - (this.lastSync.get(project.projectId) ?? 0) < 10000)
+                const minSnapshotIntervalMs = projectActive.length > 0 ? 15_000 : 10_000;
+                if (
+                    this.clock().getTime() - (this.lastSync.get(project.projectId) ?? 0) <
+                    minSnapshotIntervalMs
+                )
                     continue;
                 this.track(project.projectId, `snapshot:${project.projectId}`, async () => {
                     const content = await this.options.snapshot!(project);
@@ -643,44 +661,88 @@ export class ManagedNode {
                             delivery: { state: 'not_required' },
                         };
                     } else {
-                        result = await this.options.execute(
-                            command,
-                            controller.signal,
-                            (line, stageMeta) => {
+                        const LOG_BATCH_MAX = 100;
+                        const LOG_FLUSH_MS = 250;
+                        let pendingLogs: string[] = [];
+                        let logFlushTimer: ReturnType<typeof setTimeout> | null = null;
+                        const flushPendingLogs = () => {
+                            if (logFlushTimer) {
+                                clearTimeout(logFlushTimer);
+                                logFlushTimer = null;
+                            }
+                            if (pendingLogs.length === 0) return;
+                            const batch = pendingLogs;
+                            pendingLogs = [];
+                            for (let i = 0; i < batch.length; i += LOG_BATCH_MAX) {
                                 this.options.journal.emit(
                                     command.commandId,
                                     'progress',
-                                    line ? [line] : undefined,
-                                    undefined,
-                                    undefined,
-                                    stageMeta,
+                                    batch.slice(i, i + LOG_BATCH_MAX),
                                 );
-                            },
-                            project,
-                            async (line) => {
-                                this.options.journal.checkpoint(command.commandId, {
-                                    ...this.options.journal.recoveryData(command.commandId),
-                                    timeoutStopping: true,
-                                });
-                                const { sequence } = this.options.journal.emit(
-                                    command.commandId,
-                                    'progress',
-                                    [line],
-                                    undefined,
-                                    true,
-                                );
-                                while (
-                                    this.options.journal.hasPendingEvent(
+                            }
+                        };
+                        try {
+                            result = await this.options.execute(
+                                command,
+                                controller.signal,
+                                (line, stageMeta) => {
+                                    if (stageMeta) {
+                                        flushPendingLogs();
+                                        this.options.journal.emit(
+                                            command.commandId,
+                                            'progress',
+                                            line ? [line] : undefined,
+                                            undefined,
+                                            undefined,
+                                            stageMeta,
+                                        );
+                                        return;
+                                    }
+                                    if (line) {
+                                        pendingLogs.push(line);
+                                        if (pendingLogs.length >= LOG_BATCH_MAX) {
+                                            flushPendingLogs();
+                                        } else if (!logFlushTimer) {
+                                            logFlushTimer = setTimeout(
+                                                flushPendingLogs,
+                                                LOG_FLUSH_MS,
+                                            );
+                                            logFlushTimer.unref?.();
+                                        }
+                                        return;
+                                    }
+                                    flushPendingLogs();
+                                    this.options.journal.emit(command.commandId, 'progress');
+                                },
+                                project,
+                                async (line) => {
+                                    flushPendingLogs();
+                                    this.options.journal.checkpoint(command.commandId, {
+                                        ...this.options.journal.recoveryData(command.commandId),
+                                        timeoutStopping: true,
+                                    });
+                                    const { sequence } = this.options.journal.emit(
                                         command.commandId,
-                                        sequence,
-                                    )
-                                ) {
-                                    this.shutdown.signal.throwIfAborted();
-                                    await new Promise((resolve) => setTimeout(resolve, 100));
-                                }
-                            },
-                            this.shutdown.signal,
-                        );
+                                        'progress',
+                                        [line],
+                                        undefined,
+                                        true,
+                                    );
+                                    while (
+                                        this.options.journal.hasPendingEvent(
+                                            command.commandId,
+                                            sequence,
+                                        )
+                                    ) {
+                                        this.shutdown.signal.throwIfAborted();
+                                        await new Promise((resolve) => setTimeout(resolve, 100));
+                                    }
+                                },
+                                this.shutdown.signal,
+                            );
+                        } finally {
+                            flushPendingLogs();
+                        }
                     }
                 } catch (error) {
                     if (this.shutdown.signal.aborted && error === this.shutdown.signal.reason)
@@ -717,7 +779,12 @@ export class ManagedNode {
             .finally(() => {
                 this.active.delete(command.commandId);
             });
-        this.active.set(command.commandId, { projectId: command.projectId, controller, promise });
+        this.active.set(command.commandId, {
+            projectId: command.projectId,
+            operation: command.operation,
+            controller,
+            promise,
+        });
     }
 
     private track(projectId: string, key: string, task: () => Promise<void>): void {

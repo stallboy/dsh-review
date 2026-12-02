@@ -15,6 +15,60 @@ import type {
     SavedConnection,
 } from './types.js';
 
+const PANEL_STATE_KEY = 'dsh-code-review:panel-state:v1';
+
+interface PersistedPanelState {
+    tab?: 'connection' | 'projects' | 'central';
+    centralId?: string;
+    centralRoute?: string;
+}
+
+function normalizeCentralRoute(raw: unknown): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    if (
+        !trimmed.startsWith('/') ||
+        trimmed.startsWith('//') ||
+        trimmed.length > 512 ||
+        /[\\\x00-\x1f\x7f]/.test(trimmed)
+    ) {
+        return undefined;
+    }
+    return trimmed;
+}
+
+function readPersistedPanelState(): PersistedPanelState {
+    try {
+        if (typeof window === 'undefined' || !window.sessionStorage) return {};
+        const raw = window.sessionStorage.getItem(PANEL_STATE_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== 'object') return {};
+        const tab =
+            parsed.tab === 'connection' || parsed.tab === 'projects' || parsed.tab === 'central'
+                ? parsed.tab
+                : undefined;
+        const centralId = typeof parsed.centralId === 'string' ? parsed.centralId : undefined;
+        const centralRoute = normalizeCentralRoute(parsed.centralRoute);
+        return {
+            ...(tab ? { tab } : {}),
+            ...(centralId ? { centralId } : {}),
+            ...(centralRoute ? { centralRoute } : {}),
+        };
+    } catch {
+        return {};
+    }
+}
+
+function writePersistedPanelState(next: PersistedPanelState): void {
+    try {
+        if (typeof window === 'undefined' || !window.sessionStorage) return;
+        window.sessionStorage.setItem(PANEL_STATE_KEY, JSON.stringify(next));
+    } catch {
+        // 忽略受限环境或无 sessionStorage 时的持久化失败。
+    }
+}
+
 export function createReviewPanel(React: ReactLike): () => unknown {
     const h = React.createElement;
     const { useState, useEffect, useRef, useCallback } = React;
@@ -23,9 +77,38 @@ export function createReviewPanel(React: ReactLike): () => unknown {
     const renderConnectionConfirmations = createConnectionConfirmations(React);
     const ConnectionForm = createConnectionForm(React);
     const NodeSettingsEditor = createNodeSettingsEditor(React);
+    let lastControlToken = '';
 
-    return function ReviewPanel() {
-        const [tab, setTab] = useState<'connection' | 'projects' | 'central'>('connection');
+    const reportClientError = (payload: {
+        source: string;
+        message: string;
+        stack?: string;
+        route?: string;
+    }): void => {
+        if (!lastControlToken || typeof fetch !== 'function') return;
+        try {
+            const base = typeof document === 'undefined' ? '/' : document.baseURI;
+            const url = new URL('/dsh-code-review/connection/client-error', base);
+            void fetch(url.toString(), {
+                method: 'POST',
+                cache: 'no-store',
+                headers: {
+                    'content-type': 'application/json',
+                    'x-dsh-review-control': lastControlToken,
+                },
+                body: JSON.stringify(payload),
+            }).catch(() => {});
+        } catch {
+            // 忽略错误上报自身的异常。
+        }
+    };
+
+    function ReviewPanelInner() {
+        const persisted = useRef<PersistedPanelState | null>(null);
+        if (persisted.current === null) persisted.current = readPersistedPanelState();
+        const [tab, setTab] = useState<'connection' | 'projects' | 'central'>(
+            persisted.current.tab ?? 'connection',
+        );
         const [showNodeSettings, setShowNodeSettings] = useState(false);
         const [status, setStatus] = useState<ConnectionStatus | null>(null);
         const [draft, setDraft] = useState<ConnectionDraft>({
@@ -94,13 +177,81 @@ export function createReviewPanel(React: ReactLike): () => unknown {
             (status?.mode === 'local' && status.configured && status.centralId
                 ? status.reviewIdentity
                 : '');
+        const activeCentralIdRef = useRef(persisted.current.centralId ?? '');
+        const savedCentralRouteRef = useRef<{ centralId?: string; route?: string }>({
+            centralId: persisted.current.centralId,
+            route: persisted.current.centralRoute,
+        });
         const centralHome = '/dsh-code-review/central/';
+        const restoredCentralPath =
+            savedCentralRouteRef.current.route &&
+            (!savedCentralRouteRef.current.centralId ||
+                savedCentralRouteRef.current.centralId === status?.centralId)
+                ? `${centralHome}${savedCentralRouteRef.current.route.slice(1)}`
+                : centralHome;
         const framePath =
             frameProject && frameProject.centralId === status?.centralId
                 ? frameProject.commandId
                     ? `${centralHome}tasks?${new URLSearchParams({ commandId: frameProject.commandId, ...(frameProject.projectId ? { projectId: frameProject.projectId } : {}) })}`
                     : `${centralHome}projects/${encodeURIComponent(frameProject.projectId!)}`
-                : centralHome;
+                : restoredCentralPath;
+
+        useEffect(() => {
+            if (status?.centralId) {
+                activeCentralIdRef.current = status.centralId;
+                if (
+                    savedCentralRouteRef.current.centralId &&
+                    savedCentralRouteRef.current.centralId !== status.centralId
+                ) {
+                    savedCentralRouteRef.current = { centralId: status.centralId };
+                }
+            }
+            writePersistedPanelState({
+                tab,
+                ...(activeCentralIdRef.current ? { centralId: activeCentralIdRef.current } : {}),
+                ...(savedCentralRouteRef.current.route
+                    ? { centralRoute: savedCentralRouteRef.current.route }
+                    : {}),
+            });
+        }, [tab, status?.centralId]);
+
+        useEffect(() => {
+            if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+                return;
+            }
+            const onMessage = (event: MessageEvent): void => {
+                if (event.origin && window.location?.origin && event.origin !== window.location.origin) {
+                    return;
+                }
+                const data = event.data as Record<string, unknown> | null;
+                if (!data || typeof data !== 'object') return;
+                if (data.type === 'dsh-code-review:route') {
+                    const route = normalizeCentralRoute(data.route);
+                    if (!route) return;
+                    savedCentralRouteRef.current = {
+                        centralId: activeCentralIdRef.current || undefined,
+                        route,
+                    };
+                    writePersistedPanelState({
+                        tab: 'central',
+                        ...(activeCentralIdRef.current
+                            ? { centralId: activeCentralIdRef.current }
+                            : {}),
+                        centralRoute: route,
+                    });
+                } else if (data.type === 'dsh-code-review:client-error') {
+                    reportClientError({
+                        source: typeof data.source === 'string' ? data.source : 'central-web',
+                        message:
+                            typeof data.message === 'string' ? data.message : '中央工作台渲染异常',
+                        ...(typeof data.stack === 'string' ? { stack: data.stack } : {}),
+                        ...(typeof data.route === 'string' ? { route: data.route } : {}),
+                    });
+                }
+            };
+            window.addEventListener('message', onMessage);
+            return () => window.removeEventListener('message', onMessage);
+        }, []);
 
         useEffect(() => {
             if (
@@ -123,6 +274,7 @@ export function createReviewPanel(React: ReactLike): () => unknown {
                     );
                     if (!scope.active || revision !== scope.revision) return;
                     scope.token = value.controlToken;
+                    lastControlToken = value.controlToken;
                     scope.ready = true;
                     setStatus(value);
                     setControlReady(true);
@@ -1149,5 +1301,77 @@ export function createReviewPanel(React: ReactLike): () => unknown {
                 : null,
             content,
         );
+    }
+
+    if (typeof React.Component !== 'function') {
+        return ReviewPanelInner;
+    }
+
+    interface BoundaryState {
+        error: string | null;
+    }
+    class PanelErrorBoundary extends React.Component<Record<string, unknown>, BoundaryState> {
+        override state: BoundaryState = { error: null };
+
+        static getDerivedStateFromError(error: unknown): BoundaryState {
+            return { error: error instanceof Error ? error.message : String(error) };
+        }
+
+        componentDidCatch(error: unknown, info?: { componentStack?: string }): void {
+            const msg = error instanceof Error ? error.message : String(error);
+            const stack = [
+                error instanceof Error ? error.stack : '',
+                info?.componentStack ?? '',
+            ]
+                .filter(Boolean)
+                .join('\n');
+            console.error('[dsh-code-review] 评审面板渲染异常:', error, info);
+            reportClientError({
+                source: 'plugin-panel',
+                message: msg,
+                ...(stack ? { stack } : {}),
+            });
+        }
+
+        override render(): unknown {
+            if (this.state.error) {
+                return h(
+                    'div',
+                    { className: 'dcr dcr-workbench' },
+                    h(
+                        'div',
+                        { className: 'dcr-body' },
+                        h(
+                            'section',
+                            { className: 'dcr-card dcr-connection-card', role: 'alert' },
+                            h('h2', null, '评审面板渲染出现异常'),
+                            h(
+                                'p',
+                                { className: 'dcr-banner err' },
+                                `错误信息：${this.state.error}（已尝试写入 plugin-debug.log）`,
+                            ),
+                            h(
+                                'div',
+                                { className: 'dcr-connection-actions' },
+                                h(
+                                    'button',
+                                    {
+                                        type: 'button',
+                                        className: 'dcr-btn p',
+                                        onClick: () => this.setState({ error: null }),
+                                    },
+                                    '重新加载评审面板',
+                                ),
+                            ),
+                        ),
+                    ),
+                );
+            }
+            return h(ReviewPanelInner, null);
+        }
+    }
+
+    return function ReviewPanel() {
+        return h(PanelErrorBoundary, null);
     };
 }

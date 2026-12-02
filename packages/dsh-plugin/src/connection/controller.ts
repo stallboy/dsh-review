@@ -1570,6 +1570,7 @@ export class ConnectionController {
             else if (endpoint === '/projects')
                 await this.project(input, url.searchParams.get('sessionId') ?? undefined);
             else if (endpoint === '/settings') await this.updateSettings(input);
+            else if (endpoint === '/client-error') this.recordClientError(input);
             else {
                 res.writeHead(404);
                 res.end();
@@ -1590,6 +1591,30 @@ export class ConnectionController {
             });
             res.end(JSON.stringify({ error: { message, ...issue } }));
         }
+    }
+
+    private recordClientError(input: Record<string, unknown>): void {
+        const source =
+            typeof input.source === 'string' && input.source.trim()
+                ? input.source.trim().slice(0, 64)
+                : 'client';
+        const message =
+            typeof input.message === 'string' && input.message.trim()
+                ? input.message.trim().slice(0, 500)
+                : '未知前端渲染异常';
+        const route =
+            typeof input.route === 'string' && input.route.trim()
+                ? input.route.trim().slice(0, 256)
+                : '';
+        const stack =
+            typeof input.stack === 'string' && input.stack.trim()
+                ? input.stack.trim().slice(0, 2000)
+                : '';
+        debugLog('client-error', `${source}: ${message}`, {
+            ...(route ? { route } : {}),
+            ...(stack ? { stack } : {}),
+        });
+        this.record(`前端渲染异常（${source}）：${message}`, stack || route || undefined);
     }
 
     private async shutdown(releaseLock = true, disconnectNode = true): Promise<void> {

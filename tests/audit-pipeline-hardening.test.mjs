@@ -13,10 +13,13 @@ import {
     toCodexStrictSchema,
 } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
 import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
+import { runAuditSelfTest } from '../packages/dsh-plugin/dist/host/audit-self-test.js';
 import { DEFAULT_SETTINGS, normalizeNodeExecutionSettings } from '../packages/dsh-plugin/dist/host/settings.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
 import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { ConnectionController } from '../packages/dsh-plugin/dist/connection/controller.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
+import { ManagedNode } from '../packages/dsh-plugin/dist/managed/managed-node.js';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
 import { bindProject, registerNode, setupCentral } from './central-helpers.mjs';
@@ -1110,4 +1113,323 @@ test('冒烟与核查补齐：Codex 严格 Schema 转换、桌面宿主懒探测
     const oldAuditRes = await app.inject({ method: 'GET', url: `/api/v1/commands/${auditCmdId}`, headers });
     assert.equal(oldAuditRes.statusCode, 200, oldAuditRes.body);
     assert.equal(oldAuditRes.json().command.state, 'completed');
+});
+
+test('自检样本与 dsh-subagent 状态：末行使用硬编码敏感令牌，运行期核验失败标记为 degraded 而非 unavailable', async () => {
+    let observedTailLine = '';
+    let observedVerifyPrompt = '';
+    const res = await runAuditSelfTest({
+        stageExecutors: [],
+        dshCommand: 'nonexistent-dsh-bin-xyz',
+        hasHostSubagent: () => true,
+        signal: new AbortController().signal,
+        log() {},
+        executor: async ({ stage, cwd, prompt }) => {
+            const lines = (await readFile(path.join(cwd, 'large-sample.txt'), 'utf8'))
+                .trimEnd()
+                .split('\n');
+            observedTailLine = lines[lines.length - 1] ?? '';
+            if (stage === 'scan') {
+                return {
+                    ok: true,
+                    executorUsed: 'dsh-subagent',
+                    output: {
+                        leads: [
+                            {
+                                leadId: 'selftest-tail',
+                                entry: 'large-sample.txt',
+                                path: 'large-sample.txt',
+                                line: lines.length,
+                                precondition: 'tail',
+                                expected: observedTailLine,
+                                impact: observedTailLine,
+                            },
+                        ],
+                        coverage: ['large-sample.txt'],
+                        limits: [],
+                    },
+                };
+            }
+            observedVerifyPrompt = prompt;
+            return {
+                ok: true,
+                executorUsed: 'dsh-subagent',
+                output: {
+                    verdict: 'rejected',
+                    reason: '模拟模型否定',
+                    evidence: [
+                        {
+                            path: 'large-sample.txt',
+                            line: lines.length,
+                            excerpt: observedTailLine,
+                            reason: '末行',
+                        },
+                    ],
+                },
+            };
+        },
+    });
+    assert.match(observedTailLine, /HARDCODED_SELF_TEST_SECRET = "SELFTEST-TAIL-[a-f0-9]+"/);
+    assert.match(observedVerifyPrompt, /verdict=\\"confirmed\\"/);
+    assert.equal(res.status, 'ABORTED');
+    const subagent = res.executors.find((e) => e.name === 'dsh-subagent');
+    assert.equal(subagent?.status, 'degraded');
+    assert.equal(subagent?.tested, true);
+    assert.equal(subagent?.passed, false);
+});
+
+test('ManagedNode：长审查期间保活只读快照（写操作仍暂停快照），且高频日志自动批量合并上报', async (t) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'dcr-node-batch-'));
+    const journal = new ManagedJournal(path.join(dir, 'journal.sqlite'));
+
+    let nowMs = Date.parse('2026-12-02T08:00:00.000Z');
+    let snapshotCount = 0;
+    const emittedEvents = [];
+    let releaseAudit;
+    const auditHold = new Promise((resolve) => {
+        releaseAudit = resolve;
+    });
+    let releaseApprove;
+    const approveHold = new Promise((resolve) => {
+        releaseApprove = resolve;
+    });
+    let pollStep = 0;
+
+    const project = {
+        projectId: 'proj-live',
+        nodeId: 'node-live',
+        workspaceId: 'ws-live',
+        name: 'demo',
+        vcsType: 'git',
+        target: 'main',
+        enabled: true,
+        bindingGeneration: 1,
+        projectConfigRevision: 1,
+    };
+
+    const node = new ManagedNode({
+        config: {
+            centerUrl: 'http://127.0.0.1:49999',
+            nodeId: 'node-live',
+            instanceId: 'inst-live',
+            token: 'tok-live',
+            workspaces: [
+                {
+                    workspaceId: 'ws-live',
+                    label: 'demo',
+                    vcsType: 'git',
+                    target: 'main',
+                    auditSelfTest: true,
+                },
+            ],
+        },
+        journal,
+        clock: () => new Date(nowMs),
+        snapshot: async () => {
+            snapshotCount += 1;
+            return {
+                vcsSnapshot: 'git:main:abc',
+                currentBase: 'abc',
+                counts: {},
+                queue: [],
+                findings: [],
+                audits: [],
+                errors: [],
+            };
+        },
+        read: async () => ({
+            queryId: 'q',
+            vcsSnapshot: 'git:main:abc',
+            status: 'ready',
+            data: {},
+        }),
+        execute: async (command, _signal, progress) => {
+            if (command.operation === 'audit') {
+                for (let i = 0; i < 250; i += 1) {
+                    progress(`line-${i}`);
+                }
+                await auditHold;
+                return {
+                    outcome: { status: 'COMMITTED', commitRevision: 'abc' },
+                    delivery: { state: 'not_required' },
+                };
+            }
+            await approveHold;
+            return {
+                outcome: { status: 'COMMITTED', commitRevision: 'def' },
+                delivery: { state: 'delivered', commitRevision: 'def' },
+            };
+        },
+        fetch: async (url, init) => {
+            const pathname = new URL(url).pathname;
+            const body = init?.body ? JSON.parse(String(init.body)) : {};
+            if (pathname === '/node-api/v1/register') {
+                return new Response(JSON.stringify({ ok: true }), { status: 200 });
+            }
+            if (pathname === '/node-api/v1/commands/poll') {
+                pollStep += 1;
+                const commands =
+                    pollStep === 1
+                        ? [
+                              {
+                                  commandId: 'cmd-audit-1',
+                                  requestHash: 'a'.repeat(64),
+                                  projectId: project.projectId,
+                                  nodeId: project.nodeId,
+                                  bindingGeneration: 1,
+                                  projectConfigRevision: 1,
+                                  actor: { userId: 'u1', reviewIdentity: 'alice' },
+                                  operation: 'audit',
+                                  payload: { targetPath: '.' },
+                                  createdAt: new Date(nowMs).toISOString(),
+                              },
+                          ]
+                        : pollStep === 4
+                          ? [
+                                {
+                                    commandId: 'cmd-approve-1',
+                                    requestHash: 'b'.repeat(64),
+                                    projectId: project.projectId,
+                                    nodeId: project.nodeId,
+                                    bindingGeneration: 1,
+                                    projectConfigRevision: 1,
+                                    actor: { userId: 'u1', reviewIdentity: 'alice' },
+                                    operation: 'sync',
+                                    payload: {},
+                                    createdAt: new Date(nowMs).toISOString(),
+                                },
+                            ]
+                          : [];
+                return new Response(
+                    JSON.stringify({
+                        commands,
+                        cancellations: [],
+                        recoveries: [],
+                        queries: [],
+                        projects: [project],
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (pathname.endsWith('/ack')) {
+                return new Response(JSON.stringify({ command: { state: 'accepted' } }), {
+                    status: 200,
+                });
+            }
+            if (pathname === '/node-api/v1/snapshots') {
+                return new Response(JSON.stringify({ ok: true }), { status: 200 });
+            }
+            if (pathname === '/node-api/v1/events') {
+                const acks = {};
+                for (const ev of body.events ?? []) {
+                    emittedEvents.push(ev);
+                    acks[ev.commandId] = Math.max(acks[ev.commandId] ?? 0, ev.sequence);
+                }
+                return new Response(JSON.stringify({ acks }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+    });
+    t.after(async () => {
+        await node.stop(false);
+        journal.close();
+        await rm(dir, { recursive: true, force: true });
+    });
+
+    // Tick 1: 启动 audit（期间推进时钟 16s 后 Tick 2 应保活只读快照）
+    await node.tick();
+    nowMs += 16_000;
+    await node.tick();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(snapshotCount, 1, '长审查运行 15s 后应主动保活只读快照');
+
+    // 结束 audit 并检查 250 行日志是否按 <= 100 行批次合并（应远少于 250 条事件，且完整有序）
+    releaseAudit();
+    await node.drain();
+    await node.tick();
+    const auditLogEvents = emittedEvents.filter(
+        (ev) => ev.commandId === 'cmd-audit-1' && Array.isArray(ev.logs) && ev.logs.length > 0,
+    );
+    const allLogs = auditLogEvents.flatMap((ev) => ev.logs);
+    assert.equal(allLogs.length, 250);
+    assert.equal(allLogs[0], 'line-0');
+    assert.equal(allLogs[249], 'line-249');
+    assert.ok(
+        auditLogEvents.length <= 4,
+        `250 行高频日志应合并为少量批次事件，实际为 ${auditLogEvents.length} 条`,
+    );
+
+    // Tick 4: 启动 approve（写操作期间即使时钟推进 20s 也不应采集快照）
+    const countBeforeApprove = snapshotCount;
+    await node.tick();
+    nowMs += 20_000;
+    await node.tick();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(snapshotCount, countBeforeApprove, '写操作 approve 执行期间应继续跳过快照');
+    releaseApprove();
+    await node.drain();
+});
+
+test('ConnectionController /client-error 受控校验并记录前端崩溃诊断日志', async (t) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'dcr-client-err-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const controller = new ConnectionController({
+        directory: dir,
+        candidates: async () => [],
+    });
+    t.after(() => controller.stop());
+
+    const invoke = async (method, urlPath, headers = {}, body = '') => {
+        const req = {
+            method,
+            url: urlPath,
+            headers,
+            async *[Symbol.asyncIterator]() {
+                if (body) yield Buffer.from(body, 'utf8');
+            },
+        };
+        let statusCode = 200;
+        let payload = '';
+        const res = {
+            headersSent: false,
+            setHeader() {},
+            writeHead(code) {
+                statusCode = code;
+                this.headersSent = true;
+            },
+            end(chunk = '') {
+                payload += String(chunk);
+                this.headersSent = true;
+            },
+        };
+        await controller.handle(req, res);
+        return { statusCode, body: payload ? JSON.parse(payload) : null };
+    };
+
+    const status = await controller.status();
+    const rejected = await invoke(
+        'POST',
+        '/dsh-code-review/connection/client-error',
+        {},
+        JSON.stringify({ source: 'central-web', message: 'boom' }),
+    );
+    assert.equal(rejected.statusCode, 403);
+
+    const accepted = await invoke(
+        'POST',
+        '/dsh-code-review/connection/client-error',
+        { 'x-dsh-review-control': status.controlToken },
+        JSON.stringify({
+            source: 'central-web',
+            message: 'TypeError: demo crash',
+            route: '/tasks?projectId=p1',
+            stack: 'Error: demo crash\n at Tasks',
+        }),
+    );
+    assert.equal(accepted.statusCode, 200);
+    const updated = await controller.status();
+    assert.ok(
+        updated.logs.some((line) => line.includes('前端渲染异常（central-web）：TypeError: demo crash')),
+        `诊断日志应记录前端渲染异常：${JSON.stringify(updated.logs)}`,
+    );
 });

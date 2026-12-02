@@ -77,9 +77,12 @@ export function Tasks() {
                 );
                 if (!active || logCommandRef.current !== selectedCommandId) return;
                 if (since === null || data.logResetRequired) {
-                    setLogLines(data.log);
+                    setLogLines(data.log.slice(-4000));
                 } else if (data.log.length > 0) {
-                    setLogLines((prev) => [...prev, ...data.log]);
+                    setLogLines((prev) => {
+                        const merged = [...prev, ...data.log];
+                        return merged.length > 4000 ? merged.slice(-4000) : merged;
+                    });
                 }
                 logOffsetRef.current = data.logOffset;
                 setLogError(null);

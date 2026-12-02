@@ -11,6 +11,14 @@ export interface ReactLike {
     useRef<T>(initial: T): { current: T };
     useCallback<T extends (...args: never[]) => unknown>(fn: T, deps: readonly unknown[]): T;
     useReducer<S, A>(reducer: (state: S, action: A) => S, initial: S): [S, (action: A) => void];
+    Component?: new <P = Record<string, unknown>, S = Record<string, unknown>>(
+        props: P,
+    ) => {
+        props: P;
+        state: S;
+        setState(next: Partial<S>): void;
+        render(): unknown;
+    };
 }
 
 export interface Slots {
