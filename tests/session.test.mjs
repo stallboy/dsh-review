@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createDshAuditSession } from '../packages/dsh-plugin/dist/index.js';
+import {
+    createDshAuditSession,
+    runDshHostSubagent,
+} from '../packages/dsh-plugin/dist/index.js';
+import { isExternalAuthFailure } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
 
 const CWD = process.cwd();
 
@@ -281,4 +285,320 @@ test('桌面审查不能使用子目录项目改变本轮 cwd，须先登记工�
     );
     assert.deepEqual(calls.create, []);
     assert.deepEqual(calls.prompt, []);
+});
+
+test('runDshHostSubagent：子会话 429 重试耗尽以 turn/end(error) 空闲时立即失败退出，不陷入微任务死循环', async () => {
+    let capturedRequestId = '';
+    let waitCalls = 0;
+    let cancelCalls = 0;
+    const events = [];
+    const { host } = createHost({
+        registry: registryWith(undefined),
+        controller: {
+            async create() {
+                return { sessionId: 'session-sub-429' };
+            },
+            async rename() {},
+            async prompt(req) {
+                capturedRequestId = req.requestId;
+                events.push(
+                    { type: 'turn/start', data: { turn: 1 } },
+                    { type: 'user/message', data: { source: { rpcId: req.requestId } } },
+                    {
+                        type: 'assistant/attempt',
+                        data: {
+                            stream: [
+                                {
+                                    type: 'chunk',
+                                    chunk: {
+                                        type: 'finish',
+                                        reason: {
+                                            kind: 'error',
+                                            failure: {
+                                                code: 'RATE_LIMIT',
+                                                message: '429: 已达到 5 小时的使用上限',
+                                            },
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                    {
+                        type: 'turn/end',
+                        data: {
+                            turn: 1,
+                            reason: {
+                                kind: 'error',
+                                failure: {
+                                    code: 'RATE_LIMIT',
+                                    message: '429: 已达到 5 小时的使用上限',
+                                },
+                            },
+                        },
+                    },
+                );
+                return { accepted: true };
+            },
+            // 模拟真实 DSH controller.wait：会话已 idle 时纯微任务立即返回
+            async wait() {
+                waitCalls += 1;
+                return {
+                    reason: 'idle',
+                    state: { active: true, running: false, queue: [], pendingInput: [] },
+                };
+            },
+            async cancel() {
+                cancelCalls += 1;
+            },
+        },
+        services: {
+            agents: {
+                get: (id) =>
+                    id === 'session-sub-429'
+                        ? { session: { snapshotEvents: () => events } }
+                        : undefined,
+            },
+        },
+    });
+
+    const outcome = await runDshHostSubagent(
+        host,
+        {
+            stage: 'verify',
+            runner: 'dsh-subagent',
+            cwd: CWD,
+            prompt: '核验任务',
+            schema: { type: 'object' },
+            timeoutMs: 5_000,
+            signal: new AbortController().signal,
+        },
+        { minTimeoutMs: 50, pollDelayMs: 20 },
+    );
+
+    assert.ok(capturedRequestId.startsWith('dsh-stage-'));
+    assert.equal(waitCalls, 1);
+    assert.equal(cancelCalls, 1);
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.reason, 'failed');
+    assert.match(outcome.diagnostic ?? '', /RATE_LIMIT.*429|已达到 5 小时的使用上限/);
+});
+
+test('runDshHostSubagent：turn/end(error) 缺省 failure 时回退读取 assistant/attempt 错误详情', async () => {
+    const events = [];
+    const { host } = createHost({
+        registry: registryWith(undefined),
+        controller: {
+            async create() {
+                return { sessionId: 'session-sub-attempt' };
+            },
+            async prompt(req) {
+                events.push(
+                    { type: 'turn/start', data: { turn: 1 } },
+                    { type: 'user/message', data: { source: { rpcId: req.requestId } } },
+                    {
+                        type: 'assistant/attempt',
+                        data: {
+                            stream: [
+                                {
+                                    type: 'chunk',
+                                    chunk: {
+                                        type: 'finish',
+                                        reason: {
+                                            kind: 'error',
+                                            failure: {
+                                                code: 'RATE_LIMIT',
+                                                message: '429 quota exceeded',
+                                            },
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                    { type: 'turn/end', data: { turn: 1, reason: { kind: 'error' } } },
+                );
+                return { accepted: true };
+            },
+            async wait() {
+                return {
+                    reason: 'idle',
+                    state: { active: true, running: false, queue: [], pendingInput: [] },
+                };
+            },
+            async cancel() {},
+        },
+        services: {
+            agents: {
+                get: (id) =>
+                    id === 'session-sub-attempt'
+                        ? { session: { snapshotEvents: () => events } }
+                        : undefined,
+            },
+        },
+    });
+
+    const outcome = await runDshHostSubagent(
+        host,
+        {
+            stage: 'verify',
+            runner: 'dsh-subagent',
+            cwd: CWD,
+            prompt: '核验任务',
+            schema: { type: 'object' },
+            timeoutMs: 2_000,
+            signal: new AbortController().signal,
+        },
+        { minTimeoutMs: 50, pollDelayMs: 20 },
+    );
+
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.reason, 'failed');
+    assert.match(outcome.diagnostic ?? '', /RATE_LIMIT.*429 quota exceeded/);
+});
+
+test('runDshHostSubagent：controller.wait 持续微任务立即返回 idle 且无终态时必须节流让出事件循环并按时超时', async () => {
+    let waitCalls = 0;
+    let macrotaskRan = false;
+    const probeTimer = setTimeout(() => {
+        macrotaskRan = true;
+    }, 15);
+
+    const { host } = createHost({
+        registry: registryWith(undefined),
+        controller: {
+            async create() {
+                return { sessionId: 'session-sub-spin' };
+            },
+            async prompt() {
+                return { accepted: true };
+            },
+            // 始终在微任务中立即返回 idle，但事件流无任何 turn/end 或 assistant/message
+            async wait() {
+                waitCalls += 1;
+                return {
+                    reason: 'idle',
+                    state: { active: true, running: false, queue: [], pendingInput: [] },
+                };
+            },
+            async cancel() {},
+        },
+        services: {
+            agents: {
+                get: (id) =>
+                    id === 'session-sub-spin'
+                        ? { session: { snapshotEvents: () => [] } }
+                        : undefined,
+            },
+        },
+    });
+
+    try {
+        const outcome = await runDshHostSubagent(
+            host,
+            {
+                stage: 'verify',
+                runner: 'dsh-subagent',
+                cwd: CWD,
+                prompt: '核验任务',
+                schema: { type: 'object' },
+                timeoutMs: 120,
+                signal: new AbortController().signal,
+            },
+            { minTimeoutMs: 50, pollDelayMs: 30 },
+        );
+
+        assert.equal(outcome.ok, false);
+        assert.equal(outcome.reason, 'timeout');
+        assert.equal(macrotaskRan, true, '必须通过宏任务让出事件循环，避免微任务饿死定时器');
+        assert.ok(
+            waitCalls <= 10,
+            `预期节流后轮询次数极少，实际调用了 ${String(waitCalls)} 次`,
+        );
+    } finally {
+        clearTimeout(probeTimer);
+    }
+});
+
+test('runDshHostSubagent：turn/end(completed) 正常解析助手 JSON 输出', async () => {
+    const events = [];
+    const { host } = createHost({
+        registry: registryWith(undefined),
+        controller: {
+            async create() {
+                return { sessionId: 'session-sub-ok' };
+            },
+            async prompt(req) {
+                events.push(
+                    { type: 'turn/start', data: { turn: 1 } },
+                    { type: 'user/message', data: { source: { rpcId: req.requestId } } },
+                    {
+                        type: 'assistant/message',
+                        data: {
+                            message: {
+                                role: 'assistant',
+                                content: [
+                                    {
+                                        type: 'text',
+                                        text: '```json\n{"verdict":"confirmed","reason":"ok","evidence":[]}\n```',
+                                    },
+                                ],
+                            },
+                        },
+                    },
+                    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+                );
+                return { accepted: true };
+            },
+            async wait() {
+                return {
+                    reason: 'idle',
+                    state: { active: true, running: false, queue: [], pendingInput: [] },
+                };
+            },
+            async cancel() {},
+        },
+        services: {
+            agents: {
+                get: (id) =>
+                    id === 'session-sub-ok'
+                        ? { session: { snapshotEvents: () => events } }
+                        : undefined,
+            },
+        },
+    });
+
+    const outcome = await runDshHostSubagent(
+        host,
+        {
+            stage: 'verify',
+            runner: 'dsh-subagent',
+            cwd: CWD,
+            prompt: '核验任务',
+            schema: { type: 'object' },
+            timeoutMs: 2_000,
+            signal: new AbortController().signal,
+        },
+        { minTimeoutMs: 50, pollDelayMs: 20 },
+    );
+
+    assert.equal(outcome.ok, true);
+    assert.equal(outcome.executorUsed, 'dsh-subagent');
+    assert.deepEqual(outcome.output, { verdict: 'confirmed', reason: 'ok', evidence: [] });
+});
+
+test('isExternalAuthFailure：不把 429 限额与 usage token 统计误判为鉴权失败，同时保留真实鉴权识别', () => {
+    const claude429Stdout = JSON.stringify({
+        is_error: true,
+        api_error_status: 429,
+        usage: { input_tokens: 40626, output_tokens: 22921, cache_read_input_tokens: 247744 },
+        modelUsage: { 'GLM-5.3[1m]': { inputTokens: 40626, outputTokens: 22921 } },
+        result: 'API Error: Request rejected (429) · [1308][已达到 5 小时的使用上限]',
+    });
+    assert.equal(isExternalAuthFailure(claude429Stdout, ''), false);
+    assert.equal(isExternalAuthFailure('HTTP 401 Unauthorized', ''), true);
+    assert.equal(isExternalAuthFailure('', 'Error: invalid api key provided'), true);
+    assert.equal(isExternalAuthFailure('', '403 Forbidden: permission denied'), true);
+    assert.equal(isExternalAuthFailure('Not logged in. Please login first.', ''), true);
+    assert.equal(isExternalAuthFailure('expired access token', ''), true);
 });

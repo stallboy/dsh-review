@@ -147,6 +147,14 @@ const BANNER_LINE_PATTERN =
     /^(?:-{3,}|={3,}|OpenAI Codex\b|workdir:|model:|provider:|approval:|sandbox:|reasoning\b|session id:)/i;
 const ERROR_SIGNAL_PATTERN =
     /\b(?:error|failed|fatal|timeout|timed out|unauthorized|forbidden|denied|exception|panic|401|403|429|5\d\d)\b|失败|超时|拒绝|错误/i;
+const AUTH_FAILURE_PATTERN =
+    /\b(?:401|403|unauthorized|unauthenticated|forbidden)\b|(?:invalid|missing|expired|revoked|no)[_ -]?(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|auth[_ -]?token|bearer[_ -]?token|token|credential)s?|authentication[_ -]?(?:error|failed|required)|not[_ -]?logged[_ -]?in|please[_ -]?log[_ -]?in|login[_ -]?required|\bapi[_ -]?key\b|\bcredentials?\b|permission[_ -]?denied|认证失败|鉴权失败|未登录|无效的?\s*(?:api\s*key|令牌|凭证)/i;
+
+/** 精准识别鉴权失败，避免把 429 限额或用量统计中的 inputTokens/outputTokens 误判为鉴权不可用。 */
+export function isExternalAuthFailure(summary: string, stderr: string): boolean {
+    const text = `${summary}\n${stderr}`;
+    return AUTH_FAILURE_PATTERN.test(text);
+}
 
 /**
  * 将标准 JSON Schema 递归转换为 OpenAI / Codex strict structured outputs 兼容格式：
@@ -292,7 +300,6 @@ async function runExternalExecutor(
         if (result.timedOut)
             return { ok: false, reason: 'timeout', diagnostic: `${executor} 阶段超时` };
 
-        const combined = `${stdoutTail.join('\n')}\n${result.stderr}`;
         if (result.code !== 0) {
             const summary = extractFailureDiagnostic(stdoutTail, result.stderr, 600);
             debugLog('audit-stage-runner', '外部执行器非零退出', {
@@ -303,7 +310,7 @@ async function runExternalExecutor(
                 stderrTail: result.stderr.trim().slice(-2000),
                 stdoutTail: stdoutTail.slice(-20).join('\n').slice(-2000),
             });
-            if (/unauthorized|auth|api[_ -]?key|login|token|credential|401|403/i.test(combined)) {
+            if (isExternalAuthFailure(summary, result.stderr)) {
                 return {
                     ok: false,
                     reason: 'auth',

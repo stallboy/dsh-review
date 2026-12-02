@@ -1,10 +1,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { stopDshAuditSession, withDshAuditSessionIdle } from './audit-session-idle.js';
 import path from 'node:path';
 import {
     executeAuditCli,
+    isExternalAuthFailure,
     type StageRunOutcome,
     type StageRunRequest,
 } from './audit-stage-runner.js';
@@ -310,10 +312,116 @@ async function createDshSession(
     return { sessionId };
 }
 
+interface HostSubagentFailureInfo {
+    message?: string;
+    code?: string;
+}
+
+interface HostSubagentSessionEvent {
+    type?: string;
+    data?: {
+        source?: { rpcId?: string };
+        turn?: number;
+        reason?: {
+            kind?: string;
+            failure?: HostSubagentFailureInfo;
+        };
+        message?: {
+            role?: string;
+            content?: Array<{ type?: string; text?: string }>;
+        };
+        stream?: Array<{
+            type?: string;
+            chunk?: {
+                type?: string;
+                reason?: {
+                    kind?: string;
+                    failure?: HostSubagentFailureInfo;
+                };
+            };
+        }>;
+    };
+}
+
+type HostSubagentTurnInspection =
+    | { status: 'pending' }
+    | { status: 'completed' }
+    | { status: 'failed'; reason: 'auth' | 'aborted' | 'failed'; diagnostic: string };
+
+function extractFailureFromAttempts(
+    events: readonly HostSubagentSessionEvent[],
+): HostSubagentFailureInfo | undefined {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i];
+        if (ev?.type !== 'assistant/attempt' || !Array.isArray(ev.data?.stream)) continue;
+        for (let j = ev.data.stream.length - 1; j >= 0; j -= 1) {
+            const failure = ev.data.stream[j]?.chunk?.reason?.failure;
+            if (failure && (failure.message || failure.code)) return failure;
+        }
+    }
+    return undefined;
+}
+
+/** 核对宿主内建子会话中本轮 prompt 对应的 turn 终态，避免失败退出（无 assistant/message）时无限空转。 */
+export function inspectHostSubagentTurn(
+    events: readonly HostSubagentSessionEvent[],
+    requestId: string,
+): HostSubagentTurnInspection {
+    const admittedIndex = events.findIndex(
+        (ev) => ev?.type === 'user/message' && ev.data?.source?.rpcId === requestId,
+    );
+    const relevant = admittedIndex >= 0 ? events.slice(admittedIndex + 1) : events;
+    let lastTurnEnd: HostSubagentSessionEvent | undefined;
+    for (const ev of relevant) {
+        if (ev?.type === 'turn/start') lastTurnEnd = undefined;
+        else if (ev?.type === 'turn/end') lastTurnEnd = ev;
+    }
+    if (lastTurnEnd) {
+        const kind = lastTurnEnd.data?.reason?.kind;
+        if (kind === 'completed') return { status: 'completed' };
+        if (kind === 'aborted' || kind === 'cancelled' || kind === 'interrupted') {
+            return {
+                status: 'failed',
+                reason: 'aborted',
+                diagnostic: 'DSH 宿主内建子会话执行已取消',
+            };
+        }
+        const failure = lastTurnEnd.data?.reason?.failure ?? extractFailureFromAttempts(relevant);
+        const code = typeof failure?.code === 'string' ? failure.code.trim() : '';
+        const message = typeof failure?.message === 'string' ? failure.message.trim() : '';
+        const detail = [code, message].filter(Boolean).join(': ');
+        const diagnostic = detail
+            ? `DSH 宿主内建子会话执行失败：${detail}`
+            : `DSH 宿主内建子会话以非完成状态结束（${kind ?? 'unknown'}）`;
+        const isAuth =
+            code.toUpperCase() === 'AUTH' ||
+            code.toUpperCase() === 'UNAUTHORIZED' ||
+            isExternalAuthFailure(detail, '');
+        return {
+            status: 'failed',
+            reason: isAuth ? 'auth' : 'failed',
+            diagnostic,
+        };
+    }
+    // 兼容不发送 turn/end 的轻量测试桩：若已产生 assistant/message 视为本轮完成。
+    if (relevant.some((ev) => ev?.type === 'assistant/message')) {
+        return { status: 'completed' };
+    }
+    return { status: 'pending' };
+}
+
+export interface RunDshHostSubagentOptions {
+    /** 非阻塞返回后让出事件循环的节流间隔（毫秒），默认 250ms。 */
+    pollDelayMs?: number;
+    /** 最小超时保护（毫秒），默认 10_000ms。 */
+    minTimeoutMs?: number;
+}
+
 /** 桌面宿主内建独立子会话执行器：仅当宿主提供完整 sessionController/agents 能力且策略允许降级或 direct 时调用。 */
-async function runDshHostSubagent(
+export async function runDshHostSubagent(
     host: AuditSessionHost,
     request: StageRunRequest,
+    options: RunDshHostSubagentOptions = {},
 ): Promise<StageRunOutcome> {
     const controller = host.get('sessionController') as
         | (DshSessionController & {
@@ -329,17 +437,7 @@ async function runDshHostSubagent(
               get?(id: string):
                   | {
                         session?: {
-                            snapshotEvents?(
-                                from: number,
-                            ): ReadonlyArray<{
-                                type?: string;
-                                data?: {
-                                    message?: {
-                                        role?: string;
-                                        content?: Array<{ type?: string; text?: string }>;
-                                    };
-                                };
-                            }>;
+                            snapshotEvents?(from: number): ReadonlyArray<HostSubagentSessionEvent>;
                         };
                     }
                   | undefined;
@@ -367,11 +465,14 @@ async function runDshHostSubagent(
         '```',
     ].join('\n');
 
-    const deadline = Date.now() + Math.max(10_000, request.timeoutMs);
+    const minTimeoutMs = Math.max(10, options.minTimeoutMs ?? 10_000);
+    const effectiveTimeoutMs = Math.max(minTimeoutMs, request.timeoutMs);
+    const pollDelayMs = Math.max(10, options.pollDelayMs ?? 250);
+    const deadline = Date.now() + effectiveTimeoutMs;
     const timeoutController = new AbortController();
     const timer = setTimeout(
         () => timeoutController.abort(new Error('host_subagent_timeout')),
-        Math.max(10_000, request.timeoutMs),
+        effectiveTimeoutMs,
     );
     timer.unref?.();
     const combinedSignal = AbortSignal.any([request.signal, timeoutController.signal]);
@@ -432,9 +533,14 @@ async function runDshHostSubagent(
             return { ok: false, reason: 'failed', diagnostic: 'DSH 宿主子会话拒绝受理提示词' };
         }
         while (!combinedSignal.aborted) {
-            const left = Math.max(1_000, deadline - Date.now());
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) {
+                timeoutController.abort(new Error('host_subagent_timeout'));
+                break;
+            }
+            const waitStartedAt = Date.now();
             const waited = await controller.wait(
-                { sessionId, timeoutMs: Math.min(30_000, left), maxMessages: 1 },
+                { sessionId, timeoutMs: Math.min(30_000, Math.max(1, remaining)), maxMessages: 1 },
                 combinedSignal,
             );
             const state = waited.state as {
@@ -461,8 +567,30 @@ async function runDshHostSubagent(
                 !Array.isArray(state.pendingInput) || state.pendingInput.length === 0;
             if (waited.reason === 'idle' && !state.running && queueEmpty && pendingEmpty) {
                 const evs = agents.get(sessionId)?.session?.snapshotEvents?.(0) ?? [];
-                const hasAssistantReply = evs.some((ev) => ev?.type === 'assistant/message');
-                if (hasAssistantReply) break;
+                const turn = inspectHostSubagentTurn(evs, promptRequestId);
+                if (turn.status === 'completed') break;
+                if (turn.status === 'failed') {
+                    debugLog('host-subagent', '宿主子会话异常结束', {
+                        stage: request.stage,
+                        sessionId,
+                        reason: turn.reason,
+                        diagnostic: turn.diagnostic,
+                    });
+                    return {
+                        ok: false,
+                        reason: turn.reason,
+                        diagnostic: turn.diagnostic,
+                    };
+                }
+            }
+            if (Date.now() >= deadline) {
+                timeoutController.abort(new Error('host_subagent_timeout'));
+                break;
+            }
+            // controller.wait 在会话已空闲或非阻塞返回时走微任务立即兑现；必须经宏任务让出事件循环，
+            // 防止微任务死循环饿死定时器/心跳/磁盘刷盘并导致宿主进程 OOM。
+            if (waited.reason !== 'timeout' || Date.now() - waitStartedAt < pollDelayMs) {
+                await delay(pollDelayMs, undefined, { signal: combinedSignal });
             }
         }
         if (request.signal.aborted) {
@@ -486,6 +614,20 @@ async function runDshHostSubagent(
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
                 return { ok: true, output: parsed, executorUsed: 'dsh-subagent' };
             }
+        }
+        const finalTurn = inspectHostSubagentTurn(events, promptRequestId);
+        if (finalTurn.status === 'failed') {
+            debugLog('host-subagent', '宿主子会话结束且无合法输出', {
+                stage: request.stage,
+                sessionId,
+                reason: finalTurn.reason,
+                diagnostic: finalTurn.diagnostic,
+            });
+            return {
+                ok: false,
+                reason: finalTurn.reason,
+                diagnostic: finalTurn.diagnostic,
+            };
         }
         return {
             ok: false,
