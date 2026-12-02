@@ -338,7 +338,10 @@ test('P1-03 (AC-APPROVE-01 / AC-RECOVERY-01): svnLocaleEnv 注入英文消息并
         LANGUAGE: 'C',
     });
 
-    const { wc, vcs } = await createSvnRepoFixture(t, { 'src/说明.txt': '初始内容\n' });
+    // POSIX 平台通过中文路径同时验证 LC_CTYPE UTF-8 编码；Windows CI（en-US CP1252）下
+    // SlikSVN 命令行按系统 ANSI 代码页解析参数，使用跨代码页安全的路径验证非英文 locale 版本号解析。
+    const sampleFile = process.platform === 'win32' ? 'src/locale-note.txt' : 'src/说明.txt';
+    const { wc, vcs } = await createSvnRepoFixture(t, { [sampleFile]: '初始内容\n' });
     const prevEnv = {
         LC_ALL: process.env.LC_ALL,
         LC_CTYPE: process.env.LC_CTYPE,
@@ -376,15 +379,15 @@ test('P1-03 (AC-APPROVE-01 / AC-RECOVERY-01): svnLocaleEnv 注入英文消息并
     });
 
     const updated = '非英文 locale 下的提交内容\n';
-    await writeFile(path.join(wc, 'src/说明.txt'), updated);
+    await writeFile(path.join(wc, sampleFile), updated);
     const res = await vcs.atomicCommit({
         message: 'fix(svn): 非英文 locale 原子提交回归验证',
-        paths: ['src/说明.txt'],
-        verifyEntries: [{ path: 'src/说明.txt', blobHash: gitBlobHash(updated) }],
+        paths: [sampleFile],
+        verifyEntries: [{ path: sampleFile, blobHash: gitBlobHash(updated) }],
     });
     assert.equal(res.success, true, JSON.stringify(res));
     assert.match(res.commitRevision ?? '', /^\d+$/);
-    assert.equal(await vcs.readFileAt(res.commitRevision, 'src/说明.txt'), updated);
+    assert.equal(await vcs.readFileAt(res.commitRevision, sampleFile), updated);
 });
 
 test('P1-04 (AC-APPROVE-01): 步骤 9 核验 preSvnMaxWcRev 与删除探针，阻断门禁偷跑子路径 svn commit 与删除提交', async (t) => {
