@@ -2,8 +2,13 @@
  * 协议校验基础原语与异常类型（零 Node 依赖），供协议模块与结果校验器共享。
  */
 
+/** 通用 JSON 对象键值对类型，用于未收窄载荷（如 `ManagedCommand.payload`、`ManagedQuery.params`）。 */
 export type JsonRecord = Record<string, unknown>;
 
+/**
+ * 协议运行时校验失败时抛出的标准异常（默认 HTTP 状态码 422）。
+ * 中央服务（`apps/server`）路由层会捕获此异常并映射为结构化错误响应。
+ */
 export class ProtocolError extends Error {
     constructor(
         readonly code: string,

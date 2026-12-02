@@ -5,8 +5,10 @@
 
 import type { PatchFileStat, PatchStats, ReviewComment } from './review.js';
 
+/** 统一差异中单行的语义类型：上下文、新增、删除或 hunk/二进制元信息行。 */
 export type UnifiedDiffLineKind = 'context' | 'add' | 'del' | 'meta';
 
+/** `parseUnifiedDiff` 解析出的单行差异数据，供 Web 差异视图（`Diff`）与评论锚点构造使用。 */
 export interface UnifiedDiffLine {
     kind: UnifiedDiffLineKind;
     oldNo: number | null;
@@ -14,12 +16,14 @@ export interface UnifiedDiffLine {
     text: string;
 }
 
+/** `parseUnifiedDiff` 解析出的单文件差异块，供 Web 差异渲染与行内评论分区复用。 */
 export interface UnifiedDiffFile {
     path: string;
     lines: UnifiedDiffLine[];
     binary: boolean;
 }
 
+/** `buildSplitRows` 生成的并排差异表格行，供 Web 并排 Diff 视图直接渲染。 */
 export interface UnifiedSplitRow {
     kind: 'meta' | 'pair';
     meta: UnifiedDiffLine | null;
@@ -27,11 +31,16 @@ export interface UnifiedSplitRow {
     right: UnifiedDiffLine | null;
 }
 
+/** `relocateInlineComments` 算出的行内评论重定位目标位置（跨补丁行号漂移时使用）。 */
 export interface RelocatedAnchor {
     side: 'LEFT' | 'RIGHT';
     line: number;
 }
 
+/**
+ * `parsePatchMetadata` 从补丁文本提取的安全元数据包。
+ * 主要供插件 Host（`dsh-plugin/host/patch`）执行补丁统计、越界路径拦截与非法文件模式校验。
+ */
 export interface ParsedPatchMetadata {
     stats: PatchStats;
     /** 包含重命名/复制的源与目标、删除路径、二进制双侧路径与 SVN 属性变更路径，以便校验补丁触及的完整范围。 */

@@ -104,6 +104,9 @@ export function issueKindLabel(kind: string): string {
     return (ISSUE_KIND_LABELS as Record<string, string>)[kind] ?? kind;
 }
 
+/**
+ * 问题发现卡片上各人工处置按钮的可用性判定结果，由 `getFindingActionPermissions` 计算并供 Web `FindingCard` 消费。
+ */
 export interface FindingActionPermissions {
     closed: boolean;
     canResumeFromRepairFailed: boolean;
@@ -173,6 +176,9 @@ export function isFindingReasonRequired(action: string, issueStatus: ReviewStatu
     );
 }
 
+/**
+ * 审批面板中 `human_decisions` 的覆盖校验汇总，由 `evaluateHumanDecisions` 计算并决定能否提交批准。
+ */
 export interface HumanDecisionCoverage {
     total: number;
     confirmedCount: number;
@@ -217,6 +223,9 @@ export function evaluateHumanDecisions(
     };
 }
 
+/**
+ * 单文件行内评论按差异位置分区后的结果，由 `partitionFileInlineComments` 生成并供 Web `Diff` 组件渲染评论气泡与回退区。
+ */
 export interface InlineCommentPartition<T> {
     byKey: Map<string, T[]>;
     relocatedIds: Set<string>;

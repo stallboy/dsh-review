@@ -10,6 +10,9 @@ import {
     type ReviewStatus,
 } from './review.js';
 
+/**
+ * 队列列表筛选条件，供中央服务 `/api/v1` 查询、插件本地读模型与 Web 队列页共享传入 `filterQueueItems`。
+ */
 export interface QueueFilterParams {
     owner?: string;
     statuses?: string | readonly string[];
@@ -20,6 +23,9 @@ export interface QueueFilterParams {
     createdBefore?: string;
 }
 
+/**
+ * 问题发现视图筛选条件，供中央服务与 Web 工作台/发现页共享传入 `filterFindingViews`。
+ */
 export interface FindingsFilterParams {
     scope?: string;
     dispositions?: string | readonly string[];
