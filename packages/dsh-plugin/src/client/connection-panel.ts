@@ -182,6 +182,12 @@ export function createReviewPanel(React: ReactLike): () => unknown {
             centralId: persisted.current.centralId,
             route: persisted.current.centralRoute,
         });
+        const mountedCentralFrameRef = useRef<{
+            generation: number;
+            centralId: string;
+            explicitPath: string | null;
+            path: string;
+        } | null>(null);
         const centralHome = '/dsh-code-review/central/';
         const restoredCentralPath =
             savedCentralRouteRef.current.route &&
@@ -189,12 +195,12 @@ export function createReviewPanel(React: ReactLike): () => unknown {
                 savedCentralRouteRef.current.centralId === status?.centralId)
                 ? `${centralHome}${savedCentralRouteRef.current.route.slice(1)}`
                 : centralHome;
-        const framePath =
+        const explicitFramePath =
             frameProject && frameProject.centralId === status?.centralId
                 ? frameProject.commandId
                     ? `${centralHome}tasks?${new URLSearchParams({ commandId: frameProject.commandId, ...(frameProject.projectId ? { projectId: frameProject.projectId } : {}) })}`
                     : `${centralHome}projects/${encodeURIComponent(frameProject.projectId!)}`
-                : restoredCentralPath;
+                : null;
 
         useEffect(() => {
             if (status?.centralId) {
@@ -704,6 +710,32 @@ export function createReviewPanel(React: ReactLike): () => unknown {
                 : null;
         const safeStaticCenterUrl = status?.centerUrl ? safeExternalHref(status.centerUrl) : null;
 
+        // 仅在首次挂载、切回「中央工作台」、显式跨页签跳转或连接 generation/centralId 变化时确定 iframe 入口，
+        // 避免 iframe 内部路由 postMessage 叠加 3 秒轮询重渲染导致 key/src 变化触发整页闪烁重载。
+        const showCentralFrame = Boolean(
+            tab === 'central' && !status?.staticManaged && status?.phase === 'ready' && !starting,
+        );
+        let mountedFramePath = centralHome;
+        if (!showCentralFrame || !status) {
+            mountedCentralFrameRef.current = null;
+        } else {
+            const prev = mountedCentralFrameRef.current;
+            const needRemount =
+                !prev ||
+                prev.generation !== status.generation ||
+                prev.centralId !== status.centralId ||
+                (explicitFramePath !== null && prev.explicitPath !== explicitFramePath);
+            if (needRemount) {
+                mountedCentralFrameRef.current = {
+                    generation: status.generation,
+                    centralId: status.centralId,
+                    explicitPath: explicitFramePath,
+                    path: explicitFramePath ?? restoredCentralPath,
+                };
+            }
+            mountedFramePath = mountedCentralFrameRef.current!.path;
+        }
+
         let content: unknown;
         if (tab === 'central') {
             content = status?.staticManaged
@@ -737,12 +769,12 @@ export function createReviewPanel(React: ReactLike): () => unknown {
                           { className: 'dcr-empty' },
                           '静态托管节点配置中的中央地址无效，请检查 managed-node.json。',
                       )
-                : status?.phase === 'ready' && !starting
+                : showCentralFrame && status
                   ? h('iframe', {
                         className: 'dcr-central-frame',
                         title: '中央工作台',
-                        src: framePath,
-                        key: `${status.generation}:${framePath}`,
+                        src: mountedFramePath,
+                        key: `${status.generation}:${mountedFramePath}`,
                     })
                   : h(
                         'div',

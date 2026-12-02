@@ -127,9 +127,23 @@ function createPanel(
         querySelectorAll: () => [],
         createElement: () => ({ setAttribute() {}, remove() {} }),
     };
+    const messageListeners = new Set();
+    const sessionStore = new Map();
     const context = vm.createContext({
         window: {
             confirm,
+            location: { origin: 'http://dsh.test' },
+            sessionStorage: {
+                getItem: (key) => sessionStore.get(key) ?? null,
+                setItem: (key, value) => sessionStore.set(key, String(value)),
+                removeItem: (key) => sessionStore.delete(key),
+            },
+            addEventListener(type, listener) {
+                if (type === 'message') messageListeners.add(listener);
+            },
+            removeEventListener(type, listener) {
+                if (type === 'message') messageListeners.delete(listener);
+            },
             __ModuleLoader__: {
                 load(registration) {
                     const plugin = registration.factory(() => react);
@@ -323,6 +337,9 @@ function createPanel(
         async poll() {
             for (const callback of [...timers.values()]) callback();
             await flush();
+        },
+        dispatchMessage(data, origin = 'http://dsh.test') {
+            for (const listener of [...messageListeners]) listener({ data, origin });
         },
         holdRequests() {
             pendingRequest = true;
@@ -1358,4 +1375,55 @@ test('构建后的中央资源通过 HTML base 同时解析到独立服务和内
         ),
         false,
     );
+});
+
+test('中央工作台 iframe 内部切页后触发 3 秒轮询不会变更 key/src 导致整页闪烁重载，切回或重建连接才按最新路由挂载', async () => {
+    const panel = createPanel(initialStatus());
+    await panel.flush();
+
+    panel.button('中央工作台').props.onClick();
+    await panel.flush();
+    const initialFrame = panel.nodes().find((node) => node.type === 'iframe');
+    assert.ok(initialFrame);
+    assert.equal(initialFrame.props.src, '/dsh-code-review/central/');
+    assert.equal(initialFrame.props.key, '1:/dsh-code-review/central/');
+
+    // 模拟 iframe 内部路由跳转到任务页并向父面板同步路由，随后触发后台 3 秒轮询重渲染。
+    panel.dispatchMessage({ type: 'dsh-code-review:route', route: '/tasks?projectId=proj-1' });
+    await panel.poll();
+    await panel.poll();
+
+    const frameAfterPoll = panel.nodes().find((node) => node.type === 'iframe');
+    assert.ok(frameAfterPoll);
+    assert.equal(
+        frameAfterPoll.props.src,
+        '/dsh-code-review/central/',
+        'iframe 保持挂载时内部路由同步叠加轮询不应改写 src',
+    );
+    assert.equal(
+        frameAfterPoll.props.key,
+        '1:/dsh-code-review/central/',
+        'iframe 保持挂载时 key 不应变化，避免整页卸载重载闪烁',
+    );
+
+    // 切离中央工作台再切回时，应从最新持久化的路由恢复。
+    panel.button('中央连接').props.onClick();
+    await panel.flush();
+    assert.equal(panel.nodes().find((node) => node.type === 'iframe'), undefined);
+
+    panel.button('中央工作台').props.onClick();
+    await panel.flush();
+    const restoredFrame = panel.nodes().find((node) => node.type === 'iframe');
+    assert.ok(restoredFrame);
+    assert.equal(restoredFrame.props.src, '/dsh-code-review/central/tasks?projectId=proj-1');
+    assert.equal(restoredFrame.props.key, '1:/dsh-code-review/central/tasks?projectId=proj-1');
+
+    // 连接 generation 变化时应重新挂载新的 iframe。
+    panel.setStatus({ ...initialStatus(), generation: 2 });
+    await panel.poll();
+    const rotatedFrame = panel.nodes().find((node) => node.type === 'iframe');
+    assert.ok(rotatedFrame);
+    assert.equal(rotatedFrame.props.key, '2:/dsh-code-review/central/tasks?projectId=proj-1');
+
+    panel.unmount();
 });
