@@ -148,6 +148,59 @@ const BANNER_LINE_PATTERN =
 const ERROR_SIGNAL_PATTERN =
     /\b(?:error|failed|fatal|timeout|timed out|unauthorized|forbidden|denied|exception|panic|401|403|429|5\d\d)\b|失败|超时|拒绝|错误/i;
 
+/**
+ * 将标准 JSON Schema 递归转换为 OpenAI / Codex strict structured outputs 兼容格式：
+ * - 所有 object 节点补齐 additionalProperties: false；
+ * - 所有 properties 键均列入 required，原非必填键包装为可空 anyOf: [schema, { type: 'null' }]。
+ */
+export function toCodexStrictSchema(schema: Record<string, unknown>): Record<string, unknown> {
+    const transform = (node: unknown): unknown => {
+        if (!node || typeof node !== 'object' || Array.isArray(node)) return node;
+        const src = node as Record<string, unknown>;
+        const out: Record<string, unknown> = { ...src };
+
+        if (
+            src['type'] === 'object' &&
+            src['properties'] &&
+            typeof src['properties'] === 'object' &&
+            !Array.isArray(src['properties'])
+        ) {
+            const rawProps = src['properties'] as Record<string, unknown>;
+            const requiredSet = new Set(
+                Array.isArray(src['required'])
+                    ? (src['required'] as unknown[]).filter((k): k is string => typeof k === 'string')
+                    : [],
+            );
+            const nextProps: Record<string, unknown> = {};
+            const allKeys = Object.keys(rawProps);
+            for (const key of allKeys) {
+                const transformedProp = transform(rawProps[key]);
+                if (requiredSet.has(key)) {
+                    nextProps[key] = transformedProp;
+                } else {
+                    nextProps[key] = { anyOf: [transformedProp, { type: 'null' }] };
+                }
+            }
+            out['properties'] = nextProps;
+            out['required'] = allKeys;
+            out['additionalProperties'] = false;
+        } else if (src['type'] === 'object') {
+            out['additionalProperties'] = false;
+        }
+
+        if (src['items'] !== undefined) {
+            out['items'] = transform(src['items']);
+        }
+        for (const comb of ['anyOf', 'oneOf', 'allOf'] as const) {
+            if (Array.isArray(src[comb])) {
+                out[comb] = (src[comb] as unknown[]).map(transform);
+            }
+        }
+        return out;
+    };
+    return transform(schema) as Record<string, unknown>;
+}
+
 /** 提取外部执行器失败的尾部有效诊断，过滤前置启动 banner 并保留末尾关键报错信息。 */
 export function extractFailureDiagnostic(
     stdoutLines: readonly string[],
@@ -187,7 +240,15 @@ async function runExternalExecutor(
     try {
         const schemaPath = path.join(tempDir, 'schema.json');
         const outputPath = path.join(tempDir, 'output.json');
-        await writeFile(schemaPath, JSON.stringify(request.schema, null, 2), 'utf8');
+        await writeFile(
+            schemaPath,
+            JSON.stringify(
+                executor === 'codex' ? toCodexStrictSchema(request.schema) : request.schema,
+                null,
+                2,
+            ),
+            'utf8',
+        );
 
         const args =
             executor === 'codex'

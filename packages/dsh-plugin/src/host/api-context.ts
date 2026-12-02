@@ -105,6 +105,8 @@ export interface ApiDeps {
     auditHostSubagent?: (
         request: import('./audit-stage-runner.js').StageRunRequest,
     ) => Promise<import('./audit-stage-runner.js').StageRunOutcome>;
+    /** 运行时懒探测宿主是否已挂载内建子会话能力（避免插件启动早期因 Cordis 注入顺序误判）。 */
+    hasAuditHostSubagent?: () => boolean;
     auditStageGates?: typeof import('./validator.js').runGateChecks;
     runModeC?: (input: {
         prompt: string;

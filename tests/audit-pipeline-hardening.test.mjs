@@ -10,6 +10,7 @@ import { registerAuditStageTools } from '../packages/dsh-plugin/dist/host/audit-
 import {
     executeAuditCli,
     probeStageExecutors,
+    toCodexStrictSchema,
 } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
 import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
 import { DEFAULT_SETTINGS, normalizeNodeExecutionSettings } from '../packages/dsh-plugin/dist/host/settings.js';
@@ -833,4 +834,280 @@ test('Batch 4：死线收缩阻断剩余不足 8 分钟时开启新 patch 子阶
     assert.equal(patchRes.ok, false);
     assert.equal(patchRes.reason, 'timeout');
     assert.match(patchRes.diagnostic, /死线收缩/);
+});
+
+test('冒烟与核查补齐：Codex 严格 Schema 转换、桌面宿主懒探测、audit-finalize 解除待恢复审查、syncError 与未核验兜底', async (t) => {
+    // 1. toCodexStrictSchema 递归补齐 additionalProperties:false 且所有可选键进入 required 并可空
+    const strict = toCodexStrictSchema({
+        type: 'object',
+        properties: {
+            leads: {
+                type: 'array',
+                items: {
+                    type: 'object',
+                    properties: {
+                        leadId: { type: 'string' },
+                        priorityHint: { type: 'string', enum: ['P0', 'P1'] },
+                    },
+                    required: ['leadId'],
+                },
+            },
+            artifacts: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } },
+        },
+        required: ['leads'],
+    });
+    assert.equal(strict.additionalProperties, false);
+    assert.deepEqual(strict.required, ['leads', 'artifacts']);
+    assert.ok(Array.isArray(strict.properties.artifacts.anyOf));
+    const itemSchema = strict.properties.leads.items;
+    assert.equal(itemSchema.additionalProperties, false);
+    assert.deepEqual(itemSchema.required, ['leadId', 'priorityHint']);
+    assert.ok(Array.isArray(itemSchema.properties.priorityHint.anyOf));
+
+    // 2. validateSnapshot 拒绝 auditLease.targetPath 路径穿越
+    assert.throws(
+        () =>
+            validateSnapshot({
+                projectId: 'proj-1',
+                bindingGeneration: 1,
+                projectConfigRevision: 1,
+                vcsSnapshot: 'git:master:abc1234',
+                snapshotSequence: 1,
+                collectedAt: '2026-12-02T00:00:00.000Z',
+                currentBase: 'abc1234',
+                counts: {
+                    pending: 0,
+                    changes_requested: 0,
+                    repair_failed: 0,
+                    human_takeover: 0,
+                    awaiting_verification: 0,
+                    approved: 0,
+                    resolved: 0,
+                    rejected: 0,
+                },
+                queue: [],
+                audits: [],
+                findings: [],
+                errors: [],
+                auditLease: {
+                    auditId: '20261202-015057-repo',
+                    targetPath: '../outside',
+                    trigger: 'manual',
+                    baseRevision: 'abc1234',
+                    owner: 'alice',
+                    createdAt: '2026-12-02T00:00:00.000Z',
+                    state: 'active',
+                },
+            }),
+        /auditLease\.targetPath/,
+    );
+
+    // 3. hasHostSubagent 懒探测 + queryHistory 返回 clock + publish 自动追加未核验线索 + artifacts:null 兼容
+    const { root, baseRevision } = await createSampleRepo(t);
+    let hostReady = false;
+    const session = new AuditStageSession({
+        auditId: '20261202-150001-lazy',
+        root,
+        scope: '.',
+        baseRevision,
+        trigger: 'manual',
+        owner: 'alice',
+        note: '',
+        deadlineAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+        vcs: new GitAdapter(root),
+        store: new ReviewStore(root),
+        stageExecutors: [],
+        dshCommand: 'nonexistent-dsh-bin-xyz',
+        hasHostSubagent: () => hostReady,
+        hostSubagent: async () => ({
+            ok: true,
+            executorUsed: 'dsh-subagent',
+            output: { leads: [], coverage: ['ok'], limits: [] },
+        }),
+        executor: async (req) => {
+            if (req.stage === 'scan') {
+                assert.equal(typeof req.hostSubagent, 'function');
+                return {
+                    ok: true,
+                    executorUsed: 'dsh-subagent',
+                    output: {
+                        leads: [
+                            {
+                                leadId: 'l-verified',
+                                entry: 'parsePort',
+                                path: 'src/app.js',
+                                line: 2,
+                                precondition: 'raw 非数字',
+                                expected: '报错',
+                                impact: 'NaN',
+                            },
+                            {
+                                leadId: 'l-unverified',
+                                entry: 'buildUrl',
+                                path: 'src/app.js',
+                                line: 5,
+                                precondition: 'host 非法',
+                                expected: '校验',
+                                impact: '非法 URL',
+                            },
+                        ],
+                        coverage: ['src/app.js'],
+                        limits: [],
+                    },
+                };
+            }
+            return {
+                ok: true,
+                executorUsed: 'dsh-subagent',
+                output: {
+                    verdict: 'confirmed',
+                    reason: 'parsePort 未判 NaN',
+                    evidence: [
+                        {
+                            path: 'src/app.js',
+                            line: 2,
+                            excerpt: 'return Number(raw);',
+                            reason: '无校验',
+                        },
+                    ],
+                    artifacts: null,
+                },
+            };
+        },
+    });
+    const promptBefore = await session.buildOrchestratorPrompt('session');
+    assert.match(promptBefore, /"stageFallbackPolicy": "on_failure"/);
+    assert.doesNotMatch(promptBefore, /"availableRunners": \[\s*"dsh-subagent"\s*\]/);
+    hostReady = true;
+    const promptAfter = await session.buildOrchestratorPrompt('session');
+    assert.match(promptAfter, /"availableRunners": \[\s*"dsh-subagent"\s*\]/);
+
+    const hist = await session.queryHistory();
+    assert.equal(typeof hist.clock?.remainingMinutes, 'number');
+
+    await session.runStage('scan', 'dsh-subagent', { taskScope: ['.'] }, new AbortController().signal);
+    const ver = await session.runStage('verify', 'dsh-subagent', { subjectId: 'l-verified' }, new AbortController().signal);
+    assert.equal(ver.verdict, 'confirmed');
+    assert.deepEqual(ver.artifacts, []);
+    assert.deepEqual(ver.artifactErrors, []);
+
+    const pub = await session.publish(
+        {
+            findings: [
+                {
+                    subjectId: 'l-verified',
+                    findingId: 'port-nan-check',
+                    kind: 'confirm',
+                    priority: 'P2',
+                    title: 'src: parsePort 缺少 NaN 校验',
+                    repairPlan: '增加 Number.isFinite 校验',
+                },
+            ],
+            coverage: ['已覆盖 src/app.js'],
+            requirements: [],
+            history: [],
+        },
+        new AbortController().signal,
+    );
+    assert.equal(pub.ok, true);
+    const auditMd = await readFile(path.join(root, pub.reportPath), 'utf8');
+    assert.match(auditMd, /未完成独立复核的悬置线索.*l-unverified/);
+
+    // 4. 中央侧：存在 recovery_required audit 指令时放行 audit-finalize，落地提交后自动收束原中断 audit，并支持非阻塞 syncError 展示
+    const { app, headers } = await setupCentral(t);
+    const node = await registerNode(app, 'node-fin', 'ws-fin');
+    const project = await bindProject(app, headers, node, 'finalize-recovery-proj');
+
+    // 先上报非阻塞 snapshotErrors
+    const pollErr = await app.inject({
+        method: 'POST',
+        url: '/node-api/v1/commands/poll',
+        headers: node.headers,
+        payload: {
+            instanceId: node.instanceId,
+            snapshotErrors: [{ projectId: project.projectId, message: '测试快照报错诊断' }],
+        },
+    });
+    assert.equal(pollErr.statusCode, 200);
+    const projView = await app.inject({
+        method: 'GET',
+        url: `/api/v1/projects/${project.projectId}`,
+        headers,
+    });
+    assert.equal(projView.json().syncError, '测试快照报错诊断');
+
+    // 制造一条 recovery_required 的 audit 指令
+    const cAudit = await app.inject({
+        method: 'POST',
+        url: `/api/v1/projects/${project.projectId}/commands`,
+        headers,
+        payload: { operation: 'audit', payload: { targetPath: '.', note: '' }, idempotencyKey: 'aud-1' },
+    });
+    assert.equal(cAudit.statusCode, 202);
+    const auditCmdId = cAudit.json().command.commandId;
+    await app.inject({ method: 'POST', url: '/node-api/v1/commands/poll', headers: node.headers, payload: { instanceId: node.instanceId } });
+    await app.inject({ method: 'POST', url: `/node-api/v1/commands/${auditCmdId}/ack`, headers: node.headers, payload: { instanceId: node.instanceId } });
+    await app.inject({
+        method: 'POST',
+        url: '/node-api/v1/events',
+        headers: node.headers,
+        payload: {
+            instanceId: node.instanceId,
+            events: [
+                {
+                    commandId: auditCmdId,
+                    sequence: 1,
+                    type: 'recovery_required',
+                    result: {
+                        outcome: { status: 'RECOVERY_REQUIRED', reason: 'SYNC_STATE_UNKNOWN', auditId: '20261202-150002-repo' },
+                        delivery: { state: 'not_required' },
+                    },
+                },
+            ],
+        },
+    });
+
+    // 普通写操作仍被 409 阻塞，但 audit-finalize 应被放行
+    const blockedSync = await app.inject({
+        method: 'POST',
+        url: `/api/v1/projects/${project.projectId}/commands`,
+        headers,
+        payload: { operation: 'sync', payload: {}, idempotencyKey: 'sync-blocked' },
+    });
+    assert.equal(blockedSync.statusCode, 409);
+
+    const cFin = await app.inject({
+        method: 'POST',
+        url: `/api/v1/projects/${project.projectId}/commands`,
+        headers,
+        payload: { operation: 'audit-finalize', payload: { auditId: '20261202-150002-repo' }, idempotencyKey: 'fin-1' },
+    });
+    assert.equal(cFin.statusCode, 202, cFin.body);
+    const finCmdId = cFin.json().command.commandId;
+    await app.inject({ method: 'POST', url: '/node-api/v1/commands/poll', headers: node.headers, payload: { instanceId: node.instanceId } });
+    await app.inject({ method: 'POST', url: `/node-api/v1/commands/${finCmdId}/ack`, headers: node.headers, payload: { instanceId: node.instanceId } });
+    await app.inject({
+        method: 'POST',
+        url: '/node-api/v1/events',
+        headers: node.headers,
+        payload: {
+            instanceId: node.instanceId,
+            events: [
+                {
+                    commandId: finCmdId,
+                    sequence: 1,
+                    type: 'result',
+                    result: {
+                        outcome: { status: 'COMMITTED', commitRevision: 'abc1234', auditId: '20261202-150002-repo' },
+                        delivery: { state: 'delivered', commitRevision: 'abc1234' },
+                    },
+                },
+            ],
+        },
+    });
+
+    // 原 recovery_required 的 audit 指令应已自动收束为 completed，项目恢复无阻塞
+    const oldAuditRes = await app.inject({ method: 'GET', url: `/api/v1/commands/${auditCmdId}`, headers });
+    assert.equal(oldAuditRes.statusCode, 200, oldAuditRes.body);
+    assert.equal(oldAuditRes.json().command.state, 'completed');
 });

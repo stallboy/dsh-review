@@ -515,6 +515,18 @@ async function buildCentralApp(
         );
         const issues = readWorkspaceIssues(input.workspaceIssues);
         if (issues) database.setWorkspaceIssues(id, issues);
+        if (Array.isArray(input.snapshotErrors)) {
+            const parsedErrors = input.snapshotErrors
+                .filter(
+                    (item): item is { projectId: string; message: string } =>
+                        Boolean(item) &&
+                        typeof item === 'object' &&
+                        typeof (item as Record<string, unknown>).projectId === 'string' &&
+                        typeof (item as Record<string, unknown>).message === 'string',
+                )
+                .slice(0, 64);
+            snapshots.setNodeSyncErrors(id, parsedErrors);
+        }
         return {
             ...commands.poll(id, workspaces, input.supportsScheduledAuditNotes === true),
             projects: database.listProjects(id),

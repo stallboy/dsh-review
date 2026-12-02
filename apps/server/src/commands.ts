@@ -173,7 +173,15 @@ export class Commands {
                     throw new CentralError(409, 'idempotency_conflict', '同一幂等键已用于不同操作');
                 return this.get(rowStr(existing, 'command_id'));
             }
-            if (this.schedules.blocksManual(projectId, input.operation === 'recovery-clear'))
+            const allowFinalizeOnRecoveryAudit =
+                input.operation === 'audit-finalize' &&
+                this.schedules.canFinalizeDuringRecoveryAudit(projectId);
+            if (
+                this.schedules.blocksManual(
+                    projectId,
+                    input.operation === 'recovery-clear' || allowFinalizeOnRecoveryAudit,
+                )
+            )
                 throw new CentralError(409, 'project_busy', '项目有未决操作');
             const node = db.getNode(project.nodeId);
             if (!project.enabled || !node.online || !node.compatible)
@@ -708,6 +716,29 @@ export class Commands {
                     const prevRaw = rowOptStr(item, 'result');
                     const prevResult = prevRaw ? (JSON.parse(prevRaw) as ManagedResult) : undefined;
                     if (!canClearRecoveryResult(prevResult)) continue;
+                    db.sql
+                        .prepare(
+                            "UPDATE commands SET state='completed',updated_at=?,recovery_requested=0 WHERE command_id=?",
+                        )
+                        .run(db.now(), rowStr(item, 'command_id'));
+                }
+            }
+            // audit-finalize 成功落地提交并完成远端交付后，同步收束同项目原处于 recovery_required 的中断 audit 指令。
+            if (
+                command.operation === 'audit-finalize' &&
+                !unresolved &&
+                (event.result.outcome.status === 'COMMITTED' ||
+                    (event.result.outcome.status === 'VALIDATION_FAILED' &&
+                        Boolean(event.result.outcome.commitRevision)))
+            ) {
+                const stuckAudits = db.sql
+                    .prepare(
+                        "SELECT command_id, envelope FROM commands WHERE project_id=? AND state='recovery_required' AND command_id!=?",
+                    )
+                    .all(command.projectId, commandId) as Row[];
+                for (const item of stuckAudits) {
+                    const env = JSON.parse(rowStr(item, 'envelope')) as { operation?: unknown };
+                    if (env.operation !== 'audit') continue;
                     db.sql
                         .prepare(
                             "UPDATE commands SET state='completed',updated_at=?,recovery_requested=0 WHERE command_id=?",

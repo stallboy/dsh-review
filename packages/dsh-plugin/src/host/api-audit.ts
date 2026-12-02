@@ -211,6 +211,9 @@ function createStageSessionForLease(params: {
         ...(settings.dshCommand ? { dshCommand: settings.dshCommand } : {}),
         ...(host.deps.auditStageExecutor ? { executor: host.deps.auditStageExecutor } : {}),
         ...(host.deps.auditHostSubagent ? { hostSubagent: host.deps.auditHostSubagent } : {}),
+        ...(host.deps.hasAuditHostSubagent
+            ? { hasHostSubagent: host.deps.hasAuditHostSubagent }
+            : {}),
         stateFilePath: auditStateFilePath(host, lease.auditId),
         ...(onLog ? { onLog } : {}),
         onSeal: async (manifest, issueIds) => {
@@ -463,6 +466,9 @@ export async function handleAuditStart(
                     : {}),
                 ...(host.deps.auditHostSubagent
                     ? { hostSubagent: host.deps.auditHostSubagent }
+                    : {}),
+                ...(host.deps.hasAuditHostSubagent
+                    ? { hasHostSubagent: host.deps.hasAuditHostSubagent }
                     : {}),
                 stateFilePath: auditStateFilePath(host, setup.lease.auditId),
                 ...(scheduled

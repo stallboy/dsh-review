@@ -131,7 +131,7 @@ export class CentralDatabase {
             )
             .get() as Row | undefined;
         const indexSql = indexRow ? rowStr(indexRow, 'sql') : '';
-        if (indexRow && !indexSql.includes('recovery-clear')) {
+        if (indexRow && (!indexSql.includes('recovery-clear') || !indexSql.includes('audit-finalize'))) {
             this.sql.exec('DROP INDEX IF EXISTS one_project_writer');
         }
         const clearIndexRow = this.sql
@@ -140,16 +140,20 @@ export class CentralDatabase {
             )
             .get() as Row | undefined;
         const clearIndexSql = clearIndexRow ? rowStr(clearIndexRow, 'sql') : '';
-        if (clearIndexRow && !clearIndexSql.includes('recovery_required')) {
+        if (
+            clearIndexRow &&
+            (!clearIndexSql.includes('recovery_required') ||
+                !clearIndexSql.includes('audit-finalize'))
+        ) {
             this.sql.exec('DROP INDEX IF EXISTS one_project_recovery_clear');
         }
         this.sql.exec(`
             CREATE UNIQUE INDEX IF NOT EXISTS one_project_writer
                 ON commands(project_id)
-                WHERE state!='completed' AND json_extract(envelope,'$.operation')!='recovery-clear';
+                WHERE state!='completed' AND json_extract(envelope,'$.operation') NOT IN ('recovery-clear','audit-finalize');
             CREATE UNIQUE INDEX IF NOT EXISTS one_project_recovery_clear
                 ON commands(project_id)
-                WHERE state NOT IN ('completed','recovery_required') AND json_extract(envelope,'$.operation')='recovery-clear';
+                WHERE state NOT IN ('completed','recovery_required') AND json_extract(envelope,'$.operation') IN ('recovery-clear','audit-finalize');
         `);
     }
 

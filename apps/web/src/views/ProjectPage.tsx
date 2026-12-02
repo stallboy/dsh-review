@@ -82,7 +82,9 @@ export function ProjectPage() {
                         <Badge value={view.freshness} />
                         上次同步 {time(view.lastSyncedAt)}
                         {view.freshness === 'stale' &&
-                            '（超过 30 秒未收到新快照，可点击“同步仓库”或查看节点日志）'}
+                            (view.syncError
+                                ? `（快照同步异常：${view.syncError}）`
+                                : '（超过 30 秒未收到新快照，可点击“同步仓库”或查看节点日志）')}
                         {!view.project.enabled && ' · 项目已停用'}
                     </div>
                     {view.workspaceIssue && <ErrorBox error={view.workspaceIssue} />}
@@ -94,6 +96,28 @@ export function ProjectPage() {
                                 {view.recoveryCommand.commandId.slice(0, 8)}）需要确认旧执行停止并核验恢复。
                             </span>
                             <div className={s.actions}>
+                                {view.recoveryCommand.operation === 'audit' &&
+                                    auditLease &&
+                                    auditLease.state === 'releasable' &&
+                                    !auditLease.commitOutcomeUnknown && (
+                                        <button
+                                            type="button"
+                                            className={s.primary}
+                                            disabled={
+                                                !view.online ||
+                                                !view.project.enabled ||
+                                                run.isPending
+                                            }
+                                            onClick={() =>
+                                                run.mutate({
+                                                    operation: 'audit-finalize',
+                                                    payload: { auditId: auditLease.auditId },
+                                                })
+                                            }
+                                        >
+                                            按已核验成果收尾发布
+                                        </button>
+                                    )}
                                 <Link
                                     className={s.button}
                                     to={`/tasks?projectId=${encodeURIComponent(projectId)}&commandId=${encodeURIComponent(view.recoveryCommand.commandId)}`}

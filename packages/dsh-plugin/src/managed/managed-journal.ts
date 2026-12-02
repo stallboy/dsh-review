@@ -255,6 +255,18 @@ export class ManagedJournal {
         });
     }
 
+    /** audit-finalize 成功落地提交后，同步收束同项目原处于 recovery_required 的中断 audit 指令。 */
+    settleProjectAuditFinalized(projectId: string, exceptCommandId: string): number {
+        return this.transaction(() => {
+            const res = this.database
+                .prepare(
+                    "UPDATE commands SET phase='completed' WHERE phase='recovery_required' AND json_extract(envelope,'$.projectId')=? AND json_extract(envelope,'$.operation')='audit' AND id!=?",
+                )
+                .run(projectId, exceptCommandId);
+            return Number(res.changes ?? 0);
+        });
+    }
+
     hasUnsettled(): boolean {
         return Boolean(
             this.database

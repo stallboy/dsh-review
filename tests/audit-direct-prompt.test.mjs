@@ -17,6 +17,7 @@ test('总调度与阶段提示词保留作为数据输入的模板语法且展�
         reportPath: '.ai-review/audits/20261111-120000-src/audit.md',
         executionMode: 'session',
         availableRunners: ['codex', 'dsh-subagent'],
+        stageFallbackPolicy: 'on_failure',
         ownerRouting: { defaultOwner: 'tester' },
         history: { openIssues: [] },
         focus: [note],
@@ -38,6 +39,7 @@ test('总调度与阶段提示词保留作为数据输入的模板语法且展�
         reportPath: '.ai-review/audits/20261111-120000-src/audit.md',
         executionMode: 'headless',
         availableRunners: ['codex', 'dsh-subagent'],
+        stageFallbackPolicy: 'on_failure',
         ownerRouting: { defaultOwner: 'tester' },
         history: {
             counts: {

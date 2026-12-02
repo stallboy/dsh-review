@@ -894,6 +894,15 @@ export class ManagedOperations {
                 );
             }
         }
+        if (
+            command.operation === 'audit-finalize' &&
+            (result.outcome.status === 'COMMITTED' ||
+                (result.outcome.status === 'VALIDATION_FAILED' &&
+                    Boolean(result.outcome.commitRevision))) &&
+            (result.delivery.state === 'delivered' || result.delivery.state === 'not_required')
+        ) {
+            this.options.journal.settleProjectAuditFinalized(project.projectId, command.commandId);
+        }
         this.options.journal.checkpoint(command.commandId, {
             phase: 'finished',
             result,

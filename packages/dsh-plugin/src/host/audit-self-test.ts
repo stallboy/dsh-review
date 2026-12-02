@@ -45,6 +45,7 @@ export interface AuditSelfTestInput {
     settings?: AppSettings;
     executor?: ExecuteAuditStage;
     hostSubagent?: StageRunRequest['hostSubagent'];
+    hasHostSubagent?: () => boolean;
     /** 允许测试注入故障通道以验证生产通道失效时自检必须返回 ABORTED。 */
     channelFactory?: typeof openProductionAuditStageChannel;
     signal: AbortSignal;
@@ -199,8 +200,11 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
     // 区分测试自定义 mock 执行器与生产默认执行器 executeAuditCli（AC-SELF-TEST-01）：
     // 生产装配透传 executeAuditCli 时仍须按主代理流程启动并保持未安装外部 CLI 为 unavailable 跳过。
     const hasCustomExecutor = Boolean(input.executor && input.executor !== executeAuditCli);
+    const hostSubagentAvailable = input.hasHostSubagent
+        ? input.hasHostSubagent()
+        : Boolean(input.hostSubagent);
     const probe = probeStageExecutors(stageExecutors, effectiveDshCommand, {
-        hasHostSubagent: Boolean(input.hostSubagent),
+        hasHostSubagent: hostSubagentAvailable,
     });
     const executorReports: AuditSelfTestOutcome['executors'] = probe.executors.map((e) => ({
         ...e,
@@ -285,6 +289,7 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
                 ...(effectiveDshCommand ? { dshCommand: effectiveDshCommand } : {}),
                 ...(input.executor ? { executor: input.executor } : {}),
                 ...(input.hostSubagent ? { hostSubagent: input.hostSubagent } : {}),
+                ...(input.hasHostSubagent ? { hasHostSubagent: input.hasHostSubagent } : {}),
                 onLog: log,
             });
             probeChannel = await openChannel(probeSession);
@@ -390,6 +395,7 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
             ...(effectiveDshCommand ? { dshCommand: effectiveDshCommand } : {}),
             ...(input.executor ? { executor: input.executor } : {}),
             ...(input.hostSubagent ? { hostSubagent: input.hostSubagent } : {}),
+            ...(input.hasHostSubagent ? { hasHostSubagent: input.hasHostSubagent } : {}),
             onLog: log,
             onSeal: async (manifest, issueIds) => {
                 sealedManifest = manifest;

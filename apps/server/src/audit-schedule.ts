@@ -453,6 +453,25 @@ export class AuditSchedules {
         );
     }
 
+    /** 仅存在处于 recovery_required 态的 audit 指令且无其他未决/待恢复写指令时，允许发起 audit-finalize 执行跨重启收缩发布。 */
+    canFinalizeDuringRecoveryAudit(projectId: string): boolean {
+        if (this.blocksManual(projectId, true)) return false;
+        const rows = this.database.sql
+            .prepare(
+                "SELECT envelope FROM commands WHERE project_id=? AND state='recovery_required'",
+            )
+            .all(projectId) as Array<Record<string, unknown>>;
+        if (rows.length === 0) return false;
+        return rows.every((row) => {
+            try {
+                const env = JSON.parse(String(row.envelope ?? '')) as { operation?: unknown };
+                return env.operation === 'audit';
+            } catch {
+                return false;
+            }
+        });
+    }
+
     /** 改写未取消指令的幂等键使本轮可以重新派发，并保留原指令供节点确认。 */
     yieldToManual(projectId: string, now: string): void {
         this.database.sql
