@@ -71,7 +71,7 @@ export function registerAuditStageTools(
                 task: {
                     type: 'object',
                     description:
-                        '按 stage 传入结构化字段：scan={taskScope:string[], scenarios:string[], questions?:string[], constraints?:string[]}；verify={subjectId:string, scenario?:string, navigation?:{path:string,line?:number,symbol?:string}, expectationIndexes?:number[]}（或批量 items:[1..3]）；patch={subjectId:string, auditType:string, allowedPaths:string[], acceptance:string[], gateCommands:string[], optionId?:string, approach?:string, findingId?:string}。',
+                        '按 stage 传入结构化字段：scan={taskScope:string[], scenarios:string[], questions?:string[], constraints?:string[]}；verify={subjectId:string, scenario?:string, navigation?:{path:string,line?:number,symbol?:string}, expectationIndexes?:number[]}（或批量 items：重度模式 1..3，经济模式 1..20）；patch={subjectId:string, auditType:string, allowedPaths:string[], acceptance:string[], gateCommands:string[], optionId?:string, approach?:string, findingId?:string}（经济模式支持批量 items:[1..10]，与单条互斥）。',
                     additionalProperties: true,
                 },
             },

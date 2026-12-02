@@ -271,7 +271,6 @@ async function runExternalExecutor(
                       'json',
                       '--json-schema',
                       JSON.stringify(request.schema),
-                      '-',
                   ];
 
         const streamParser = new DshEventStreamParser();

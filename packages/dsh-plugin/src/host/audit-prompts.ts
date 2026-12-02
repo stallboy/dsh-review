@@ -10,6 +10,7 @@ export const AUDIT_PROMPT_FIELDS: Readonly<Record<AuditTemplate, readonly string
     orchestrator: [
         ...COMMON,
         'trigger',
+        'auditMode',
         'deadlineAt',
         'reportPath',
         'executionMode',

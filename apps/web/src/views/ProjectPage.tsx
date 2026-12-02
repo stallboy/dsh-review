@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { REVIEW_STATUSES } from '@dsh-review/protocol';
+import { DEFAULT_AUDIT_MODE, REVIEW_STATUSES, type AuditMode } from '@dsh-review/protocol';
 import { command, request, triggerSelfTest, type ProjectDetail, type QueueItem } from '../api.js';
 import s from '../App.module.css';
 import { AuditPlansPanel } from '../components/AuditPlansPanel.js';
@@ -20,6 +20,7 @@ export function ProjectPage() {
     });
     const [name, setName] = useState('');
     const [note, setNote] = useState('');
+    const [auditMode, setAuditMode] = useState<AuditMode>(DEFAULT_AUDIT_MODE);
     const [armedFinalize, setArmedFinalize] = useState(false);
     const [armedRelease, setArmedRelease] = useState(false);
     const update = useMutation({
@@ -42,7 +43,8 @@ export function ProjectPage() {
                 : command(
                       projectId,
                       operation,
-                      payload ?? (operation === 'audit' ? { targetPath: '.', note } : {}),
+                      payload ??
+                          (operation === 'audit' ? { targetPath: '.', note, auditMode } : {}),
                   ),
         onSuccess: () => {
             setArmedFinalize(false);
@@ -215,6 +217,22 @@ export function ProjectPage() {
                     <div className={s.twoColumns}>
                         <Panel title="执行与同步">
                             <div className={s.form}>
+                                <label>
+                                    审查模式
+                                    <select
+                                        value={auditMode}
+                                        onChange={(event) =>
+                                            setAuditMode(event.target.value as AuditMode)
+                                        }
+                                    >
+                                        <option value="economy">
+                                            经济模式（批量复核与批量补丁）
+                                        </option>
+                                        <option value="deep">
+                                            重度模式（逐条独立复核与逐条补丁）
+                                        </option>
+                                    </select>
+                                </label>
                                 <label>
                                     本次审查补充说明
                                     <textarea

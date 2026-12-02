@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import {
+    AUDIT_MODES,
+    DEFAULT_AUDIT_MODE,
     SCHEDULED_AUDIT_WAIT_MS,
     entityId,
+    normalizeAuditMode,
     positiveInteger,
+    type AuditMode,
     type AuditPlanSettings,
     type AuditRecurrence,
     type CommandRecord,
@@ -34,6 +38,7 @@ const UNACCEPTED_SCHEDULED =
     "state IN ('queued','dispatched') AND json_extract(envelope,'$.scheduledAudit') IS NOT NULL";
 
 interface SchedulePolicy extends AuditPlanSettings {
+    auditMode: AuditMode;
     planId: string;
     version: number;
     effectiveAt: string;
@@ -137,12 +142,20 @@ function localCalendar(policy: SchedulePolicy, now: string) {
     return { today, slot: (day: number) => slotAt(formatter, policy, day) };
 }
 
-function planSettings(input: JsonRecord): AuditPlanSettings {
-    const { name, enabled, startTime, timeZone, recurrence, note } = input;
+function planSettings(input: JsonRecord): AuditPlanSettings & { auditMode: AuditMode } {
+    const { name, enabled, startTime, timeZone, recurrence, note, auditMode } = input;
     if (
         Object.keys(input).some(
             (key) =>
-                !['name', 'enabled', 'startTime', 'timeZone', 'recurrence', 'note'].includes(key),
+                ![
+                    'name',
+                    'enabled',
+                    'startTime',
+                    'timeZone',
+                    'recurrence',
+                    'note',
+                    'auditMode',
+                ].includes(key),
         ) ||
         typeof enabled !== 'boolean' ||
         typeof startTime !== 'string' ||
@@ -150,6 +163,11 @@ function planSettings(input: JsonRecord): AuditPlanSettings {
     ) {
         throw new CentralError(422, 'bad_request', '请填写启用状态和 HH:mm 格式的开始时间');
     }
+    if (auditMode !== undefined && !AUDIT_MODES.includes(auditMode as AuditMode)) {
+        throw new CentralError(422, 'bad_request', '审查模式必须是 economy（经济）或 deep（重度）');
+    }
+    const resolvedAuditMode: AuditMode =
+        auditMode === undefined ? DEFAULT_AUDIT_MODE : (auditMode as AuditMode);
     if (
         typeof name !== 'string' ||
         !name.trim() ||
@@ -186,6 +204,7 @@ function planSettings(input: JsonRecord): AuditPlanSettings {
         timeZone: zone,
         recurrence: rule,
         note: note.trim(),
+        auditMode: resolvedAuditMode,
     };
 }
 
@@ -238,6 +257,7 @@ function policyFrom(row: Row): SchedulePolicy {
         timeZone: rowStr(row, 'time_zone'),
         recurrence: JSON.parse(rowStr(row, 'recurrence')) as AuditRecurrence,
         note: rowStr(row, 'note'),
+        auditMode: normalizeAuditMode(row.audit_mode),
         effectiveAt: rowStr(row, 'effective_at'),
         reviewIdentity: rowStr(row, 'review_identity'),
         lastMissedAt: rowOptStr(row, 'last_missed_at'),
@@ -341,12 +361,14 @@ export class AuditSchedules {
         const db = this.database;
         const now = db.now();
         const recurrence = JSON.stringify(settings.recurrence);
+        const auditMode = normalizeAuditMode(settings.auditMode);
         const executionChanged =
             !old ||
             old.enabled !== settings.enabled ||
             old.startTime !== settings.startTime ||
             old.timeZone !== settings.timeZone ||
             old.note !== settings.note ||
+            old.auditMode !== auditMode ||
             JSON.stringify(old.recurrence) !== recurrence;
         if (old && !executionChanged && old.name === settings.name)
             return this.planView(project, old, now);
@@ -356,10 +378,10 @@ export class AuditSchedules {
                 ? lastRun.scheduledAt
                 : (old?.lastMissedAt ?? null);
         db.sql
-            .prepare(`INSERT INTO audit_plans (project_id,plan_id,name,enabled,start_time,time_zone,recurrence,note,effective_at,review_identity,last_missed_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,plan_id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,
+            .prepare(`INSERT INTO audit_plans (project_id,plan_id,name,enabled,start_time,time_zone,recurrence,note,audit_mode,effective_at,review_identity,last_missed_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,plan_id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,
                 start_time=excluded.start_time,time_zone=excluded.time_zone,recurrence=excluded.recurrence,note=excluded.note,
-                effective_at=excluded.effective_at,review_identity=excluded.review_identity,last_missed_at=excluded.last_missed_at,
+                audit_mode=excluded.audit_mode,effective_at=excluded.effective_at,review_identity=excluded.review_identity,last_missed_at=excluded.last_missed_at,
                 version=audit_plans.version+1`)
             .run(
                 project.projectId,
@@ -370,6 +392,7 @@ export class AuditSchedules {
                 settings.timeZone,
                 recurrence,
                 settings.note,
+                auditMode,
                 executionChanged ? now : old.effectiveAt,
                 executionChanged ? user.reviewIdentity : old.reviewIdentity,
                 missed,
@@ -573,7 +596,8 @@ export class AuditSchedules {
     }
 
     private planView(project: ProjectRecord, policy: SchedulePolicy, now: string) {
-        const { planId, version, name, enabled, startTime, timeZone, recurrence, note } = policy;
+        const { planId, version, name, enabled, startTime, timeZone, recurrence, note, auditMode } =
+            policy;
         const { last, next } =
             enabled && project.enabled ? this.nearby(project.projectId, policy, now) : {};
         const run = last ? this.run(project.projectId, planId, last) : null;
@@ -617,6 +641,7 @@ export class AuditSchedules {
             timeZone,
             recurrence,
             note,
+            auditMode,
             nextRunAt: next?.scheduledAt ?? null,
             lastRun: latest[0] ?? null,
         };
@@ -654,6 +679,7 @@ export class AuditSchedules {
                                   slot: due,
                                   reviewIdentity: policy.reviewIdentity,
                                   note: policy.note,
+                                  auditMode: policy.auditMode,
                               },
                           ]
                         : [];

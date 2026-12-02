@@ -9,9 +9,11 @@ export * from './managed-result.js';
 
 import { ISSUE_RESOLUTIONS, ISSUE_VERIFICATIONS, REVIEW_STATUSES } from './domain.js';
 import {
+    AUDIT_MODES,
     OPERATIONS,
     SCHEDULED_AUDIT_WAIT_MS,
     type AuditLeaseSummary,
+    type AuditMode,
     type ManagedCommand,
     type NodeRegistration,
     type Operation,
@@ -327,6 +329,14 @@ export function validateCommand(value: unknown): ManagedCommand {
     }
     if ('patchText' in payload) {
         throw new ProtocolError('bad_request', '不支持 payload.patchText');
+    }
+    if (operation === 'audit') {
+        if (
+            payload.auditMode !== undefined &&
+            !AUDIT_MODES.includes(payload.auditMode as AuditMode)
+        ) {
+            throw new ProtocolError('bad_request', 'payload.auditMode 必须是 economy 或 deep');
+        }
     }
     if (operation === 'approve') {
         if (

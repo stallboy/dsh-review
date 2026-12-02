@@ -5,6 +5,7 @@
 
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
+import type { AuditMode } from '@dsh-review/protocol';
 import { AuditArchive, type AuditTrigger } from './audit-archive.js';
 import { parseAuditHistoryQueryParams } from './audit-history.js';
 import { AUDIT_TIMEOUT_MS, type AuditLeaseRecord } from './audit-lifecycle.js';
@@ -71,6 +72,7 @@ export interface HeadlessAuditDeps {
     targetPath: string;
     note: string;
     trigger: AuditTrigger;
+    auditMode?: AuditMode;
     lease: AuditLeaseRecord;
     log: (line: string) => void;
     candidateSource?: SharedCandidateSource;
@@ -140,6 +142,9 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
         baseRevision: base,
         ...(lease.svnUrl ? { svnUrl: lease.svnUrl } : {}),
         trigger: deps.trigger,
+        ...((deps.auditMode ?? lease.auditMode)
+            ? { auditMode: deps.auditMode ?? lease.auditMode }
+            : {}),
         owner: deps.owner,
         note: deps.note,
         deadlineAt,
@@ -368,6 +373,7 @@ export async function previewAuditPrompt(input: {
     targetPath: string;
     note: string;
     mode: 'session' | 'headless';
+    auditMode?: AuditMode;
     source?: SharedCandidateSource;
 }): Promise<{ auditId: string; reportPath: string; baseRevision: string; prompt: string }> {
     const target = await resolveAuditTarget(input.store.repoRoot, input.targetPath);
@@ -381,6 +387,7 @@ export async function previewAuditPrompt(input: {
         scope: target.targetPath || '.',
         baseRevision: base,
         trigger: 'manual',
+        ...(input.auditMode ? { auditMode: input.auditMode } : {}),
         owner: input.owner,
         note: input.note,
         deadlineAt: new Date(Date.now() + AUDIT_TIMEOUT_MS).toISOString(),

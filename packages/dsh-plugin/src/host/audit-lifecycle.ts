@@ -1,5 +1,6 @@
 /** 审查租约状态机。取消或超时后的租约仍会阻塞写入，直到宿主完成收尾或确认释放。 */
 
+import type { AuditMode } from '@dsh-review/protocol';
 import { sameRepoRoot } from './recovery-store.js';
 
 export const AUDIT_TIMEOUT_HOURS = 3;
@@ -12,6 +13,7 @@ export interface AuditLeaseRecord {
     root: string;
     targetPath: string;
     trigger: 'manual' | 'scheduled';
+    auditMode?: AuditMode;
     baseRevision: string;
     svnUrl?: string;
     owner: string;

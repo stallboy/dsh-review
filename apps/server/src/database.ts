@@ -83,7 +83,7 @@ export class CentralDatabase {
                 recovery_requested INTEGER NOT NULL DEFAULT 0, stage TEXT, stages TEXT, UNIQUE(project_id,idempotency_key));
             CREATE TABLE IF NOT EXISTS audit_plans (project_id TEXT NOT NULL REFERENCES projects, plan_id TEXT NOT NULL,
                 name TEXT NOT NULL, enabled INTEGER NOT NULL, start_time TEXT NOT NULL, time_zone TEXT NOT NULL,
-                recurrence TEXT NOT NULL, note TEXT NOT NULL, effective_at TEXT NOT NULL,
+                recurrence TEXT NOT NULL, note TEXT NOT NULL, audit_mode TEXT NOT NULL DEFAULT 'economy', effective_at TEXT NOT NULL,
                 review_identity TEXT NOT NULL, last_missed_at TEXT, version INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (project_id,plan_id));
             CREATE TABLE IF NOT EXISTS audit_plan_creations (project_id TEXT NOT NULL REFERENCES projects,
                 request_key TEXT NOT NULL, request_hash TEXT NOT NULL, plan_id TEXT NOT NULL, PRIMARY KEY (project_id,request_key));
@@ -124,6 +124,16 @@ export class CentralDatabase {
         );
         if (!nodeColumns.has('supports_scheduled_audit_notes')) {
             this.sql.exec('ALTER TABLE nodes ADD COLUMN supports_scheduled_audit_notes INTEGER');
+        }
+        const planColumns = new Set(
+            (this.sql.prepare('PRAGMA table_info(audit_plans)').all() as Row[]).map((col) =>
+                rowStr(col, 'name'),
+            ),
+        );
+        if (!planColumns.has('audit_mode')) {
+            this.sql.exec(
+                "ALTER TABLE audit_plans ADD COLUMN audit_mode TEXT NOT NULL DEFAULT 'economy'",
+            );
         }
         const indexRow = this.sql
             .prepare(

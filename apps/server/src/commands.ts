@@ -347,7 +347,11 @@ export class Commands {
                     const { key, ...schedule } = due.slot;
                     const input = {
                         operation: 'audit',
-                        payload: { targetPath: '.', note: due.note },
+                        payload: {
+                            targetPath: '.',
+                            note: due.note,
+                            auditMode: due.auditMode,
+                        },
                     };
                     const actor = {
                         userId: SCHEDULED_AUDIT_ACTOR,

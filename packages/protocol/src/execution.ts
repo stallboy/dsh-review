@@ -65,6 +65,17 @@ export interface Actor {
     reviewIdentity: string;
 }
 
+export const AUDIT_MODES = ['economy', 'deep'] as const;
+export type AuditMode = (typeof AUDIT_MODES)[number];
+export const DEFAULT_AUDIT_MODE: AuditMode = 'economy';
+
+export function normalizeAuditMode(
+    value: unknown,
+    fallback: AuditMode = DEFAULT_AUDIT_MODE,
+): AuditMode {
+    return value === 'economy' || value === 'deep' ? value : fallback;
+}
+
 export type AuditRecurrence =
     | { kind: 'daily' }
     | { kind: 'weekly'; weekdays: number[] }
@@ -77,6 +88,7 @@ export interface AuditPlanSettings {
     timeZone: string;
     recurrence: AuditRecurrence;
     note: string;
+    auditMode?: AuditMode;
 }
 
 export interface ScheduledAudit {

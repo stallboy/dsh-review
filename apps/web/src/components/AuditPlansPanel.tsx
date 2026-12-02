@@ -1,7 +1,13 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import type { AuditPlanSettings, AuditRecurrence } from '@dsh-review/protocol';
+import {
+    DEFAULT_AUDIT_MODE,
+    normalizeAuditMode,
+    type AuditMode,
+    type AuditPlanSettings,
+    type AuditRecurrence,
+} from '@dsh-review/protocol';
 import {
     deleteAuditPlan,
     saveAuditPlan,
@@ -18,14 +24,18 @@ const timeZones = [
     ...new Set(['UTC', browserTimeZone, ...(Intl.supportedValuesOf?.('timeZone') ?? [])]),
 ].sort();
 
-function describePlan({ startTime, timeZone, recurrence }: AuditPlanSettings): string {
+function auditModeLabel(mode?: AuditMode): string {
+    return normalizeAuditMode(mode) === 'deep' ? '重度模式' : '经济模式';
+}
+
+function describePlan({ startTime, timeZone, recurrence, auditMode }: AuditPlanSettings): string {
     const when =
         recurrence.kind === 'daily'
             ? '每天'
             : recurrence.kind === 'weekly'
               ? recurrence.weekdays.map((day) => weekdays[day - 1]).join('、') || '请选择星期'
               : `从 ${recurrence.startDate || '起始日期'} 起，每隔 ${recurrence.days || 'N'} 天`;
-    return `${when} ${startTime}（${timeZone}）`;
+    return `${when} ${startTime}（${timeZone}）· ${auditModeLabel(auditMode)}`;
 }
 
 function settingsForPlan({
@@ -35,8 +45,17 @@ function settingsForPlan({
     timeZone,
     recurrence,
     note,
+    auditMode,
 }: AuditPlan): AuditPlanSettings {
-    return { name, enabled, startTime, timeZone, recurrence, note };
+    return {
+        name,
+        enabled,
+        startTime,
+        timeZone,
+        recurrence,
+        note,
+        auditMode: normalizeAuditMode(auditMode),
+    };
 }
 
 export function AuditPlansPanel({ projectId, plans }: { projectId: string; plans: AuditPlan[] }) {
@@ -139,6 +158,7 @@ export function AuditPlansPanel({ projectId, plans }: { projectId: string; plans
                                 timeZone: browserTimeZone,
                                 recurrence: { kind: 'daily' },
                                 note: '',
+                                auditMode: DEFAULT_AUDIT_MODE,
                             },
                         });
                     }}
@@ -332,6 +352,18 @@ export function AuditPlansPanel({ projectId, plans }: { projectId: string; plans
                                 </datalist>
                             </label>
                         </div>
+                        <label>
+                            审查模式
+                            <select
+                                value={normalizeAuditMode(draft.auditMode)}
+                                onChange={(event) =>
+                                    edit({ auditMode: event.target.value as AuditMode })
+                                }
+                            >
+                                <option value="economy">经济模式（批量复核与批量补丁）</option>
+                                <option value="deep">重度模式（逐条独立复核与逐条补丁）</option>
+                            </select>
+                        </label>
                         <label>
                             审查要求
                             <textarea

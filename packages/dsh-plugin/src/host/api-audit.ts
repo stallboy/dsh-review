@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { AUDIT_MODES, DEFAULT_AUDIT_MODE, type AuditMode } from '@dsh-review/protocol';
 import {
     currentTrustedActor,
     readJson,
@@ -182,6 +183,15 @@ async function applyAuditLeaseOutcome(
     }
 }
 
+function parseAuditModeField(body: Record<string, unknown>): AuditMode {
+    const raw = body['auditMode'];
+    if (raw === undefined || raw === null || raw === '') return DEFAULT_AUDIT_MODE;
+    if (typeof raw === 'string' && AUDIT_MODES.includes(raw as AuditMode)) {
+        return raw as AuditMode;
+    }
+    throw new ApiError(422, 'bad_request', 'auditMode 必须是 economy（经济）或 deep（重度）');
+}
+
 function createStageSessionForLease(params: {
     host: ApiHost;
     runtime: Runtime;
@@ -200,6 +210,7 @@ function createStageSessionForLease(params: {
         baseRevision: lease.baseRevision,
         ...(lease.svnUrl ? { svnUrl: lease.svnUrl } : {}),
         trigger: lease.trigger,
+        ...(lease.auditMode ? { auditMode: lease.auditMode } : {}),
         owner: lease.owner,
         note,
         deadlineAt: new Date(now.getTime() + AUDIT_TIMEOUT_MS).toISOString(),
@@ -235,6 +246,7 @@ async function prepareAuditRun(params: {
     runtime: Runtime;
     rawTarget: string;
     trigger: 'manual' | 'scheduled';
+    auditMode: AuditMode;
     scheduled?: { target: string; signal: AbortSignal };
     commandId?: string;
 }): Promise<{
@@ -244,7 +256,7 @@ async function prepareAuditRun(params: {
     source: SharedCandidateSource | undefined;
     now: Date;
 }> {
-    const { host, runtime, rawTarget, trigger, scheduled, commandId } = params;
+    const { host, runtime, rawTarget, trigger, auditMode, scheduled, commandId } = params;
     // AC-RECOVERY-01：进入 repo 写锁后必须复查持久化恢复阻塞，杜绝锁外预检到取锁间隙的 TOCTOU 穿透。
     host.recoveryStore.assertNotBlocked(runtime.root);
     host.ensureNoAuditRunning(runtime.root);
@@ -321,6 +333,7 @@ async function prepareAuditRun(params: {
         root: runtime.root,
         targetPath: target.targetPath,
         trigger,
+        auditMode,
         baseRevision: base,
         ...(svnUrl ? { svnUrl } : {}),
         owner,
@@ -390,6 +403,7 @@ export async function handleAuditStart(
     const body = await readJson(req);
     const rawTarget = stringField(body, 'targetPath') || '.';
     const note = stringField(body, 'note');
+    const auditMode = parseAuditModeField(body);
     const runtime = await host.runtimeFor(url);
     const trusted = currentTrustedActor();
     const scheduled = trusted?.scheduledAudit;
@@ -401,6 +415,7 @@ export async function handleAuditStart(
             runtime,
             rawTarget,
             trigger,
+            auditMode,
             ...(scheduled ? { scheduled } : {}),
             ...(trusted?.commandId ? { commandId: trusted.commandId } : {}),
         });
@@ -529,6 +544,7 @@ export async function handleAuditSession(
     const body = await readJson(req);
     const rawTarget = stringField(body, 'targetPath') || '.';
     const note = stringField(body, 'note');
+    const auditMode = parseAuditModeField(body);
     const runtime = await host.runtimeFor(url);
     const trusted = currentTrustedActor();
 
@@ -539,6 +555,7 @@ export async function handleAuditSession(
             runtime,
             rawTarget,
             trigger: 'manual',
+            auditMode,
             ...(trusted?.commandId ? { commandId: trusted.commandId } : {}),
         });
 

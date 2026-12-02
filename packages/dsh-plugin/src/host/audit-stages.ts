@@ -8,6 +8,7 @@
 
 import { lstat, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { normalizeAuditMode, type AuditMode } from '@dsh-review/protocol';
 import { auditFiles } from './audit-files.js';
 import { AuditArchive, scopeCovers, type AuditTrigger } from './audit-archive.js';
 import {
@@ -130,12 +131,28 @@ export interface PersistedAuditStageState {
     }>;
     failedRunners: Array<[AuditExecutor, string]>;
     scanExecutors: AuditExecutor[];
+    auditMode?: AuditMode;
 }
 
 export const STAGE_MAX_TIMEOUT_MS: Readonly<Record<AuditStage, number>> = {
-    scan: 20 * 60_000,
-    verify: 8 * 60_000,
-    patch: 10 * 60_000,
+    scan: 40 * 60_000,
+    verify: 16 * 60_000,
+    patch: 20 * 60_000,
+};
+
+export const ECONOMY_BATCH_STAGE_TIMEOUT_MS: Readonly<Record<'verify' | 'patch', number>> = {
+    verify: 30 * 60_000,
+    patch: 40 * 60_000,
+};
+
+export const VERIFY_BATCH_LIMIT: Readonly<Record<AuditMode, number>> = {
+    deep: 3,
+    economy: 20,
+};
+
+export const PATCH_BATCH_LIMIT: Readonly<Record<AuditMode, number>> = {
+    deep: 1,
+    economy: 10,
 };
 
 const WRAP_UP_THRESHOLD_MS = 25 * 60_000;
@@ -148,6 +165,7 @@ export interface AuditStageSessionOptions {
     baseRevision: string;
     svnUrl?: string;
     trigger: AuditTrigger;
+    auditMode?: AuditMode;
     owner: string;
     note: string;
     deadlineAt: string;
@@ -312,6 +330,40 @@ const PATCH_SCHEMA = {
         'reason',
     ],
 };
+
+const PATCH_BATCH_SCHEMA = {
+    type: 'object',
+    properties: {
+        results: {
+            type: 'array',
+            items: {
+                type: 'object',
+                properties: {
+                    subjectId: { type: 'string' },
+                    ...PATCH_SCHEMA.properties,
+                },
+                required: ['subjectId', ...PATCH_SCHEMA.required],
+            },
+        },
+    },
+    required: ['results'],
+};
+
+interface PreparedPatchSpec {
+    subjectId: string;
+    verified: VerifiedLead;
+    auditType: AuditType;
+    allowedPaths: string[];
+    existingPaths: string[];
+    newPaths: string[];
+    gateCommands: string[];
+    acceptance: string[];
+    requestedFindingId?: string;
+    existing: AuditHistorySnapshot['allCandidates'][number] | undefined;
+    retiredSet: Set<string>;
+    approach?: string;
+    suggestedOptionId?: string;
+}
 
 function asObj(value: unknown, field: string): Record<string, unknown> {
     if (!value || typeof value !== 'object' || Array.isArray(value))
@@ -479,6 +531,10 @@ export class AuditStageSession {
         await rm(stateFilePath, { force: true }).catch(() => undefined);
     }
 
+    private get auditMode(): AuditMode {
+        return normalizeAuditMode(this.options.auditMode);
+    }
+
     private async persistState(): Promise<void> {
         if (!this.options.stateFilePath) return;
         const proposals: PersistedAuditStageState['proposals'] = [];
@@ -497,6 +553,7 @@ export class AuditStageSession {
             auditId: this.options.auditId,
             baseRevision: this.options.baseRevision,
             savedAt: new Date().toISOString(),
+            auditMode: this.auditMode,
             scanCount: this.scanCount,
             historyQueryCount: this.historyQueryCount,
             stageFailures: this.stageFailures,
@@ -661,6 +718,7 @@ export class AuditStageSession {
             scope: this.options.scope || '.',
             vcsType: this.options.vcs.type,
             trigger: this.options.trigger,
+            auditMode: this.auditMode,
             deadlineAt: this.options.deadlineAt,
             reportPath,
             executionMode,
@@ -937,7 +995,6 @@ export class AuditStageSession {
         }
 
         const remainingMs = Math.max(10_000, Date.parse(this.options.deadlineAt) - Date.now());
-        const stageTimeoutMs = Math.min(remainingMs, STAGE_MAX_TIMEOUT_MS[stage]);
         const execute = this.options.executor ?? executeAuditCli;
 
         const recordRunnerOutcome = (
@@ -990,7 +1047,12 @@ export class AuditStageSession {
             prompt: string,
             schema: Record<string, unknown>,
             artifactDir?: string,
+            timeoutOverrideMs?: number,
         ) => {
+            const effectiveTimeoutMs = Math.min(
+                remainingMs,
+                timeoutOverrideMs ?? STAGE_MAX_TIMEOUT_MS[stage],
+            );
             if (circuitShortCircuit) {
                 this.emitStageLog(`${taskId} 被熔断/策略拦截：${circuitShortCircuit.diagnostic}`, {
                     stage,
@@ -1007,8 +1069,8 @@ export class AuditStageSession {
             }
             const startedAt = Date.now();
             this.emitStageLog(
-                `开始执行 ${taskId}（runner=${runner}${whitelistDegradedFrom ? `, degradedFrom=${whitelistDegradedFrom}` : ''}, timeout=${String(Math.round(stageTimeoutMs / 60_000))}m）`,
-                { stage, taskId, runner, timeoutMs: stageTimeoutMs },
+                `开始执行 ${taskId}（mode=${this.auditMode}, runner=${runner}${whitelistDegradedFrom ? `, degradedFrom=${whitelistDegradedFrom}` : ''}, timeout=${String(Math.round(effectiveTimeoutMs / 60_000))}m）`,
+                { stage, taskId, auditMode: this.auditMode, runner, timeoutMs: effectiveTimeoutMs },
             );
             let stopUnknown = false;
             let cleanupAttempted = false;
@@ -1025,7 +1087,7 @@ export class AuditStageSession {
                     ...(artifactDir ? { artifactDir } : {}),
                     prompt,
                     schema,
-                    timeoutMs: stageTimeoutMs,
+                    timeoutMs: effectiveTimeoutMs,
                     signal,
                     ...(this.options.dshCommand ? { dshCommand: this.options.dshCommand } : {}),
                     fallbackPolicy,
@@ -1248,14 +1310,17 @@ export class AuditStageSession {
                       .filter(Boolean)
                 : [];
 
-            // 支持同模块/同根因 1–3 条线索小批量独立核验（verify.items），减少单 cwd 串行子代理冷启动开销
+            // 支持批量独立核验（verify.items）：重度模式上限 3 条（同模块弱线索），经济模式上限 20 条（整批委托异构执行器）
             if (task['items'] !== undefined) {
+                const maxVerifyBatch = VERIFY_BATCH_LIMIT[this.auditMode];
                 if (
                     !Array.isArray(task['items']) ||
                     task['items'].length === 0 ||
-                    task['items'].length > 3
+                    task['items'].length > maxVerifyBatch
                 ) {
-                    throw new Error('verify.items 必须是长度为 1–3 的对象数组');
+                    throw new Error(
+                        `verify.items 必须是长度为 1–${String(maxVerifyBatch)} 的对象数组（当前模式：${this.auditMode}）`,
+                    );
                 }
                 if (task['subjectId'] !== undefined) {
                     throw new Error('verify.items 与 verify.subjectId 不能同时指定');
@@ -1331,7 +1396,15 @@ export class AuditStageSession {
                     expectedBehavior,
                 });
 
-                const outcome = await runWithHandoffCleanup(taskId, prompt, VERIFY_BATCH_SCHEMA);
+                const outcome = await runWithHandoffCleanup(
+                    taskId,
+                    prompt,
+                    VERIFY_BATCH_SCHEMA,
+                    undefined,
+                    this.auditMode === 'economy'
+                        ? ECONOMY_BATCH_STAGE_TIMEOUT_MS.verify
+                        : STAGE_MAX_TIMEOUT_MS.verify,
+                );
                 if (!outcome.ok) {
                     this.stageFailures += 1;
                     await this.persistState();
@@ -1707,60 +1780,207 @@ export class AuditStageSession {
                 clock: this.buildClock(),
             };
         }
-        const subjectId = typeof task['subjectId'] === 'string' ? task['subjectId'].trim() : '';
-        const verified = this.verified.get(subjectId);
-        if (!verified || verified.verdict !== 'confirmed') {
-            throw new Error(`patch.subjectId 必须先经独立复核确认（confirmed）：${subjectId}`);
-        }
 
-        const auditType =
-            typeof task['auditType'] === 'string'
-                ? (task['auditType'].trim() as AuditType)
-                : 'bugfix';
-        if (!AUDIT_TYPES.includes(auditType)) throw new Error(`patch.auditType 非法：${auditType}`);
-
-        const allowedPaths = asStrArray(task['allowedPaths'], 'allowedPaths');
-        if (
-            allowedPaths.length === 0 ||
-            allowedPaths.some((p) => !validSourcePath(p) || !withinScope(this.options.scope, p))
-        ) {
-            throw new Error('patch.allowedPaths 必须是非空且位于审查范围内的合法业务路径');
-        }
-
-        const gateCommands = asStrArray(task['gateCommands'], 'gateCommands');
-        if (gateCommands.length === 0) {
-            throw new Error('patch.gateCommands 必须至少包含一条非空门禁命令');
-        }
-
-        const acceptance = asStrArray(task['acceptance'] ?? [], 'acceptance');
-        const requestedFindingId =
-            typeof task['findingId'] === 'string' && task['findingId'].trim()
-                ? task['findingId'].trim()
-                : undefined;
-        if (requestedFindingId && !FINDING_ID_PATTERN.test(requestedFindingId)) {
-            throw new Error(`patch.findingId 格式非法：${requestedFindingId}`);
-        }
-
-        // 查询既有问题并把 findingId / optionIds / currentPatches / retiredOptionIds / guard 注入派发上下文
         const history = await this.getHistory();
-        const existing = requestedFindingId
-            ? history.byFindingId.get(requestedFindingId)
-            : undefined;
-        const retiredSet = existing
-            ? new Set<string>([
-                  ...retiredOptionIds(existing.meta),
-                  ...(existing.meta.status === 'closed'
-                      ? existing.meta.options.map((o) => o.id)
-                      : []),
-                  ...existing.meta.approvalHistory.map((h) => h.optionId),
-              ])
-            : new Set<string>();
 
-        const existingProposals = this.proposalsBySubject.get(subjectId) ?? [];
-        if (existingProposals.length >= 2) {
-            throw new Error(`问题 ${subjectId} 本轮已登记 2 个有效补丁方案，已达上限`);
+        // 经济模式支持批量生成补丁与批量只读预检（patch.items，单批上限 10 条，单条失败不作废其余合格补丁）
+        if (task['items'] !== undefined) {
+            if (this.auditMode !== 'economy') {
+                throw new Error(
+                    '重度模式（deep）不支持 patch.items 批量派发，请逐条派发 patch，或改用经济模式（economy）',
+                );
+            }
+            const maxPatchBatch = PATCH_BATCH_LIMIT[this.auditMode];
+            if (
+                !Array.isArray(task['items']) ||
+                task['items'].length === 0 ||
+                task['items'].length > maxPatchBatch
+            ) {
+                throw new Error(`patch.items 必须是长度为 1–${String(maxPatchBatch)} 的对象数组`);
+            }
+            if (task['subjectId'] !== undefined) {
+                throw new Error('patch.items 与 patch.subjectId 不能同时指定');
+            }
+            const seenBatchSubjects = new Set<string>();
+            const specs: PreparedPatchSpec[] = [];
+            for (let idx = 0; idx < task['items'].length; idx += 1) {
+                const rawItem = asObj(task['items'][idx], `patch.items[${String(idx)}]`);
+                const spec = await this.preparePatchSpec(
+                    rawItem,
+                    history,
+                    `patch.items[${String(idx)}]`,
+                );
+                if (seenBatchSubjects.has(spec.subjectId)) {
+                    throw new Error(`patch.items 包含重复的 subjectId：${spec.subjectId}`);
+                }
+                seenBatchSubjects.add(spec.subjectId);
+                specs.push(spec);
+            }
+
+            const taskId = `${stage}-${String(++this.taskSeq)}`;
+            const artifactRel = `.ai-review/audits/${this.options.auditId}/stage-${taskId}`;
+            const artifactAbs = await createArtifactDirectory(this.options.root, artifactRel);
+            let preserveForStopUnknown = false;
+            try {
+                const reviewers = await this.getReviewers();
+                const mergedAllowedPaths = [...new Set(specs.flatMap((s) => s.allowedPaths))];
+                const mergedGateCommands = [...new Set(specs.flatMap((s) => s.gateCommands))];
+                const mergedAcceptance = specs.flatMap((s) =>
+                    s.acceptance.map((a) => `[${s.subjectId}] ${a}`),
+                );
+                const mergedEvidence = specs.flatMap((s) => s.verified.evidence);
+
+                const prompt = await renderAuditTemplate('patch', {
+                    auditId: this.options.auditId,
+                    baseRevision: this.options.baseRevision,
+                    scope: this.options.scope || '.',
+                    vcsType: this.options.vcs.type,
+                    taskId,
+                    subjectId: specs.map((s) => s.subjectId).join(','),
+                    confirmedFact: `经济模式批量补丁生成（共 ${String(specs.length)} 条已确认问题）：请在同一产物目录 ${artifactRel} 中为每条问题各自生成独立完整统一 diff 文件（严禁把多个问题的改动混入同一补丁文件），并按 results[] 逐条返回结果；每条补丁仅可触及各自 item.allowedPaths 范围内的文件。`,
+                    evidence: mergedEvidence,
+                    auditType: specs[0]!.auditType,
+                    allowedPaths: mergedAllowedPaths,
+                    acceptance: mergedAcceptance,
+                    gateCommands: mergedGateCommands,
+                    ownerRouting: { defaultOwner: reviewers.defaultOwner },
+                    candidate: {
+                        batch: true,
+                        artifactDir: artifactAbs,
+                        artifactRelDir: artifactRel,
+                        items: specs.map((s, idx) => {
+                            const suggestedOptionId =
+                                s.suggestedOptionId ?? `opt-${String(idx + 1)}`;
+                            return {
+                                subjectId: s.subjectId,
+                                auditType: s.auditType,
+                                confirmedFact: s.verified.reason,
+                                evidence: s.verified.evidence,
+                                allowedPaths: s.allowedPaths,
+                                ...(s.newPaths.length > 0 ? { newPaths: s.newPaths } : {}),
+                                acceptance: s.acceptance,
+                                gateCommands: s.gateCommands,
+                                ...(s.approach ? { approach: s.approach } : {}),
+                                ...(s.suggestedOptionId
+                                    ? { suggestedOptionId: s.suggestedOptionId }
+                                    : {}),
+                                suggestedPatchFile: `${artifactRel}/${suggestedOptionId}.patch`,
+                                existingIssue: this.formatExistingIssueContext(s),
+                            };
+                        }),
+                    },
+                    existingIssue: null,
+                });
+
+                const outcome = await runWithHandoffCleanup(
+                    taskId,
+                    prompt,
+                    PATCH_BATCH_SCHEMA,
+                    artifactAbs,
+                    ECONOMY_BATCH_STAGE_TIMEOUT_MS.patch,
+                );
+                if (!outcome.ok) {
+                    this.stageFailures += 1;
+                    await this.persistState();
+                    return {
+                        ok: false,
+                        stage,
+                        taskId,
+                        batch: true,
+                        reason: outcome.reason,
+                        diagnostic: outcome.diagnostic,
+                        circuitOpenRunners: [...this.failedRunners.keys()],
+                        clock: this.buildClock(),
+                    };
+                }
+
+                const data = asObj(outcome.output, 'patch.batch.output');
+                const rawResults = Array.isArray(data['results']) ? data['results'] : [];
+                const bySubject = new Map<string, Record<string, unknown>>();
+                for (const rawRes of rawResults) {
+                    if (!rawRes || typeof rawRes !== 'object' || Array.isArray(rawRes)) continue;
+                    const rec = rawRes as Record<string, unknown>;
+                    const sid = typeof rec['subjectId'] === 'string' ? rec['subjectId'].trim() : '';
+                    if (sid) bySubject.set(sid, rec);
+                }
+
+                const realRoot = await realpath(this.options.root);
+                const realArtifactAbs = await realpath(artifactAbs);
+                const results = [];
+                let registeredTotal = 0;
+                let blockedTotal = 0;
+                let failedTotal = 0;
+
+                for (const spec of specs) {
+                    const rec = bySubject.get(spec.subjectId);
+                    if (!rec) {
+                        failedTotal += 1;
+                        results.push({
+                            subjectId: spec.subjectId,
+                            ok: false,
+                            reason: 'invalid_output',
+                            diagnostic: '批量补丁输出缺失该 subjectId 的条目',
+                        });
+                        continue;
+                    }
+                    const itemResult = await this.validateAndRegisterPatchOutput(spec, rec, {
+                        realRoot,
+                        realArtifactAbs,
+                    });
+                    if (!itemResult.ok) {
+                        failedTotal += 1;
+                        results.push({
+                            subjectId: spec.subjectId,
+                            ...itemResult,
+                        });
+                    } else if (itemResult.status === 'blocked') {
+                        blockedTotal += 1;
+                        results.push({
+                            subjectId: spec.subjectId,
+                            ...itemResult,
+                        });
+                    } else {
+                        registeredTotal += 1;
+                        results.push({
+                            subjectId: spec.subjectId,
+                            ...itemResult,
+                        });
+                    }
+                }
+
+                await this.persistState();
+                return {
+                    ok: true,
+                    stage,
+                    taskId,
+                    batch: true,
+                    results,
+                    registeredTotal,
+                    blockedTotal,
+                    failedTotal,
+                    executorUsed: outcome.executorUsed ?? runner,
+                    ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
+                    circuitOpenRunners: [...this.failedRunners.keys()],
+                    clock: this.buildClock(),
+                };
+            } catch (error) {
+                if (error instanceof AuditStopUnknown) {
+                    preserveForStopUnknown = true;
+                }
+                throw error;
+            } finally {
+                if (!preserveForStopUnknown && !this.stopUnknownReason) {
+                    await rm(artifactAbs, {
+                        recursive: true,
+                        force: true,
+                        maxRetries: 10,
+                        retryDelay: 50,
+                    }).catch(() => undefined);
+                }
+            }
         }
 
+        const spec = await this.preparePatchSpec(task, history, 'patch');
         const taskId = `${stage}-${String(++this.taskSeq)}`;
         const artifactRel = `.ai-review/audits/${this.options.auditId}/stage-${taskId}`;
         const artifactAbs = await createArtifactDirectory(this.options.root, artifactRel);
@@ -1774,53 +1994,24 @@ export class AuditStageSession {
                 scope: this.options.scope || '.',
                 vcsType: this.options.vcs.type,
                 taskId,
-                subjectId,
-                confirmedFact: verified.reason,
-                evidence: verified.evidence,
-                auditType,
-                allowedPaths,
-                acceptance,
-                gateCommands,
+                subjectId: spec.subjectId,
+                confirmedFact: spec.verified.reason,
+                evidence: spec.verified.evidence,
+                auditType: spec.auditType,
+                allowedPaths: spec.allowedPaths,
+                acceptance: spec.acceptance,
+                gateCommands: spec.gateCommands,
                 ownerRouting: { defaultOwner: reviewers.defaultOwner },
                 candidate: {
                     artifactDir: artifactAbs,
                     artifactRelDir: artifactRel,
-                    ...(typeof task['approach'] === 'string' && task['approach'].trim()
-                        ? { approach: task['approach'].trim() }
-                        : {}),
-                    ...(typeof task['optionId'] === 'string' && task['optionId'].trim()
-                        ? { suggestedOptionId: task['optionId'].trim() }
+                    ...(spec.newPaths.length > 0 ? { newPaths: spec.newPaths } : {}),
+                    ...(spec.approach ? { approach: spec.approach } : {}),
+                    ...(spec.suggestedOptionId
+                        ? { suggestedOptionId: spec.suggestedOptionId }
                         : {}),
                 },
-                existingIssue: existing
-                    ? {
-                          id: existing.id,
-                          findingId: existing.meta.findingId,
-                          status: existing.meta.status,
-                          pause: existing.meta.pause,
-                          verification: existing.meta.verification,
-                          guard: {
-                              expectedRevision: existing.meta.recordRevision,
-                              expectedOwner: existing.meta.owner,
-                              expectedUpdatedAt: existing.meta.updatedAt,
-                          },
-                          optionIds: existing.meta.options.map((o) => o.id),
-                          currentPatches: Object.fromEntries(
-                              existing.meta.options.map((o) => [o.id, o.currentPatch]),
-                          ),
-                          retiredOptionIds: [...retiredSet],
-                          bannedOptionPatches: [...bannedOptionPatches(existing.meta)],
-                          recentFailedAttempts: existing.meta.repairAttempts
-                              .filter((a) => a.result === 'verification_failed')
-                              .slice(-3)
-                              .map((a) => ({
-                                  optionId: a.optionId,
-                                  patchId: a.patchId,
-                                  at: a.at,
-                                  evidence: a.evidence.slice(0, 300),
-                              })),
-                      }
-                    : null,
+                existingIssue: this.formatExistingIssueContext(spec),
             });
 
             const outcome = await runWithHandoffCleanup(taskId, prompt, PATCH_SCHEMA, artifactAbs);
@@ -1839,211 +2030,44 @@ export class AuditStageSession {
             }
 
             const data = asObj(outcome.output, 'patch.output');
-            if (data['status'] === 'blocked') {
+            const realRoot = await realpath(this.options.root);
+            const realArtifactAbs = await realpath(artifactAbs);
+            const itemResult = await this.validateAndRegisterPatchOutput(spec, data, {
+                realRoot,
+                realArtifactAbs,
+            });
+            if (!itemResult.ok) {
+                return {
+                    ok: false,
+                    stage,
+                    taskId,
+                    reason: itemResult.reason,
+                    diagnostic: itemResult.diagnostic,
+                };
+            }
+            if (itemResult.status === 'blocked') {
                 return {
                     ok: true,
                     stage,
                     taskId,
                     status: 'blocked',
-                    reason: oneLine(String(data['reason'] ?? '无法生成安全补丁')),
-                    tradeoff: oneLine(String(data['tradeoff'] ?? '')),
+                    reason: itemResult.reason,
+                    tradeoff: itemResult.tradeoff,
                     executorUsed: outcome.executorUsed ?? runner,
                     circuitOpenRunners: [...this.failedRunners.keys()],
                     clock: this.buildClock(),
                 };
             }
 
-            // 登记前即强校验 optionId、归属与 2 方案名额上限；畸形产物直接拒绝且不占死名额
-            const optionId = typeof data['optionId'] === 'string' ? data['optionId'].trim() : '';
-            if (!optionId || !OPTION_ID_PATTERN.test(optionId)) {
-                return {
-                    ok: false,
-                    stage,
-                    taskId,
-                    reason: 'invalid_output',
-                    diagnostic: `patch 返回的 optionId 缺失或格式非法（须匹配 ^[a-z0-9][a-z0-9-]{0,63}$）：${optionId || '(空)'}；未占用方案名额，可修正重交`,
-                };
-            }
-            if (retiredSet.has(optionId)) {
-                return {
-                    ok: false,
-                    stage,
-                    taskId,
-                    reason: 'invalid_output',
-                    diagnostic: `optionId（${optionId}）已在该问题的历史周期中退役，不得复用；未占用方案名额，请换用新 optionId 重交`,
-                };
-            }
-            if (existingProposals.some((p) => p.proposal.optionId === optionId)) {
-                return {
-                    ok: false,
-                    stage,
-                    taskId,
-                    reason: 'invalid_output',
-                    diagnostic: `同轮已登记过 optionId=${optionId} 的方案，互斥备选须使用不同 optionId；未占用额外名额`,
-                };
-            }
-            if (existing && existing.meta.status !== 'closed') {
-                const mergedOptionIds = new Set([
-                    ...existing.meta.options.map((o) => o.id),
-                    ...existingProposals.map((p) => p.proposal.optionId),
-                    optionId,
-                ]);
-                if (mergedOptionIds.size > 2) {
-                    return {
-                        ok: false,
-                        stage,
-                        taskId,
-                        reason: 'invalid_output',
-                        diagnostic: `跨轮更新问题 ${existing.meta.findingId} 时，已有方案与新增方案总数超过 2 个上限（当前已有：${existing.meta.options.map((o) => o.id).join(', ')}）`,
-                    };
-                }
-            }
-
-            const realRoot = await realpath(this.options.root);
-            const realArtifactAbs = await realpath(artifactAbs);
-            const normalizeCmp = (p: string): string =>
-                process.platform === 'win32' ? p.toLowerCase() : p;
-            const isInsideDir = (baseDir: string, candidate: string): boolean => {
-                const rel = path.relative(normalizeCmp(baseDir), normalizeCmp(candidate));
-                return (
-                    Boolean(rel) &&
-                    rel !== '..' &&
-                    !rel.startsWith(`..${path.sep}`) &&
-                    !path.isAbsolute(rel)
-                );
-            };
-            const patchPathRaw =
-                typeof data['patchPath'] === 'string' ? data['patchPath'].trim() : '';
-            let patchAbs = patchPathRaw ? path.resolve(realRoot, patchPathRaw) : '';
-            if (patchPathRaw && path.isAbsolute(patchPathRaw)) {
-                const configuredRoot = path.resolve(this.options.root);
-                if (isInsideDir(configuredRoot, patchAbs)) {
-                    const relFromConfiguredRoot = path.relative(configuredRoot, patchAbs);
-                    patchAbs = path.resolve(realRoot, relFromConfiguredRoot);
-                }
-            }
-            const realPatchAbs = patchAbs ? await realpath(patchAbs).catch(() => null) : null;
-            if (!patchPathRaw || !realPatchAbs || !isInsideDir(realArtifactAbs, realPatchAbs)) {
-                return {
-                    ok: false,
-                    stage,
-                    taskId,
-                    reason: 'invalid_output',
-                    diagnostic: `patchPath 必须位于本阶段产物目录内：${patchPathRaw}`,
-                };
-            }
-
-            const patchPathRel = path.relative(realRoot, realPatchAbs).split(path.sep).join('/');
-            const patchRead = await auditFiles(this.options.root, {
-                op: 'read',
-                paths: [patchPathRel],
-            }).catch(() => null);
-            const patchBytes = patchRead?.bytes ?? null;
-            if (!patchBytes || patchBytes.length === 0) {
-                return {
-                    ok: false,
-                    stage,
-                    taskId,
-                    reason: 'invalid_output',
-                    diagnostic: '补丁文件不存在或为空',
-                };
-            }
-            const patchText = patchBytes.toString('utf8');
-            const parsedPatch = parsePatch(patchText);
-            if (parsedPatch.unsafeModes.length > 0) {
-                return {
-                    ok: false,
-                    stage,
-                    taskId,
-                    reason: 'invalid_output',
-                    diagnostic: `补丁包含禁止的文件模式（${parsedPatch.unsafeModes.join(', ')}），禁止符号链接或子模块变更`,
-                };
-            }
-            const allowedSet = new Set(allowedPaths);
-            if (
-                parsedPatch.paths.length === 0 ||
-                parsedPatch.paths.some(
-                    (p) => !validSourcePath(p) || isAiReviewPath(p) || !allowedSet.has(p),
-                )
-            ) {
-                return {
-                    ok: false,
-                    stage,
-                    taskId,
-                    reason: 'invalid_output',
-                    diagnostic: '补丁触及了允许范围之外或禁止路径',
-                };
-            }
-
-            // I18：仅做不改写业务文件的只读应用预检，严禁应用补丁或跑修复门禁！
-            const precheck = await this.options.vcs.checkPatch(patchAbs);
-            if (!precheck.ok) {
-                return {
-                    ok: false,
-                    stage,
-                    taskId,
-                    reason: 'invalid_output',
-                    diagnostic: `补丁在基线 ${this.options.baseRevision} 只读应用预检失败：${precheck.message}；未占用名额，可修正重交`,
-                };
-            }
-
-            const rawConf =
-                typeof data['confidence'] === 'number' && Number.isFinite(data['confidence'])
-                    ? data['confidence']
-                    : 80;
-            const confidence = Number.isInteger(rawConf)
-                ? Math.max(0, Math.min(1, rawConf / 100))
-                : Math.max(0, Math.min(1, rawConf));
-            const humanDecisions: HumanDecision[] = Array.isArray(data['humanDecisions'])
-                ? (data['humanDecisions'] as unknown[])
-                      .filter((d): d is Record<string, unknown> =>
-                          Boolean(d && typeof d === 'object' && !Array.isArray(d)),
-                      )
-                      .map((d, idx) => ({
-                          id:
-                              typeof d['id'] === 'string' && d['id'].trim()
-                                  ? d['id'].trim()
-                                  : `h${String(idx + 1)}`,
-                          question: oneLine(String(d['question'] ?? '')),
-                          ...(typeof d['note'] === 'string' && d['note'].trim()
-                              ? { note: oneLine(d['note']) }
-                              : {}),
-                      }))
-                      .filter((d) => d.question.length > 0)
-                : [];
-
-            const proposal: PublishedPatchProposal = {
-                optionId,
-                title: oneLine(String(data['title'] ?? data['summary'] ?? optionId)) || optionId,
-                tradeoff:
-                    oneLine(String(data['tradeoff'] ?? data['reason'] ?? '见方案说明')) ||
-                    '见方案说明',
-                confidence,
-                auditType,
-                gateChecks: gateCommands,
-                humanDecisions,
-                patchText,
-                patchBytes,
-                summary: oneLine(String(data['summary'] ?? '')),
-            };
-
-            const list = this.proposalsBySubject.get(subjectId) ?? [];
-            list.push({
-                subjectId,
-                ...(requestedFindingId ? { findingId: requestedFindingId } : {}),
-                proposal,
-            });
-            this.proposalsBySubject.set(subjectId, list);
             await this.persistState();
-
             return {
                 ok: true,
                 stage,
                 taskId,
                 status: 'ready',
-                optionId,
-                registeredCount: list.length,
-                patchStats: parsedPatch.stats,
+                optionId: itemResult.optionId,
+                registeredCount: itemResult.registeredCount,
+                patchStats: itemResult.patchStats,
                 executorUsed: outcome.executorUsed ?? runner,
                 ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
                 circuitOpenRunners: [...this.failedRunners.keys()],
@@ -2065,6 +2089,341 @@ export class AuditStageSession {
                 }).catch(() => undefined);
             }
         }
+    }
+
+    /** 核查 patch.allowedPaths 在审查基线上的真实存在性，拦截全量臆测路径并向子代理显式标注尚不存在的新建路径。 */
+    private async inspectPatchAllowedPaths(
+        allowedPaths: readonly string[],
+        fieldPrefix: string,
+    ): Promise<{ existingPaths: string[]; newPaths: string[] }> {
+        const checks = await Promise.all(
+            allowedPaths.map(async (p) => {
+                const text = await this.options.vcs
+                    .readFileAt(this.options.baseRevision, p)
+                    .catch(() => null);
+                return { path: p, exists: text !== null };
+            }),
+        );
+        const existingPaths = checks.filter((c) => c.exists).map((c) => c.path);
+        const newPaths = checks.filter((c) => !c.exists).map((c) => c.path);
+        if (existingPaths.length === 0) {
+            throw new Error(
+                `${fieldPrefix}.allowedPaths 中没有任何文件存在于审查基线 ${this.options.baseRevision}（${allowedPaths.join(', ')}），请先核实仓库真实源码与测试路径后再派发`,
+            );
+        }
+        return { existingPaths, newPaths };
+    }
+
+    private async preparePatchSpec(
+        rawTask: Record<string, unknown>,
+        history: AuditHistorySnapshot,
+        fieldPrefix: string,
+    ): Promise<PreparedPatchSpec> {
+        const subjectId =
+            typeof rawTask['subjectId'] === 'string' ? rawTask['subjectId'].trim() : '';
+        const verified = this.verified.get(subjectId);
+        if (!verified || verified.verdict !== 'confirmed') {
+            throw new Error(
+                `${fieldPrefix}.subjectId 必须先经独立复核确认（confirmed）：${subjectId}`,
+            );
+        }
+        const auditType =
+            typeof rawTask['auditType'] === 'string'
+                ? (rawTask['auditType'].trim() as AuditType)
+                : 'bugfix';
+        if (!AUDIT_TYPES.includes(auditType)) {
+            throw new Error(`${fieldPrefix}.auditType 非法：${auditType}`);
+        }
+        const allowedPaths = asStrArray(rawTask['allowedPaths'], `${fieldPrefix}.allowedPaths`);
+        if (
+            allowedPaths.length === 0 ||
+            allowedPaths.some((p) => !validSourcePath(p) || !withinScope(this.options.scope, p))
+        ) {
+            throw new Error(`${fieldPrefix}.allowedPaths 必须是非空且位于审查范围内的合法业务路径`);
+        }
+        const { existingPaths, newPaths } = await this.inspectPatchAllowedPaths(
+            allowedPaths,
+            fieldPrefix,
+        );
+        const gateCommands = asStrArray(rawTask['gateCommands'], `${fieldPrefix}.gateCommands`);
+        if (gateCommands.length === 0) {
+            throw new Error(`${fieldPrefix}.gateCommands 必须至少包含一条非空门禁命令`);
+        }
+        const acceptance = asStrArray(rawTask['acceptance'] ?? [], `${fieldPrefix}.acceptance`);
+        const requestedFindingId =
+            typeof rawTask['findingId'] === 'string' && rawTask['findingId'].trim()
+                ? rawTask['findingId'].trim()
+                : undefined;
+        if (requestedFindingId && !FINDING_ID_PATTERN.test(requestedFindingId)) {
+            throw new Error(`${fieldPrefix}.findingId 格式非法：${requestedFindingId}`);
+        }
+        const existing = requestedFindingId
+            ? history.byFindingId.get(requestedFindingId)
+            : undefined;
+        const retiredSet = existing
+            ? new Set<string>([
+                  ...retiredOptionIds(existing.meta),
+                  ...(existing.meta.status === 'closed'
+                      ? existing.meta.options.map((o) => o.id)
+                      : []),
+                  ...existing.meta.approvalHistory.map((h) => h.optionId),
+              ])
+            : new Set<string>();
+        const existingProposals = this.proposalsBySubject.get(subjectId) ?? [];
+        if (existingProposals.length >= 2) {
+            throw new Error(`问题 ${subjectId} 本轮已登记 2 个有效补丁方案，已达上限`);
+        }
+        const approach =
+            typeof rawTask['approach'] === 'string' && rawTask['approach'].trim()
+                ? rawTask['approach'].trim()
+                : undefined;
+        const suggestedOptionId =
+            typeof rawTask['optionId'] === 'string' && rawTask['optionId'].trim()
+                ? rawTask['optionId'].trim()
+                : undefined;
+        return {
+            subjectId,
+            verified,
+            auditType,
+            allowedPaths,
+            existingPaths,
+            newPaths,
+            gateCommands,
+            acceptance,
+            ...(requestedFindingId ? { requestedFindingId } : {}),
+            existing,
+            retiredSet,
+            ...(approach ? { approach } : {}),
+            ...(suggestedOptionId ? { suggestedOptionId } : {}),
+        };
+    }
+
+    private formatExistingIssueContext(spec: PreparedPatchSpec): Record<string, unknown> | null {
+        if (!spec.existing) return null;
+        return {
+            id: spec.existing.id,
+            findingId: spec.existing.meta.findingId,
+            status: spec.existing.meta.status,
+            pause: spec.existing.meta.pause,
+            verification: spec.existing.meta.verification,
+            guard: {
+                expectedRevision: spec.existing.meta.recordRevision,
+                expectedOwner: spec.existing.meta.owner,
+                expectedUpdatedAt: spec.existing.meta.updatedAt,
+            },
+            optionIds: spec.existing.meta.options.map((o) => o.id),
+            currentPatches: Object.fromEntries(
+                spec.existing.meta.options.map((o) => [o.id, o.currentPatch]),
+            ),
+            retiredOptionIds: [...spec.retiredSet],
+            bannedOptionPatches: [...bannedOptionPatches(spec.existing.meta)],
+            recentFailedAttempts: spec.existing.meta.repairAttempts
+                .filter((a) => a.result === 'verification_failed')
+                .slice(-3)
+                .map((a) => ({
+                    optionId: a.optionId,
+                    patchId: a.patchId,
+                    at: a.at,
+                    evidence: a.evidence.slice(0, 300),
+                })),
+        };
+    }
+
+    /** 对单条补丁输出执行强校验、只读基线应用预检（I18）并登记到本轮提案表；不直接抛异常以支持批量部分成功。 */
+    private async validateAndRegisterPatchOutput(
+        spec: PreparedPatchSpec,
+        data: Record<string, unknown>,
+        ctx: {
+            realRoot: string;
+            realArtifactAbs: string;
+        },
+    ): Promise<
+        | { ok: true; status: 'blocked'; reason: string; tradeoff: string }
+        | {
+              ok: true;
+              status: 'ready';
+              optionId: string;
+              registeredCount: number;
+              patchStats: ReturnType<typeof parsePatch>['stats'];
+          }
+        | { ok: false; reason: 'invalid_output'; diagnostic: string }
+    > {
+        if (data['status'] === 'blocked') {
+            return {
+                ok: true,
+                status: 'blocked',
+                reason: oneLine(String(data['reason'] ?? '无法生成安全补丁')),
+                tradeoff: oneLine(String(data['tradeoff'] ?? '')),
+            };
+        }
+
+        const existingProposals = this.proposalsBySubject.get(spec.subjectId) ?? [];
+        const optionId = typeof data['optionId'] === 'string' ? data['optionId'].trim() : '';
+        if (!optionId || !OPTION_ID_PATTERN.test(optionId)) {
+            return {
+                ok: false,
+                reason: 'invalid_output',
+                diagnostic: `patch 返回的 optionId 缺失或格式非法（须匹配 ^[a-z0-9][a-z0-9-]{0,63}$）：${optionId || '(空)'}；未占用方案名额，可修正重交`,
+            };
+        }
+        if (spec.retiredSet.has(optionId)) {
+            return {
+                ok: false,
+                reason: 'invalid_output',
+                diagnostic: `optionId（${optionId}）已在该问题的历史周期中退役，不得复用；未占用方案名额，请换用新 optionId 重交`,
+            };
+        }
+        if (existingProposals.some((p) => p.proposal.optionId === optionId)) {
+            return {
+                ok: false,
+                reason: 'invalid_output',
+                diagnostic: `同轮已登记过 optionId=${optionId} 的方案，互斥备选须使用不同 optionId；未占用额外名额`,
+            };
+        }
+        if (spec.existing && spec.existing.meta.status !== 'closed') {
+            const mergedOptionIds = new Set([
+                ...spec.existing.meta.options.map((o) => o.id),
+                ...existingProposals.map((p) => p.proposal.optionId),
+                optionId,
+            ]);
+            if (mergedOptionIds.size > 2) {
+                return {
+                    ok: false,
+                    reason: 'invalid_output',
+                    diagnostic: `跨轮更新问题 ${spec.existing.meta.findingId} 时，已有方案与新增方案总数超过 2 个上限（当前已有：${spec.existing.meta.options.map((o) => o.id).join(', ')}）`,
+                };
+            }
+        }
+
+        const normalizeCmp = (p: string): string =>
+            process.platform === 'win32' ? p.toLowerCase() : p;
+        const isInsideDir = (baseDir: string, candidate: string): boolean => {
+            const rel = path.relative(normalizeCmp(baseDir), normalizeCmp(candidate));
+            return (
+                Boolean(rel) &&
+                rel !== '..' &&
+                !rel.startsWith(`..${path.sep}`) &&
+                !path.isAbsolute(rel)
+            );
+        };
+        const patchPathRaw = typeof data['patchPath'] === 'string' ? data['patchPath'].trim() : '';
+        let patchAbs = patchPathRaw ? path.resolve(ctx.realRoot, patchPathRaw) : '';
+        if (patchPathRaw && path.isAbsolute(patchPathRaw)) {
+            const configuredRoot = path.resolve(this.options.root);
+            if (isInsideDir(configuredRoot, patchAbs)) {
+                const relFromConfiguredRoot = path.relative(configuredRoot, patchAbs);
+                patchAbs = path.resolve(ctx.realRoot, relFromConfiguredRoot);
+            }
+        }
+        const realPatchAbs = patchAbs ? await realpath(patchAbs).catch(() => null) : null;
+        if (!patchPathRaw || !realPatchAbs || !isInsideDir(ctx.realArtifactAbs, realPatchAbs)) {
+            return {
+                ok: false,
+                reason: 'invalid_output',
+                diagnostic: `patchPath 必须位于本阶段产物目录内：${patchPathRaw}`,
+            };
+        }
+
+        const patchPathRel = path.relative(ctx.realRoot, realPatchAbs).split(path.sep).join('/');
+        const patchRead = await auditFiles(this.options.root, {
+            op: 'read',
+            paths: [patchPathRel],
+        }).catch(() => null);
+        const patchBytes = patchRead?.bytes ?? null;
+        if (!patchBytes || patchBytes.length === 0) {
+            return {
+                ok: false,
+                reason: 'invalid_output',
+                diagnostic: '补丁文件不存在或为空',
+            };
+        }
+        const patchText = patchBytes.toString('utf8');
+        const parsedPatch = parsePatch(patchText);
+        if (parsedPatch.unsafeModes.length > 0) {
+            return {
+                ok: false,
+                reason: 'invalid_output',
+                diagnostic: `补丁包含禁止的文件模式（${parsedPatch.unsafeModes.join(', ')}），禁止符号链接或子模块变更`,
+            };
+        }
+        const allowedSet = new Set(spec.allowedPaths);
+        if (
+            parsedPatch.paths.length === 0 ||
+            parsedPatch.paths.some(
+                (p) => !validSourcePath(p) || isAiReviewPath(p) || !allowedSet.has(p),
+            )
+        ) {
+            return {
+                ok: false,
+                reason: 'invalid_output',
+                diagnostic: `补丁触及了允许范围之外或禁止路径（补丁路径：${parsedPatch.paths.join(', ') || '(空)'}；允许路径：${spec.allowedPaths.join(', ')}）`,
+            };
+        }
+
+        // I18：仅做不改写业务文件的只读应用预检，严禁应用补丁或跑修复门禁！
+        const precheck = await this.options.vcs.checkPatch(patchAbs);
+        if (!precheck.ok) {
+            return {
+                ok: false,
+                reason: 'invalid_output',
+                diagnostic: `补丁在基线 ${this.options.baseRevision} 只读应用预检失败：${precheck.message}；未占用名额，可修正重交`,
+            };
+        }
+
+        const rawConf =
+            typeof data['confidence'] === 'number' && Number.isFinite(data['confidence'])
+                ? data['confidence']
+                : 80;
+        const confidence = Number.isInteger(rawConf)
+            ? Math.max(0, Math.min(1, rawConf / 100))
+            : Math.max(0, Math.min(1, rawConf));
+        const humanDecisions: HumanDecision[] = Array.isArray(data['humanDecisions'])
+            ? (data['humanDecisions'] as unknown[])
+                  .filter((d): d is Record<string, unknown> =>
+                      Boolean(d && typeof d === 'object' && !Array.isArray(d)),
+                  )
+                  .map((d, idx) => ({
+                      id:
+                          typeof d['id'] === 'string' && d['id'].trim()
+                              ? d['id'].trim()
+                              : `h${String(idx + 1)}`,
+                      question: oneLine(String(d['question'] ?? '')),
+                      ...(typeof d['note'] === 'string' && d['note'].trim()
+                          ? { note: oneLine(d['note']) }
+                          : {}),
+                  }))
+                  .filter((d) => d.question.length > 0)
+            : [];
+
+        const proposal: PublishedPatchProposal = {
+            optionId,
+            title: oneLine(String(data['title'] ?? data['summary'] ?? optionId)) || optionId,
+            tradeoff:
+                oneLine(String(data['tradeoff'] ?? data['reason'] ?? '见方案说明')) || '见方案说明',
+            confidence,
+            auditType: spec.auditType,
+            gateChecks: spec.gateCommands,
+            humanDecisions,
+            patchText,
+            patchBytes,
+            summary: oneLine(String(data['summary'] ?? '')),
+        };
+
+        const list = this.proposalsBySubject.get(spec.subjectId) ?? [];
+        list.push({
+            subjectId: spec.subjectId,
+            ...(spec.requestedFindingId ? { findingId: spec.requestedFindingId } : {}),
+            proposal,
+        });
+        this.proposalsBySubject.set(spec.subjectId, list);
+
+        return {
+            ok: true,
+            status: 'ready',
+            optionId,
+            registeredCount: list.length,
+            patchStats: parsedPatch.stats,
+        };
     }
 
     async publish(rawPublication: unknown, _signal: AbortSignal): Promise<unknown> {
@@ -2366,7 +2725,13 @@ export class AuditStageSession {
                 ?.auditId ?? null;
 
         const unverifiedIds = [...this.leads.keys()].filter((id) => !this.verified.has(id));
-        const finalCoverageLines = [...coverageLines];
+        const modeLabel =
+            this.auditMode === 'deep'
+                ? '审查模式：重度模式（deep，逐条独立复核与逐条补丁）'
+                : '审查模式：经济模式（economy，批量独立复核与批量补丁预检）';
+        const finalCoverageLines = coverageLines.some((line) => line.includes('审查模式：'))
+            ? [...coverageLines]
+            : [modeLabel, ...coverageLines];
         if (
             unverifiedIds.length > 0 &&
             !finalCoverageLines.some((line) => line.includes('未完成独立复核'))
