@@ -500,7 +500,6 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
     }
     process.env.PATH = `${binDir}${path.delimiter}${origPath}`;
 
-    const stageStates = [];
     const session = new AuditStageSession({
         auditId: '20261130-120000-r08',
         root,
@@ -515,19 +514,21 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
         source: await GitHeadCandidateSource.create(root),
         stageExecutors: ['codex'],
         dshCommand: `"${process.execPath}" "${subagentScript}"`,
-        onStageStateChange: async (active) => {
-            stageStates.push(active);
-        },
     });
 
     // 1) 外部执行器退出码非 0 与非法 JSON 两种失败路径：降级至 dsh-subagent 启动瞬间工作区已干净且 .tmp/ 不存在
-    for (const mode of ['exit_nonzero', 'invalid_json']) {
+    for (const [idx, mode] of ['exit_nonzero', 'invalid_json'].entries()) {
         await rm(probeFile, { force: true });
         await writeFile(modeFile, mode, 'utf8');
         const res = await session.runStage('scan', 'codex', scanTask, new AbortController().signal);
         assert.equal(res.ok, true, `mode=${mode}: ${JSON.stringify(res)}`);
         assert.equal(res.executorUsed, 'dsh-subagent');
         assert.equal(res.degradedFrom, 'codex');
+        assert.deepEqual(
+            res.circuitOpenRunners,
+            idx === 0 ? [] : ['codex'],
+            `mode=${mode}: 外部执行器连续两次失败/非法输出后应触发会话级熔断`,
+        );
 
         const observed = JSON.parse(await readFile(probeFile, 'utf8'));
         assert.equal(
@@ -635,12 +636,30 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
         'beforeFallback 必须清空 patch artifactDir 中的失败半成品文件',
     );
 
-    // 3) P1-2 回归：外部执行器非法推进提交导致基线漂移：降级前核验必须拦截，绝不启动 dsh-subagent、不误还原漂移现场、不泄漏 activeWork 与 stageProcessActive
-    const statesBeforeDrift = stageStates.length;
+    // 3) P1-2 回归：外部执行器非法推进提交导致基线漂移：使用未熔断的独立会话触发外部执行器，降级前核验必须拦截，绝不启动 dsh-subagent、不误还原漂移现场、不泄漏 activeWork 与 stageProcessActive
+    const driftStageStates = [];
+    const driftSession = new AuditStageSession({
+        auditId: '20261130-120200-r08-drift',
+        root,
+        scope: '.',
+        baseRevision,
+        trigger: 'manual',
+        owner: 'tester',
+        note: '',
+        deadlineAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+        vcs,
+        store,
+        source: await GitHeadCandidateSource.create(root),
+        stageExecutors: ['codex'],
+        dshCommand: `"${process.execPath}" "${subagentScript}"`,
+        onStageStateChange: async (active) => {
+            driftStageStates.push(active);
+        },
+    });
     await rm(probeFile, { force: true });
     await writeFile(modeFile, 'drift', 'utf8');
     await assert.rejects(
-        session.runStage('scan', 'codex', scanTask, new AbortController().signal),
+        driftSession.runStage('scan', 'codex', scanTask, new AbortController().signal),
         /基线已漂移/,
     );
     await assert.rejects(stat(probeFile), '基线漂移中止降级时绝不能启动 dsh-subagent');
@@ -655,13 +674,13 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
         '基线漂移中止降级时不得清理 .ai-review/.tmp 破坏现场',
     );
     assert.deepEqual(
-        stageStates.slice(statesBeforeDrift),
+        driftStageStates,
         [true, false],
         '基线漂移中止降级后不得泄漏 stageProcessActive',
     );
     // 再次调用 runStage 应命中基线漂移而非串行独占冲突，证明 activeWork 已正确释放
     await assert.rejects(
-        session.runStage('scan', 'codex', scanTask, new AbortController().signal),
+        driftSession.runStage('scan', 'codex', scanTask, new AbortController().signal),
         /审查基线已漂移/,
     );
 });
