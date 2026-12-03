@@ -82,14 +82,44 @@ export interface SharedCandidateSource extends CandidateSource, AuditSnapshotSou
     listTopLevelReviewEntries?(): Promise<string[]>;
 }
 
+interface ImmutableGitSnapshotCacheEntry {
+    reviewTreePromise?: Promise<string[]>;
+    readonly blobCache: Map<string, Promise<Buffer | null>>;
+}
+
+const MAX_IMMUTABLE_GIT_SNAPSHOT_CACHE = 32;
+const immutableGitSnapshotCache = new Map<string, ImmutableGitSnapshotCacheEntry>();
+
+function getImmutableGitSnapshotCache(
+    root: string,
+    snapshot: string,
+): ImmutableGitSnapshotCacheEntry {
+    const key = `${root}\0${snapshot}`;
+    const existing = immutableGitSnapshotCache.get(key);
+    if (existing) {
+        // 刷新 LRU 顺序
+        immutableGitSnapshotCache.delete(key);
+        immutableGitSnapshotCache.set(key, existing);
+        return existing;
+    }
+    const created: ImmutableGitSnapshotCacheEntry = { blobCache: new Map() };
+    immutableGitSnapshotCache.set(key, created);
+    if (immutableGitSnapshotCache.size > MAX_IMMUTABLE_GIT_SNAPSHOT_CACHE) {
+        const oldestKey = immutableGitSnapshotCache.keys().next().value;
+        if (oldestKey !== undefined) immutableGitSnapshotCache.delete(oldestKey);
+    }
+    return created;
+}
+
 export class GitHeadCandidateSource implements SharedCandidateSource {
-    private reviewTreePromise: Promise<string[]> | undefined;
-    private readonly blobCache = new Map<string, Promise<Buffer | null>>();
+    private readonly immutableCache: ImmutableGitSnapshotCacheEntry;
 
     private constructor(
         private readonly root: string,
         private readonly snapshot: string,
-    ) {}
+    ) {
+        this.immutableCache = getImmutableGitSnapshotCache(root, snapshot);
+    }
 
     static async create(root: string): Promise<GitHeadCandidateSource | null> {
         const head = await git(root, ['rev-parse', 'HEAD']);
@@ -103,8 +133,8 @@ export class GitHeadCandidateSource implements SharedCandidateSource {
     }
 
     private reviewTreeFiles(): Promise<string[]> {
-        if (!this.reviewTreePromise) {
-            this.reviewTreePromise = (async () => {
+        if (!this.immutableCache.reviewTreePromise) {
+            this.immutableCache.reviewTreePromise = (async () => {
                 const result = await git(this.root, [
                     'ls-tree',
                     '-r',
@@ -121,11 +151,11 @@ export class GitHeadCandidateSource implements SharedCandidateSource {
                     .map((line) => line.trim())
                     .filter(Boolean);
             })().catch((error) => {
-                this.reviewTreePromise = undefined;
+                this.immutableCache.reviewTreePromise = undefined;
                 throw error;
             });
         }
-        return this.reviewTreePromise;
+        return this.immutableCache.reviewTreePromise;
     }
 
     async listCandidateDirs(): Promise<string[]> {
@@ -238,13 +268,13 @@ export class GitHeadCandidateSource implements SharedCandidateSource {
     }
 
     private showBytes(relPath: string): Promise<Buffer | null> {
-        const cached = this.blobCache.get(relPath);
+        const cached = this.immutableCache.blobCache.get(relPath);
         if (cached) return cached;
         const promise = gitShowBytes(this.root, `${this.snapshot}:${relPath}`).catch((error) => {
-            this.blobCache.delete(relPath);
+            this.immutableCache.blobCache.delete(relPath);
             throw error;
         });
-        this.blobCache.set(relPath, promise);
+        this.immutableCache.blobCache.set(relPath, promise);
         return promise;
     }
 
