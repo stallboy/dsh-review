@@ -96,7 +96,6 @@ export interface ApprovalDeriveInput {
 
 export type ApprovalPatchAttempt = ApplyPatchResult & {
     workspace: 'untouched' | 'applied' | 'unknown';
-    canMerge?: boolean;
     restore?: () => Promise<void>;
 };
 

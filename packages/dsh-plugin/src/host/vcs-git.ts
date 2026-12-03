@@ -958,16 +958,6 @@ export class GitAdapter implements VcsAdapter {
                 ok: false,
                 conflict: checked.code !== null,
                 workspace: 'untouched',
-                canMerge:
-                    checked.code === 1 &&
-                    /^error: patch failed:/m.test(checked.stderr) &&
-                    !checked.stderr
-                        .split(/\r?\n/)
-                        .some(
-                            (line) =>
-                                line.startsWith('error:') &&
-                                !/^error: (?:patch failed:|.+: patch does not apply$)/.test(line),
-                        ),
                 message: tailLines(describeProcess(checked), 80),
             };
         }

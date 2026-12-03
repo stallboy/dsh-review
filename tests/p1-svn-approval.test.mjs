@@ -174,7 +174,6 @@ test('P1-02 (I19 / AC-APPROVE-MERGE-01): SVN applyPatchForApproval 拦截 delta 
     assert.equal(attemptDelta.ok, false);
     assert.equal(attemptDelta.conflict, false);
     assert.equal(attemptDelta.workspace, 'untouched');
-    assert.equal(attemptDelta.canMerge, true);
     assert.equal((await vcs.ensureCleanWorkspace()).clean, true);
 
     // 2) copy from/to + 文本混合补丁
@@ -195,7 +194,6 @@ test('P1-02 (I19 / AC-APPROVE-MERGE-01): SVN applyPatchForApproval 拦截 delta 
     const attemptCopy = await vcs.applyPatchForApproval(probeCopyFile);
     assert.equal(attemptCopy.ok, false);
     assert.equal(attemptCopy.workspace, 'untouched');
-    assert.equal(attemptCopy.canMerge, true);
 
     // 3) 跨新建子目录 rename from/to + 文本混合补丁
     const renamePatch = await generateGitPatch(
@@ -219,7 +217,6 @@ test('P1-02 (I19 / AC-APPROVE-MERGE-01): SVN applyPatchForApproval 拦截 delta 
     const attemptRename = await vcs.applyPatchForApproval(probeRenameFile);
     assert.equal(attemptRename.ok, false);
     assert.equal(attemptRename.workspace, 'untouched');
-    assert.equal(attemptRename.canMerge, true);
 
     const idDelta = await commitSvnCandidate(wc, call, {
         slug: 'p1-02-delta',

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import test, { describe } from 'node:test';
 import {
     AuditArchive,
@@ -11,12 +11,6 @@ import {
 import { loadAuditHistory } from '../packages/dsh-plugin/dist/host/audit-history.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import {
-    scheduledGateState,
-    scheduledPatch,
-    undoScheduledGatePatch,
-} from '../packages/dsh-plugin/dist/host/scheduled-audit-vcs.js';
-import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';
 import { createGitFixture, fakeAuditAgentPath, runCommand, testConcurrency } from './helpers.mjs';
@@ -278,67 +272,5 @@ describe('central-scheduled-audit-integrity', { concurrency: testConcurrency(4) 
         assert.equal(result.outcome.reason, 'SCHEDULE_WORKSPACE_INCOMPLETE');
         assert.equal(remoteHead(), base);
         await assert.rejects(readFile(path.join(root, 'src/math.js')), { code: 'ENOENT' });
-    });
-
-    test('SVN 定时补丁只读预检识别冲突，撤销门禁补丁后还原修改、删除和新增', async (t) => {
-        const directory = await mkdtemp(path.join(os.tmpdir(), 'scheduled-gate-svn-'));
-        t.after(() => rm(directory, { recursive: true, force: true }));
-        const root = path.join(directory, 'wc');
-        const repo = path.join(directory, 'repo');
-        await mkdir(root);
-        await mkdir(repo);
-        runCommand('svnadmin', ['create', 'repo'], directory);
-        runCommand('svn', ['checkout', pathToFileURL(repo).href, 'wc'], directory);
-        const svn = (...args) => runCommand('svn', args, root).stdout;
-        const tracked = path.join(root, 'tracked.txt');
-        const removed = path.join(root, 'removed.txt');
-        const added = path.join(root, 'new/child/added.txt');
-        await writeFile(tracked, 'original\n');
-        await writeFile(removed, 'will be deleted\n');
-        svn('add', 'tracked.txt', 'removed.txt');
-        svn('commit', '-m', 'initial');
-        svn('update');
-        await mkdir(path.dirname(added), { recursive: true });
-        await writeFile(added, 'new\n');
-        await writeFile(tracked, 'updated\n');
-        svn('propset', 'audit-test', 'edited', 'tracked.txt');
-        svn('add', 'new');
-        svn('delete', 'removed.txt');
-        await mkdir(path.join(root, '.ai-review'));
-        const patch = path.join(root, '.ai-review/001.patch');
-        await writeFile(patch, svn('diff'));
-        svn('revert', '--remove-added', '-R', '.');
-        await rm(path.join(root, 'new'), { recursive: true, force: true });
-
-        const vcs = createVcs('svn', root, '');
-        const targets = ['tracked.txt', 'removed.txt', 'new/child/added.txt'];
-        assert.equal((await scheduledPatch(vcs, patch, true)).ok, true);
-        assert.equal(await readFile(tracked, 'utf8'), 'original\n');
-        assert.equal((await scheduledPatch(vcs, patch, false)).ok, true);
-        assert.equal(await readFile(tracked, 'utf8'), 'updated\n');
-        assert.equal(await readFile(added, 'utf8'), 'new\n');
-        const applied = await scheduledGateState(vcs, targets);
-        assert.equal(await scheduledGateState(vcs, targets), applied);
-        assert.equal(await undoScheduledGatePatch(vcs, patch, targets), true);
-        assert.equal(await readFile(removed, 'utf8'), 'will be deleted\n');
-        assert.match(svn('status'), /^\?\s+\.ai-review\s*$/);
-
-        await writeFile(
-            patch,
-            [
-                'Index: tracked.txt',
-                '===================================================================',
-                '--- tracked.txt\t(revision 1)',
-                '+++ tracked.txt\t(working copy)',
-                '@@ -1 +1 @@',
-                '-mismatched',
-                '+updated',
-                '',
-            ].join('\n'),
-        );
-        const rejected = await scheduledPatch(vcs, patch, true);
-        assert.equal(rejected.ok, false);
-        assert.equal(rejected.conflict, true);
-        assert.match(svn('status'), /^\?\s+\.ai-review\s*$/);
     });
 });

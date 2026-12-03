@@ -69,9 +69,7 @@ const DEPLOY_SUITE_FILES = new Set<string>([
 
 /** 依赖真实 svn / svnadmin 子进程的重型测试集：由 `--suite svn` 专项执行，`--suite fast` 默认排除。 */
 const SVN_SUITE_FILES = new Set<string>([
-    'approval-merge-snapshots.test.mjs',
     'audit-unified-flow.test.mjs',
-    'central-scheduled-audit-integrity.test.mjs',
     'central-svn.test.mjs',
     'contract-accept-fix-session.test.mjs',
     'contract-approval-merge-guards.test.mjs',
@@ -91,7 +89,6 @@ const SVN_SUITE_FILES = new Set<string>([
 
 /** 纯内存协议、解析、不变量、UI 逻辑与静态校验测试集：秒级反馈。 */
 const UNIT_SUITE_FILES = new Set<string>([
-    'approval-merge.test.mjs',
     'audit-direct-prompt.test.mjs',
     'audit-lifecycle.test.mjs',
     'audit-session-idle.test.mjs',
@@ -138,6 +135,7 @@ const CENTRAL_SUITE_FILES = new Set<string>([
     'central-node.test.mjs',
     'central-operations.test.mjs',
     'central-review.test.mjs',
+    'central-scheduled-audit-integrity.test.mjs',
     'central-scheduled-audit-node.test.mjs',
     'central-server.test.mjs',
     'central-snapshots.test.mjs',

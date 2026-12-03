@@ -330,7 +330,6 @@ export async function runApprovalTransaction(
                     : {
                           ...(await vcs.applyPatch(tempPatchFile, false)),
                           workspace: 'unknown' as const,
-                          canMerge: true,
                       };
             } finally {
                 await rm(tempPatchDir, { recursive: true, force: true }).catch(() => undefined);

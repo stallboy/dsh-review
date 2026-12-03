@@ -681,7 +681,6 @@ export class SvnAdapter implements VcsAdapter {
                 ok: false,
                 conflict: false,
                 workspace: 'untouched',
-                canMerge: true,
                 message: '补丁包含二进制、重命名或复制变更，需转交外部影子 Git 完整应用',
             };
         }
@@ -708,17 +707,10 @@ export class SvnAdapter implements VcsAdapter {
         }
         const checked = classifySvnApprovalPatch(check);
         if (checked !== 'complete') {
-            const diagnostics = `${check.stdout}\n${check.stderr}`;
-            const canMerge =
-                checked === 'conflict' &&
-                (SVN_PATCH_FUZZ.test(diagnostics) ||
-                    /^>[ \t]+rejected hunk\b/m.test(diagnostics)) &&
-                !/^(?:Skipped\b|>[ \t].*\balready applied\b)/m.test(diagnostics);
             return {
                 ok: false,
                 conflict: checked === 'conflict',
                 workspace: 'untouched',
-                canMerge,
                 message: tailLines(describeProcess(check), 80),
             };
         }

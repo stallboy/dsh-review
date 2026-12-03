@@ -230,7 +230,6 @@ describe('P1 SVN 还原与影子 Git 导出闭环', { concurrency: testConcurren
                 ok: false,
                 conflict: true,
                 workspace: 'untouched',
-                canMerge: true,
                 message: 'conflict',
             };
         };
