@@ -412,6 +412,8 @@ function publishStage(
             manifest[patchPath] = blobHash(bytes);
         }
 
+        // 在封存返回前执行与收尾阶段同口径的目录完整性核验；若存在清单外文件立即原子回滚，防止半成品落盘进入恢复态。
+        assertStage(root, manifest);
         process.chdir(root);
         return { manifest, writtenFiles, createdDirs };
     } catch (error) {
@@ -421,6 +423,40 @@ function publishStage(
         }
         throw error;
     }
+}
+
+function cleanAuditRoot(root: string, relative: string): AuditFilesResult {
+    const components = assertAiReviewPath(relative);
+    if (components.length !== 3 || components[1] !== 'audits') redirected(relative);
+    let folder: string;
+    try {
+        folder = enter(root, components);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            process.chdir(root);
+            return { removedFiles: [] };
+        }
+        throw error;
+    }
+    const names = readdirSync('.').sort();
+    assertDirectory(folder);
+    const removedFiles: string[] = [];
+    for (const name of names) {
+        const info = inspect(name);
+        if (!info) continue;
+        if (info.isSymbolicLink()) redirected(`${relative}/${name}`);
+        if (info.isDirectory()) continue;
+        if (info.isFile()) {
+            if (info.nlink !== 1n) redirected(`${relative}/${name}`);
+            unlinkSync(name);
+            removedFiles.push(name);
+        } else {
+            redirected(`${relative}/${name}`);
+        }
+    }
+    assertDirectory(folder);
+    process.chdir(root);
+    return { removedFiles };
 }
 
 function assertStage(root: string, manifest: Record<string, string>): AuditFilesResult {
@@ -452,8 +488,15 @@ function assertStage(root: string, manifest: Record<string, string>): AuditFiles
         }
         actualFiles.sort();
         const expectedSorted = [...expectedNames].sort();
-        if (actualFiles.join('\0') !== expectedSorted.join('\0')) {
-            throw new Error(`本轮产物目录包含清单外文件：${parent}`);
+        const expectedSet = new Set(expectedSorted);
+        const actualSet = new Set(actualFiles);
+        const extra = actualFiles.filter((name) => !expectedSet.has(name));
+        const missing = expectedSorted.filter((name) => !actualSet.has(name));
+        if (extra.length > 0) {
+            throw new Error(`本轮产物目录包含清单外文件：${parent}（${extra.join(', ')}）`);
+        }
+        if (missing.length > 0) {
+            throw new Error(`本轮产物目录缺少清单文件：${parent}（${missing.join(', ')}）`);
         }
     }
     for (const [relative, expectedHash] of Object.entries(manifest)) {
@@ -477,6 +520,9 @@ function run(request: AuditFilesRequest & { root: string }): AuditFilesResult {
         const directory = enter(root, components, true, false);
         process.chdir(root);
         return { directory };
+    }
+    if (request.op === 'cleanAuditRoot') {
+        return cleanAuditRoot(root, paths[0]!);
     }
     if (request.op === 'publishStage') {
         if (!request.stagePublish) throw new Error('缺少阶段发布参数');

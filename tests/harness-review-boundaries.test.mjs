@@ -21,6 +21,7 @@ import {
 } from '../packages/dsh-plugin/dist/host/audit-files.js';
 import {
     assertStageArtifacts,
+    cleanAuditRootFiles,
     createArtifactDirectory,
     publishStageArtifacts,
 } from '../packages/dsh-plugin/dist/host/audit-stage-artifacts.js';
@@ -1231,4 +1232,261 @@ test('P1-2 回归: publishStage / rollbackStage worker 超时或异常中断时 
         ),
         (err) => err instanceof AuditStopUnknown,
     );
+});
+
+test('封存前预检回归 (I12/I18): publishStageArtifacts 发现清单外文件时原子回滚且不调用 seal，并精确指出文件名', async (t) => {
+    const root = await createGitFixture();
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+
+    const auditDir = path.join(root, '.ai-review/audits/20261203-stray');
+    await mkdir(path.join(auditDir, 'evidence'), { recursive: true });
+    await writeFile(path.join(auditDir, 'scan-1.md'), '# stray scan note\n', 'utf8');
+    await writeFile(path.join(auditDir, 'evidence/probe.txt'), 'ok\n', 'utf8');
+
+    const newId = '2026-12/stray-rollback';
+    let sealed = false;
+    await assert.rejects(
+        publishStageArtifacts(
+            root,
+            '.ai-review/audits/20261203-stray/audit.md',
+            '# audit\n',
+            [
+                {
+                    id: newId,
+                    title: '应被原子回滚的问题',
+                    patch: '',
+                    review: buildMinimalReview(newId, '应被原子回滚的问题'),
+                },
+            ],
+            async () => {
+                sealed = true;
+            },
+        ),
+        /本轮产物目录包含清单外文件：\.ai-review\/audits\/20261203-stray（scan-1\.md）/,
+    );
+    assert.equal(sealed, false);
+    // 新建的 audit.md 与问题目录 review.md 均已原子回滚，原有 scan-1.md 与 evidence 不被误删
+    await assert.rejects(stat(path.join(auditDir, 'audit.md')), { code: 'ENOENT' });
+    await assert.rejects(stat(path.join(root, '.ai-review', newId, 'review.md')), {
+        code: 'ENOENT',
+    });
+    assert.equal(
+        (await readFile(path.join(auditDir, 'scan-1.md'), 'utf8')).trim(),
+        '# stray scan note',
+    );
+    assert.equal((await readFile(path.join(auditDir, 'evidence/probe.txt'), 'utf8')).trim(), 'ok');
+});
+
+test('cleanAuditRootFiles 回归 (I12/I18): 仅清理本轮审计根目录普通文件，保留 evidence/stage 子目录并拒绝符号链接与越界路径', async (t) => {
+    const root = await createGitFixture();
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+
+    // 目录尚不存在时返回空数组
+    assert.deepEqual(await cleanAuditRootFiles(root, '20261203-missing'), []);
+
+    const auditId = '20261203-clean-root';
+    const auditDir = path.join(root, '.ai-review/audits', auditId);
+    await mkdir(path.join(auditDir, 'evidence/nested'), { recursive: true });
+    await mkdir(path.join(auditDir, 'stage-patch-1'), { recursive: true });
+    await writeFile(path.join(auditDir, 'scan-1.md'), 'stray\n', 'utf8');
+    await writeFile(path.join(auditDir, 'notes.txt'), 'stray2\n', 'utf8');
+    await writeFile(path.join(auditDir, 'evidence/nested/repro.log'), 'keep\n', 'utf8');
+    await writeFile(path.join(auditDir, 'stage-patch-1/001.patch'), 'keep-stage\n', 'utf8');
+
+    const removed = await cleanAuditRootFiles(root, auditId);
+    assert.deepEqual(removed, ['notes.txt', 'scan-1.md']);
+    await assert.rejects(stat(path.join(auditDir, 'scan-1.md')), { code: 'ENOENT' });
+    await assert.rejects(stat(path.join(auditDir, 'notes.txt')), { code: 'ENOENT' });
+    assert.equal(
+        (await readFile(path.join(auditDir, 'evidence/nested/repro.log'), 'utf8')).trim(),
+        'keep',
+    );
+    assert.equal(
+        (await readFile(path.join(auditDir, 'stage-patch-1/001.patch'), 'utf8')).trim(),
+        'keep-stage',
+    );
+
+    // 越界 / 非 audits 目录路径必须被拒绝
+    await assert.rejects(
+        auditFiles(root, { op: 'cleanAuditRoot', paths: ['.ai-review/2026-12'] }),
+        /评审产物禁止路径重定向/,
+    );
+
+    // 目录内存在符号链接时 fail-closed 拒绝（Windows 无权限创建符号链接时跳过）
+    const outsideFile = path.join(root, 'README.md');
+    await writeFile(outsideFile, 'outside\n', 'utf8');
+    let linkCreated = false;
+    try {
+        await symlink(outsideFile, path.join(auditDir, 'evil.md'));
+        linkCreated = true;
+    } catch {
+        linkCreated = false;
+    }
+    if (linkCreated) {
+        await assert.rejects(cleanAuditRootFiles(root, auditId), /评审产物禁止路径重定向/);
+        assert.equal((await readFile(outsideFile, 'utf8')).trim(), 'outside');
+    }
+});
+
+test('端到端回归 (I18): scan 子阶段误写 scan-1.md 到本轮审计根目录时，交接自动清理且保留 evidence，发布与封存核验正常通过', async (t) => {
+    const root = await createGitFixture();
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+    await mkdir(path.join(root, '.ai-review'), { recursive: true });
+    await writeFile(
+        path.join(root, '.ai-review/reviewers.yml'),
+        'default_owner: tester\nrules: []\n',
+        'utf8',
+    );
+    runCommand('git', ['add', '.ai-review'], root);
+    runCommand('git', ['commit', '-qm', 'init reviewers'], root);
+
+    const vcs = new GitAdapter(root);
+    const store = new ReviewStore(root);
+    const baseRevision = await vcs.getCurrentBase();
+    const auditId = '20261203-e2e-scan-stray';
+    const stageLogs = [];
+    let sealedManifest = null;
+    let sealedIssueIds = null;
+
+    const session = new AuditStageSession({
+        auditId,
+        root,
+        scope: '.',
+        baseRevision,
+        trigger: 'manual',
+        owner: 'tester',
+        note: '',
+        deadlineAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+        vcs,
+        store,
+        source: await GitHeadCandidateSource.create(root),
+        stageExecutors: ['codex', 'dsh-subagent'],
+        onLog: (line) => stageLogs.push(line),
+        onSeal: async (manifest, issueIds) => {
+            sealedManifest = manifest;
+            sealedIssueIds = issueIds;
+        },
+        executor: async (req) => {
+            if (req.stage === 'scan') {
+                const auditDir = path.join(root, '.ai-review/audits', auditId);
+                await mkdir(path.join(auditDir, 'evidence'), { recursive: true });
+                await writeFile(path.join(auditDir, 'scan-1.md'), '# stray report\n', 'utf8');
+                await writeFile(
+                    path.join(auditDir, 'evidence/probe.mjs'),
+                    'console.log("ok");\n',
+                    'utf8',
+                );
+                return {
+                    ok: true,
+                    executorUsed: 'codex',
+                    output: {
+                        leads: [
+                            {
+                                leadId: 'lead-stray-demo',
+                                entry: 'bugfix · src/math.js',
+                                path: 'src/math.js',
+                                line: 1,
+                                precondition: '示例前提',
+                                expected: '示例预期',
+                                impact: '示例后果',
+                                priorityHint: 'P2',
+                            },
+                        ],
+                        coverage: ['已读 src/math.js'],
+                        limits: [],
+                    },
+                };
+            }
+            if (req.stage === 'verify') {
+                const srcLine = (await readFile(path.join(root, 'src/math.js'), 'utf8'))
+                    .split(/\r?\n/)[0]
+                    .trim();
+                return {
+                    ok: true,
+                    executorUsed: 'dsh-subagent',
+                    output: {
+                        verdict: 'confirmed',
+                        reason: '复核成立',
+                        evidence: [
+                            {
+                                path: 'src/math.js',
+                                line: 1,
+                                excerpt: srcLine,
+                                reason: '基线证据',
+                            },
+                        ],
+                        artifacts: [
+                            {
+                                path: `.ai-review/audits/${auditId}/evidence/probe.mjs`,
+                                summary: '隔离复现脚本',
+                            },
+                        ],
+                    },
+                };
+            }
+            throw new Error(`unexpected stage: ${req.stage}`);
+        },
+    });
+
+    const controller = new AbortController();
+    await session.runStage('scan', 'codex', { taskScope: ['.'] }, controller.signal);
+
+    // 交接清理后 scan-1.md 已被删除，evidence/probe.mjs 完整保留
+    await assert.rejects(stat(path.join(root, '.ai-review/audits', auditId, 'scan-1.md')), {
+        code: 'ENOENT',
+    });
+    assert.equal(
+        (
+            await readFile(
+                path.join(root, '.ai-review/audits', auditId, 'evidence/probe.mjs'),
+                'utf8',
+            )
+        ).trim(),
+        'console.log("ok");',
+    );
+    assert.ok(
+        stageLogs.some((line) => line.includes('scan-1.md')),
+        `应记录根目录残留清理日志，实际日志：${stageLogs.join('\n')}`,
+    );
+
+    await session.runStage(
+        'verify',
+        'dsh-subagent',
+        {
+            subjectId: 'lead-stray-demo',
+            scenario: 'reachable_behavior',
+            navigation: { path: 'src/math.js', line: 1 },
+            expectationIndexes: [],
+        },
+        controller.signal,
+    );
+
+    const published = await session.publish(
+        {
+            findings: [
+                {
+                    subjectId: 'lead-stray-demo',
+                    findingId: 'stray-demo-issue',
+                    auditType: 'bugfix',
+                    kind: 'confirm',
+                    priority: 'P2',
+                    title: '示例问题',
+                    summary: '示例摘要',
+                    repairPlan: '示例修复方案',
+                },
+            ],
+            coverage: ['已覆盖 src/math.js'],
+            requirements: [],
+            history: [],
+            reviewedFindings: [],
+        },
+        controller.signal,
+    );
+
+    assert.equal(published.ok, true);
+    assert.ok(sealedManifest);
+    assert.ok(sealedManifest[`.ai-review/audits/${auditId}/audit.md`]);
+    assert.ok(sealedManifest[`.ai-review/audits/${auditId}/evidence/probe.mjs`]);
+    assert.equal(sealedManifest[`.ai-review/audits/${auditId}/scan-1.md`], undefined);
+    await assertStageArtifacts(root, sealedManifest, sealedIssueIds);
 });

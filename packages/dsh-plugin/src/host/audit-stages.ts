@@ -20,6 +20,7 @@ import {
 } from './audit-history.js';
 import { renderAuditTemplate, type AuditStage } from './audit-prompts.js';
 import {
+    cleanAuditRootFiles,
     compatibleAuditBase,
     createArtifactDirectory,
     oneLine,
@@ -874,7 +875,7 @@ export class AuditStageSession {
         return { valid, errors };
     }
 
-    /** I18：子阶段交接前强制还原所有非 .ai-review/ 改动、清空 .ai-review/.tmp/ 并核验业务工作区干净；失败时置粘滞脏态阻断后续阶段与发布。 */
+    /** I18：子阶段交接前强制还原所有非 .ai-review/ 改动、清空 .ai-review/.tmp/、清理本轮审计根目录的非 evidence 残留文件并核验业务工作区干净；失败时置粘滞脏态阻断后续阶段与发布。 */
     private async cleanupAfterSubStage(): Promise<void> {
         try {
             await this.options.vcs.revertBusinessWorkspace();
@@ -884,6 +885,16 @@ export class AuditStageSession {
                 maxRetries: 10,
                 retryDelay: 50,
             });
+            const removedRootFiles = await cleanAuditRootFiles(
+                this.options.root,
+                this.options.auditId,
+            );
+            if (removedRootFiles.length > 0) {
+                this.emitStageLog(
+                    `已清理子阶段写入本轮审计根目录的非 evidence 文件：${removedRootFiles.join(', ')}（有效取证材料请归档至 .ai-review/audits/${this.options.auditId}/evidence/）`,
+                    { removedRootFiles },
+                );
+            }
             const clean = await this.options.vcs.ensureCleanWorkspace();
             if (!clean.clean) {
                 throw new Error(

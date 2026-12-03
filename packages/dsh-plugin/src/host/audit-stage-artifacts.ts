@@ -109,6 +109,15 @@ export async function createArtifactDirectory(root: string, relative: string): P
     return result.directory;
 }
 
+/** 清理子阶段误写到 `.ai-review/audits/<auditId>/` 根目录的非目录文件（保留 `evidence/` 等合法子目录，拒绝符号链接，遵循 I12）。 */
+export async function cleanAuditRootFiles(root: string, auditId: string): Promise<string[]> {
+    const result = await auditFiles(root, {
+        op: 'cleanAuditRoot',
+        paths: [`.ai-review/audits/${auditId}`],
+    });
+    return result.removedFiles ?? [];
+}
+
 export async function publishStageArtifacts(
     root: string,
     reportPath: string,

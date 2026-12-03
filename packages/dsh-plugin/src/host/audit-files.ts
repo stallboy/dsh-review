@@ -32,6 +32,7 @@ export interface AuditFilesRequest {
         | 'snapshot'
         | 'remove'
         | 'mkdir'
+        | 'cleanAuditRoot'
         | 'publishStage'
         | 'rollbackStage'
         | 'assertStage';
@@ -66,6 +67,7 @@ export interface AuditFilesResult {
     manifest?: Record<string, string>;
     writtenFiles?: StageWrittenFile[];
     createdDirs?: string[];
+    removedFiles?: string[];
 }
 
 export async function auditFiles(
