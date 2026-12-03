@@ -232,9 +232,10 @@ function defaultConcurrency(fileCount: number): number {
         typeof os.availableParallelism === 'function'
             ? os.availableParallelism()
             : os.cpus().length;
+    // Windows 下过高的并发子进程突发会触发 PcaSvc / Defender 扫描争抢并拖慢整机交互，默认控制为温和并发度（可用 --concurrency / TEST_CONCURRENCY 覆写）
     const cap =
         process.platform === 'win32'
-            ? Math.min(10, Math.max(4, Math.floor(cpus / 2)))
+            ? Math.min(6, Math.max(4, Math.floor(cpus / 3)))
             : Math.min(12, Math.max(4, cpus - 1));
     return Math.min(cap, Math.max(1, fileCount));
 }
@@ -459,6 +460,15 @@ async function main(): Promise<void> {
             console.log(path.relative(ROOT, file).replace(/\\/g, '/'));
         }
         return;
+    }
+
+    // 在 Windows 下将测试主进程（及所有继承该优先级的 worker / git / svn 子进程）设为低于正常优先级，避免抢占桌面交互
+    if (process.platform === 'win32') {
+        try {
+            os.setPriority(0, os.constants.priority.PRIORITY_BELOW_NORMAL);
+        } catch {
+            // 忽略无权限环境
+        }
     }
 
     const concurrency =

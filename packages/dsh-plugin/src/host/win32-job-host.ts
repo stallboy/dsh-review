@@ -278,11 +278,17 @@ async function executeWin32Job(
     };
 
     try {
-        stdoutPipe = await openNamedPipe('out');
-        stderrPipe = await openNamedPipe('out');
         if (hooks.needsStdinPipe) {
-            stdinPipe = await openNamedPipe('in');
+            [stdoutPipe, stderrPipe, stdinPipe] = await Promise.all([
+                openNamedPipe('out'),
+                openNamedPipe('out'),
+                openNamedPipe('in'),
+            ]);
         } else {
+            [stdoutPipe, stderrPipe] = await Promise.all([
+                openNamedPipe('out'),
+                openNamedPipe('out'),
+            ]);
             stdinNulFd = openSync('\\\\.\\NUL', fsConstants.O_RDONLY);
         }
     } catch (error) {

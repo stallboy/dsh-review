@@ -3,7 +3,7 @@
  * 封装干净工作区检测（含 -z 重命名与 .tmp）、安全同步、严格/三方应用、隔离 worktree 增量对比与原子审批提交。
  */
 
-import { constants, existsSync } from 'node:fs';
+import { constants, existsSync, readdirSync } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -59,11 +59,62 @@ const NON_MERGE_GIT_OP_MARKERS = [
 ] as const;
 const MERGE_STATE_MARKERS = ['MERGE_HEAD', 'MERGE_MSG', 'MERGE_MODE'] as const;
 
-async function hasGitMarkers(root: string, markers: readonly string[]): Promise<boolean> {
-    const res = await git(root, ['rev-parse', ...markers.flatMap((file) => ['--git-path', file])]);
-    if (res.code !== 0) return true;
-    const paths = res.stdout.trimEnd().split(/\r?\n/);
-    return paths.some((file) => file.length > 0 && existsSync(path.resolve(root, file)));
+interface GitMetaPaths {
+    commonDir: string;
+    allMarkerPaths: string[];
+    nonMergeMarkerPaths: string[];
+    mergeHeadPath: string;
+}
+
+interface GitCommitConfig {
+    fileMode: boolean;
+    hooksPath: string | null;
+    gpgSign: boolean;
+}
+
+interface StagedStatusEntry {
+    status: string;
+    first: string;
+    second: string;
+    takesTwoPaths: boolean;
+}
+
+function parseStagedNameStatusZ(stdout: string): StagedStatusEntry[] {
+    const entries: StagedStatusEntry[] = [];
+    const tokens = stdout.split('\0');
+    for (let idx = 0; idx < tokens.length; ) {
+        const status = tokens[idx] ?? '';
+        idx += 1;
+        if (!status) continue;
+        const takesTwoPaths = status.startsWith('R') || status.startsWith('C');
+        const first = tokens[idx] ?? '';
+        idx += 1;
+        const second = takesTwoPaths ? (tokens[idx] ?? '') : '';
+        if (takesTwoPaths) idx += 1;
+        entries.push({ status, first, second, takesTwoPaths });
+    }
+    return entries;
+}
+
+function hasGitHookFile(hooksDir: string, hookName: string): boolean {
+    if (existsSync(path.join(hooksDir, hookName))) return true;
+    if (process.platform === 'win32') {
+        try {
+            const lower = hookName.toLowerCase();
+            for (const entry of readdirSync(hooksDir)) {
+                const entryLower = entry.toLowerCase();
+                if (
+                    entryLower === lower ||
+                    (entryLower.startsWith(`${lower}.`) && !entryLower.endsWith('.sample'))
+                ) {
+                    return true;
+                }
+            }
+        } catch {
+            return false;
+        }
+    }
+    return false;
 }
 
 async function patchStripForFile(patchPath: string): Promise<'-p0' | '-p1'> {
@@ -74,11 +125,80 @@ async function patchStripForFile(patchPath: string): Promise<'-p0' | '-p1'> {
 export class GitAdapter implements VcsAdapter {
     readonly type = 'git' as const;
     private gitHookRunSupported: boolean | null = null;
+    private metaPathsPromise: Promise<GitMetaPaths | null> | undefined;
 
     constructor(
         readonly root: string,
         private readonly baseBranch = '',
     ) {}
+
+    private resolveGitMetaPaths(): Promise<GitMetaPaths | null> {
+        if (!this.metaPathsPromise) {
+            this.metaPathsPromise = (async () => {
+                const res = await git(this.root, [
+                    'rev-parse',
+                    '--git-common-dir',
+                    ...ALL_GIT_OP_MARKERS.flatMap((file) => ['--git-path', file]),
+                ]);
+                if (res.code !== 0) {
+                    this.metaPathsPromise = undefined;
+                    return null;
+                }
+                const lines = res.stdout
+                    .trimEnd()
+                    .split(/\r?\n/)
+                    .map((line) => line.trim())
+                    .filter(Boolean);
+                if (lines.length !== 1 + ALL_GIT_OP_MARKERS.length) {
+                    this.metaPathsPromise = undefined;
+                    return null;
+                }
+                const commonDir = path.resolve(this.root, lines[0]!);
+                const allMarkerPaths = lines.slice(1).map((file) => path.resolve(this.root, file));
+                return {
+                    commonDir,
+                    allMarkerPaths,
+                    nonMergeMarkerPaths: allMarkerPaths.slice(1),
+                    mergeHeadPath: allMarkerPaths[0]!,
+                };
+            })().catch(() => {
+                this.metaPathsPromise = undefined;
+                return null;
+            });
+        }
+        return this.metaPathsPromise;
+    }
+
+    private async readCommitConfig(): Promise<GitCommitConfig | { error: string }> {
+        const res = await git(this.root, [
+            'config',
+            '--get-regexp',
+            '^(core\\.filemode|core\\.hookspath|commit\\.gpgsign)$',
+        ]);
+        if (res.code !== 0 && res.code !== 1) {
+            return { error: describeProcess(res) };
+        }
+        let fileMode = process.platform !== 'win32';
+        let hooksPath: string | null = null;
+        let gpgSign = false;
+        if (res.code === 0) {
+            for (const rawLine of res.stdout.split(/\r?\n/)) {
+                const line = rawLine.trim();
+                if (!line) continue;
+                const sep = line.indexOf(' ');
+                const key = (sep >= 0 ? line.slice(0, sep) : line).toLowerCase();
+                const value = sep >= 0 ? line.slice(sep + 1).trim() : '';
+                if (key === 'core.filemode' && process.platform === 'win32') {
+                    fileMode = value.toLowerCase() === 'true';
+                } else if (key === 'core.hookspath') {
+                    hooksPath = value || null;
+                } else if (key === 'commit.gpgsign') {
+                    gpgSign = /^(?:true|yes|on|1)$/i.test(value);
+                }
+            }
+        }
+        return { fileMode, hooksPath, gpgSign };
+    }
 
     async ensureCleanWorkspace(): Promise<CleanResult> {
         const result = await git(this.root, [
@@ -133,31 +253,16 @@ export class GitAdapter implements VcsAdapter {
     }
 
     async getApprovalTarget(): Promise<GitApprovalTarget | null> {
-        const [ref, base, sequencer] = await Promise.all([
-            git(this.root, ['rev-parse', '--symbolic-full-name', 'HEAD']),
-            this.getCurrentBase(),
-            git(this.root, [
-                'rev-parse',
-                ...[
-                    'MERGE_HEAD',
-                    'CHERRY_PICK_HEAD',
-                    'REVERT_HEAD',
-                    'rebase-merge',
-                    'rebase-apply',
-                    'sequencer',
-                ].flatMap((file) => ['--git-path', file]),
-            ]),
+        const [rev, meta] = await Promise.all([
+            git(this.root, ['rev-parse', 'HEAD', '--symbolic-full-name', 'HEAD']),
+            this.resolveGitMetaPaths(),
         ]);
-        const name = ref.stdout.replace(/\r?\n$/, '');
-        const statePaths = sequencer.stdout.trimEnd().split(/\r?\n/);
-        if (
-            sequencer.code !== 0 ||
-            statePaths.length !== 6 ||
-            statePaths.some((file) => existsSync(path.resolve(this.root, file)))
-        ) {
+        if (!meta || meta.allMarkerPaths.some((file) => existsSync(file))) {
             return null;
         }
-        return ref.code === 0 && base && /^(?:HEAD|refs\/heads\/[^\x00-\x20\x7f]+)$/.test(name)
+        if (rev.code !== 0) return null;
+        const [base = '', name = ''] = rev.stdout.replace(/\r/g, '').trimEnd().split('\n');
+        return base && /^(?:HEAD|refs\/heads\/[^\x00-\x20\x7f]+)$/.test(name)
             ? { ref: name, base }
             : null;
     }
@@ -220,6 +325,7 @@ export class GitAdapter implements VcsAdapter {
         target: GitApprovalTarget,
         tree: string,
         message: string,
+        commitConfig: GitCommitConfig,
     ): Promise<CommitResult> {
         const failed = (
             errorOutput: string,
@@ -234,9 +340,21 @@ export class GitAdapter implements VcsAdapter {
             ...flags,
         });
 
-        if (!(await this.matchesApprovalTarget(target))) {
+        const [targetMatches, meta] = await Promise.all([
+            this.matchesApprovalTarget(target),
+            this.resolveGitMetaPaths(),
+        ]);
+        if (!targetMatches) {
             return failed('Git 审批目标引用或基线已变化', { targetChanged: true });
         }
+        const hooksDir = commitConfig.hooksPath
+            ? path.resolve(this.root, commitConfig.hooksPath)
+            : meta
+              ? path.join(meta.commonDir, 'hooks')
+              : null;
+        const shouldRunHook = (hookName: string): boolean =>
+            hooksDir === null || hasGitHookFile(hooksDir, hookName);
+
         const directory = await mkdtemp(path.join(tmpdir(), 'dcr-approved-message-')).catch(
             () => null,
         );
@@ -244,11 +362,14 @@ export class GitAdapter implements VcsAdapter {
         try {
             const messageFile = path.join(directory, 'COMMIT_EDITMSG');
             await writeFile(messageFile, `${message}\n`, 'utf8');
+            let ranPreCommitHook = false;
             for (const [hookName, hookArgs] of [
                 ['pre-commit', []],
                 ['prepare-commit-msg', [messageFile, 'message']],
                 ['commit-msg', [messageFile]],
             ] as const) {
+                if (!shouldRunHook(hookName)) continue;
+                ranPreCommitHook = true;
                 const hook = await this.runGitHook(hookName, [...hookArgs]);
                 if (hook.processTreeStopped === false) {
                     return failed(
@@ -258,24 +379,24 @@ export class GitAdapter implements VcsAdapter {
                 }
                 if (hook.code !== 0) return failed(describeProcess(hook));
             }
-            const afterHooks = await git(this.root, ['write-tree']);
-            if (afterHooks.processTreeStopped === false) {
-                return failed('Git write-tree 退出后无法确认进程树完全停止，已保留现场', {
-                    verificationFailed: true,
-                });
+            if (ranPreCommitHook) {
+                const afterHooks = await git(this.root, ['write-tree']);
+                if (afterHooks.processTreeStopped === false) {
+                    return failed('Git write-tree 退出后无法确认进程树完全停止，已保留现场', {
+                        verificationFailed: true,
+                    });
+                }
+                if (afterHooks.code !== 0 || afterHooks.stdout.trim() !== tree)
+                    return failed('Git 提交钩子改变了已核验的提交树');
+                if (!(await this.matchesApprovalTarget(target)))
+                    return failed('Git 审批目标在提交钩子期间变化', { targetChanged: true });
             }
-            if (afterHooks.code !== 0 || afterHooks.stdout.trim() !== tree)
-                return failed('Git 提交钩子改变了已核验的提交树');
-            if (!(await this.matchesApprovalTarget(target)))
-                return failed('Git 审批目标在提交钩子期间变化', { targetChanged: true });
-            const signing = await git(this.root, ['config', '--bool', '--get', 'commit.gpgsign']);
-            if (signing.code !== 0 && signing.code !== 1) return failed(describeProcess(signing));
             const created = await git(this.root, [
                 'commit-tree',
                 tree,
                 '-p',
                 target.base,
-                ...(signing.stdout.trim() === 'true' ? ['-S'] : []),
+                ...(commitConfig.gpgSign ? ['-S'] : []),
                 '-F',
                 messageFile,
             ]);
@@ -331,15 +452,17 @@ export class GitAdapter implements VcsAdapter {
                     return failed(describeProcess(updated), { verificationFailed: true });
                 }
             }
-            const postCommit = await this.runGitHook('post-commit').catch(() => undefined);
-            if (postCommit?.processTreeStopped === false) {
-                return {
-                    success: false,
-                    commitRevision: oid,
-                    outOfDate: false,
-                    verificationFailed: true,
-                    errorOutput: 'Git post-commit 钩子退出后无法确认进程树完全停止，已保留现场',
-                };
+            if (shouldRunHook('post-commit')) {
+                const postCommit = await this.runGitHook('post-commit').catch(() => undefined);
+                if (postCommit?.processTreeStopped === false) {
+                    return {
+                        success: false,
+                        commitRevision: oid,
+                        outOfDate: false,
+                        verificationFailed: true,
+                        errorOutput: 'Git post-commit 钩子退出后无法确认进程树完全停止，已保留现场',
+                    };
+                }
             }
             return { success: true, commitRevision: oid, outOfDate: false, errorOutput: '' };
         } finally {
@@ -482,12 +605,16 @@ export class GitAdapter implements VcsAdapter {
         if (res.code !== 0) throw new Error(`git checkout ${branch} 失败：${describeProcess(res)}`);
     }
 
-    hasActiveGitOperation(): Promise<boolean> {
-        return hasGitMarkers(this.root, ALL_GIT_OP_MARKERS);
+    async hasActiveGitOperation(): Promise<boolean> {
+        const meta = await this.resolveGitMetaPaths();
+        if (!meta) return true;
+        return meta.allMarkerPaths.some((file) => existsSync(file));
     }
 
-    hasNonMergeGitOperation(): Promise<boolean> {
-        return hasGitMarkers(this.root, NON_MERGE_GIT_OP_MARKERS);
+    async hasNonMergeGitOperation(): Promise<boolean> {
+        const meta = await this.resolveGitMetaPaths();
+        if (!meta) return true;
+        return meta.nonMergeMarkerPaths.some((file) => existsSync(file));
     }
 
     /** 清理 MERGE_HEAD / MERGE_MSG / MERGE_MODE 并重置非 .ai-review 索引项（保留工作区文件），使最终提交为单父线性提交且无残留未合并/过期暂存项。 */
@@ -1236,15 +1363,19 @@ export class GitAdapter implements VcsAdapter {
             input.gitTarget && tree
                 ? git(this.root, ['diff-tree', '-r', ...args, input.gitTarget.base, tree])
                 : git(this.root, ['diff', '--cached', ...args]);
-        const stagedList = await stagedDiff(['--name-only', '-z']);
-        if (stagedList.code !== 0) {
-            return fail(`无法读取暂存区，拒绝提交：${describeProcess(stagedList)}`);
+        const stagedChanged = await stagedDiff(['--name-status', '-z']);
+        if (stagedChanged.code !== 0) {
+            return fail(`无法读取暂存区，拒绝提交：${describeProcess(stagedChanged)}`);
         }
-        const stagedFiles = stagedList.stdout
-            .split('\0')
-            .map((line) => line.trim())
-            .filter((line) => line.length > 0);
-        const unexpected = stagedFiles.filter(
+        const changedEntries = parseStagedNameStatusZ(stagedChanged.stdout);
+        const stagedPaths = changedEntries.flatMap((entry) =>
+            entry.takesTwoPaths
+                ? [entry.first, entry.second].filter(Boolean)
+                : entry.first
+                  ? [entry.first]
+                  : [],
+        );
+        const unexpected = stagedPaths.filter(
             (line) => !allowed.some((item) => line === item || line.startsWith(`${item}/`)),
         );
         if (unexpected.length > 0) {
@@ -1252,28 +1383,36 @@ export class GitAdapter implements VcsAdapter {
                 `暂存区包含指定路径之外的条目，已拒绝提交：\n${unexpected.slice(0, 20).join('\n')}`,
             );
         }
-        const indexResult = await git(this.root, ['ls-files', '-s', '-z', '--', ...allowed]);
+        const [indexResult, verifiedTree, commitConfigRes] = await Promise.all([
+            git(this.root, ['ls-files', '-s', '-z', '--', ...allowed]),
+            tree
+                ? git(this.root, [
+                      'ls-tree',
+                      '-rz',
+                      '--format=%(objectmode) %(objectname) 0%x09%(path)',
+                      tree,
+                      '--',
+                      ...allowed,
+                  ])
+                : Promise.resolve(undefined),
+            process.platform === 'win32' || (input.gitTarget && tree)
+                ? this.readCommitConfig()
+                : Promise.resolve<GitCommitConfig>({
+                      fileMode: true,
+                      hooksPath: null,
+                      gpgSign: false,
+                  }),
+        ]);
         if (indexResult.code !== 0) {
             return fail(`无法读取索引，拒绝提交：${describeProcess(indexResult)}`);
         }
-        const verifiedTree = tree
-            ? await git(this.root, [
-                  'ls-tree',
-                  '-rz',
-                  '--format=%(objectmode) %(objectname) 0%x09%(path)',
-                  tree,
-                  '--',
-                  ...allowed,
-              ])
-            : undefined;
         if (verifiedTree && verifiedTree.code !== 0)
             return fail(`无法核对审批提交树：${describeProcess(verifiedTree)}`);
+        if ('error' in commitConfigRes) {
+            return fail(`无法读取 Git 提交配置：${commitConfigRes.error}`);
+        }
         const index = parseStagedIndex(verifiedTree?.stdout ?? indexResult.stdout);
-        const fileMode =
-            process.platform !== 'win32'
-                ? true
-                : (await git(this.root, ['config', '--get', 'core.filemode'])).stdout.trim() ===
-                  'true';
+        const fileMode = commitConfigRes.fileMode;
         const problems: string[] = [];
         for (const expected of input.verifyEntries ?? []) {
             const rel = normalizeCommitPath(this.root, expected.path);
@@ -1304,35 +1443,21 @@ export class GitAdapter implements VcsAdapter {
             const deletedSet = new Set(
                 (input.verifyDeletions ?? []).map((entry) => normalizeCommitPath(this.root, entry)),
             );
-            // 重命名和复制记录有两个路径字段，必须按状态读取，避免下一个记录错位。
-            const changed = await stagedDiff(['--name-status', '-z']);
-            if (changed.code !== 0) {
-                return fail(`无法读取暂存变更，拒绝提交：${describeProcess(changed)}`);
-            }
-            const tokens = changed.stdout.split('\0');
-            for (let idx = 0; idx < tokens.length; ) {
-                const status = tokens[idx] ?? '';
-                idx += 1;
-                if (!status) continue;
-                const takesTwoPaths = status.startsWith('R') || status.startsWith('C');
-                const first = tokens[idx] ?? '';
-                idx += 1;
-                const second = takesTwoPaths ? (tokens[idx] ?? '') : '';
-                if (takesTwoPaths) idx += 1;
-                if (status.startsWith('D')) {
-                    if (first && !deletedSet.has(first))
-                        problems.push(`暂存删除未列入核对集合：${first}`);
+            for (const entry of changedEntries) {
+                if (entry.status.startsWith('D')) {
+                    if (entry.first && !deletedSet.has(entry.first))
+                        problems.push(`暂存删除未列入核对集合：${entry.first}`);
                     continue;
                 }
-                if (takesTwoPaths) {
-                    if (first && !deletedSet.has(first))
-                        problems.push(`重命名旧路径未列入删除核对集合：${first}`);
-                    if (second && !verified.has(second))
-                        problems.push(`暂存条目未列入核对集合（疑似夹带）：${second}`);
+                if (entry.takesTwoPaths) {
+                    if (entry.first && !deletedSet.has(entry.first))
+                        problems.push(`重命名旧路径未列入删除核对集合：${entry.first}`);
+                    if (entry.second && !verified.has(entry.second))
+                        problems.push(`暂存条目未列入核对集合（疑似夹带）：${entry.second}`);
                     continue;
                 }
-                if (first && !verified.has(first))
-                    problems.push(`暂存条目未列入核对集合（疑似夹带）：${first}`);
+                if (entry.first && !verified.has(entry.first))
+                    problems.push(`暂存条目未列入核对集合（疑似夹带）：${entry.first}`);
             }
         }
         if (problems.length > 0) {
@@ -1340,8 +1465,7 @@ export class GitAdapter implements VcsAdapter {
                 `已审核内容与暂存区不一致，已拒绝提交：\n${problems.slice(0, 20).join('\n')}`,
             );
         }
-        const staged = await stagedDiff(['--quiet']);
-        if (staged.code === 0) {
+        if (changedEntries.length === 0) {
             return {
                 success: false,
                 commitRevision: null,
@@ -1349,7 +1473,6 @@ export class GitAdapter implements VcsAdapter {
                 errorOutput: '没有可提交的改动',
             };
         }
-        if (staged.code !== 1) return fail(`无法确认提交树差异：${describeProcess(staged)}`);
         const restorePreparation = async (): Promise<void> => {
             const current = await git(this.root, ['ls-files', '-s', '-z', '--', ...allowed]);
             if (current.code !== 0 || current.stdout !== indexResult.stdout)
@@ -1359,7 +1482,12 @@ export class GitAdapter implements VcsAdapter {
                 throw new Error(`无法撤销本轮暂存项：${describeProcess(restored)}`);
         };
         if (input.gitTarget && tree) {
-            const result = await this.commitApprovedTree(input.gitTarget, tree, input.message);
+            const result = await this.commitApprovedTree(
+                input.gitTarget,
+                tree,
+                input.message,
+                commitConfigRes,
+            );
             return result.success ? result : { ...result, restorePreparation };
         }
         const commit = await git(this.root, ['commit', '-m', input.message]);

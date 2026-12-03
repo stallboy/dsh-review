@@ -134,6 +134,9 @@ function lookupWin32Env(
     return undefined;
 }
 
+const windowsPathCache = new Map<string, string | null>();
+const MAX_WINDOWS_PATH_CACHE = 128;
+
 /** Windows 共享可执行文件解析：拒绝同名目录，同时支持带路径分隔符/绝对路径按 PATHEXT 补全后缀。 */
 export function resolveWindowsExecutable(
     command: string,
@@ -142,9 +145,8 @@ export function resolveWindowsExecutable(
 ): string | null {
     const hasSep = command.includes('/') || command.includes('\\');
     const hasExt = path.extname(command).length > 0;
-    const exts = hasExt
-        ? ['']
-        : (lookupWin32Env(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+    const pathext = lookupWin32Env(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD';
+    const exts = hasExt ? [''] : pathext.split(';').filter(Boolean);
 
     if (hasSep) {
         const base = path.isAbsolute(command) ? command : path.resolve(cwd, command);
@@ -158,14 +160,35 @@ export function resolveWindowsExecutable(
         return null;
     }
 
-    for (const dir of [cwd, ...(lookupWin32Env(env, 'PATH') ?? '').split(delimiter)]) {
+    // 优先检查 cwd 下的同名可执行文件（不做跨目录缓存）
+    for (const ext of exts) {
+        const localCandidate = join(cwd, `${command}${ext}`);
+        if (isRegularFile(localCandidate)) return localCandidate;
+    }
+
+    const pathEnv = lookupWin32Env(env, 'PATH') ?? '';
+    const cacheKey = `${command}\0${pathext}\0${pathEnv}`;
+    if (windowsPathCache.has(cacheKey)) {
+        const cached = windowsPathCache.get(cacheKey) ?? null;
+        if (cached === null || isRegularFile(cached)) return cached;
+        windowsPathCache.delete(cacheKey);
+    }
+
+    let resolved: string | null = null;
+    for (const dir of pathEnv.split(delimiter)) {
         if (!dir) continue;
         for (const ext of exts) {
             const candidate = join(dir, `${command}${ext}`);
-            if (isRegularFile(candidate)) return candidate;
+            if (isRegularFile(candidate)) {
+                resolved = candidate;
+                break;
+            }
         }
+        if (resolved) break;
     }
-    return null;
+    if (windowsPathCache.size >= MAX_WINDOWS_PATH_CACHE) windowsPathCache.clear();
+    windowsPathCache.set(cacheKey, resolved);
+    return resolved;
 }
 
 /** 在 Windows 非 Job 路径下解析 PATH 中的 .cmd/.bat，改由 cmd.exe 包装执行以兼容 Node 24。 */
