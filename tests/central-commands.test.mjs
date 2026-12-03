@@ -847,4 +847,64 @@ describe('central-commands', { concurrency: testConcurrency(4) }, () => {
         assert.equal(done.stage, 'deliver');
         assert.deepEqual(done.stages, finalDeliverStages);
     });
+
+    test('SPEC §9.6 / §6.1：recover 严格校验 discardUnpublishedAudit 布尔类型且仅限 audit 指令', async (t) => {
+        const { app, headers } = await setupCentral(t);
+        const node = await registerNode(app, 'n-rec-check', 'ws-rec-check');
+        const project = await bindProject(app, headers, node);
+        const created = await app.inject({
+            method: 'POST',
+            url: `/api/v1/projects/${project.projectId}/commands`,
+            headers,
+            payload: approvePayload('rec-approve-key'),
+        });
+        assert.equal(created.statusCode, 202);
+        const commandId = created.json().command.commandId;
+        await app.inject({
+            method: 'POST',
+            url: '/node-api/v1/commands/poll',
+            headers: node.headers,
+            payload: { instanceId: node.instanceId },
+        });
+        await app.inject({
+            method: 'POST',
+            url: `/node-api/v1/commands/${commandId}/ack`,
+            headers: node.headers,
+            payload: { instanceId: node.instanceId },
+        });
+        await app.inject({
+            method: 'POST',
+            url: '/node-api/v1/events',
+            headers: node.headers,
+            payload: {
+                instanceId: node.instanceId,
+                events: [
+                    {
+                        commandId,
+                        sequence: 1,
+                        type: 'recovery_required',
+                        result: {
+                            outcome: { status: 'RECOVERY_REQUIRED', reason: 'COMMIT_OUTCOME_UNKNOWN' },
+                            delivery: { state: 'unknown' },
+                        },
+                    },
+                ],
+            },
+        });
+        const badType = await app.inject({
+            method: 'POST',
+            url: `/api/v1/commands/${commandId}/recover`,
+            headers,
+            payload: { confirmStopped: true, discardUnpublishedAudit: 'true' },
+        });
+        assert.equal(badType.statusCode, 422, badType.body);
+
+        const nonAuditDiscard = await app.inject({
+            method: 'POST',
+            url: `/api/v1/commands/${commandId}/recover`,
+            headers,
+            payload: { confirmStopped: true, discardUnpublishedAudit: true },
+        });
+        assert.equal(nonAuditDiscard.statusCode, 422, nonAuditDiscard.body);
+    });
 });

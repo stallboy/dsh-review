@@ -27,9 +27,20 @@ export function CandidateList({ items, loading }: { items: QueueItem[]; loading?
                             <span>{item.owner}</span>
                             <span>记录 {item.recordRevision}</span>
                             <span>{item.unresolvedComments ?? 0} 条待处理意见</span>
-                            {item.isStale && <span className={s.dangerText}>跨基线待复核</span>}
+                            {item.isStale && <span className={s.dangerText}>长期未处理</span>}
                             {item.duplicateOf && (
                                 <span className={s.dangerText}>重复问题（{item.duplicateOf}）</span>
+                            )}
+                            {item.pause && (item.pause.reviewAfter || item.pause.reviewWhen) && (
+                                <span>
+                                    复查条件：
+                                    {[
+                                        item.pause.reviewAfter ? `日期 ${item.pause.reviewAfter}` : '',
+                                        item.pause.reviewWhen ?? '',
+                                    ]
+                                        .filter(Boolean)
+                                        .join(' · ')}
+                                </span>
                             )}
                         </div>
                         {item.options.length > 0 && (
@@ -60,8 +71,11 @@ export function CandidateList({ items, loading }: { items: QueueItem[]; loading?
                             <Badge value={item.verification} domain="verification" />
                         )}
                         {item.resolution && <Badge value={item.resolution} domain="resolution" />}
-                        {item.hasFailedAttempt && item.status === 'open' && (
-                            <Badge value="failed_attempt" />
+                        {item.allOptionsBanned && item.status === 'open' ? (
+                            <span className={`${s.badge} ${s.danger}`}>全部方案已封禁</span>
+                        ) : (
+                            item.hasFailedAttempt &&
+                            item.status === 'open' && <Badge value="failed_attempt" />
                         )}
                         {item.isBaseBehind && (
                             <span className={`${s.badge} ${s.stale}`}>基线落后</span>

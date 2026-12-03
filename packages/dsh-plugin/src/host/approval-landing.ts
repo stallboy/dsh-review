@@ -248,9 +248,34 @@ export async function landApprovalCommit(params: {
         await vcs.clearMergeState?.();
     }
 
-    // 在触发提交探针前锁定 Git 目标符号引用，防止探针阶段发生同 SHA 切分支后误推进新分支。
-    const gitTarget =
-        vcs.type === 'git' ? ((await vcs.getApprovalTarget?.()) ?? undefined) : undefined;
+    // 在触发提交探针前锁定 Git 目标符号引用，防止探针阶段发生同 SHA 切分支后误推进新分支；若无法锁定目标引用，拒绝静默回落普通 git commit。
+    let gitTarget: { ref: string; base: string } | undefined;
+    if (vcs.type === 'git' && vcs.getApprovalTarget) {
+        const resolvedTarget = await vcs.getApprovalTarget();
+        if (!resolvedTarget) {
+            await auditFiles(vcs.root, {
+                op: 'write',
+                paths: [relReviewPath],
+                text: reviewBackup,
+            }).catch(() => undefined);
+            if (patchRestore) {
+                await patchRestore().catch(() => undefined);
+            } else {
+                await vcs.revertBusinessWorkspace().catch(() => undefined);
+            }
+            return {
+                outcome: {
+                    status: 'ABORTED',
+                    jobId,
+                    reason: 'SYNC_FAILED',
+                    message:
+                        '落地提交前无法锁定 Git 目标分支引用（可能处于 detached HEAD 或存在进行中操作），已还原工作区并拒绝提交',
+                },
+                retry: false,
+            };
+        }
+        gitTarget = resolvedTarget;
+    }
     const probePaths = [relReviewPath, ...businessPathsToVerify];
     const committed = await commitWithThreeBranchRecovery({
         vcs,

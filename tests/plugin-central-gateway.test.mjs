@@ -344,4 +344,17 @@ test('AC-PLUGIN-CENTRAL-05：无尾斜杠 /dsh-code-review/central 重定向至�
     assert.equal(unknown.status, 404);
     const unknownBody = await unknown.text();
     assert.doesNotMatch(unknownBody, /controlToken/);
+
+    // SPEC §6.1：超过 2 MiB 请求体必须返回 413 bad_request（而非 409）
+    const statusJson = await (await fetch(`${local}/dsh-code-review/connection`)).json();
+    const oversized = await fetch(`${local}/dsh-code-review/connection/test`, {
+        method: 'POST',
+        headers: {
+            'content-type': 'application/json',
+            'x-dsh-review-control': statusJson.controlToken,
+        },
+        body: 'x'.repeat(2 * 1024 * 1024 + 64),
+    });
+    assert.equal(oversized.status, 413);
+    assert.equal((await oversized.json()).error?.code, 'bad_request');
 });

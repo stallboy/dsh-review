@@ -27,6 +27,7 @@ import { commitWithThreeBranchRecovery } from './commit-recovery.js';
 import { assertAppendOnlyHistory } from './history-guard.js';
 import { isRepoRelativePath } from './invariants.js';
 import { sha256Hex } from './issue-review.js';
+import { findDuplicateRejection } from './memory.js';
 import { isAiReviewPath, parsePatch } from './patch.js';
 import type { RepoRecoveryStore } from './recovery-store.js';
 import { loadReviewers, resolveOwner } from './reviewers.js';
@@ -496,17 +497,45 @@ export async function finalizeIssueAudit(
                     if (expectedOwner && meta.owner !== expectedOwner) {
                         result.errors.push(`owner 应为 ${expectedOwner}（当前为 ${meta.owner}）`);
                     }
+                    // SPEC §4.6：非封存兜底收尾路径同样对新发现前置执行负向记忆查重（含纯文字 confirm 问题）。
+                    if (!input.stageSeal) {
+                        const dup = findDuplicateRejection(
+                            detail.candidate,
+                            [...allSharedById.values()].filter(
+                                (c): c is NonNullable<typeof c> => c !== null,
+                            ),
+                            reviewersConfig.rejectionMemoryDays,
+                        );
+                        if (dup) {
+                            result.errors.push(
+                                `新发现命中负向记忆窗口内同指纹拒绝记录 ${dup.candidateId}（findingId=${dup.findingId}，rejectedAt=${dup.rejectedAt}）`,
+                            );
+                        }
+                    }
                 }
                 result.errors.push(...(await store.validateFullCandidate(detail.candidate)));
 
-                // I4：新待审/本轮变更补丁必须通过只读预检，未变更的历史补丁仅验完整性与 sha256，不强求当前基线可应用。
+                // I4 & I12：新待审/本轮变更补丁先经 auditFiles 受控句柄校验防符号链接逃逸，再执行 sha256 与只读预检。
                 if (meta.status !== 'closed') {
                     const priorMeta = priorAny && !priorAny.parseError ? priorAny.meta : null;
                     for (const option of meta.options) {
                         const patchEntry = meta.patches.find((p) => p.id === option.currentPatch);
                         if (!patchEntry) continue;
+                        const patchRel = `.ai-review/${id}/${patchEntry.patch}`;
                         const patchAbs = path.join(detail.candidate.dirPath, patchEntry.patch);
-                        const rawBytes = await readFile(patchAbs).catch(() => null);
+                        let rawBytes: Buffer | null = null;
+                        try {
+                            const readRes = await auditFiles(store.repoRoot, {
+                                op: 'read',
+                                paths: [patchRel],
+                            });
+                            rawBytes = readRes.bytes ?? null;
+                        } catch (error) {
+                            result.errors.push(
+                                `补丁路径安全校验失败（${patchEntry.patch}）：${error instanceof Error ? error.message : String(error)}`,
+                            );
+                            continue;
+                        }
                         if (!rawBytes) {
                             result.errors.push(`补丁文件缺失：${patchEntry.patch}`);
                             continue;

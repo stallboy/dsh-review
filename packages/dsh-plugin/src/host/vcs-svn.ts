@@ -423,13 +423,14 @@ export class SvnAdapter implements VcsAdapter {
         const target = toRepoRelative(relPath);
         if (target.length === 0) return null;
         const result = await svn(this.root, ['cat', '-r', rev, '--', `${target}@${rev}`]);
-        if (result.code === 0) return result.stdout;
+        if (result.code === 0 && !result.truncated) return result.stdout;
+        if (result.truncated) return null;
         // 本地工作副本尚未推进到远端新 revision（如提交超时但远端已落盘）时，改按仓库 URL@rev 读取核验。
         const info = await svn(this.root, ['info', '--show-item', 'url', '--', '.']);
         if (info.code !== 0 || !info.stdout.trim()) return null;
         const url = `${info.stdout.trim().replace(/\/$/, '')}/${target.split('/').map(encodeURIComponent).join('/')}`;
         const remote = await svn(this.root, ['cat', '-r', rev, '--', `${url}@${rev}`]);
-        return remote.code === 0 ? remote.stdout : null;
+        return remote.code === 0 && !remote.truncated ? remote.stdout : null;
     }
 
     async getBlobHashAt(revision: string, relPath: string): Promise<string | null> {
@@ -827,17 +828,28 @@ export class SvnAdapter implements VcsAdapter {
             return { ok: false, conflict: false, message: `补丁不存在：${patchPath}` };
         const patchText = await readFile(patchPath, 'utf8').catch(() => '');
         const parsed = parsePatch(patchText);
-        if (this.requiresShadowPatch(patchText, parsed)) {
-            // 非 SVN 工作副本必须保持 fail-closed，避免在普通目录误判通过。
-            const wcCheck = await svn(this.root, ['info', '--show-item', 'wc-root', '--', '.']);
-            if (wcCheck.code !== 0 || !wcCheck.stdout.trim()) {
-                return {
-                    ok: false,
-                    conflict: false,
-                    message: `当前目录不是有效的 SVN 工作副本：${describeProcess(wcCheck)}`,
-                };
-            }
-            return checkSvnPatchViaShadowGit({ svnRoot: this.root, patchPath, patchText });
+        const requiresShadow = this.requiresShadowPatch(patchText, parsed);
+        // SPEC §3.4(4)：SVN 优先通过外部隔离影子 Git apply --check 预检以支持二进制/重命名/空文件/权限位，无影子 Git 时对纯文本补丁回退 svn patch --dry-run。
+        const wcCheck = await svn(this.root, ['info', '--show-item', 'wc-root', '--', '.']);
+        if (wcCheck.code !== 0 || !wcCheck.stdout.trim()) {
+            return {
+                ok: false,
+                conflict: false,
+                message: `当前目录不是有效的 SVN 工作副本：${describeProcess(wcCheck)}`,
+            };
+        }
+        const shadowRes = await checkSvnPatchViaShadowGit({
+            svnRoot: this.root,
+            patchPath,
+            patchText,
+        });
+        if (
+            shadowRes.ok ||
+            shadowRes.conflict ||
+            requiresShadow ||
+            !shadowRes.message.includes('无法初始化隔离补丁预检环境')
+        ) {
+            return shadowRes;
         }
         const check = await runProcess(
             'svn',
@@ -867,9 +879,11 @@ export class SvnAdapter implements VcsAdapter {
     }
 
     private async revertEntries(includeAiReview: boolean): Promise<void> {
-        const status = await svn(this.root, ['status']);
-        if (status.code !== 0) {
-            throw new Error(`svn status 读取失败，无法还原工作区：${describeProcess(status)}`);
+        const status = await svn(this.root, ['status', '--ignore-externals']);
+        if (status.code !== 0 || status.truncated) {
+            throw new Error(
+                `svn status 读取失败，无法还原工作区：${status.truncated ? '输出超过 8 MiB 上限被截断' : describeProcess(status)}`,
+            );
         }
         for (const entry of parseSvnStatusEntries(status.stdout)) {
             if (!includeAiReview && !acceptedDirtyPath(entry.path)) continue;
@@ -1090,6 +1104,39 @@ export class SvnAdapter implements VcsAdapter {
             }
             if (added.code !== 0)
                 return failure(`无法准备提交路径 ${target}：${describeProcess(added)}`);
+        }
+        // POSIX 环境下同步已跟踪文件的 svn:executable 属性以匹配已核验执行位（SPEC §5.2.1(4)）。
+        if (process.platform !== 'win32' && input.verifyEntries) {
+            for (const expected of input.verifyEntries) {
+                if (expected.mode !== '100755' && expected.mode !== '100644') continue;
+                const rel = normalizeCommitPath(this.root, expected.path);
+                if (!existsSync(path.join(this.root, rel))) continue;
+                const propsRes = await svn(this.root, ['proplist', '--', svnPeg(rel)]);
+                if (propsRes.code !== 0) continue;
+                const hasExec = /\bsvn:executable\b/.test(propsRes.stdout);
+                if (expected.mode === '100755' && !hasExec) {
+                    const setRes = await svn(this.root, [
+                        'propset',
+                        'svn:executable',
+                        '*',
+                        '--',
+                        svnPeg(rel),
+                    ]);
+                    if (setRes.code !== 0) {
+                        return failure(`无法设置 ${rel} 的 svn:executable 属性：${describeProcess(setRes)}`);
+                    }
+                } else if (expected.mode === '100644' && hasExec) {
+                    const delRes = await svn(this.root, [
+                        'propdel',
+                        'svn:executable',
+                        '--',
+                        svnPeg(rel),
+                    ]);
+                    if (delRes.code !== 0) {
+                        return failure(`无法移除 ${rel} 的 svn:executable 属性：${describeProcess(delRes)}`);
+                    }
+                }
+            }
         }
         const status = await svn(this.root, [
             'status',
@@ -1332,6 +1379,7 @@ export class SvnAdapter implements VcsAdapter {
         if (
             log.processTreeStopped === false ||
             log.code !== 0 ||
+            log.truncated ||
             actual.size !== commitPaths.size ||
             [...commitPaths].some((target) => !actual.has(target))
         ) {

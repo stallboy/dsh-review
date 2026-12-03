@@ -531,6 +531,8 @@ async function openOrCreateShadowRepo(params: {
                 'utf8',
             );
             existing.configHash = cfgHash;
+            // SPEC §5.2.1：忽略/白名单规则变更后旧 revMap 映射的影子提交可能缺少新纳入路径，失效历史映射以便按需通过 svn cat 重建。
+            existing.revMap = {};
             await atomicWriteJson(resolved.metaPath, existing);
         }
         return { ...resolved, meta: existing, freshlyCreated: false, configChanged };

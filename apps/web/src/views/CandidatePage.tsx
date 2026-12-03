@@ -22,6 +22,7 @@ import {
 import s from '../App.module.css';
 import {
     Badge,
+    candidateUrl,
     Empty,
     ErrorBox,
     Heading,
@@ -107,19 +108,19 @@ export function CandidatePage() {
         };
     }, [draftKey]);
 
-    // 切换候选或方案时重置增量对比起点、账本预览与未解决评论确认勾选，避免沿用旧候选状态。
+    // 切换候选或方案时重置增量对比起点、账本预览、审批面板展开态与未解决评论确认勾选，避免沿用旧候选或旧方案状态。
     useEffect(() => {
         setDiffFrom('0');
         setInspectedPatch(null);
+        setApproveOpen(false);
         setAcknowledgeUnresolvedComments(false);
     }, [id, optionId]);
 
     const value = candidate.data;
     const meta = value?.candidate.meta;
     const owner = meta?.owner === user.reviewIdentity;
-    const version = meta
-        ? `${meta.recordRevision}/${meta.owner}/${meta.updatedAt}/${value?.selection?.optionId ?? ''}/${value?.selection?.patchId ?? ''}`
-        : '';
+    // 问题级并发守卫仅绑定 (recordRevision, owner, updatedAt)，与当前预览的方案/补丁解耦，防止双方案切换误触发全页并发冲突锁定。
+    const version = meta ? `${meta.recordRevision}/${meta.owner}/${meta.updatedAt}` : '';
     const finding = value?.finding;
     const selectedOption =
         value?.selectedOption ??
@@ -422,6 +423,7 @@ export function CandidatePage() {
                 <>
                     <div className={`${s.candidateHeader} ${s.candidateHeaderSticky}`}>
                         <div className={s.actions}>
+                            <strong>{meta.title}</strong>
                             <Badge value={meta.status} domain="status" />
                             {meta.pause && <Badge value="paused" />}
                             {meta.verification && (
@@ -435,6 +437,39 @@ export function CandidatePage() {
                             <span>负责人 {meta.owner}</span>
                             <span>记录 {meta.recordRevision}</span>
                             <span>{time(meta.updatedAt)}</span>
+                            {meta.options.length > 1 && (
+                                <>
+                                    {meta.options.map((opt) => {
+                                        const optBanned = Boolean(
+                                            finding?.options.find((item) => item.optionId === opt.id)
+                                                ?.banned,
+                                        );
+                                        const active = selectedOption?.id === opt.id;
+                                        return active ? (
+                                            <strong
+                                                key={opt.id}
+                                                className={optBanned ? s.dangerText : undefined}
+                                            >
+                                                {opt.id}#{opt.currentPatch}
+                                                {optBanned ? ' [已封禁]' : ''}
+                                            </strong>
+                                        ) : (
+                                            <Link
+                                                key={opt.id}
+                                                className={s.button}
+                                                to={`${candidateUrl(projectId, id)}?optionId=${encodeURIComponent(opt.id)}&patchId=${opt.currentPatch}`}
+                                            >
+                                                <span
+                                                    className={optBanned ? s.dangerText : undefined}
+                                                >
+                                                    切换 {opt.id}#{opt.currentPatch}
+                                                    {optBanned ? ' [已封禁]' : ''}
+                                                </span>
+                                            </Link>
+                                        );
+                                    })}
+                                </>
+                            )}
                         </div>
                         <div className={s.actions}>
                             {!owner && meta.status !== 'closed' && (

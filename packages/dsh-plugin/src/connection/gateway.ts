@@ -3,13 +3,20 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 
 export const CENTRAL_PREFIX = '/dsh-code-review/central';
 
+export class PayloadTooLargeError extends Error {
+    constructor(message = '请求内容超过 2 MiB 限制') {
+        super(message);
+        this.name = 'PayloadTooLargeError';
+    }
+}
+
 export async function requestBody(req: IncomingMessage): Promise<Buffer> {
     const parts: Buffer[] = [];
     let size = 0;
     for await (const part of req) {
         const bytes = Buffer.isBuffer(part) ? part : Buffer.from(part);
         size += bytes.length;
-        if (size > 2 * 1024 * 1024) throw new Error('请求内容超过限制');
+        if (size > 2 * 1024 * 1024) throw new PayloadTooLargeError();
         parts.push(bytes);
     }
     return Buffer.concat(parts);

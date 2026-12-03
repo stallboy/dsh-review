@@ -26,7 +26,12 @@ import {
     type ConnectionConfig,
     type ConnectionSecrets,
 } from './config.js';
-import { CentralGateway, CENTRAL_PREFIX, requestBody } from './gateway.js';
+import {
+    CentralGateway,
+    CENTRAL_PREFIX,
+    PayloadTooLargeError,
+    requestBody,
+} from './gateway.js';
 import { LocalCentralProcess } from './local-process.js';
 import { LocalCentralRuntime, type RuntimeProgress } from './local-runtime.js';
 import {
@@ -87,7 +92,21 @@ export class ConnectionController {
     };
     private inflightPollStatus?: Promise<{ status: NodeStatus | null; reachable: boolean }>;
     private staticManaged = false;
-    private staticManagedConnection: { centerUrl: string; nodeId: string } | null = null;
+    private staticManagedConnection: {
+        centerUrl: string;
+        nodeId: string;
+        settings?: Partial<NodeExecutionSettings>;
+        workspaces: Array<{
+            workspaceId: string;
+            label: string;
+            root: string;
+            vcsType?: 'git' | 'svn';
+            target?: string;
+            settings?: Partial<NodeExecutionSettings>;
+        }>;
+    } | null = null;
+    private staticNode: ManagedHandle | null = null;
+    private staticManagedError = '';
     private claimed = false;
     private readonly logs: string[] = [];
 
@@ -191,6 +210,11 @@ export class ConnectionController {
         return operation;
     }
 
+    attachStaticManaged(handle: ManagedHandle | null, errorMessage?: string): void {
+        this.staticNode = handle;
+        this.staticManagedError = errorMessage ?? '';
+    }
+
     async init(): Promise<void> {
         this.config = await readJson<ConnectionConfig>(
             path.join(this.options.directory, 'connection.json'),
@@ -202,15 +226,51 @@ export class ConnectionController {
         this.staticManaged =
             !this.config && existsSync(path.join(this.options.directory, 'managed-node.json'));
         if (this.staticManaged) {
-            const saved = await readJson<{ centerUrl?: unknown; nodeId?: unknown }>(
-                path.join(this.options.directory, 'managed-node.json'),
-            );
+            const saved = await readJson<{
+                centerUrl?: unknown;
+                nodeId?: unknown;
+                settings?: unknown;
+                workspaces?: unknown;
+            }>(path.join(this.options.directory, 'managed-node.json'));
             try {
-                if (saved && typeof saved.nodeId === 'string')
+                if (saved && typeof saved.nodeId === 'string') {
+                    const rawWorkspaces = Array.isArray(saved.workspaces) ? saved.workspaces : [];
+                    const workspaces = rawWorkspaces
+                        .filter(
+                            (item): item is Record<string, unknown> =>
+                                Boolean(item) &&
+                                typeof item === 'object' &&
+                                typeof (item as Record<string, unknown>).workspaceId === 'string' &&
+                                typeof (item as Record<string, unknown>).root === 'string',
+                        )
+                        .map((item) => ({
+                            workspaceId: String(item.workspaceId),
+                            label:
+                                typeof item.label === 'string' && item.label.trim()
+                                    ? item.label.trim()
+                                    : path.basename(String(item.root)),
+                            root: String(item.root),
+                            ...(item.vcsType === 'git' || item.vcsType === 'svn'
+                                ? { vcsType: item.vcsType as 'git' | 'svn' }
+                                : {}),
+                            ...(typeof item.target === 'string' ? { target: item.target } : {}),
+                            ...(item.settings && typeof item.settings === 'object'
+                                ? {
+                                      settings: normalizePartialNodeExecutionSettings(
+                                          item.settings,
+                                      ),
+                                  }
+                                : {}),
+                        }));
                     this.staticManagedConnection = {
                         centerUrl: normalizeCenterUrl(saved.centerUrl),
                         nodeId: saved.nodeId,
+                        ...(saved.settings && typeof saved.settings === 'object'
+                            ? { settings: normalizePartialNodeExecutionSettings(saved.settings) }
+                            : {}),
+                        workspaces,
                     };
+                }
             } catch {
                 this.record('静态托管节点中央地址无效，请检查 managed-node.json');
             }
@@ -1471,37 +1531,84 @@ export class ConnectionController {
                     : [];
             },
         );
-        const executionSettings = normalizeNodeExecutionSettings(config?.executionSettings);
+        const executionSettings = normalizeNodeExecutionSettings(
+            config?.executionSettings ?? this.staticManagedConnection?.settings,
+        );
+        const staticProjects =
+            this.staticManaged && this.staticManagedConnection
+                ? this.staticManagedConnection.workspaces.map((ws) => {
+                      const workspaceIssue = this.staticNode?.workspaceIssue(ws.workspaceId);
+                      const effectiveSettings = {
+                          ...executionSettings,
+                          ...normalizePartialNodeExecutionSettings(ws.settings),
+                      };
+                      return {
+                          projectId: ws.workspaceId,
+                          workspaceId: ws.workspaceId,
+                          label: ws.label,
+                          root: ws.root,
+                          vcsType: ws.vcsType ?? 'git',
+                          target: ws.target ?? '',
+                          enabled: true,
+                          ...(ws.settings ? { settings: ws.settings } : {}),
+                          effectiveSettings,
+                          ...(workspaceIssue ? { workspaceIssue } : {}),
+                      };
+                  })
+                : [];
+        const effectivePhase =
+            this.staticManaged && !config
+                ? this.staticNode
+                    ? 'ready'
+                    : this.staticManagedError
+                      ? 'error'
+                      : 'stopped'
+                : this.phase;
+        const effectiveNodeOnline =
+            this.staticManaged && !config ? Boolean(this.staticNode) : nodeOnline;
+        const effectiveReachable =
+            this.staticManaged && !config
+                ? this.staticNode
+                    ? true
+                    : this.staticManagedError
+                      ? false
+                      : undefined
+                : serverReachable;
+        const effectiveError =
+            this.staticManaged && !config ? this.staticManagedError || this.error : this.error;
         return {
             controlToken: this.controlToken,
             configured: this.configured,
             staticManaged: this.staticManaged,
-            enabled: config?.enabled ?? false,
+            enabled: config?.enabled ?? Boolean(this.staticManaged && this.staticNode),
             mode: config?.mode ?? (this.staticManaged ? 'external' : 'local'),
             centerUrl: config?.centerUrl ?? this.staticManagedConnection?.centerUrl ?? '',
             centralId: config?.centralId ?? '',
             nodeId: profile?.nodeId ?? this.staticManagedConnection?.nodeId ?? '',
             reviewIdentity: config?.reviewIdentity ?? '',
             executionSettings,
-            phase: this.phase,
-            serverReachable,
-            nodeOnline,
-            error: this.error,
+            phase: effectivePhase,
+            serverReachable: effectiveReachable,
+            nodeOnline: effectiveNodeOnline,
+            error: effectiveError,
             issue: this.issue,
             generation: this.generation,
             candidates: await this.options.candidates(sessionId),
-            projects: projects.map((workspace) => {
-                const workspaceIssue = this.node?.workspaceIssue(workspace.workspaceId);
-                const effectiveSettings = {
-                    ...executionSettings,
-                    ...normalizePartialNodeExecutionSettings(workspace.settings),
-                };
-                return {
-                    ...workspace,
-                    effectiveSettings,
-                    ...(workspaceIssue ? { workspaceIssue } : {}),
-                };
-            }),
+            projects:
+                this.staticManaged && !config
+                    ? staticProjects
+                    : projects.map((workspace) => {
+                          const workspaceIssue = this.node?.workspaceIssue(workspace.workspaceId);
+                          const effectiveSettings = {
+                              ...executionSettings,
+                              ...normalizePartialNodeExecutionSettings(workspace.settings),
+                          };
+                          return {
+                              ...workspace,
+                              effectiveSettings,
+                              ...(workspaceIssue ? { workspaceIssue } : {}),
+                          };
+                      }),
             logs: [...this.logs],
             hasCredentials: Boolean(config && this.secrets.nodes[config.centralId]),
             localAvailable,
@@ -1605,6 +1712,30 @@ export class ConnectionController {
         } catch (error) {
             if (res.headersSent) {
                 res.end();
+                return;
+            }
+            if (error instanceof PayloadTooLargeError) {
+                res.writeHead(413, {
+                    'content-type': 'application/json; charset=utf-8',
+                    'cache-control': 'no-store',
+                });
+                res.end(
+                    JSON.stringify({
+                        error: { code: 'bad_request', message: error.message },
+                    }),
+                );
+                return;
+            }
+            if (error instanceof URIError) {
+                res.writeHead(400, {
+                    'content-type': 'application/json; charset=utf-8',
+                    'cache-control': 'no-store',
+                });
+                res.end(
+                    JSON.stringify({
+                        error: { code: 'bad_request', message: '请求路径编码无效' },
+                    }),
+                );
                 return;
             }
             const { message, issue } = this.describe(error, '插件中央操作失败', draftToken);

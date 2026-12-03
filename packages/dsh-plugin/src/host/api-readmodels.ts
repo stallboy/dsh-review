@@ -127,15 +127,20 @@ export class ReadModelCaches {
             void (async () => {
                 let tmpDir: string | null = null;
                 try {
-                    const patchText = await params.runtime.store.readPatch(
-                        params.candidateId,
-                        params.patchFile,
-                        params.source,
-                    );
-                    if (this.shutdown.signal.aborted) return;
+                    const [month = '', slug = ''] = params.candidateId.split('/');
+                    const patchBytes =
+                        month && slug
+                            ? await params.runtime.store.readPatchBytes(
+                                  month,
+                                  slug,
+                                  params.patchFile,
+                                  params.source,
+                              )
+                            : null;
+                    if (!patchBytes || this.shutdown.signal.aborted) return;
                     tmpDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-q-check-'));
                     const tmpPatch = path.join(tmpDir, params.patchFile);
-                    await writeFile(tmpPatch, patchText, 'utf8');
+                    await writeFile(tmpPatch, patchBytes);
                     if (this.shutdown.signal.aborted) return;
                     const check = await params.runtime.vcs.checkPatch(tmpPatch);
                     if (this.shutdown.signal.aborted) return;
@@ -513,15 +518,23 @@ export async function handleCandidate(
         if (!patchCheck) {
             let check = null;
             const diskPatchPath = path.join(detail.candidate.dirPath, detail.patchEntry.patch);
-            // 仅对共享快照的 patchText 执行预检，避免本地未提交草稿污染共享详情的 patchCheck 口径
-            if (detail.patchText) {
+            // 仅对共享快照的原始补丁字节执行预检（I14 原字节保真），避免本地未提交草稿污染共享详情的 patchCheck 口径
+            const rawPatchBytes = await runtime.store
+                .readPatchBytes(
+                    detail.candidate.month,
+                    detail.candidate.slug,
+                    detail.patchEntry.patch,
+                    view?.source,
+                )
+                .catch(() => null);
+            if (rawPatchBytes && rawPatchBytes.length > 0) {
                 const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-patch-check-')).catch(
                     () => null,
                 );
                 if (tmpDir) {
                     try {
                         const tmpPatch = path.join(tmpDir, detail.patchEntry.patch);
-                        await writeFile(tmpPatch, detail.patchText, 'utf8');
+                        await writeFile(tmpPatch, rawPatchBytes);
                         check = await runtime.vcs.checkPatch(tmpPatch).catch(() => null);
                     } finally {
                         await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);

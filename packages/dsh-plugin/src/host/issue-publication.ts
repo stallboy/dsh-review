@@ -739,6 +739,15 @@ export async function buildIssuePublication(
                 ? `closed (${String(nextResolution)})`
                 : `human_takeover (${String(nextVerification)})`;
         const nextBody = `${existing.body.trimEnd()}\n\n## 记录版本 ${String(nextMeta.recordRevision)}\n- 外部完成项复核（审查 \`${input.auditId}\`）：结论 \`${reviewed.verdict}\`，状态置为 \`${statusDesc}\` — ${reviewed.reason}\n`;
+        const quickErrors = quickReviewInvariants({
+            id: existing.id,
+            month: existing.month,
+            slug: existing.slug,
+            meta: nextMeta,
+        });
+        if (quickErrors.length > 0) {
+            throw new Error(`外部复核 ${reviewed.findingId} 违反数据不变量：${quickErrors.join('；')}`);
+        }
         const reviewText = serializeReviewMarkdown(nextMeta, nextBody);
         parseReviewMarkdown(reviewText);
 

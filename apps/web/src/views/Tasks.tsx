@@ -59,6 +59,8 @@ export function Tasks() {
         logOffsetRef.current = null;
         setLogLines([]);
         setLogError(null);
+        setConfirmStopped(false);
+        setDiscardUnpublishedAudit(false);
     }, [selectedCommandId]);
 
     const selectedState = selected?.state ?? '';

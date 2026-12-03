@@ -653,6 +653,10 @@ export async function runApprovalTransaction(
             );
             const preGateMissingSet = new Set(preGateBusiness.missing);
 
+            const preGateShadowGitHead = svnShadowHandle
+                ? await svnShadowHandle.getHead().catch(() => null)
+                : null;
+
             // Step 8: 顺序执行所选方案的全部 gate_checks
             emitStage('gate_checks', 'running');
             log(`步骤 8：在仓库根目录执行 ${String(option.gateChecks.length)} 条实际门禁`);
@@ -743,6 +747,29 @@ export async function runApprovalTransaction(
                         recoverOutcome(
                             'SYNC_STATE_UNKNOWN',
                             `门禁期间当前分支发生切换（${preBranch} -> ${branchAfterGate ?? 'detached'}），已保留现场并停止提交`,
+                        ),
+                    );
+                }
+            }
+            if (vcs.type === 'git' && vcs.hasActiveGitOperation) {
+                const activeOp = await vcs.hasActiveGitOperation().catch(() => 'unknown');
+                // 三方合并路径下此时仍合法持有 MERGE_HEAD（直到 Step 10 落地前清理），仅阻断门禁期间意外引入的 rebase / cherry-pick / revert 等进行态。
+                if (activeOp && activeOp !== 'merge') {
+                    return finalizeOutcome(
+                        recoverOutcome(
+                            'SYNC_STATE_UNKNOWN',
+                            `门禁期间检测到进行中的 Git 状态（${activeOp}），已保留现场并停止提交`,
+                        ),
+                    );
+                }
+            }
+            if (vcs.type === 'svn' && svnShadowHandle && preGateShadowGitHead !== null) {
+                const postGateShadowHead = await svnShadowHandle.getHead().catch(() => null);
+                if (postGateShadowHead !== preGateShadowGitHead) {
+                    return finalizeOutcome(
+                        recoverOutcome(
+                            'SYNC_STATE_UNKNOWN',
+                            `门禁期间 SVN 外部影子 Git HEAD 发生变化（${preGateShadowGitHead} -> ${postGateShadowHead ?? 'null'}），已保留现场并停止提交`,
                         ),
                     );
                 }
@@ -852,21 +879,30 @@ export async function runApprovalTransaction(
                 return finalizeOutcome(postGateRecheck);
             }
 
-            const postGateBusiness = await collectCommitEntries(vcs.root, businessPathsToVerify);
-            const postGateMap = new Map(
-                postGateBusiness.entries.map((e) => [e.path, `${e.blobHash}:${e.mode ?? ''}`]),
-            );
-            const postGateMissing = new Set(postGateBusiness.missing);
-            let contentChanged =
-                postGateMap.size !== preGateSnapshotMap.size ||
-                postGateMissing.size !== preGateMissingSet.size;
-            if (!contentChanged) {
-                for (const [p, sig] of preGateSnapshotMap) {
-                    if (postGateMap.get(p) !== sig) {
-                        contentChanged = true;
-                        break;
+            let contentChanged = false;
+            try {
+                const postGateBusiness = await collectCommitEntries(
+                    vcs.root,
+                    businessPathsToVerify,
+                );
+                const postGateMap = new Map(
+                    postGateBusiness.entries.map((e) => [e.path, `${e.blobHash}:${e.mode ?? ''}`]),
+                );
+                const postGateMissing = new Set(postGateBusiness.missing);
+                contentChanged =
+                    postGateMap.size !== preGateSnapshotMap.size ||
+                    postGateMissing.size !== preGateMissingSet.size;
+                if (!contentChanged) {
+                    for (const [p, sig] of preGateSnapshotMap) {
+                        if (postGateMap.get(p) !== sig) {
+                            contentChanged = true;
+                            break;
+                        }
                     }
                 }
+            } catch {
+                // 如门禁将目标业务路径替换为符号链接，应归入内容变化并安全还原返 BUSINESS_CONTENT_CHANGED。
+                contentChanged = true;
             }
             if (!contentChanged) {
                 const statusNow = await vcs.ensureCleanWorkspace();

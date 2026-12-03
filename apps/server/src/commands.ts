@@ -523,11 +523,18 @@ export class Commands {
                 '仅在确认执行器已停止后请求核验恢复',
             );
         }
-        const flag = discardUnpublishedAudit && command.operation === 'audit' ? 2 : 1;
+        if (discardUnpublishedAudit && command.operation !== 'audit') {
+            throw new CentralError(
+                422,
+                'bad_request',
+                'discardUnpublishedAudit 仅适用于处于 recovery_required 态的 audit 指令',
+            );
+        }
+        const flag = discardUnpublishedAudit ? 2 : 1;
         this.database.sql
             .prepare('UPDATE commands SET recovery_requested=?,updated_at=? WHERE command_id=?')
             .run(flag, this.database.now(), commandId);
-        return command;
+        return this.get(commandId);
     }
 
     private authorize(nodeId: string, command: CommandRecord, verifyBinding = true): void {

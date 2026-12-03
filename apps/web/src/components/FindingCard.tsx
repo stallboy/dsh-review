@@ -106,7 +106,10 @@ export function FindingCard({
                                 finding.id === selected && option.optionId === selectedOption;
                             const tag = option.banned ? ' [已封禁]' : '';
                             return isSelected ? (
-                                <strong key={option.optionId}>
+                                <strong
+                                    key={option.optionId}
+                                    className={option.banned ? s.dangerText : undefined}
+                                >
                                     {option.optionId}（patch {option.patchId}）· {option.tradeoff}
                                     {tag}
                                 </strong>
@@ -116,11 +119,13 @@ export function FindingCard({
                                     className={s.button}
                                     to={`${candidateUrl(projectId, finding.id)}?optionId=${encodeURIComponent(option.optionId)}&patchId=${option.patchId}`}
                                 >
-                                    {finding.options.length === 1
-                                        ? '查看补丁'
-                                        : `方案 ${index + 1} (${option.optionId})`}{' '}
-                                    · {option.tradeoff}
-                                    {tag}
+                                    <span className={option.banned ? s.dangerText : undefined}>
+                                        {finding.options.length === 1
+                                            ? '查看补丁'
+                                            : `方案 ${index + 1} (${option.optionId})`}{' '}
+                                        · {option.tradeoff}
+                                        {tag}
+                                    </span>
                                 </Link>
                             );
                         })}

@@ -33,7 +33,7 @@ Host 绑定本轮基线、范围、审查模式（`auditMode`: `economy` 经济�
   1. 必须先调用 `queryAuditHistory` 梳理全部历史待跟进项；
   2. 对本轮范围内的全部 `(human_takeover, awaiting)` 外部完成项，**先于全仓 `scan` 逐条派发独立 `runAuditStage(stage="verify", subjectId="<findingId>")`** 完成当前基线代码证据核验（同时规划开放问题与到期暂停项的本轮跟进覆盖）；外部完成项仅凭独立代码证据关闭为 `closed (external_verified)`（结论 `resolved`），仍存在退回 `human_takeover (in_progress)`（结论 `confirmed`），未覆盖保持 `human_takeover (awaiting)`（结论 `unverified` 并附具体理由）；
   3. 完成上述历史待跟进项前置覆盖后，**再派发全仓初审（`scan`）**。
-- **手动审查（`trigger == "manual"`）**：完成阶段一历史查阅后即可直接派发 `scan`，再逐条对初审线索与待核验外部完成项派发独立 `verify`。
+- **手动审查（`trigger == "manual"`）**：完成阶段一历史查阅后即可直接派发 `scan`，再按当前 `auditMode` 对初审线索与待核验外部完成项派发独立 `verify`。
 - 通过 `runAuditStage(stage="scan")` 派发初审：要求子 Agent 在当前工作目录自主建立代码地图，识别实际入口、主业务链、关键状态变化与保护逻辑，按目标场景收集线索，报告 `coverage` 与 `limits`。报告 `scope` 仅限制正式问题归属，不限制读取范围。
 - **严禁将历史 `accept_as_is` 拒绝理由透传进 `scan` 约束**，防止确认偏见漏报复发或新证据问题。
 - 根据线索与缺口决定是否补扫；按根因归并相似线索，使用本轮唯一 ASCII `leadId` 派发独立复核。
@@ -69,7 +69,7 @@ Host 绑定本轮基线、范围、审查模式（`auditMode`: `economy` 经济�
 
 - **死线纪律与预算裁剪**：每次工具调用返回的 `clock`（含 `serverNow`、`remainingMinutes`、`shouldWrapUp`）为唯一权威时钟。**不完整但诚实的交付优先于零交付**：
   - `scan` 返回大量线索时，立即结合剩余窗口估算可执行核验条数，优先核验高风险（P0/P1/P2）线索，对同模块/同根因弱线索可使用 `verify.task.items`（1–3 条小批量）提速，其余线索如实记入 `coverage` 说明未核验；
-  - 当 `clock.shouldWrapUp == true`（剩余不足 25 分钟）时，立即停止新的可选 `verify`/`patch` 扩展，整理已确认发现调用 `publishAuditArtifacts`；剩余不足 10 分钟时 Host 将拒绝新派发 `patch`。
+  - 当 `clock.shouldWrapUp == true`（剩余不足 25 分钟）时，立即停止新的可选 `verify`/`patch` 扩展，整理已确认发现调用 `publishAuditArtifacts`；剩余不足 8 分钟时 Host 将拒绝新派发 `patch`。
 - 若外部专业执行器认证或调用失败（返回的 `circuitOpenRunners` 标明本轮已熔断），切勿重复派发同一失败执行器，改选其他可用执行器或按节点降级策略处理；若全部确认发现来自单执行器自审自核，在 `coverage` 中如实披露独立性降级。
 - 至少完成一次初审（且当本轮范围存在历史记录时已至少调用一次 `queryAuditHistory`）并结束全部子阶段后，调用 `publishAuditArtifacts` 交付全部已确认发现、覆盖说明、额外要求验证状态与历史复查结论（含对 `human_takeover (awaiting)` 项经独立复核的 `resolved` / `confirmed` / `unverified` 核验）。当 `trigger == "scheduled"` 时，`reviewedFindings` 必须覆盖本轮范围内的全部待核验外部完成项（`resolved` / `confirmed` 须经独立 `verify`，或显式 `unverified` 附具体理由）；存在开放或到期暂停项时，`history` 必须交代跟进结果或未覆盖理由。
 - Host 核验全部 `schema_version: 1` 不变量（含唯一 `review.md`、纯索引 `audit.md`、只读补丁预检、非 `.ai-review/` 零残留与 `.ai-review/.tmp/` 已清空）并执行统一归档提交。最终汇报必须以 Host 返回的 `overview`、`reportPath` 与提交状态为准。

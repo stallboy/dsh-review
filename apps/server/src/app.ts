@@ -398,6 +398,13 @@ async function buildCentralApp(
     }));
     app.post('/api/v1/commands/:commandId/recover', async (req) => {
         const input = body(req);
+        if (
+            'discardUnpublishedAudit' in input &&
+            input.discardUnpublishedAudit !== undefined &&
+            typeof input.discardUnpublishedAudit !== 'boolean'
+        ) {
+            throw new CentralError(422, 'bad_request', 'discardUnpublishedAudit 必须是布尔值');
+        }
         return {
             command: commands.requestRecovery(
                 params(req).commandId!,

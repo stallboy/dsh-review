@@ -46,13 +46,14 @@ export function registerAuditStageTools(
         if (!runtime) throw new Error('阶段工具需要有效租约绑定的审查会话');
         return { runtime, sessionId };
     };
-    const parse = (value: unknown): unknown => {
+    const parse = (value: unknown, maxBytes = 64 * 1024): unknown => {
         if (value && typeof value === 'object' && !Array.isArray(value)) {
             const serialized = JSON.stringify(value);
-            if (serialized.length > 64 * 1024) throw new Error('阶段工具参数对象超过 64KB 上限');
+            if (serialized.length > maxBytes)
+                throw new Error(`阶段工具参数对象超过 ${String(Math.round(maxBytes / 1024))}KB 上限`);
             return value;
         }
-        if (typeof value !== 'string' || !value || value.length > 64 * 1024)
+        if (typeof value !== 'string' || !value || value.length > maxBytes)
             throw new Error('阶段工具需要有效对象或 JSON 字符串参数');
         return JSON.parse(value);
     };
@@ -69,10 +70,12 @@ export function registerAuditStageTools(
                     enum: ['codex', 'claude', 'claude-code', 'dsh-subagent'],
                 },
                 task: {
-                    type: 'object',
+                    oneOf: [
+                        { type: 'object', additionalProperties: true },
+                        { type: 'string' },
+                    ],
                     description:
                         '按 stage 传入结构化字段：scan={taskScope:string[], scenarios:string[], questions?:string[], constraints?:string[]}；verify={subjectId:string, scenario?:string, navigation?:{path:string,line?:number,symbol?:string}, expectationIndexes?:number[]}（或批量 items：重度模式 1..3，经济模式 1..20）；patch={subjectId:string, auditType:string, allowedPaths:string[], acceptance:string[], gateCommands:string[], optionId?:string, approach?:string, findingId?:string}（经济模式支持批量 items:[1..10]，与单条互斥）。',
-                    additionalProperties: true,
                 },
             },
             required: ['stage', 'runner', 'task'],
@@ -86,7 +89,7 @@ export function registerAuditStageTools(
                 sessionId,
                 args['stage'] as AuditStage,
                 args['runner'] as AuditExecutor,
-                parse(args['task']),
+                parse(args['task'], 128 * 1024),
                 context.signal,
             );
             return { json: JSON.stringify(result) };
@@ -103,10 +106,12 @@ export function registerAuditStageTools(
                     type: 'object',
                     properties: {
                         publication: {
-                            type: 'object',
+                            oneOf: [
+                                { type: 'object', additionalProperties: true },
+                                { type: 'string' },
+                            ],
                             description:
                                 '{ findings: Array<{subjectId, title, priority, kind, repairPlan, ...}>, coverage: string[], requirements?: string[], history?: string[], reviewedFindings?: Array<{findingId, status, reason?}> }',
-                            additionalProperties: true,
                         },
                     },
                     required: ['publication'],
@@ -119,7 +124,7 @@ export function registerAuditStageTools(
                     const { runtime, sessionId } = owner(context);
                     const result = await runtime.publishAuditStages(
                         sessionId,
-                        parse(args['publication']),
+                        parse(args['publication'], 512 * 1024),
                         context.signal,
                     );
                     return { json: JSON.stringify(result) };

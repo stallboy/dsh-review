@@ -415,6 +415,12 @@ export async function gitMergePatchFromBase(params: {
                 detail: '读取冲突索引退出后无法确认进程树完全停止，已保留现场',
             };
         }
+        if (unmergedRes.code !== 0 || unmergedRes.truncated) {
+            return {
+                status: 'unavailable',
+                detail: `读取合并冲突索引失败：${unmergedRes.truncated ? '输出超过 8 MiB 上限被截断' : tailLines(describeProcess(unmergedRes), 80)}`,
+            };
+        }
         const conflictPaths = [
             ...new Set(
                 unmergedRes.stdout

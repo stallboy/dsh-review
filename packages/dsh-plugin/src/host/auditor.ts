@@ -92,6 +92,26 @@ export interface HeadlessAuditDeps {
 
 export type ProductionAuditStageChannel = Awaited<ReturnType<typeof openAuditStageChannel>>;
 
+function parseStageJsonParam(value: unknown, field: string, maxBytes: number): unknown {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+        return value;
+    }
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (!trimmed || trimmed.length > maxBytes) {
+            throw new Error(`阶段工具参数 ${field} 必须是非空 JSON 对象或不超过上限的 JSON 字符串`);
+        }
+        try {
+            return JSON.parse(trimmed);
+        } catch (error) {
+            throw new Error(
+                `阶段工具参数 ${field} JSON 解析失败：${error instanceof Error ? error.message : String(error)}`,
+            );
+        }
+    }
+    return value;
+}
+
 /**
  * 生产环境统一阶段回环通道装配（AC-SELF-TEST-01 / AC-HARNESS-READ）：
  * 由 headless 总调度、手动审查阶段入口与节点审查流程自检共同调用，单一归属路由 runAuditStage / queryAuditHistory / publishAuditArtifacts，彻底消除私有通道分叉。
@@ -107,12 +127,15 @@ export async function openProductionAuditStageChannel(
             return session.runStage(
                 input['stage'] as AuditStage,
                 (input['runner'] as AuditExecutor | undefined) ?? 'dsh-subagent',
-                input['task'],
+                parseStageJsonParam(input['task'], 'task', 128 * 1024),
                 reqSignal,
             );
         }
         if (op === 'publishAuditArtifacts') {
-            return session.publish(input['publication'], reqSignal);
+            return session.publish(
+                parseStageJsonParam(input['publication'], 'publication', 512 * 1024),
+                reqSignal,
+            );
         }
         if (op === 'queryAuditHistory') {
             const { operation: _op, ...queryFields } = input;

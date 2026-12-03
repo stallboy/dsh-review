@@ -480,7 +480,7 @@ export class GitAdapter implements VcsAdapter {
         const target = toRepoRelative(relPath);
         if (target.length === 0) return null;
         const result = await git(this.root, ['show', `${rev}:${target}`]);
-        return result.code === 0 ? result.stdout : null;
+        return result.code === 0 && !result.truncated ? result.stdout : null;
     }
 
     async getBlobHashAt(revision: string, relPath: string): Promise<string | null> {
@@ -1056,6 +1056,12 @@ export class GitAdapter implements VcsAdapter {
         await git(this.root, ['--literal-pathspecs', 'reset', '-q', '--', ...rel]).catch(
             () => undefined,
         );
+        if (diff.processTreeStopped === false) {
+            throw new Error(`导出工作区 diff 退出后无法确认进程树完全停止：${describeProcess(diff)}`);
+        }
+        if (diff.truncated) {
+            throw new Error('导出工作区 diff 输出超过 8 MiB 上限被截断，拒绝消费不完整补丁');
+        }
         if (diff.code !== 0) throw new Error(`导出工作区 diff 失败：${describeProcess(diff)}`);
         return diff.stdout;
     }
@@ -1330,10 +1336,12 @@ export class GitAdapter implements VcsAdapter {
         }
         const fail = async (errorOutput: string): Promise<CommitResult> => {
             // 回退本次暂存范围，保留范围外原先存在的索引条目。
-            await git(this.root, ['reset', '-q', '--', ...allowed]).catch(() => undefined);
+            await git(this.root, ['--literal-pathspecs', 'reset', '-q', '--', ...allowed]).catch(
+                () => undefined,
+            );
             return { success: false, commitRevision: null, outOfDate: false, errorOutput };
         };
-        const add = await git(this.root, ['add', '-A', '--', ...allowed]);
+        const add = await git(this.root, ['--literal-pathspecs', 'add', '-A', '--', ...allowed]);
         if (add.processTreeStopped === false) {
             return {
                 success: false,
@@ -1364,8 +1372,10 @@ export class GitAdapter implements VcsAdapter {
                 ? git(this.root, ['diff-tree', '-r', ...args, input.gitTarget.base, tree])
                 : git(this.root, ['diff', '--cached', ...args]);
         const stagedChanged = await stagedDiff(['--name-status', '-z']);
-        if (stagedChanged.code !== 0) {
-            return fail(`无法读取暂存区，拒绝提交：${describeProcess(stagedChanged)}`);
+        if (stagedChanged.code !== 0 || stagedChanged.truncated) {
+            return fail(
+                `无法读取完整暂存区，拒绝提交：${stagedChanged.truncated ? '输出超过 8 MiB 上限被截断' : describeProcess(stagedChanged)}`,
+            );
         }
         const changedEntries = parseStagedNameStatusZ(stagedChanged.stdout);
         const stagedPaths = changedEntries.flatMap((entry) =>
@@ -1384,9 +1394,10 @@ export class GitAdapter implements VcsAdapter {
             );
         }
         const [indexResult, verifiedTree, commitConfigRes] = await Promise.all([
-            git(this.root, ['ls-files', '-s', '-z', '--', ...allowed]),
+            git(this.root, ['--literal-pathspecs', 'ls-files', '-s', '-z', '--', ...allowed]),
             tree
                 ? git(this.root, [
+                      '--literal-pathspecs',
                       'ls-tree',
                       '-rz',
                       '--format=%(objectmode) %(objectname) 0%x09%(path)',
@@ -1403,11 +1414,15 @@ export class GitAdapter implements VcsAdapter {
                       gpgSign: false,
                   }),
         ]);
-        if (indexResult.code !== 0) {
-            return fail(`无法读取索引，拒绝提交：${describeProcess(indexResult)}`);
+        if (indexResult.code !== 0 || indexResult.truncated) {
+            return fail(
+                `无法读取完整索引，拒绝提交：${indexResult.truncated ? '输出超过 8 MiB 上限被截断' : describeProcess(indexResult)}`,
+            );
         }
-        if (verifiedTree && verifiedTree.code !== 0)
-            return fail(`无法核对审批提交树：${describeProcess(verifiedTree)}`);
+        if (verifiedTree && (verifiedTree.code !== 0 || verifiedTree.truncated))
+            return fail(
+                `无法核对完整审批提交树：${verifiedTree.truncated ? '输出超过 8 MiB 上限被截断' : describeProcess(verifiedTree)}`,
+            );
         if ('error' in commitConfigRes) {
             return fail(`无法读取 Git 提交配置：${commitConfigRes.error}`);
         }
@@ -1474,10 +1489,23 @@ export class GitAdapter implements VcsAdapter {
             };
         }
         const restorePreparation = async (): Promise<void> => {
-            const current = await git(this.root, ['ls-files', '-s', '-z', '--', ...allowed]);
-            if (current.code !== 0 || current.stdout !== indexResult.stdout)
+            const current = await git(this.root, [
+                '--literal-pathspecs',
+                'ls-files',
+                '-s',
+                '-z',
+                '--',
+                ...allowed,
+            ]);
+            if (current.code !== 0 || current.truncated || current.stdout !== indexResult.stdout)
                 throw new Error('提交失败后本轮暂存项发生变化');
-            const restored = await git(this.root, ['reset', '-q', '--', ...allowed]);
+            const restored = await git(this.root, [
+                '--literal-pathspecs',
+                'reset',
+                '-q',
+                '--',
+                ...allowed,
+            ]);
             if (restored.code !== 0)
                 throw new Error(`无法撤销本轮暂存项：${describeProcess(restored)}`);
         };

@@ -241,10 +241,7 @@ async function verifyAndCommitModeBProposal(params: {
     if (newPatch) {
         newPatchAbs = path.join(localCandidate.dirPath, newPatch.patch);
         newPatchRel = `.ai-review/${id}/${newPatch.patch}`;
-        const check = await runtime.vcs.checkPatch(newPatchAbs);
-        if (!check.ok) {
-            errors.push(`新补丁 ${newPatch.patch} 只读应用预检失败：${check.message}`);
-        }
+        // I12：先经受控句柄读取并校验非符号链接与路径包含，再交给 VCS 只读预检，防止 checkPatch 跟随仓外符号链接。
         const patchRead = await auditFiles(runtime.root, {
             op: 'read',
             paths: [newPatchRel],
@@ -260,6 +257,10 @@ async function verifyAndCommitModeBProposal(params: {
             }
             if (parsedNewPatch.unsafeModes.length > 0) {
                 errors.push(`新补丁包含禁止的文件模式（${parsedNewPatch.unsafeModes.join(', ')}）`);
+            }
+            const check = await runtime.vcs.checkPatch(newPatchAbs);
+            if (!check.ok) {
+                errors.push(`新补丁 ${newPatch.patch} 只读应用预检失败：${check.message}`);
             }
         }
     }

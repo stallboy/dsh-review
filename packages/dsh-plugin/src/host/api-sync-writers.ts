@@ -341,6 +341,22 @@ export async function handleComment(
     }
 
     const isGeneral = !file && line === 0;
+    // SPEC §6.1 / §6.3：单条评论启用 autoFix 时必须显式指定有效 optionId 与 patchId，不静默猜测目标方案。
+    if (body['autoFix'] === true) {
+        if (!selection) {
+            throw new ApiError(400, 'bad_request', 'autoFix 必须显式指定 optionId 与 patchId');
+        }
+        const matchedOption = detail.candidate.meta.options.find(
+            (opt) => opt.id === selection.optionId && opt.currentPatch === selection.patchId,
+        );
+        if (!matchedOption) {
+            throw new ApiError(
+                409,
+                'conflict',
+                `autoFix 目标方案 ${selection.optionId}#${String(selection.patchId)} 不是当前有效补丁`,
+            );
+        }
+    }
     // 总体评论启用 autoFix 时允许在请求顶层指定目标方案（仅用于触发修订，不绑定到总体评论本身）。
     const commentSelection = isGeneral && body['autoFix'] === true ? undefined : selection;
     const backupText = await readSharedBackupText(runtime, detail.candidate, source);
@@ -372,33 +388,21 @@ export async function handleComment(
 
     let job: JobRecord | undefined;
     let autoFixError: string | undefined;
-    if (body['autoFix'] === true) {
-        const targetSelection =
-            selection ??
-            (updated.meta.options.length === 1
-                ? {
-                      optionId: updated.meta.options[0]!.id,
-                      patchId: updated.meta.options[0]!.currentPatch,
-                  }
-                : undefined);
-        if (!targetSelection) {
-            autoFixError = 'autoFix 必须显式指定 optionId 与 patchId';
-        } else {
-            try {
-                job = await host.startAiFixJob(
-                    runtime,
-                    id,
-                    {
-                        expectedRevision: updated.meta.recordRevision,
-                        expectedOwner: updated.meta.owner,
-                        expectedUpdatedAt: updated.meta.updatedAt,
-                    },
-                    targetSelection,
-                    'revise',
-                );
-            } catch (error) {
-                autoFixError = error instanceof Error ? error.message : String(error);
-            }
+    if (body['autoFix'] === true && selection) {
+        try {
+            job = await host.startAiFixJob(
+                runtime,
+                id,
+                {
+                    expectedRevision: updated.meta.recordRevision,
+                    expectedOwner: updated.meta.owner,
+                    expectedUpdatedAt: updated.meta.updatedAt,
+                },
+                selection,
+                'revise',
+            );
+        } catch (error) {
+            autoFixError = error instanceof Error ? error.message : String(error);
         }
     }
 

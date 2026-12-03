@@ -786,6 +786,7 @@ export function apply(ctx: HostContext): void {
         managed = await loadManagedNode(
             resolveCredential,
             (error) => {
+                connection.attachStaticManaged(managed, error.message);
                 debugLog('host', '静态托管中央连接异常', { error: error.message }, pluginDir);
                 logger?.warn(`dsh-code-review: 中央连接异常：${error.message}`);
             },
@@ -796,6 +797,7 @@ export function apply(ctx: HostContext): void {
             return;
         }
         if (managed) {
+            connection.attachStaticManaged(managed);
             debugLog('host', '静态托管节点已启动', undefined, pluginDir);
             logger?.info('dsh-code-review: 静态托管节点已启动');
         }

@@ -1716,6 +1716,7 @@ export class AuditStageSession {
                         taskId,
                         reason: 'invalid_output',
                         diagnostic: 'verify verdict 非法',
+                        circuitOpenRunners: [...this.failedRunners.keys()],
                         clock: this.buildClock(),
                     };
                 }
@@ -1791,6 +1792,7 @@ export class AuditStageSession {
                     taskId,
                     reason: 'invalid_output',
                     diagnostic: 'verify verdict 非法',
+                    circuitOpenRunners: [...this.failedRunners.keys()],
                     clock: this.buildClock(),
                 };
             }
@@ -1938,7 +1940,7 @@ export class AuditStageSession {
                                 ...(s.suggestedOptionId
                                     ? { suggestedOptionId: s.suggestedOptionId }
                                     : {}),
-                                suggestedPatchFile: `${artifactRel}/${suggestedOptionId}.patch`,
+                                suggestedPatchFile: `${artifactRel}/${String(idx + 1)}-${s.subjectId.replace(/[^a-z0-9._-]/gi, '_')}-${suggestedOptionId}.patch`,
                                 existingIssue: this.formatExistingIssueContext(s),
                             };
                         }),
@@ -2117,6 +2119,8 @@ export class AuditStageSession {
                     taskId,
                     reason: itemResult.reason,
                     diagnostic: itemResult.diagnostic,
+                    circuitOpenRunners: [...this.failedRunners.keys()],
+                    clock: this.buildClock(),
                 };
             }
             if (itemResult.status === 'blocked') {
