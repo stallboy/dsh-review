@@ -194,6 +194,16 @@ export class Commands {
                 throw new CentralError(409, 'conflict', '节点尚未声明审查流程自检能力');
             }
             if (
+                (input.operation === 'comments' || input.operation === 'comments-batch') &&
+                payload.autoFix === true
+            ) {
+                throw new CentralError(
+                    422,
+                    'bad_request',
+                    'comments/comments-batch 不支持 autoFix，请先提交评论，再单独发起 ai-fix',
+                );
+            }
+            if (
                 input.operation === 'takeover' &&
                 'owner' in payload &&
                 payload.owner !== undefined

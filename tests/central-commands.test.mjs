@@ -92,6 +92,65 @@ describe('central-commands', { concurrency: testConcurrency(4) }, () => {
         );
     });
 
+    test('中央前置拒绝 comments 与 comments-batch 的 autoFix: true', async (t) => {
+        const { app, headers } = await setupCentral(t);
+        const node = await registerNode(app);
+        const project = await bindProject(app, headers, node);
+        const url = `/api/v1/projects/${project.projectId}/commands`;
+        const guard = {
+            expectedRevision: 1,
+            expectedOwner: '审核者甲',
+            expectedUpdatedAt: '2026-11-16T06:00:00.000Z',
+        };
+        for (const [operation, payload] of [
+            [
+                'comments',
+                {
+                    id: '2026-11/fix-retry',
+                    content: '请补充边界测试',
+                    optionId: 'opt-a',
+                    patchId: 1,
+                    autoFix: true,
+                },
+            ],
+            [
+                'comments-batch',
+                {
+                    id: '2026-11/fix-retry',
+                    optionId: 'opt-a',
+                    patchId: 1,
+                    autoFix: true,
+                    comments: [{ content: '请补充边界测试' }],
+                },
+            ],
+        ]) {
+            const response = await app.inject({
+                method: 'POST',
+                url,
+                headers,
+                payload: {
+                    operation,
+                    idempotencyKey: `autofix-${operation}`,
+                    guard,
+                    payload,
+                },
+            });
+            assert.equal(response.statusCode, 422, `${operation}: ${response.body}`);
+            assert.equal(response.json().error.code, 'bad_request');
+        }
+        assert.deepEqual(
+            (
+                await app.inject({
+                    method: 'POST',
+                    url: '/node-api/v1/commands/poll',
+                    headers: node.headers,
+                    payload: { instanceId: node.instanceId },
+                })
+            ).json().commands,
+            [],
+        );
+    });
+
     test('中央支持 reviewers-init 与 schema_version 1 审查指令且无需旧版能力标志', async (t) => {
         const { app, headers } = await setupCentral(t);
         const node = await registerNode(app, 'node-v1', 'workspace-v1', { auditSelfTest: true });

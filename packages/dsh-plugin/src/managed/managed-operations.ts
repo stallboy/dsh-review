@@ -655,7 +655,8 @@ export class ManagedOperations {
                 outcome: {
                     status: 'ABORTED',
                     reason: 'STATE_CONFLICT',
-                    message: '托管模式请先提交评论，再单独启动 AI 修复',
+                    message:
+                        'comments/comments-batch 不支持 autoFix，请先提交评论，再单独发起 ai-fix',
                 },
                 delivery: { state: 'not_required' },
             };

@@ -212,7 +212,7 @@ test('API queue filters items but keeps owner-wide status counts', async () => {
     assert.deepEqual(all.errors, []);
 });
 
-test('API chains an overall comment into an AI fix job', async () => {
+test('API rejects autoFix on comments and runs ai-fix explicitly after comment', async () => {
     const root = await createGitFixture();
     const baseRevision = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
     await writeQueueCandidate(root, 'pending-one', 'open', baseRevision);
@@ -221,7 +221,7 @@ test('API chains an overall comment into an AI fix job', async () => {
     const server = await startApi(root, {}, { runner: 'manual' });
     servers.push(server);
 
-    const response = await getJson(`${server.base}/comments`, {
+    const rejectedSingle = await fetch(`${server.base}/comments`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -235,10 +235,54 @@ test('API chains an overall comment into an AI fix job', async () => {
             autoFix: true,
         }),
     });
-    assert.ok(response.job, response.autoFixError ?? '没有启动 AI 修复 job');
-    assert.equal(response.job.type, 'ai_fix');
+    assert.equal(rejectedSingle.status, 422);
 
-    const job = await waitForJob(server.base, response.job.id);
+    const rejectedBatch = await fetch(`${server.base}/comments/batch`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+            id: '2026-10/pending-one',
+            expectedRevision: 1,
+            expectedOwner: 'tester',
+            expectedUpdatedAt: '2026-10-31T20:00:00+08:00',
+            optionId: 'opt-a',
+            patchId: 1,
+            autoFix: true,
+            comments: [{ content: '请补充边界测试' }],
+        }),
+    });
+    assert.equal(rejectedBatch.status, 422);
+
+    const commented = await getJson(`${server.base}/comments`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+            id: '2026-10/pending-one',
+            expectedRevision: 1,
+            expectedOwner: 'tester',
+            expectedUpdatedAt: '2026-10-31T20:00:00+08:00',
+            content: '请补充边界测试',
+        }),
+    });
+    assert.equal(commented.job, undefined);
+    assert.equal(commented.autoFixError, undefined);
+    assert.equal(commented.candidate.meta.recordRevision, 2);
+
+    const aiFix = await getJson(`${server.base}/ai-fix`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+            id: '2026-10/pending-one',
+            expectedRevision: commented.candidate.meta.recordRevision,
+            expectedOwner: 'tester',
+            expectedUpdatedAt: commented.candidate.meta.updatedAt,
+            optionId: 'opt-a',
+            patchId: 1,
+        }),
+    });
+    assert.equal(aiFix.job.type, 'ai_fix');
+
+    const job = await waitForJob(server.base, aiFix.job.id);
     assert.equal(job.status, 'succeeded', job.error ?? '');
     assert.equal(job.result.status, 'MANUAL_REQUIRED', JSON.stringify(job.result));
     assert.match(job.result.prompt, /请补充边界测试/);
@@ -249,19 +293,4 @@ test('API chains an overall comment into an AI fix job', async () => {
     assert.equal(detail.candidate.meta.status, 'open');
     assert.equal(detail.candidate.meta.comments.length, 1);
     assert.equal(detail.candidate.meta.recordRevision, 2);
-
-    const plain = await getJson(`${server.base}/comments`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-            id: '2026-10/pending-one',
-            expectedRevision: detail.candidate.meta.recordRevision,
-            expectedOwner: 'tester',
-            expectedUpdatedAt: detail.candidate.meta.updatedAt,
-            content: '只记一条意见',
-            autoFix: false,
-        }),
-    });
-    assert.equal(plain.job, undefined);
-    assert.equal(plain.autoFixError, undefined);
 });

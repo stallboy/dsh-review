@@ -32,7 +32,6 @@ import {
     type CommentAnchor,
     type CommentSide,
     type CommentStatus,
-    type JobRecord,
     type ReviewCandidate,
 } from './types.js';
 
@@ -288,6 +287,13 @@ export async function handleComment(
     const guard = guardFrom(body);
     const content = stringField(body, 'content').trim();
     if (!content) throw new ApiError(422, 'bad_request', '评论内容不能为空');
+    if (body['autoFix'] === true) {
+        throw new ApiError(
+            422,
+            'bad_request',
+            'comments 不支持 autoFix，请先提交评论，再单独发起 ai-fix',
+        );
+    }
 
     const runtime = await host.runtimeFor(url);
     const actor = await host.ownerFor(runtime.root);
@@ -340,25 +346,6 @@ export async function handleComment(
         }
     }
 
-    const isGeneral = !file && line === 0;
-    // SPEC §6.1 / §6.3：单条评论启用 autoFix 时必须显式指定有效 optionId 与 patchId，不静默猜测目标方案。
-    if (body['autoFix'] === true) {
-        if (!selection) {
-            throw new ApiError(400, 'bad_request', 'autoFix 必须显式指定 optionId 与 patchId');
-        }
-        const matchedOption = detail.candidate.meta.options.find(
-            (opt) => opt.id === selection.optionId && opt.currentPatch === selection.patchId,
-        );
-        if (!matchedOption) {
-            throw new ApiError(
-                409,
-                'conflict',
-                `autoFix 目标方案 ${selection.optionId}#${String(selection.patchId)} 不是当前有效补丁`,
-            );
-        }
-    }
-    // 总体评论启用 autoFix 时允许在请求顶层指定目标方案（仅用于触发修订，不绑定到总体评论本身）。
-    const commentSelection = isGeneral && body['autoFix'] === true ? undefined : selection;
     const backupText = await readSharedBackupText(runtime, detail.candidate, source);
     const { candidate: updated, comment } = await runtime.store.addComment(
         id,
@@ -367,9 +354,7 @@ export async function handleComment(
             author: actor,
             content,
             ...(rawRevision !== undefined ? { revision: rawRevision } : {}),
-            ...(commentSelection
-                ? { optionId: commentSelection.optionId, patchId: commentSelection.patchId }
-                : {}),
+            ...(selection ? { optionId: selection.optionId, patchId: selection.patchId } : {}),
             ...(file ? { file } : {}),
             ...(line > 0 ? { line } : {}),
             ...(side ? { side } : {}),
@@ -386,32 +371,10 @@ export async function handleComment(
         `review(${id}): 新增审核意见 ${comment.id} [skip ci]`,
     );
 
-    let job: JobRecord | undefined;
-    let autoFixError: string | undefined;
-    if (body['autoFix'] === true && selection) {
-        try {
-            job = await host.startAiFixJob(
-                runtime,
-                id,
-                {
-                    expectedRevision: updated.meta.recordRevision,
-                    expectedOwner: updated.meta.owner,
-                    expectedUpdatedAt: updated.meta.updatedAt,
-                },
-                selection,
-                'revise',
-            );
-        } catch (error) {
-            autoFixError = error instanceof Error ? error.message : String(error);
-        }
-    }
-
     sendJson(res, 200, {
         candidate: updated,
         comment,
         commit: { success: true, commitRevision },
-        ...(job ? { job } : {}),
-        ...(autoFixError ? { autoFixError } : {}),
     });
 }
 
@@ -428,14 +391,14 @@ export async function handleCommentsBatch(
     if (!Array.isArray(body['comments']) || body['comments'].length === 0) {
         throw new ApiError(400, 'bad_request', 'comments 必须是非空数组');
     }
-    const topSelection = selectionFrom(body);
-    if (body['autoFix'] === true && !topSelection) {
+    if (body['autoFix'] === true) {
         throw new ApiError(
-            400,
+            422,
             'bad_request',
-            '批量评论启用 autoFix 时顶层必须显式提供 optionId 与 patchId',
+            'comments-batch 不支持 autoFix，请先提交评论，再单独发起 ai-fix',
         );
     }
+    const topSelection = selectionFrom(body);
 
     const runtime = await host.runtimeFor(url);
     const actor = await host.ownerFor(runtime.root);
@@ -529,32 +492,10 @@ export async function handleCommentsBatch(
         `review(${id}): 批量新增 ${String(added.length)} 条审核意见 [skip ci]`,
     );
 
-    let job: JobRecord | undefined;
-    let autoFixError: string | undefined;
-    if (body['autoFix'] === true && topSelection) {
-        try {
-            job = await host.startAiFixJob(
-                runtime,
-                id,
-                {
-                    expectedRevision: updated.meta.recordRevision,
-                    expectedOwner: updated.meta.owner,
-                    expectedUpdatedAt: updated.meta.updatedAt,
-                },
-                topSelection,
-                'revise',
-            );
-        } catch (error) {
-            autoFixError = error instanceof Error ? error.message : String(error);
-        }
-    }
-
     sendJson(res, 200, {
         candidate: updated,
         comments: added,
         commit: { success: true, commitRevision },
-        ...(job ? { job } : {}),
-        ...(autoFixError ? { autoFixError } : {}),
     });
 }
 
