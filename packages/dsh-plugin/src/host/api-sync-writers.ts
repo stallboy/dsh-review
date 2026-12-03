@@ -1,10 +1,9 @@
 /**
  * 同步写接口处理器：
- * 承载设置、reviewers.yml 初始化、评论/状态/接手/恢复/人工处置与工作区同步，
+ * 承载评论/状态/派发接管/人工处置与工作区同步，
  * 以及共享的三分支提交恢复与负责人/行号校验原语。
  */
 
-import { existsSync } from 'node:fs';
 import {
     guardFrom,
     isAnchor,
@@ -23,7 +22,6 @@ import { auditFiles } from './audit-files.js';
 import { commitWithThreeBranchRecovery } from './commit-recovery.js';
 import { buildFindingView, parseDecisionRequest } from './issue-review.js';
 import { anchorFromPatch } from './patch.js';
-import { loadReviewers, reviewersPath, serializeInitialReviewers } from './reviewers.js';
 import type { SharedCandidateSource } from './shared-facts.js';
 import type { AddCommentInput } from './store.js';
 import { gitBlobHash } from './vcs.js';
@@ -165,116 +163,6 @@ async function resolveAnchorForInlineComment(
     return undefined;
 }
 
-/** POST /reviewers/init — 工作区干净且 reviewers.yml 不存在时初始化并原子提交。 */
-export async function handleReviewersInit(
-    host: ApiHost,
-    req: ApiRequest,
-    res: ApiResponse,
-    url: URL,
-): Promise<void> {
-    const body = await readJson(req);
-    const runtime = await host.runtimeFor(url);
-    const actor = await host.ownerFor(runtime.root);
-    const requestedOwner = stringField(body, 'defaultOwner').trim() || actor;
-    if (!requestedOwner) {
-        throw new ApiError(
-            422,
-            'bad_request',
-            '无法确定默认负责人，请传入非空 defaultOwner 或先配置 owner',
-        );
-    }
-
-    const source = await sharedSourceFor(runtime);
-    const sharedText = source ? await source.readReviewersText().catch(() => null) : null;
-    const diskPath = reviewersPath(runtime.root);
-    if (sharedText !== null || existsSync(diskPath)) {
-        throw new ApiError(409, 'conflict', '.ai-review/reviewers.yml 已存在，不能重复初始化');
-    }
-
-    const clean = await runtime.vcs.ensureCleanWorkspace();
-    if (!clean.clean) {
-        throw new ApiError(
-            409,
-            'conflict',
-            `初始化 reviewers.yml 前业务工作区必须干净：${clean.message}`,
-        );
-    }
-
-    const content = serializeInitialReviewers(requestedOwner);
-    const relPath = '.ai-review/reviewers.yml';
-    await auditFiles(runtime.root, {
-        op: 'write',
-        paths: [relPath],
-        text: content,
-        createExclusive: true,
-    });
-    const writtenSnapshot = await auditFiles(runtime.root, {
-        op: 'snapshot',
-        paths: [relPath],
-    });
-    const writtenEntries = writtenSnapshot.entries ?? [];
-
-    const expectedBlob = gitBlobHash(Buffer.from(content, 'utf8'));
-    await host.recoveryStore.beginWriteWindow(runtime.root, {
-        kind: 'commit',
-        reason: 'REVIEWERS_INIT_COMMIT',
-        detail: '初始化 reviewers.yml',
-    });
-    let commitOutcome;
-    try {
-        commitOutcome = await commitWithThreeBranchRecovery({
-            vcs: runtime.vcs,
-            probePaths: [relPath],
-            commitInput: {
-                message: `review: 初始化 reviewers.yml（default_owner: ${requestedOwner}） [skip ci]`,
-                paths: [relPath],
-                verifyEntries: [{ path: relPath, blobHash: expectedBlob }],
-            },
-            verifyOnProbeChange: async (probeAfter) => {
-                const committedText = await runtime.vcs
-                    .readFileAt(probeAfter, relPath)
-                    .catch(() => null);
-                return committedText !== null && gitBlobHash(committedText) === expectedBlob;
-            },
-            restoreOnProvenNotCommitted: async () => {
-                await auditFiles(runtime.root, {
-                    op: 'remove',
-                    paths: [relPath],
-                    entries: writtenEntries,
-                });
-            },
-            recoveryStore: host.recoveryStore,
-            recoveryContext: { repoRoot: runtime.root, kind: 'commit' },
-        });
-    } finally {
-        await host.recoveryStore.finishWriteWindow(runtime.root).catch(() => undefined);
-    }
-
-    if (commitOutcome.status === 'recovery_required') {
-        throw new ApiError(
-            409,
-            'conflict',
-            `提交 reviewers.yml 结果不明，现场保留：${commitOutcome.detail}`,
-            {
-                status: 'RECOVERY_REQUIRED',
-                reason: commitOutcome.reason,
-                detail: commitOutcome.detail,
-            },
-        );
-    }
-    if (commitOutcome.status === 'failed_restored') {
-        throw new ApiError(
-            409,
-            'conflict',
-            `提交 reviewers.yml 失败：${commitOutcome.errorOutput}`,
-        );
-    }
-
-    const commitRevision = commitOutcome.commitRevision;
-    const config = await loadReviewers(runtime.root);
-    sendJson(res, 200, { config, commitRevision });
-}
-
 export async function handleComment(
     host: ApiHost,
     req: ApiRequest,
@@ -302,7 +190,7 @@ export async function handleComment(
     if (detail.candidate.parseError)
         throw new ApiError(409, 'conflict', `问题记录损坏：${detail.candidate.parseError}`);
     runtime.store.checkGuard(detail.candidate.meta, guard);
-    assertOwner(detail.candidate.meta.owner, actor, '提交审核意见');
+    // G8：意见评论对所有已认证评审用户开放（记录真实 author: actor），处理与状态流转仍仅限当前 Owner。
 
     const file = stringField(body, 'file').trim();
     const line = parseCommentLine(body['line']);
@@ -407,7 +295,7 @@ export async function handleCommentsBatch(
     if (detail.candidate.parseError)
         throw new ApiError(409, 'conflict', `问题记录损坏：${detail.candidate.parseError}`);
     runtime.store.checkGuard(detail.candidate.meta, guard);
-    assertOwner(detail.candidate.meta.owner, actor, '批量提交审核意见');
+    // G8：批量意见评论对所有已认证评审用户开放（记录真实 author: actor）。
 
     const inputs: AddCommentInput[] = [];
     for (const rawItem of body['comments']) {
@@ -554,12 +442,28 @@ export async function handleTakeover(
 
     const runtime = await host.runtimeFor(url);
     const actor = await host.ownerFor(runtime.root);
-    const targetOwner = stringField(body, 'owner').trim() || actor;
+    const requestedOwner = stringField(body, 'owner').trim();
+    const targetOwner = requestedOwner || actor;
     const source = await sharedSourceFor(runtime);
     const detail = await runtime.store.get(id, null, source);
     if (detail.candidate.parseError)
         throw new ApiError(409, 'conflict', `问题记录损坏：${detail.candidate.parseError}`);
     runtime.store.checkGuard(detail.candidate.meta, guard);
+    if (detail.candidate.meta.status === 'closed') {
+        throw new ApiError(409, 'conflict', '已关闭的问题不能变更负责人');
+    }
+    const currentOwner = detail.candidate.meta.owner;
+    // G8 / AC-ROUTING-01：Owner 可主动派发给任意已登记成员；非 Owner 仅允许接管给自己，严禁转派给第三方。
+    if (actor !== currentOwner && targetOwner !== actor) {
+        throw new ApiError(
+            403,
+            'forbidden',
+            `仅当前共享负责人 ${currentOwner} 可将问题派发给其他成员（非负责人仅可接管给自己，当前操作者：${actor}）`,
+        );
+    }
+    if (targetOwner === currentOwner) {
+        throw new ApiError(422, 'bad_request', `问题当前负责人已是 ${currentOwner}，无需重复变更`);
+    }
 
     const backupText = await readSharedBackupText(runtime, detail.candidate, source);
     const updated = await runtime.store.takeover(id, guard, targetOwner, source);

@@ -8,9 +8,9 @@ import {
 } from '../packages/dsh-plugin/dist/host/frontmatter.js';
 import {
     DEFAULT_REJECTION_MEMORY_DAYS,
+    DEFAULT_STALE_DAYS,
     loadReviewers,
     reviewersPath,
-    serializeInitialReviewers,
 } from '../packages/dsh-plugin/dist/host/reviewers.js';
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -218,8 +218,15 @@ test('P1: 旧 schema_version 或缺少必填顶层字段必须报错，不得静
     assert.throws(() => parseReviewMarkdown(withoutOptions), /options/);
 });
 
-test('P1: reviewers.yml 解析配置（忽略废弃 max_anti_patterns，含 stale_days / rejection_memory_days 与初始化模板）', async () => {
+test('P1: reviewers.yml 为纯可选配置（缺失取默认值，历史 default_owner/rules/max_anti_patterns 静默忽略）', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-p1-reviewers-'));
+    const missing = await loadReviewers(root);
+    assert.equal(missing.exists, false);
+    assert.equal(missing.valid, true);
+    assert.equal(missing.staleDays, DEFAULT_STALE_DAYS);
+    assert.equal(missing.rejectionMemoryDays, DEFAULT_REJECTION_MEMORY_DAYS);
+    assert.deepEqual(missing.errors, []);
+
     await mkdir(path.join(root, '.ai-review'), { recursive: true });
     await writeFile(
         reviewersPath(root),
@@ -237,15 +244,11 @@ test('P1: reviewers.yml 解析配置（忽略废弃 max_anti_patterns，含 stal
         'utf8',
     );
     const config = await loadReviewers(root);
+    assert.equal(config.exists, true);
     assert.equal(config.valid, true, JSON.stringify(config.errors));
-    assert.equal(config.defaultOwner, 'zhangsan');
     assert.equal(config.staleDays, 14);
     assert.equal(config.rejectionMemoryDays, 45);
+    assert.equal('defaultOwner' in config, false);
+    assert.equal('rules' in config, false);
     assert.equal('maxAntiPatterns' in config, false);
-    const initialYaml = serializeInitialReviewers('alice');
-    assert.equal(initialYaml.includes('max_anti_patterns'), false);
-    await writeFile(reviewersPath(root), initialYaml, 'utf8');
-    const initParsed = await loadReviewers(root);
-    assert.equal(initParsed.defaultOwner, 'alice');
-    assert.equal(initParsed.rejectionMemoryDays, DEFAULT_REJECTION_MEMORY_DAYS);
 });

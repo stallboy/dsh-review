@@ -363,7 +363,7 @@ describe('spec-v1-gaps', { concurrency: testConcurrency(4) }, () => {
         assert.equal(approveAlt.status, 'COMMITTED', JSON.stringify(approveAlt));
     });
 
-    test('AC-ROUTING-01：POST /reviewers/init 要求工作区干净并原子提交，重复初始化返回 409', async (t) => {
+    test('AC-ROUTING-01：废止 /reviewers/init 返回 404，缺失 reviewers.yml 不阻断审查，仅损坏的 reviewers.yml 返回 412', async (t) => {
         const root = await createGitFixture();
         t.after(() => rm(root, { recursive: true, force: true }));
         const api = new ReviewApi({
@@ -373,11 +373,7 @@ describe('spec-v1-gaps', { concurrency: testConcurrency(4) }, () => {
         });
         await api.init();
 
-        // 未初始化前启动审查 412
-        assert.equal((await api.invoke({ method: 'POST', path: '/audit', body: {} })).status, 412);
-
-        // 脏工作区拒绝初始化 409
-        await writeFile(path.join(root, 'src', 'math.js'), '// dirty\n', 'utf8');
+        // 废止的 POST /reviewers/init 不可达（404）
         assert.equal(
             (
                 await api.invoke({
@@ -386,34 +382,21 @@ describe('spec-v1-gaps', { concurrency: testConcurrency(4) }, () => {
                     body: { defaultOwner: 'alice' },
                 })
             ).status,
-            409,
-        );
-        runCommand('git', ['checkout', '--', 'src/math.js'], root);
-
-        // 干净工作区初始化成功并原子提交
-        const ok = await api.invoke({
-            method: 'POST',
-            path: '/reviewers/init',
-            body: { defaultOwner: 'alice' },
-        });
-        assert.equal(ok.status, 200, JSON.stringify(ok.body));
-        assert.ok(ok.body.commitRevision);
-        assert.match(
-            runCommand('git', ['show', 'HEAD:.ai-review/reviewers.yml'], root).stdout,
-            /default_owner: alice/,
+            404,
         );
 
-        // 重复初始化返回 409
-        assert.equal(
-            (
-                await api.invoke({
-                    method: 'POST',
-                    path: '/reviewers/init',
-                    body: { defaultOwner: 'bob' },
-                })
-            ).status,
-            409,
-        );
+        // 缺失 reviewers.yml 时 GET /reviewers 返回有效默认配置且不阻断审查
+        const rev = await api.invoke({ method: 'GET', path: '/reviewers' });
+        assert.equal(rev.status, 200);
+        assert.equal(rev.body.config.exists, false);
+        assert.equal(rev.body.valid, true);
+
+        // 若共享快照中的 reviewers.yml 损坏，则启动审查返回 412
+        await mkdir(path.join(root, '.ai-review'), { recursive: true });
+        await writeFile(path.join(root, '.ai-review', 'reviewers.yml'), 'stale_days: -5\n', 'utf8');
+        runCommand('git', ['add', '.ai-review/reviewers.yml'], root);
+        runCommand('git', ['commit', '-qm', 'broken reviewers'], root);
+        assert.equal((await api.invoke({ method: 'POST', path: '/audit', body: {} })).status, 412);
     });
 
     test('D07 & AC-MEMORY-01：resolveIssueModule 推导真实模块名（不硬编码 audit）且自身合法恢复免重', async (t) => {
@@ -702,8 +685,8 @@ describe('spec-v1-gaps', { concurrency: testConcurrency(4) }, () => {
         assert.equal(badFin.status, 409, JSON.stringify(badFin.body));
     });
 
-    test('SPEC §6.3 / §5.1：.ai-review/ 已存在时 /reviewers/init 正常初始化，且 Git unborn HEAD 不将本地草稿暴露为共享事实', async (t) => {
-        // 1) .ai-review/ 已存在（例如已有空目录）但 reviewers.yml 不存在时，POST /reviewers/init 应成功
+    test('SPEC §6.3 / §5.1：.ai-review/ 已存在无 reviewers.yml 时返回默认有效配置，且 Git unborn HEAD 不将本地草稿暴露为共享事实', async (t) => {
+        // 1) .ai-review/ 已存在（例如已有空目录）但 reviewers.yml 不存在时，GET /reviewers 返回有效默认配置
         const root = await createGitFixture();
         t.after(() => rm(root, { recursive: true, force: true }));
         await mkdir(path.join(root, '.ai-review', 'audits'), { recursive: true });
@@ -722,13 +705,13 @@ describe('spec-v1-gaps', { concurrency: testConcurrency(4) }, () => {
             statePath: path.join(root, '.tmp', 'rev-init-existing-dir.json'),
         });
         await api.init();
-        const initRes = await api.invoke({
-            method: 'POST',
-            path: '/reviewers/init',
-            body: { defaultOwner: 'tester' },
+        const revRes = await api.invoke({
+            method: 'GET',
+            path: '/reviewers',
         });
-        assert.equal(initRes.status, 200, JSON.stringify(initRes.body));
-        assert.equal(initRes.body.config.defaultOwner, 'tester');
+        assert.equal(revRes.status, 200, JSON.stringify(revRes.body));
+        assert.equal(revRes.body.config.exists, false);
+        assert.equal(revRes.body.valid, true);
 
         // 2) Git unborn HEAD（尚无提交）：磁盘未提交 .ai-review 必须标为 localOnly，不进入共享 KPI 且详情 404
         const emptyRoot = await mkdtemp(path.join(os.tmpdir(), 'dcr-unborn-git-'));
@@ -757,7 +740,11 @@ describe('spec-v1-gaps', { concurrency: testConcurrency(4) }, () => {
             statePath: path.join(emptyRoot, '.tmp', 'unborn-state.json'),
         });
         await unbornApi.init();
-        const queueRes = await unbornApi.invoke({ method: 'GET', path: '/queue', query: { owner: '' } });
+        const queueRes = await unbornApi.invoke({
+            method: 'GET',
+            path: '/queue',
+            query: { owner: '' },
+        });
         assert.equal(queueRes.status, 200);
         assert.equal(queueRes.body.counts.open, 0);
         const localItem = queueRes.body.items.find((i) => i.id === '2026-11/unborn-cand');

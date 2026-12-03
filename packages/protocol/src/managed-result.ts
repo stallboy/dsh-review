@@ -91,7 +91,6 @@ const OPERATION_RESULT_RULES: Readonly<Record<Operation, OperationResultRule>> =
     'comment-status': SYNC_WRITE_RULE,
     takeover: SYNC_WRITE_RULE,
     'finding-decision': SYNC_WRITE_RULE,
-    'reviewers-init': SYNC_WRITE_RULE,
     'audit-self-test': {
         allowedStatuses: SELF_TEST_OUTCOME_STATUSES,
         requireCommitStatuses: NO_COMMIT_REQUIRED,

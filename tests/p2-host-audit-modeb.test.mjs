@@ -684,7 +684,6 @@ test('P2-04 / I14：跨轮更新既有 optionId 时完整保留原方案上的�
         x_nested_meta: { note: 'keep-across-rounds' },
     });
 
-    const reviewers = await loadReviewers(root, source);
     const p2Text = patchFixture({ to: 'export const add = (a, b) => a + b; // round2' });
     const built = await buildIssuePublication(root, {
         auditId: '2026-11-02-0001',
@@ -692,7 +691,7 @@ test('P2-04 / I14：跨轮更新既有 optionId 时完整保留原方案上的�
         scope: '.',
         trigger: 'manual',
         previousAudit: null,
-        reviewers,
+        owner: 'tester',
         existingByFindingId: new Map([[loaded.candidate.meta.findingId, loaded.candidate]]),
         existingDirIds: new Set([candidate.id]),
         source,

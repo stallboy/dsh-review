@@ -139,7 +139,7 @@ flowchart TD
 
 ### 2.1 仓库审查与发现分流
 
-每次审查必须绑定明确目标范围（`scope`）、起始业务基线（`base_revision`）与触发方式（`manual` / `scheduled`）。启动前 Host 必须预检 `.ai-review/reviewers.yml` 及有效 `default_owner`（§3.2），配置缺失时在进入 Agent Loop 前直接阻断。
+每次审查必须绑定明确目标范围（`scope`）、起始业务基线（`base_revision`）与触发方式（`manual` / `scheduled`）。所有新发现问题的初始 `owner` 统一归属本次审查的操作者身份（`actor.reviewIdentity`：手动审查为发起审查的用户，定时审查为计划绑定的 `reviewIdentity`）；已有问题始终保留其共享 `review.md.owner`。`.ai-review/reviewers.yml` 为纯可选项目配置（§3.2），缺失时不阻断审查。
 
 审查按以下流水线执行：
 1. **建立地图与初审**：总调度先让初审 Agent 自主阅读构建配置、入口、核心数据流与测试，产出带具体触发场景的问题线索。
@@ -200,7 +200,7 @@ flowchart TD
 
 ```text
 .ai-review/
-├── reviewers.yml                         # 仓库级负责人路由与周期配置（审查前必须有效）
+├── reviewers.yml                         # 可选：仓库级周期与 SVN 影子 Git 配置（缺失时使用默认值）
 ├── YYYY-MM/
 │   └── <slug>/                           # 问题目录 ID：YYYY-MM/<slug>
 │       ├── review.md                     # 该问题唯一权威事实源（schema_version: 1）
@@ -219,14 +219,9 @@ flowchart TD
 - **路径规则**：所有路径均为仓库相对正斜杠路径，禁止绝对路径、反斜杠、`..` 穿越与符号链接逃逸。
 - **非规范残留目录处理**：队列扫描仅识别 `reviewers.yml`、`YYYY-MM/<slug>/` 与 `audits/<audit_id>/`；若仓库中存在非规范目录或开发期遗留文件（如 `.ai-review/findings/`），读模型在 `errors` 中输出诊断提示用户手动清理，不参与共享流程且不阻断合法问题。
 
-### 3.2 `reviewers.yml`
+### 3.2 `reviewers.yml`（可选）与初始归属规则
 
 ```yaml
-default_owner: zhangsan
-rules:
-  - owner: zhangsan
-    paths: ["internal/net/**"]
-    tags: [net, concurrency]
 stale_days: 14
 rejection_memory_days: 30
 shadow_git:
@@ -236,19 +231,16 @@ shadow_git:
 
 | 字段 | 必填 | 类型与默认值 | 契约 |
 | --- | --- | --- | --- |
-| `default_owner` | 是 | 非空 string | 无规则命中时的默认负责人。启动审查前 Host 必须核验文件存在且 `default_owner` 有效；缺失时前置阻断（412 `not_configured`）并给出配置引导（UI 可调用 §6.3 `POST /reviewers/init` 用当前操作者一键初始化），严禁进入 Agent Loop 后在发布阶段才失败，Agent 不得编造 Owner。 |
-| `rules[]` | 否 | 规则数组，默认 `[]` | 每项含非空 `owner` 及可选 `paths[]`、`tags[]`。glob 支持 `**`（跨 `/`）、`*`（不跨 `/`）、`?`（单字符）；`tags` 转小写比较。 |
 | `stale_days` | 否 | 正整数，默认 `14` | 按 `updated_at` 在 UI 提示问题长期未处理；**仅作提示**，不触发自动拒绝或删除补丁。 |
 | `rejection_memory_days` | 否 | 正整数，默认 `30` | 负向记忆确定性阻止窗口天数及 `queryAuditHistory` 的 `inBlockingWindow` 计算基准（§4.6）。 |
 | `shadow_git` | 否 | 可选对象 | 仅对原生 SVN 外部影子 Git 生效（Git 仓库忽略）：含可选 `include_paths`（源码与配置根目录白名单，推荐用于大型/含美术音频资源仓库）、`exclude_paths`（附加排除规则）、`max_file_bytes`（单文件体积护栏，默认 5 MiB）、`max_total_files`（总文件数护栏，默认 `50000`）与 `max_total_bytes`（总体积护栏，默认 512 MiB）。详述见 §5.2.1。 |
 
-> 未知配置键（含历史遗留的 `max_anti_patterns` 或 `allowed_gate_commands`）必须向后忽略，不阻断审查或批准。系统**不使用**命令白名单拦截补丁生成、发布或批准；所有待执行门禁命令在批准面板中完整明文展示并由审核人直接确认。
+> `.ai-review/reviewers.yml` 为纯可选配置，文件不存在时全部字段取默认值，**绝不阻断审查启动**。若文件存在但 YAML 语法损坏或已知字段类型非法，在读模型中返回诊断错误。未知及历史配置键（含历史遗留的 `default_owner`、`rules`、`max_anti_patterns` 或 `allowed_gate_commands`）必须向后忽略，不阻断审查或批准。系统**不使用**命令白名单拦截补丁生成、发布或批准；所有待执行门禁命令在批准面板中完整明文展示并由审核人直接确认。
 
-**Owner 路由算法**：
-1. 规则仅含 `paths` 时至少命中 1 个 `target_files` 才参与；仅含 `tags` 时至少命中 1 个规范化 `tags` 才参与；两者兼具时必须**同时**各至少命中 1 次（AND）。两者均缺省的规则无效。
-2. `pathHits` = 被规则命中的不同 `target_files` 数量；`tagHits` = 被规则命中的不同规范化 `tags` 数量（同文件/同标签命中多条 pattern 只计 1 次）。
-3. 参与规则按 `pathHits` 降序 → `tagHits` 降序 → 声明顺序决胜；无规则参与时取 `default_owner`。
-4. 路由仅决定新问题的初始 Owner；已有问题始终保留其共享 `review.md.owner`，不得因人工接管偏离默认路由而拒绝后续更新或改写 Owner。
+**初始 Owner 归属与流转规则**：
+1. 新问题的初始 `owner` 统一写入本次审查的受信操作者身份（`actor.reviewIdentity`：手动审查为发起审查的用户，定时审查为定时计划绑定的 `reviewIdentity`）；Agent 不得编造 Owner。
+2. 已有问题在跨轮审查更新时始终保留其共享 `review.md.owner`，不得被后续审查发起者覆写。
+3. 负责人流转采用「**Owner 主动派发 + 非 Owner 应急接管**」双轨：当前 Owner 可将未关闭问题派发给中央任意已登记评审用户；非 Owner 仅可将未关闭问题显式接管给自己（严禁将他人问题转派给第三方）。
 
 ### 3.3 问题记录 `review.md`
 
@@ -924,7 +916,7 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 > 原纯本地手动提示词入口（`POST /audit/manual`、`GET /audit/prompt`）已废止。
 
 **分阶段执行与收尾契约**：
-- 启动前强制检查 `reviewers.yml` 与有效 `default_owner`（§3.2）；不合法直接返回 412 `not_configured` 阻断；且必须检查仓库未处于 `RECOVERY_REQUIRED` 写阻塞状态。
+- 启动前必须检查仓库未处于 `RECOVERY_REQUIRED` 写阻塞状态，并确认当前审查具有有效的操作者身份 `actor.reviewIdentity`（`.ai-review/reviewers.yml` 为纯可选配置，缺失时直接采用默认周期参数，不再返回 412 阻断）。
 - **Host 重启租约降级与增量状态持久化**：`AuditStageSession` 每完成一个子阶段即把已登记线索、独立复核结论、补丁提案与熔断状态原子增量持久化至本机 `DSH_HOME` 运行时状态目录（`audit-state-<auditId>.json`，与租约同级，零仓库污染）。Host 重启加载磁盘持久化租约时，原内存执行态已中断的 `active` 租约必须自动降级为 `releasable`（**继续保持互斥写阻塞，绝不自动释放**），同时开放 `/audit/finalize`（若尚未调用 `publishAuditArtifacts`，可基于持久化阶段状态自动收缩发布已确认发现并收尾提交）与 `/audit/release` 两条人工出路，并在租约释放后清理该状态文件。
 - **阶段工具契约、双审查模式、单阶段超时与死线收缩**：总调度通过 Host 受租约约束的强类型阶段工具（`runAuditStage`、`queryAuditHistory`、`publishAuditArtifacts`；`task` 与 `publication` 优先传 JSON 对象并兼容 JSON 字符串；DSH 工具绑定审查会话并将关键阶段日志实时上报跟踪 Job；进程/外部 Agent 通过本轮专属回环入口 + 一次性凭据，结束即撤销）串行派发初审、独立复核、方案与发布；严禁在审查阶段从外网下载第三方二进制或重型校验器。审查支持两种一等模式 `auditMode: 'economy' | 'deep'`（缺省默认 `economy`）：
   - **经济模式（`economy`）**：初审产出线索后，优先直接委托与初审不同的另一执行器按批次批量复核（`verify.items` 单批上限 **20 条**、超时上限 **30m**，保留防推理泄漏与 Host 逐条基线源码证据校验）；再按批次批量生成各问题独立补丁（`patch.items` 单批上限 **10 条**、超时上限 **40m**），Host 一次性对同批全部提案补丁执行格式、`allowedPaths` 与基线 `checkPatch` 只读预检（严守 `I18` 不应用不跑门禁；单条预检失败仅拒收该条、不影响同批其余合格补丁登记）。
@@ -977,11 +969,11 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 | --- | --- | --- |
 | 400 | `bad_request` | JSON 解析错误、缺参或类型非法 |
 | 422 | `bad_request` | JSON 合法但语义/格式校验失败（如非法 `commitDetail`、空理由、越界 `revision`） |
-| 403 | `forbidden` | 非当前共享 `owner` 尝试执行受限写操作 |
+| 403 | `forbidden` | 非当前共享 `owner` 尝试执行受限处理操作，或试图经 `takeover` 将他人问题转派给第三方 |
 | 404 | `not_found` | 问题、补丁、档案或指令不存在（含 `localOnly` 问题详情） |
 | 409 | `stale` | `ConcurrencyGuard` 过期 |
-| 409 | `conflict` | 状态不允许、重复指纹、租约冲突、项目绑定/幂等冲突、`reviewers.yml` 已存在或 `RECOVERY_REQUIRED` |
-| 412 | `not_configured` | 节点工作副本未就绪或审查前缺少有效 `reviewers.yml` |
+| 409 | `conflict` | 状态不允许（含对已关闭问题执行 `takeover`）、重复指纹、租约冲突、项目绑定/幂等冲突或 `RECOVERY_REQUIRED` |
+| 412 | `not_configured` | 节点工作副本未就绪 |
 | 413 | `bad_request` | 请求体超过 2 MiB |
 | 500 | `internal` | 未预期内部错误 |
 
@@ -1005,23 +997,22 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 
 | `operation` | 业务参数（`guard` 随信封携带） | 业务语义与副作用 |
 | --- | --- | --- |
-| `reviewers-init` | `{defaultOwner?: string}` | `defaultOwner` 缺省当前操作者，要求工作区干净且 `.ai-review/reviewers.yml` 尚不存在（已存在返回 409 `conflict`），创建并原子提交初始 `reviewers.yml`。 |
-| `audit` | `{targetPath, note, auditMode?: 'economy' \| 'deep'}` | 预检 `reviewers.yml` 后按 `auditMode`（缺省 `economy`）启动审查（桌面工作台节点在手动触发时创建可见 DSH 审查会话，后台节点与定时审查使用 Headless Runner）。 |
+| `audit` | `{targetPath, note, auditMode?: 'economy' \| 'deep'}` | 按 `auditMode`（缺省 `economy`）启动审查，新问题初始 `owner` 统一归属本次审查的 `actor.reviewIdentity`（桌面工作台节点在手动触发时创建可见 DSH 审查会话，后台节点与定时审查使用 Headless Runner）。 |
 | `audit-finalize` | `{auditId}` | Host 核验执行停止、校验归档证据、还原非 `.ai-review/` 改动、原子提交并释放租约。 |
 | `audit-release` | `{auditId, confirmStopped: true}` | 仅已取消/超时/重启降级为 `releasable` 的租约可用，核验停止与业务工作区干净后释放。 |
 | `recovery-clear` | `{confirmWorkspaceChecked?: true}` | 在 repo 锁内解除持久化 `RECOVERY_REQUIRED` 写阻塞（显式传 `confirmWorkspaceChecked: false` 返回 422 `bad_request`；不受项目 `RECOVERY_REQUIRED` 与 `auditLease` 阻塞），**必须同时核验业务工作区干净、`.ai-review/` 无未提交改动且无未完成 VCS 合并/变基态**，任一不满足返回 409 `conflict`。 |
 | `candidate-finalize` | `{id, optionId, patchId}`（`patchId` 为修订前的原补丁编号） | 校验并仅提交外部 Mode B 修订产生的新补丁与 `review.md`。 |
-| `comments` | `{id, content, revision?, optionId?, patchId?, file?, line?, side?, anchor?}` | 仅允许 `status == open`；`revision` 缺省为提交前当前 `record_revision`（越界返回 422）；行内须明确方案与补丁；仅提交评论，触发 Mode B 提案修订须单独发起 `ai-fix`。 |
-| `comments-batch` | `{id, optionId?, patchId?, comments: [...]}` | 可混装总体与行内评论，全有或全无、一次共享提交；顶层 `optionId`/`patchId` 可作缺省行内方案默认值；仅推进一次 `record_revision`。 |
-| `comment-status` | `{id, commentId, status}` | 更新单条评论状态并推进 `record_revision`。 |
-| `takeover` | `{id, owner?}` | 唯一允许非 Owner 执行的问题共享写；`owner` 缺省当前操作者，支持显式转派给其他合法 `reviewIdentity`。 |
+| `comments` | `{id, content, revision?, optionId?, patchId?, file?, line?, side?, anchor?}` | 仅允许 `status == open`，**对所有已认证用户开放**并真实写入 `author: actor`；`revision` 缺省为提交前当前 `record_revision`（越界返回 422）；行内须明确方案与补丁；仅提交评论，触发 Mode B 提案修订须单独由当前 Owner 发起 `ai-fix`。 |
+| `comments-batch` | `{id, optionId?, patchId?, comments: [...]}` | 对所有已认证用户开放（`status == open`，记录真实 `author`）；可混装总体与行内评论，全有或全无、一次共享提交；顶层 `optionId`/`patchId` 可作缺省行内方案默认值；仅推进一次 `record_revision`。 |
+| `comment-status` | `{id, commentId, status}` | 仅当前共享 Owner 可执行；更新单条评论状态并推进 `record_revision`。 |
+| `takeover` | `{id, owner?}` | 仅允许未关闭问题（`status == closed` 返回 409 `conflict`）；目标负责人与当前 `meta.owner` 相同返回 422 `bad_request`；**当前 Owner** 可主动派发给中央任意已登记 `reviewIdentity`（`owner` 必填且异于自己）；**非 Owner** 仅允许显式接管给自己（`owner` 缺省或等于 `actor`），传第三方 `owner` 返回 403 `forbidden`。 |
 | `finding-decision` | `{id, action, reason?, category?, reviewAfter?, reviewWhen?, hint?}` | 按 §4.2 更新原 `review.md`，由当前共享 Owner 授权。 |
 | `approve` | `{id, optionId, patchId, confirmedDecisions?, waivedDecisions?, acknowledgeUnresolvedComments?, commitMessage?, commitDetail?}` | 启动 §5.5 批准事务（存在阻塞未解决评论时须传 `acknowledgeUnresolvedComments: true`），最终以 `ApprovalOutcome` 与远端交付状态为准。 |
 | `ai-fix` | `{id, optionId, patchId}` | Mode B 提案修订（仅允许 `status == open`，须至少一条总体或该方案未解决评论；绝不因门禁失败自动触发）。 |
 | `rebase` | `{id, optionId, patchId}` | Mode B 新基线提案修订（仅允许 `status == open`；绝不因门禁失败自动触发）。 |
 | `sync` | `{}` | 在 repo 锁内串行执行 VCS 同步；同步基线结果不明时按 §8.3 持久化 `RECOVERY_REQUIRED`。 |
 
-> 废止端点与能力：旧纯本地 HTTP 接口 `/dsh-code-review/api`（含 `PUT /settings`、`POST /audit/manual`、`GET /audit/prompt`、`GET /fix-prompt`、`POST /fix-session`、`POST /fix-session/release`、`GET /client-entry`）以及历史 `/resume`、`/reject`、`/archive-stale`、`/reopen`、`/convert`、`/dismiss-finding`、`/manual-revision` 均不属于本契约，不再提供。
+> 废止端点与能力：旧纯本地 HTTP 接口 `/dsh-code-review/api`（含 `PUT /settings`、`POST /audit/manual`、`GET /audit/prompt`、`GET /fix-prompt`、`POST /fix-session`、`POST /fix-session/release`、`GET /client-entry`）以及历史 `reviewers-init`（`POST /reviewers/init`）、`/resume`、`/reject`、`/archive-stale`、`/reopen`、`/convert`、`/dismiss-finding`、`/manual-revision` 均不属于本契约，不再提供。
 
 ### 6.4 节点本地执行配置
 
@@ -1056,7 +1047,7 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
   5. 全量/同方案补丁增量差异（支持文件独立折叠、全部展开/收起）、文件树与区分 `option_id + patch_id + file + line + side` 的行内评论（跨补丁优先按位置匹配、再用 `anchor.snippet` 重定位、失败回退原补丁视图且不改写原评论）；
   6. 历史审核记录与历史批准/修复尝试。
 - **状态与交互边界**：
-  - 顶部粘性头显示标题、状态与子态徽章、方案切换与接管按钮；非 Owner 只读仅可接管；guard 变化时展示过期横幅并锁定草稿。
+  - 顶部粘性头显示标题、状态与子态徽章、方案切换、Owner 派发负责人控件（多评审用户且未关闭时）与非 Owner 接管按钮；非 Owner 在 `open` 态可发表总体与行内意见评论（展示各自评论作者），其余处理操作（切换评论状态、AI 修订、Rebase、人工处置与批准）仅限 Owner；guard 变化时展示过期横幅并锁定草稿。
   - `open` 存在门禁失败尝试时明确展示失败日志与还原结论，失败方案标红封禁禁选，提供「人工接手」「本次不修改」「延期」「评论后修订新提案/Rebase」入口，双方案中另一未封禁方案可直接选批，绝不提供自动重试按钮。
   - `(human_takeover, in_progress)` 提供线索录入、「外部处理完成」「本次不修改」与「恢复审核」入口；`(human_takeover, awaiting)` 标注等待后续审查代码证据核验（仅提供撤回完成回到接手入口并必填理由），不显示为已解决。
   - `closed`（`approved` / `external_verified`）对普通写操作只读，`approved` 展示派生业务提交版本与 `approvalCommitLookup` 诊断（`ambiguous`/`unknown` 仅提示，不显示失败）。
@@ -1120,7 +1111,7 @@ Host 必须在每次启动及阶段派发时，将本章及 §0–§4 中全部�
 
 ### 8.2 安全与操作隔离
 
-- **信任边界**：业务鉴权与受信操作者隔离由中央服务按 §9.2 实施（已有独立中央校验登录会话与 CSRF，本机托管中央经私有 IPC 引导本机身份并验 CSRF）；非 Owner 写操作返回 403 `forbidden`（`takeover` 为唯一例外），严禁用 `expectedOwner == meta.owner` 冒充身份校验。
+- **信任边界**：业务鉴权与受信操作者隔离由中央服务按 §9.2 实施（已有独立中央校验登录会话与 CSRF，本机托管中央经私有 IPC 引导本机身份并验 CSRF）；处理类共享写操作（`comment-status`、`finding-decision`、`approve`、`ai-fix`、`rebase`、`candidate-finalize`）仅限当前共享 `owner`，非 Owner 调用或试图经 `takeover` 将他人问题转派给第三方均返回 403 `forbidden`；`comments` 与 `comments-batch` 对所有已认证用户开放（`status == open`，真实记录 `author: actor`），非 Owner 的 `takeover` 仅允许接管给自己；严禁用 `expectedOwner == meta.owner` 冒充身份校验。
 - **路径安全**：所有路径必须通过词法相对路径、禁止目录表、现存祖先链与真实目录包含校验；写入使用不跟随符号链接的受控句柄并在写后复核包含关系，防止校验与写入间隙替换符号链接的竞态逃逸（TOCTOU）。
 - **门禁透明执行**：`gate_checks` 在获批修复时以节点本地用户权限执行；批准面板必须完整明文展示每条待执行命令，不隐藏、不折叠，也不维护额外白名单。
 - **防凭据泄露**：严禁在 Frontmatter、正文、附件、错误详情或 Job 日志中写入密钥、Token 或个人凭据。
@@ -1152,7 +1143,7 @@ Host 必须在每次启动及阶段派发时，将本章及 §0–§4 中全部�
 ### 9.2 身份与节点注册
 
 - 独立中央提供基础本地账号登录、Cookie 会话、写请求 CSRF 校验与退出；密码使用带独立盐的派生算法存储。显式监听地址优先，否则配置 HTTPS 公开地址时监听 `0.0.0.0`（要求 TLS 反向代理），默认监听 `127.0.0.1`。
-- 每个账号含不可变 `userId` 与服务端配置的 `reviewIdentity`（对接仓库 `owner` 与 `reviewers.yml`）。托管操作者由服务端会话或本机私有 IPC 确定，严禁由浏览器传参或篡改全局 `settings.owner` 伪造。
+- 每个账号含不可变 `userId` 与服务端配置的 `reviewIdentity`（对接仓库 `owner`、评论作者与定时审查归属）；中央提供只读端点 `GET /api/v1/users` 返回所有已登记评审用户的 `{users: [{reviewIdentity}]}`（不暴露登录名与凭据摘要），供 Owner 派发负责人与定时计划配置选用。托管操作者由服务端会话或本机私有 IPC 确定，严禁由浏览器传参或篡改全局 `settings.owner` 伪造。
 - 节点使用中央预置独立凭据（中央仅存摘要）；用户会话与节点凭据严格隔离。不兼容、活动 `instanceId`（防止同一节点凭据双开冲突的进程实例 ID）冲突或已吊销节点不得领取写指令。
 
 ### 9.3 项目绑定
@@ -1189,7 +1180,7 @@ Host 必须在每次启动及阶段派发时，将本章及 §0–§4 中全部�
 
 ### 9.8 HTTP 与持久化
 
-- 用户 API 前缀 `/api/v1`：项目级**只读查询端点**逐一挂载于 `/api/v1/projects/:projectId/...`（`/queue`、`/candidate`、`/patch`、`/diff`、`/audits`、`/findings`、`/reviewers`，其中 `/findings?scope=` 采用 `some` 有交集匹配，`/queue` 附带 `auditLease?`）；项目级**写操作**统一经指令信封端点 `POST /api/v1/projects/:projectId/commands` 提交（携带 `operation`、`payload`、`guard`、`idempotencyKey`，若请求同时带 `Idempotency-Key` 头则须与 body `idempotencyKey` 一致否则返回 422 `bad_request`；规范 `operation` 包含 `comments`、`comments-batch`、`comment-status`、`takeover`、`finding-decision`、`approve`、`ai-fix`、`rebase`、`candidate-finalize`、`audit`、`audit-finalize`（当项目在中央仅存在处于 `recovery_required` 态的中断 `audit` 指令时放行跨重启收缩发布，落地交付后同步收束原中断审查；若节点侧本身存在持久化 `RECOVERY_REQUIRED` 阻塞仍按 §8.3 拒绝）、`audit-release`、`reviewers-init`、`recovery-clear`（不受项目 `recovery_required` 写阻塞拦截）、`sync`，业务语义与 §6 对齐），另设定时计划管理 `/api/v1/projects/:projectId/audit-plans` 与节点自检 `POST /api/v1/test`。节点 API 前缀 `/node-api/v1`，分别鉴权。同源内嵌网关必须透传 `Idempotency-Key` 请求头。写操作受理与详情回源返回 202；版本、绑定、幂等或占用冲突返回 409；明确区分节点不可用与资源不存在。
+- 用户 API 前缀 `/api/v1`：除认证与只读目录（含 `GET /api/v1/users`）外，项目级**只读查询端点**逐一挂载于 `/api/v1/projects/:projectId/...`（`/queue`、`/candidate`、`/patch`、`/diff`、`/audits`、`/findings`、`/reviewers`，其中 `/findings?scope=` 采用 `some` 有交集匹配，`/queue` 附带 `auditLease?`）；项目级**写操作**统一经指令信封端点 `POST /api/v1/projects/:projectId/commands` 提交（携带 `operation`、`payload`、`guard`、`idempotencyKey`，若请求同时带 `Idempotency-Key` 头则须与 body `idempotencyKey` 一致否则返回 422 `bad_request`；规范 `operation` 包含 `comments`、`comments-batch`、`comment-status`、`takeover`、`finding-decision`、`approve`、`ai-fix`、`rebase`、`candidate-finalize`、`audit`、`audit-finalize`（当项目在中央仅存在处于 `recovery_required` 态的中断 `audit` 指令时放行跨重启收缩发布，落地交付后同步收束原中断审查；若节点侧本身存在持久化 `RECOVERY_REQUIRED` 阻塞仍按 §8.3 拒绝）、`audit-release`、`recovery-clear`（不受项目 `recovery_required` 写阻塞拦截）、`sync`，业务语义与 §6 对齐），另设定时计划管理 `/api/v1/projects/:projectId/audit-plans` 与节点自检 `POST /api/v1/test`。节点 API 前缀 `/node-api/v1`，分别鉴权。同源内嵌网关必须透传 `Idempotency-Key` 请求头。写操作受理与详情回源返回 202；版本、绑定、幂等或占用冲突返回 409；明确区分节点不可用与资源不存在。
 - 中央数据库持久化账号、节点、项目、绑定、指令、事件与查询视图，附件存受控数据目录；节点运行时记录、租约与未确认回报存于本机 `DSH_HOME` 独立目录，严禁进入被审仓库。
 
 ### 9.9 正式发布后的双向滚动升级
@@ -1212,14 +1203,14 @@ Host 必须在每次启动及阶段派发时，将本章及 §0–§4 中全部�
 
 ### 9.11 中央定时审查
 
-- 中央按项目持久化多条独立审查计划（无计划不调度）：名称、启用状态、开始时间（`HH:mm`）、IANA 时区、频率（`daily`、`weekly` 指定周一=1 至周日=7、`interval` 间隔 2–365 本地自然日 + `startDate`）及可选补充审查要求（`note`）。
+- 中央按项目持久化多条独立审查计划（无计划不调度）：名称、启用状态、开始时间（`HH:mm`）、IANA 时区、频率（`daily`、`weekly` 指定周一=1 至周日=7、`interval` 间隔 2–365 本地自然日 + `startDate`）、可选审查归属身份（`reviewIdentity`，须为中央已登记评审用户，缺省取创建/修改计划的当前操作者，作为该计划定时审查新问题的初始 `owner`）及可选补充审查要求（`note`）。
 - 计划管理 API：
   - `POST /api/v1/projects/:projectId/audit-plans`（支持 `Idempotency-Key`：同参数返回原计划、异参数 409、原计划已删 410）；
   - `PUT /api/v1/projects/:projectId/audit-plans/:planId`（完整设置 + `expectedVersion`，冲突 409）；
   - `PATCH` 同路径（仅 `{enabled}` 启停，保留其余设置）；
   - `DELETE` 同路径（返回 `{deleted: true}`）。
 - **调度窗口**：自计划时刻起最多等待 30 分钟；手动任务优先于未受理定时任务；过期未受理自动结束并记跳过。跨午夜归属起始本地日期；夏令时（DST）重复时刻取首次，不存在时刻当日跳过；窗口起止须可表示为四位年份 UTC 时间戳。修改/停用/删除计划仅撤回尚未受理的指令。
-- **统一执行流水线**：定时指令以 `projectId + planId + 本地日期` 生成唯一幂等键，由中央系统身份构造 `scheduledAudit: {scheduledAt, expiresAt}` 信封（用户请求禁止伪造），`note` 注入审查关注点。节点持锁预检完整检出、干净工作区与有效 `reviewers.yml` 后持久化租约并同步快照，**完全复用总调度与受租约阶段工具**（不设独立历史复查旁路）：
+- **统一执行流水线**：定时指令以 `projectId + planId + 本地日期` 生成唯一幂等键，由中央系统身份构造 `scheduledAudit: {scheduledAt, expiresAt}` 信封（携带计划绑定的 `reviewIdentity`，用户请求禁止伪造），`note` 注入审查关注点。节点持锁预检完整检出与干净工作区后持久化租约并同步快照（`.ai-review/reviewers.yml` 为纯可选配置，缺失时不阻断），**完全复用总调度与受租约阶段工具**（不设独立历史复查旁路）：
   1. 先覆盖本轮范围内的开放问题、到期/满足条件的 `open (pause != null)` 暂停项及 `(human_takeover, awaiting)` 项；
   2. 再执行全仓审查；
   3. **严禁主动复查已程序修复关闭的 `closed (approved)` 问题**（仅在正常全仓扫描发现新代码证据时沿原记录重开）；外部完成项仅凭独立代码证据关闭为 `closed (external_verified)`，仍存在回 `(human_takeover, in_progress)`，未覆盖保持 `(human_takeover, awaiting)`。
@@ -1313,10 +1304,10 @@ node scripts/run-tests.ts
 | `AC-REPAIR-ASSIST` | 合并冲突唤起 Mode C（项目工作区解冲突、禁改 `.ai-review/`、禁 `commit/merge/push/切分支/svn switch/svn update`）：① `equivalent` 且 `postVcsState === preVcsState`、无冲突标记、改动 `⊆ approvedPatchPaths` 直接门禁并单次原子提交关闭；② `material_change` 或仅业务文件越界先导出新补丁（`base_revision` 写原生 VCS 基线）再中止合并还原返 `FALLBACK_TO_OPEN`；③ 擅自提交/切分支、触犯禁止路径、篡改 `.ai-review/` 或非法 JSON 直接还原报 `RUNNER_FAILED` 不出新补丁；④ 进程树未确认停止进入 `RECOVERY_REQUIRED / RESTORE_INCOMPLETE`。 |
 | `AC-REPAIR-FAILURE` | 无冲突合并与 Mode C 解决冲突后门禁失败均终止并等待进程树退出、中止合并还原业务改动、写入 `repair_attempts[]` 永久封禁该补丁并返回 `REPAIR_FAILED`（业务保持 `open`）；即使 `autoFixOnFailure=true` 也零次调用 Agent；进程树未确认停止或还原/提交结果不明进 `RECOVERY_REQUIRED`。 |
 | `AC-RECOVERY-01` | Git 与 SVN（含远端探针）提交超时/中断模拟已提交、已证明未提交、结果不明三分支；`RECOVERY_REQUIRED` 阻断全部写操作、`sync` 与全部审查控制操作；`sync` 不明持久化阻塞；`recovery-clear` 必须同时核验业务区与 `.ai-review/` 干净且无进行中合并态才解锁；取消已提交任务返回真相，不明返回 `RECOVERY_REQUIRED`；浅克隆与 Merge 派生不阻塞。 |
-| `AC-API-01` | 全部读写操作覆盖 400/403/404/409/412/422 边界；全部 9 个问题写操作统一 `{id, ...guard}`；`findings` 统一复用 `filterFindingViews` 与 `some` 匹配；`reviewers-init`、`recovery-clear` 可用；废止的纯本地端点与 `/resume` 等旧端点不可达；任务日志绝对偏移与截断重置及可选 `stage`；批量评论全有或全无；分方案 `patchCheck` 异步预检与 4 状态 `counts`。 |
+| `AC-API-01` | 全部读写操作覆盖 400/403/404/409/412/422 边界；全部 9 个问题写操作统一 `{id, ...guard}`；`findings` 统一复用 `filterFindingViews` 与 `some` 匹配；`GET /api/v1/users` 与 `recovery-clear` 可用；废止的纯本地端点、`reviewers-init` 与 `/resume` 等旧端点不可达；任务日志绝对偏移与截断重置及可选 `stage`；`comments`/`comments-batch` 对非 Owner 开放（真实记录 `author`），处理类操作仅限 Owner；批量评论全有或全无；分方案 `patchCheck` 异步预检与 4 状态 `counts`。 |
 | `AC-SECURITY-01` | 路径穿越、绝对路径、反斜杠、VCS 管理路径、二进制/重命名越界、禁止目录与符号链接逃逸均拒绝；批准页内展开面板完整明文展示门禁命令（无白名单弹窗、无遮罩弹窗）。 |
 | `AC-AUDIT-01` | 同秒档案不覆盖、UTC 时间一致、唯一核验块；`audit.md.issues` 为 `YYYY-MM/<slug>` 且证据全部落在 `scope` 内（`every`）、不复制事实；纯文字/Deferred/既有问题更新均可发布；既有 `rejected` 问题追加实质新证据观察时冻结指纹字段与原方案；任何配置下审查均不跑修复门禁。 |
-| `AC-ROUTING-01` | `paths`/`tags` AND 逻辑、无效规则、去重、决胜与 `default_owner` 全覆盖；缺失 `reviewers.yml` 在审查启动前前置阻断并可通过 `/reviewers/init` 初始化；已有问题保留当前共享 Owner；`max_anti_patterns` 等历史未知键向后忽略。 |
+| `AC-ROUTING-01` | 新问题初始 `owner` 统一归属本次审查的 `actor.reviewIdentity`（手动审查为发起人，定时审查为计划绑定的 `reviewIdentity`）；已有问题保留共享 Owner；缺失 `reviewers.yml` 不阻断审查并自动使用默认周期与 `shadow_git` 参数；`default_owner`、`rules`、`max_anti_patterns` 等历史键向后忽略；未关闭问题支持 Owner 主动派发给已登记用户与非 Owner 接管给自己，禁止非 Owner 转派第三方（403）、禁止对已关闭问题转派（409）与派发给自己（422）。 |
 | `AC-MEMORY-01` | 规范 JSON 数组指纹 + UTF-8 字节序无拼接碰撞；窗口内同指纹在发布前置与审批三处拦截；自问题合法恢复不被自身旧 `accept_as_is` 永久阻断，其他问题同指纹仍拦截；彻底取消提示词预注入（仅留计数与模块索引），经 `queryAuditHistory` 分页信封按需读取（跨目录 `scopeOverlaps`、紧凑脱敏、`lastRejection` 含日期/`relatedSymbols`/`inBlockingWindow` 且不因 `resume_review` 丢失、不向 `scan`/`verify` 透传拒绝理由）。 |
 | `AC-HARNESS-READ` | 总调度真实委派独立阶段 Agent，共用真实 cwd 读取未预注入的大文件尾部，跨 `scope` 读取与搜索可用，工具事件流不被最终 JSON 上限截断；外部执行器不可用时优雅降级至本 Harness 独立子代理。 |
 | `AC-AUDIT-NO-APPLY` | 审查与 Mode A/B 提案不应用待审补丁、不建修复副本、不跑修复门禁；遵循「软引导 + Host 强还原」策略，允许必要取证写入，由 Agent 归档至 `evidence/`、Host 在子阶段交接与收尾前强制还原全部非 `.ai-review/` 改动并清空 `.ai-review/.tmp/`（不误删业务仓被忽略的根目录 `.tmp/`）；进程未停或还原不明阻断提交并保留租约。 |

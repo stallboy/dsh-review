@@ -169,6 +169,7 @@ function candidateFixture(extra = {}) {
             commands.push(args);
             return Promise.resolve({});
         },
+        listReviewUsers: async () => ({ users: [] }),
         sessionStorage: {
             getItem: (key) => saved.get(key) ?? null,
             setItem: (key, item) => saved.set(key, item),

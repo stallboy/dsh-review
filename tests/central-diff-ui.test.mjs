@@ -255,6 +255,7 @@ function candidateFixture() {
         useQueryClient: () => ({}),
         useNavigate: () => () => {},
         useMutation: () => ({}),
+        listReviewUsers: async () => ({ users: [] }),
         useQuery: (options) =>
             options.queryKey[0] === 'project'
                 ? {

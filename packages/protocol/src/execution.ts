@@ -18,7 +18,6 @@ export const OPERATIONS = [
     'ai-fix',
     'rebase',
     'finding-decision',
-    'reviewers-init',
     'audit',
     'audit-finalize',
     'audit-release',
@@ -89,6 +88,7 @@ export interface AuditPlanSettings {
     recurrence: AuditRecurrence;
     note: string;
     auditMode?: AuditMode;
+    reviewIdentity?: string;
 }
 
 export interface ScheduledAudit {

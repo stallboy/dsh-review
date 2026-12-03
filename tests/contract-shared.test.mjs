@@ -88,7 +88,7 @@ test('G10：详情读取 HEAD 同一快照——工作区手改不进入共享�
     assert.equal(queue2.counts.open, 1);
 });
 
-test('G8：非 Owner 的问题共享写返回 403；takeover 是唯一例外（AC-SECURITY-01 部分）', async () => {
+test('G8：非 Owner 可发表意见评论但处理操作返回 403；takeover 允许 Owner 派发第三方、非 Owner 仅可接管给自己（AC-SECURITY-01 / AC-ROUTING-01）', async () => {
     const root = await createGitFixture();
     await writeCandidate(root, '20261109-owned');
     commitAll(root, 'fixture');
@@ -106,29 +106,60 @@ test('G8：非 Owner 的问题共享写返回 403；takeover 是唯一例外（A
             body: JSON.stringify(body),
         });
 
-    const comment = await post('/comments', { ...guard, content: '越权评论' });
-    assert.equal(comment.status, 403);
-    assert.equal((await comment.json()).error.code, 'forbidden');
+    // 非 Owner 可以发表意见评论并记录真实评论人 author='other'
+    const comment = await post('/comments', { ...guard, content: '同事建议评论' });
+    assert.equal(comment.status, 200);
+    const commentBody = await comment.json();
+    assert.equal(commentBody.comment.author, 'other');
+
+    const guard2 = {
+        id: '2026-11/20261109-owned',
+        expectedRevision: commentBody.candidate.meta.recordRevision,
+        expectedOwner: 'tester',
+        expectedUpdatedAt: commentBody.candidate.meta.updatedAt,
+    };
+
+    // 非 Owner 修改评论状态、人工处置、批准或转派给第三方必须返回 403
+    const statusChange = await post('/comment-status', {
+        ...guard2,
+        commentId: commentBody.comment.id,
+        status: 'resolved',
+    });
+    assert.equal(statusChange.status, 403);
+    assert.equal((await statusChange.json()).error.code, 'forbidden');
+
     const decision = await post('/finding/decision', {
-        ...guard,
+        ...guard2,
         action: 'accept_as_is',
         reason: '越权接受现状',
     });
     assert.equal(decision.status, 403);
-    const approve = await post('/approve', { ...guard, optionId: 'opt-a', patchId: 1 });
+    const approve = await post('/approve', { ...guard2, optionId: 'opt-a', patchId: 1 });
     assert.equal(approve.status, 403);
 
-    const takeover = await post('/takeover', { ...guard, owner: 'other' });
+    const thirdPartyTransfer = await post('/takeover', { ...guard2, owner: 'charlie' });
+    assert.equal(thirdPartyTransfer.status, 403);
+    assert.equal((await thirdPartyTransfer.json()).error.code, 'forbidden');
+
+    // 非 Owner 仅允许接管给自己
+    const takeover = await post('/takeover', { ...guard2, owner: 'other' });
     assert.equal(takeover.status, 200);
     const takeoverBody = await takeover.json();
-    const commentAfter = await post('/comments', {
+    const guard3 = {
         id: '2026-11/20261109-owned',
         expectedRevision: takeoverBody.candidate.meta.recordRevision,
         expectedOwner: 'other',
         expectedUpdatedAt: takeoverBody.candidate.meta.updatedAt,
-        content: '接管后的评论',
-    });
-    assert.equal(commentAfter.status, 200);
+    };
+
+    // 成为 Owner 后不可再重复派发给自己（422），但可主动派发给第三方（200）
+    const selfAssign = await post('/takeover', { ...guard3, owner: 'other' });
+    assert.equal(selfAssign.status, 422);
+
+    const assignToTester = await post('/takeover', { ...guard3, owner: 'tester' });
+    assert.equal(assignToTester.status, 200);
+    const assignedBody = await assignToTester.json();
+    assert.equal(assignedBody.candidate.meta.owner, 'tester');
 });
 
 test('G10：整个 .ai-review 未跟踪（首次审查）时本地候选仍可见——status 目录折叠不得吞掉 local 诊断', async () => {

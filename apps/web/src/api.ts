@@ -14,6 +14,9 @@ export interface Session {
     csrfToken: string;
     localAccess?: true;
 }
+export interface ReviewUser {
+    reviewIdentity: string;
+}
 export interface ProjectView {
     project: ProjectRecord;
     online: boolean;
@@ -124,6 +127,10 @@ export async function request<T>(
         throw new ApiError(response.status, 'invalid_json', '服务器返回了非 JSON 响应');
     }
     return value;
+}
+
+export function listReviewUsers() {
+    return request<{ users: ReviewUser[] }>('/users');
 }
 
 export async function saveAuditPlan(

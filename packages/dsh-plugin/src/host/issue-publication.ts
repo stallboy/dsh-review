@@ -22,7 +22,6 @@ import {
 } from './invariants.js';
 import { formatPatchFilename, nextUpdatedAt, retiredOptionIds, sha256Hex } from './issue-review.js';
 import { parsePatch } from './patch.js';
-import { resolveOwner, type ReviewersConfig } from './reviewers.js';
 import type { SharedCandidateSource } from './shared-facts.js';
 import type { StageCandidate } from './audit-stage-artifacts.js';
 import type {
@@ -82,7 +81,7 @@ export interface BuildIssuePublicationInput {
     scope: string;
     trigger: AuditTrigger;
     previousAudit: string | null;
-    reviewers: ReviewersConfig;
+    owner: string;
     existingByFindingId: ReadonlyMap<string, ReviewCandidate>;
     existingDirIds: ReadonlySet<string>;
     source?: SharedCandidateSource;
@@ -405,13 +404,10 @@ export async function buildIssuePublication(
         let bodyOverride: string | undefined;
 
         if (!existing) {
-            const routing = resolveOwner(input.reviewers, {
-                paths: mergedTargets,
-                tags: normalizedTags,
-            });
-            if (!routing.owner) {
+            const initialOwner = input.owner.trim();
+            if (!initialOwner) {
                 throw new Error(
-                    `无法为新问题 ${finding.findingId} 路由 owner，请检查 reviewers.yml default_owner`,
+                    `无法为新问题 ${finding.findingId} 确定初始 owner（审查者身份缺失）`,
                 );
             }
 
@@ -462,7 +458,7 @@ export async function buildIssuePublication(
                 baseRevision: input.baseRevision,
                 createdAt: auditCreatedAt,
                 updatedAt: obsAt,
-                owner: routing.owner,
+                owner: initialOwner,
                 tags: normalizedTags,
                 ticket: null,
                 status: 'open',
@@ -746,7 +742,9 @@ export async function buildIssuePublication(
             meta: nextMeta,
         });
         if (quickErrors.length > 0) {
-            throw new Error(`外部复核 ${reviewed.findingId} 违反数据不变量：${quickErrors.join('；')}`);
+            throw new Error(
+                `外部复核 ${reviewed.findingId} 违反数据不变量：${quickErrors.join('；')}`,
+            );
         }
         const reviewText = serializeReviewMarkdown(nextMeta, nextBody);
         parseReviewMarkdown(reviewText);
