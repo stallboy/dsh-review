@@ -40,25 +40,31 @@ export function emptyReviewCounts(): Record<ReviewStatus, number> {
     };
 }
 
+import { normalizeRepoPath } from './paths.js';
+
 function normalizeScope(scope: string): string {
-    const cleaned = scope
-        .trim()
-        .replaceAll('\\', '/')
-        .replace(/^(?:\.\/)+/, '')
-        .replace(/\/+$/, '');
+    const cleaned = normalizeRepoPath(scope);
     return cleaned === '' || cleaned === '.' ? '.' : cleaned;
 }
 
-/** 读侧目录匹配：统一按路径段前缀判定且采用有交集即命中（some），自动规范化 ./ 前缀。 */
-export function scopeMatchesPaths(scope: string, paths: readonly string[]): boolean {
-    const normalized = normalizeScope(scope);
-    if (normalized === '.') return true;
+export interface ScopeMatchOptions {
+    caseInsensitive?: boolean;
+}
+
+/** 读侧目录匹配：统一按路径段前缀判定且采用有交集即命中（some），自动规范化 ./ 前缀，可选大小写不敏感。 */
+export function scopeMatchesPaths(
+    scope: string,
+    paths: readonly string[],
+    options: ScopeMatchOptions = {},
+): boolean {
+    const rawNormalized = normalizeScope(scope);
+    if (rawNormalized === '.') return true;
+    const caseInsensitive = options.caseInsensitive === true;
+    const normalized = caseInsensitive ? rawNormalized.toLowerCase() : rawNormalized;
     const prefix = `${normalized}/`;
     return paths.some((raw) => {
-        const p = raw
-            .trim()
-            .replaceAll('\\', '/')
-            .replace(/^(?:\.\/)+/, '');
+        const cleaned = normalizeRepoPath(raw);
+        const p = caseInsensitive ? cleaned.toLowerCase() : cleaned;
         return p === normalized || p.startsWith(prefix);
     });
 }
@@ -90,17 +96,11 @@ export function filterQueueItems<T extends Partial<CandidateSummary>>(
     const owner = (params.owner ?? '').trim();
     const statuses = new Set(parseList(params.statuses));
     const tag = (params.tag ?? '').trim().toLowerCase();
-    const dirNormalized = normalizeScope(params.dir ?? '').toLowerCase();
-    const hasDir = Boolean((params.dir ?? '').trim()) && dirNormalized !== '.';
-    const dirPrefix = `${dirNormalized}/`;
-    const matchDirPath = (rawPath: string): boolean => {
-        const p = rawPath
-            .trim()
-            .replaceAll('\\', '/')
-            .replace(/^(?:\.\/)+/, '')
-            .toLowerCase();
-        return p === dirNormalized || p.startsWith(dirPrefix);
-    };
+    const dirRaw = (params.dir ?? '').trim();
+    const dirNormalized = normalizeScope(dirRaw).toLowerCase();
+    const hasDir = Boolean(dirRaw) && dirNormalized !== '.';
+    const matchDirPaths = (paths: readonly string[]): boolean =>
+        scopeMatchesPaths(dirRaw, paths, { caseInsensitive: true });
     const text = (params.text ?? '').trim().toLowerCase();
     const afterMs = params.createdAfter ? Date.parse(params.createdAfter) : Number.NaN;
     const beforeMs = params.createdBefore ? Date.parse(params.createdBefore) : Number.NaN;
@@ -127,10 +127,10 @@ export function filterQueueItems<T extends Partial<CandidateSummary>>(
         if (tag && !(item.tags ?? []).some((t) => t.toLowerCase() === tag)) continue;
         if (hasDir) {
             const matchedPath =
-                (item.targetFiles ?? []).some(matchDirPath) ||
-                (item.patchStats?.entries ?? []).some((entry) => matchDirPath(entry.path)) ||
+                matchDirPaths(item.targetFiles ?? []) ||
+                matchDirPaths((item.patchStats?.entries ?? []).map((entry) => entry.path)) ||
                 (item.options ?? []).some((opt) =>
-                    (opt.patchStats?.entries ?? []).some((entry) => matchDirPath(entry.path)),
+                    matchDirPaths((opt.patchStats?.entries ?? []).map((entry) => entry.path)),
                 ) ||
                 (item.module ?? '').trim().toLowerCase() === dirNormalized;
             if (!matchedPath) continue;

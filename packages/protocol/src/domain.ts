@@ -274,7 +274,10 @@ export function getIssueLifecycle(
                 }
                 return { status: 'closed', resolution: 'approved', approval: meta.approval };
             }
-            return { status: 'closed', resolution: 'external_verified' };
+            if (meta.resolution === 'external_verified') {
+                return { status: 'closed', resolution: 'external_verified' };
+            }
+            throw new Error('无效生命周期状态：closed 缺少合法 resolution');
     }
 }
 
