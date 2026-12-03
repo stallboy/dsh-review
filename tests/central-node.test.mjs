@@ -531,3 +531,129 @@ test('本地已进入执行阶段的指令在恢复握手时不重跑', async (t
     assert.equal(stored.json().command.state, 'recovery_required');
     assert.equal(stored.json().command.result.outcome.status, 'RECOVERY_REQUIRED');
 });
+
+test('AC-CENTRAL-05 写指令完成后优先同步最新快照，暂缓消费同项目旧快照回源查询；快照异常不饿死查询', async (t) => {
+    const { app, headers } = await setupCentral(t);
+    const registration = await registerNode(app);
+    const project = await bindProject(app, headers, registration);
+    let currentSnapshot = 'snap-1';
+    let failSnapshot = false;
+    let snapshotCalls = 0;
+    const readLog = [];
+    const { node } = await nodeRuntime(
+        t,
+        app,
+        registration,
+        async () => {
+            currentSnapshot = 'snap-2';
+            return {
+                outcome: { status: 'COMMITTED', commitRevision: 'snap-2' },
+                delivery: { state: 'delivered', commitRevision: 'snap-2' },
+            };
+        },
+        {
+            snapshot: async () => {
+                snapshotCalls += 1;
+                if (failSnapshot) throw new Error('模拟快照采集失败');
+                return {
+                    vcsSnapshot: currentSnapshot,
+                    queue: [],
+                    findings: [],
+                    audits: [],
+                    errors: [],
+                };
+            },
+            read: async (query) => {
+                readLog.push({ queryId: query.queryId, vcsSnapshot: query.vcsSnapshot });
+                if (query.vcsSnapshot !== currentSnapshot) {
+                    return {
+                        queryId: query.queryId,
+                        vcsSnapshot: currentSnapshot,
+                        status: 'snapshot_moved',
+                    };
+                }
+                return {
+                    queryId: query.queryId,
+                    vcsSnapshot: currentSnapshot,
+                    status: 'ready',
+                    data: {
+                        body: `report-${currentSnapshot}`,
+                        meta: { auditId: 'a1', issues: [] },
+                    },
+                };
+            },
+        },
+    );
+
+    // 1) 首次同步 snap-1
+    await node.tick();
+    await node.drain();
+    assert.equal(snapshotCalls, 1);
+
+    // 2) 发起并完成写指令（本地前进到 snap-2，但中央仍持有 snap-1）
+    const cmdRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/projects/${project.projectId}/commands`,
+        headers,
+        payload: approvePayload(),
+    });
+    assert.equal(cmdRes.statusCode, 202);
+    await node.tick();
+    await node.drain();
+
+    // 3) 写指令完成后、新快照尚未同步到中央前，前端发起了绑定旧快照 snap-1 的 audit 查询
+    const staleQuery = await app.inject({
+        url: `/api/v1/projects/${project.projectId}/audit?id=a1`,
+        headers,
+    });
+    assert.equal(staleQuery.statusCode, 202);
+
+    // 4) 下一次 tick 应优先发布 snap-2，而不是先消费旧 snap-1 查询并回报 snapshot_moved
+    await node.tick();
+    await node.drain();
+    assert.equal(snapshotCalls, 2);
+    assert.equal(readLog.length, 0);
+
+    // 5) 新快照已到达中央，后续查询直接绑定 snap-2 并正常由节点回源成功
+    const freshQuery = await app.inject({
+        url: `/api/v1/projects/${project.projectId}/audit?id=a1`,
+        headers,
+    });
+    assert.equal(freshQuery.statusCode, 202);
+    await node.tick();
+    await node.drain();
+    assert.equal(readLog.length, 1);
+    assert.equal(readLog[0].vcsSnapshot, 'snap-2');
+    const cached = await app.inject({
+        url: `/api/v1/projects/${project.projectId}/audit?id=a1`,
+        headers,
+    });
+    assert.equal(cached.statusCode, 200);
+    assert.equal(cached.json().data.body, 'report-snap-2');
+
+    // 6) 若再次清空同步态后快照采集报错，不得无限阻塞后续同项目查询（应记入 snapshotErrors 并在下轮放行）
+    failSnapshot = true;
+    const secondCmd = await app.inject({
+        method: 'POST',
+        url: `/api/v1/projects/${project.projectId}/commands`,
+        headers,
+        payload: { ...approvePayload(), idempotencyKey: 'key-second' },
+    });
+    assert.equal(secondCmd.statusCode, 202);
+    await node.tick();
+    await node.drain();
+
+    const queryUnderError = await app.inject({
+        url: `/api/v1/projects/${project.projectId}/audit?id=a2`,
+        headers,
+    });
+    assert.equal(queryUnderError.statusCode, 202);
+    // 本轮优先尝试快照同步并失败（记录 snapshotErrors）
+    await node.tick();
+    await node.drain();
+    assert.equal(readLog.length, 1);
+    // 下一轮因为已有 snapshotErrors，不得再阻塞查询消费
+    await node.tick();
+    await node.drain();
+    assert.equal(readLog.length, 2);
+});

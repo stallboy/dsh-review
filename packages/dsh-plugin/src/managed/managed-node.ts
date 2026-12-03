@@ -521,6 +521,7 @@ export class ManagedNode {
                     }
                     journal.emit(id, 'result', undefined, result);
                     this.lastSync.delete(saved.command.projectId);
+                    this.snapshotErrors.delete(saved.command.projectId);
                 })
                 .finally(() => this.active.delete(id));
             this.active.set(id, {
@@ -530,12 +531,20 @@ export class ManagedNode {
                 promise,
             });
         }
+        const needsSnapshotSync = (project: ProjectRecord): boolean =>
+            Boolean(this.options.snapshot) &&
+            project.enabled &&
+            !unavailable.has(project.workspaceId) &&
+            !this.lastSync.has(project.projectId) &&
+            !this.snapshotErrors.has(project.projectId);
         for (const query of poll.queries) {
             if (poll.commands.some((command) => command.projectId === query.projectId)) continue;
             if ([...this.active.values()].some((task) => task.projectId === query.projectId))
                 continue;
             const project = poll.projects.find((p) => p.projectId === query.projectId);
             if (!project) continue;
+            // AC-CENTRAL-05：首次启用快照同步或写指令/恢复结束后优先同步最新快照，在该轮快照尝试完成前暂缓消费同项目旧快照回源查询。
+            if (needsSnapshotSync(project)) continue;
             this.track(query.projectId, `query:${query.queryId}`, async () => {
                 let result: ManagedQueryResult;
                 try {
@@ -613,29 +622,29 @@ export class ManagedNode {
                 )
                     continue;
                 this.track(project.projectId, `snapshot:${project.projectId}`, async () => {
-                    const content = await this.options.snapshot!(project);
-                    const snapshot: ProjectSnapshot = {
-                        currentBase: null,
-                        counts: {},
-                        ...content,
-                        projectId: project.projectId,
-                        bindingGeneration: project.bindingGeneration,
-                        projectConfigRevision: project.projectConfigRevision,
-                        snapshotSequence: journal.nextSnapshotSequence(project.projectId),
-                        collectedAt: this.clock().toISOString(),
-                    };
                     try {
+                        const content = await this.options.snapshot!(project);
+                        const snapshot: ProjectSnapshot = {
+                            currentBase: null,
+                            counts: {},
+                            ...content,
+                            projectId: project.projectId,
+                            bindingGeneration: project.bindingGeneration,
+                            projectConfigRevision: project.projectConfigRevision,
+                            snapshotSequence: journal.nextSnapshotSequence(project.projectId),
+                            collectedAt: this.clock().toISOString(),
+                        };
                         await this.request('/node-api/v1/snapshots', {
                             instanceId: this.instanceId,
                             snapshot,
                         });
                         this.snapshotErrors.delete(project.projectId);
+                        this.lastSync.set(project.projectId, this.clock().getTime());
                     } catch (error) {
                         const msg = error instanceof Error ? error.message : String(error);
                         this.snapshotErrors.set(project.projectId, msg.slice(0, 400));
                         throw new Error(`项目 ${project.name} 快照同步失败：${msg}`);
                     }
-                    this.lastSync.set(project.projectId, this.clock().getTime());
                 });
             }
         }
@@ -780,6 +789,7 @@ export class ManagedNode {
                 }
                 this.options.journal.emit(command.commandId, 'result', undefined, result);
                 this.lastSync.delete(command.projectId);
+                this.snapshotErrors.delete(command.projectId);
             })
             .finally(() => {
                 this.active.delete(command.commandId);

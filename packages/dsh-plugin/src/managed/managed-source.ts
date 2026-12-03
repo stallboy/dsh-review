@@ -160,7 +160,14 @@ export async function managedSource(
     const status = await runProcess(
         type,
         type === 'git'
-            ? ['status', '--porcelain', '--untracked-files=all', '--', '.ai-review']
+            ? [
+                  '--no-optional-locks',
+                  'status',
+                  '--porcelain',
+                  '--untracked-files=all',
+                  '--',
+                  '.ai-review',
+              ]
             : ['status', '--xml', '.ai-review'],
         { cwd: root, timeoutMs: 180000, maxBytes: 16 * 1024 * 1024, killTreeOnExit: true },
     );

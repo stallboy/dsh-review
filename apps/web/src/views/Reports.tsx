@@ -1,7 +1,8 @@
+import { useEffect } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { entityId } from '@dsh-review/protocol';
-import { detail, request, type CommandRecord } from '../api.js';
+import { ApiError, detail, request, type CommandRecord } from '../api.js';
 import s from '../App.module.css';
 import {
     Badge,
@@ -14,7 +15,22 @@ import {
     useProjects,
 } from '../components/Common.js';
 
+interface AuditReportDetail {
+    body: string;
+    meta: {
+        auditId: string;
+        scope: string;
+        baseRevision: string;
+        trigger: string;
+        issues: string[];
+    };
+}
+
+const SNAPSHOT_SYNC_POLL_MS = 1500;
+const SNAPSHOT_SYNC_MAX_TICKS = 5;
+
 export function Reports() {
+    const queryClient = useQueryClient();
     const projects = useProjects();
     const auditTasks = useQuery({
         queryKey: ['tasks', 'audit-attempts'],
@@ -35,30 +51,57 @@ export function Reports() {
                 (task.state !== 'completed' || task.result?.outcome.status !== 'COMMITTED'),
         )
         .slice(0, 12);
-    const queue = projects.data?.projects.find((view) => view.project.projectId === projectId)
-        ?.snapshot?.queue;
+    const selectedProject = projects.data?.projects.find(
+        (view) => view.project.projectId === projectId,
+    );
+    const vcsSnapshot = selectedProject?.vcsSnapshot ?? null;
+    const queue = selectedProject?.snapshot?.queue;
+    // AC-CENTRAL-05：审查报告查询键绑定当前项目 vcsSnapshot，同报告随快照推进刷新时保留已加载内容避免界面闪烁。
     const report = useQuery({
-        queryKey: ['report', projectId, auditId],
+        queryKey: ['report', projectId, auditId, vcsSnapshot],
         queryFn: ({ signal }) =>
-            detail<{
-                body: string;
-                meta: {
-                    auditId: string;
-                    scope: string;
-                    baseRevision: string;
-                    trigger: string;
-                    issues: string[];
-                };
-            }>(entityId(projectId, 'projectId'), 'audit', { id: auditId }, signal),
-        enabled: hasSelection,
+            detail<AuditReportDetail>(
+                entityId(projectId, 'projectId'),
+                'audit',
+                { id: auditId },
+                signal,
+            ),
+        placeholderData: (previousData, previousQuery) => {
+            const prevKey = previousQuery?.queryKey;
+            if (
+                Array.isArray(prevKey) &&
+                prevKey[0] === 'report' &&
+                prevKey[1] === projectId &&
+                prevKey[2] === auditId
+            ) {
+                return previousData;
+            }
+            return undefined;
+        },
+        enabled: hasSelection && Boolean(vcsSnapshot),
     });
+    const isSnapshotMoved =
+        report.error instanceof ApiError && report.error.code === 'snapshot_moved';
+
+    useEffect(() => {
+        if (!isSnapshotMoved) return;
+        // AC-CENTRAL-05：遇到 snapshot_moved 时立即并短周期刷新项目快照，待新 vcsSnapshot 到达后由 queryKey 自动重拉。
+        void queryClient.invalidateQueries({ queryKey: ['projects'] });
+        let ticks = 0;
+        const timer = setInterval(() => {
+            ticks += 1;
+            void queryClient.invalidateQueries({ queryKey: ['projects'] });
+            if (ticks >= SNAPSHOT_SYNC_MAX_TICKS) clearInterval(timer);
+        }, SNAPSHOT_SYNC_POLL_MS);
+        return () => clearInterval(timer);
+    }, [isSnapshotMoved, queryClient, projectId, auditId, vcsSnapshot]);
 
     return (
         <>
             <Heading eyebrow="AUDIT REPORTS" title="审查报告">
                 保留每次全量审查的范围、发现索引与核验摘要。
             </Heading>
-            <ErrorBox error={projects.error ?? report.error} />
+            <ErrorBox error={projects.error ?? (isSnapshotMoved ? null : report.error)} />
             <div className={s.twoColumns}>
                 <Panel title="审查记录">
                     <div className={s.stack}>
@@ -102,6 +145,12 @@ export function Reports() {
                 <Panel title={hasSelection ? auditId : '报告详情'}>
                     {!hasSelection ? (
                         <Empty>选择左侧记录，查看报告内容。</Empty>
+                    ) : projects.isPending ? (
+                        <Empty>正在向节点读取该版本报告…</Empty>
+                    ) : !selectedProject ? (
+                        <Empty>未找到对应项目。</Empty>
+                    ) : !vcsSnapshot ? (
+                        <Empty>项目快照尚未同步，暂无法读取报告。</Empty>
                     ) : report.isPending ? (
                         <Empty>正在向节点读取该版本报告…</Empty>
                     ) : report.data ? (
@@ -134,8 +183,31 @@ export function Reports() {
                             )}
                             <pre>{report.data.body}</pre>
                         </div>
+                    ) : isSnapshotMoved ? (
+                        <div className={s.stack}>
+                            <Empty>仓库版本已更新，正在同步最新快照并重新读取报告…</Empty>
+                            <div>
+                                <button
+                                    onClick={() => {
+                                        void queryClient.invalidateQueries({
+                                            queryKey: ['projects'],
+                                        });
+                                        void report.refetch();
+                                    }}
+                                >
+                                    立即重试
+                                </button>
+                            </div>
+                        </div>
                     ) : (
-                        <button onClick={() => void report.refetch()}>重新读取</button>
+                        <button
+                            onClick={() => {
+                                void queryClient.invalidateQueries({ queryKey: ['projects'] });
+                                void report.refetch();
+                            }}
+                        >
+                            重新读取
+                        </button>
                     )}
                 </Panel>
             </div>
