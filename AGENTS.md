@@ -42,9 +42,27 @@
 
 ## 4. 验证节奏、提交与发布规范
 
-- **分级验证与全量测试授权门禁**：
-  - **日常局部改动、单任务合入与子代理验证**：仅运行 `npm run typecheck`、受影响包 `build` 与定向测试（`node scripts/run-tests.ts tests/<target>.test.mjs`）、分层套件（`npm run test:unit` / `test:git` / `test:audit` / `test:central` / `test:svn` / `test:deploy`）或 `npm run test:fast`（排除 `svn` / `deploy` / `upgrade`）；**禁止子代理擅自启动全量测试**，多批次改动须先合并回主分支后再按需验证。
-  - **全量测试（`node scripts/run-tests.ts`）必须经用户明确授意**：**未经用户明确指示，严禁自行启动全量测试**；确需全量回归（如改动跨包公共协议、打包/部署/启动脚本、核心状态机或 VCS 事务、批次收口或推送前）时，应先汇报定向验证结果并请示用户，获明确授权后再执行；同一精确 SHA 已有可复现验证记录的直接复用，无代码变更或疑点时不机械重跑。
+### 4.1 分级验证与测试套件选择
+
+- **日常开发、局部改动与子代理验证**：执行 `npm run typecheck`、受影响包 `build`，并按改动范围选择定向测试或分层套件，**无需每次触发全量测试**；**禁止子代理擅自启动全量测试**，多批次改动须先合并回主分支后再按需验证。
+  - **秒级冒烟**：改动后优先跑 `npm run test:unit`（纯内存协议/解析/UI 逻辑，秒级反馈）及目标文件 `node scripts/run-tests.ts tests/<target>.test.mjs`。
+  - **按改动模块选用对应套件**（亦支持逗号组合，如 `node scripts/run-tests.ts --suite unit,central`）：
+
+| 套件命令 | 适用改动范围 | 说明 |
+| --- | --- | --- |
+| `npm run test:unit` | 任意改动的基础冒烟、协议/解析/UI 逻辑 | 秒级（~5–10s），日常随时可跑 |
+| `npm run test:git` | Git 适配、审批合并、Mode C、恢复状态机与核心契约 | 宿主 Git 核心路径 |
+| `npm run test:audit` | 审查阶段工具、流水线加固、提示词与会话协调 | 审查引擎与 Runner |
+| `npm run test:central` | 中央服务、SQLite 调度、Web API 与插件连接/网关 | 中央与托管节点 |
+| `npm run test:svn` | SVN 适配、外部影子 Git 或公共 VCS 事务 | 依赖真实 `svn`/`svnadmin` |
+| `npm run test:deploy` | 打包脚本、离线安装、一键部署与启动恢复 | 部署/打包 E2E |
+| `npm run test:fast` | 跨多模块但未涉及 SVN 与部署的中型回归 | 等价 `unit,git,audit,central`（排除 `svn`/`deploy`/`upgrade`） |
+| `npm run test:upgrade` | 跨版本滚动升级验证 | 需传入 `DSH_PREVIOUS_*_PACKAGE` |
+
+- **全量测试（`node scripts/run-tests.ts`）必须经用户明确授意**：**未经用户明确指示，严禁自行启动全量测试**；确需全量回归（如改动跨包公共协议、打包/部署/启动脚本、核心状态机或 VCS 事务、批次收口或推送前）时，应先汇报定向验证结果并请示用户，获明确授权后再执行；同一精确 SHA 已有可复现验证记录的直接复用，无代码变更或疑点时不机械重跑。
+
+### 4.2 提交、推送与发布门禁
+
 - **提交信息**：使用中文，格式 `type(scope): 摘要`（如 `refactor(audit): 收口阶段调度边界`）；正文写清 **改了什么 / 为什么 / 如何验证**，涉及契约时标注 `AC-*` / `G<n>` / `I<n>`。
 - **推送与发布授权**：默认只 `commit` 不 `push`；推送以及任何发版动作（修改版本号、创建/推送版本标签、发布 GitHub Release、上传产物）均须经用户明确授权。
 - **推送前干净环境复核**：若待推 SHA 涉及依赖、打包、CI 脚本变更，或尚未在 Node.js 24 + `svn`/`svnadmin` 环境下完成全量验证，须在**获用户明确授权后**于隔离副本执行 `npm ci --no-audit --no-fund`、`npm run typecheck`、`npm run build`、`node scripts/run-tests.ts`。
