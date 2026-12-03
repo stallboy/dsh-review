@@ -60,6 +60,7 @@ Host 绑定本轮基线、范围、审查模式（`auditMode`: `economy` 经济�
   - **`economy` 经济模式**：将已确认且归类为 `repair` 的问题按 `patch.items`（单批 1–10 条）批量派发，由同一子 Agent 在本阶段产物目录下为每条问题产出独立 `.patch` 文件并由 Host 一次性批量只读预检；单条失败仅拒收该条，不影响同批其余合格补丁登记。
   - **`deep` 重度模式**：逐条派发 `patch`。
   - **路径核实纪律（防超时与预检拒收）**：派发前**必须先检索仓库确认 `allowedPaths` 中的全部源码与测试路径真实存在**（严禁凭习惯臆测不存在的 `src/index.test.ts` 等路径；如需补充回归测试，必须先核对项目 `package.json` 测试脚本与实际 `tests/` 目录布局，写入真实测试文件路径）。Host 会前置核验基线路径并把基线尚不存在的路径标注为 `newPaths`，且严格拒绝触及 `allowedPaths` 之外文件的补丁。
+  - **门禁命令核实纪律（防批准时门禁脚本不存在）**：派发前**必须先核对仓库根目录及目标子包的构建/测试配置（如根 `package.json` 与 workspace 子包 `package.json` 的 `scripts`、Makefile、Cargo.toml 等）**，确认 `gateCommands` 中的每条命令在仓库根目录可直接执行；严禁凭惯性臆测子包不存在的脚本（例如在仅根目录定义了 `test`/`typecheck` 的 monorepo 中误写 `npm test -w packages/<pkg>`）。Host 会在派发前对常见包管理器脚本做只读静态预检并打回明显无效的脚本引用。
   - **思路解耦纪律（防误导子代理耗尽预算）**：`approach` 仅描述高层修复目标与不变量，**不得在未核实跨包接口定义前硬性指定依赖新增跨包公开 API 的具体实现**；保持公开 API/协议/持久化格式兼容。
   - 每个方案限定具体 `allowedPaths`、`acceptance` 与非空 `gateCommands`（命令在获批后以明文展示并运行，无额外白名单拦截）；
   - 同一 `subjectId` 最多允许 2 个互斥完整方案，且各自指定稳定且未退役的 `optionId`（跨轮更新既有问题时必须显式复用既有 `findingId` 与目标 `optionId` 或新有效 `optionId`）；
@@ -87,7 +88,7 @@ Host 绑定本轮基线、范围、审查模式（`auditMode`: `economy` 经济�
     `{ "items": [{ "subjectId": "L001", "scenario": "...", "navigation": { "path": "..." }, "expectationIndexes": [] }] }`
   - `patch.task`（单条，重度模式或单项补救）：
     `{ "subjectId": "L001", "auditType": "bugfix", "allowedPaths": ["packages/foo/src/bar.ts", "packages/foo/tests/bar.test.ts"], "acceptance": ["验收条件1", "验收条件2"], "gateCommands": ["npm test"], "optionId": "l001-fix", "approach": "可选高层思路" }`
-    - `allowedPaths`、`acceptance`、`gateCommands` 均必须是**字符串数组**，且 `allowedPaths` 必须基于仓库真实文件路径核实后再传入。
+    - `allowedPaths`、`acceptance`、`gateCommands` 均必须是**字符串数组**；`allowedPaths` 必须基于仓库真实文件路径核实，`gateCommands` 必须基于仓库根目录及子包真实构建/测试配置核实后再传入。
   - `patch.task`（经济模式批量，1–10 条已确认问题，每条产出各自独立补丁并一次性只读预检）：
     `{ "items": [{ "subjectId": "L001", "auditType": "bugfix", "allowedPaths": ["packages/foo/src/bar.ts"], "acceptance": ["..."], "gateCommands": ["npm test"], "optionId": "l001-fix" }] }`
 - `queryAuditHistory`：只读分页查询历史，参数均为可选：`{ status?, paused?, verification?, hasRejectionHistory?, module?, pathPrefix?, findingId?, limit? (默认 50，上限 100), offset? (默认 0) }`；`status` 取 `open | human_takeover | rejected | closed`（缺省排除 `closed`），`paused` 为布尔值（对应人工 `defer` 暂停项），`verification` 取 `in_progress | awaiting`。返回 `{ total, returned, truncated, nextOffset, windowDays, availableModules, countsByStatus, followUpCounts, untrustedDataNotice, items }`。

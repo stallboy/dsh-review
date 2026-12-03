@@ -17,6 +17,7 @@ export type GateCheckExecutionResult = GateCheckResult & {
 };
 
 const MAX_TAIL_LINES = 120;
+const MAX_FAILURE_LOG_LINES = 30;
 
 /** 获批修复阶段顺序执行所选方案的全部 gate_checks，空门禁列表直接拦截；日志采用滚动尾缓冲保留真实末尾 120 行。 */
 export async function runGateChecks(
@@ -81,6 +82,18 @@ export async function runGateChecks(
         options.log?.(
             `[门禁] ${passed ? '通过' : '失败'}（exit=${String(result.code)}，${String(durationMs)}ms）：${command}`,
         );
+        if (!passed && tailText && options.log) {
+            const outputLines = tailText.split(/\r?\n/).filter((line) => line.length > 0);
+            const excerpt = outputLines.slice(-MAX_FAILURE_LOG_LINES);
+            if (outputLines.length > MAX_FAILURE_LOG_LINES) {
+                options.log(
+                    `[门禁] 失败输出末尾（显示最后 ${String(excerpt.length)} / ${String(outputLines.length)} 行）：`,
+                );
+            }
+            for (const line of excerpt) {
+                options.log(`  | ${line}`);
+            }
+        }
         if (result.aborted || !treeStopped) break;
     }
     return results;

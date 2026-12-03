@@ -24,6 +24,7 @@ import {
     Badge,
     Empty,
     ErrorBox,
+    FailedGatesSummary,
     Heading,
     label,
     Panel,
@@ -401,7 +402,12 @@ export function CandidatePage() {
                     {status.data?.command.result
                         ? `${label(status.data.command.result.outcome.status)}：${String(status.data.command.result.outcome.message ?? '')}`
                         : '审核意见已受理，等待节点提交与同步。'}
-                    <Link to={`/tasks?projectId=${projectId}`}>查看任务 →</Link>
+                    <Link
+                        to={`/tasks?projectId=${projectId}&commandId=${encodeURIComponent(submitted)}`}
+                    >
+                        查看任务 →
+                    </Link>
+                    <FailedGatesSummary outcome={status.data?.command.result?.outcome} />
                 </div>
             )}
             {project.data && (
