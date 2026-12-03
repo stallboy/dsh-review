@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { setupCentral } from './central-helpers.mjs';
 
@@ -314,4 +317,31 @@ test('真实中央内嵌子路径支持Web资源、用户登录与CSRF写入', a
     });
     assert.equal(response.status, 201);
     assert.ok((await response.json()).nodeId);
+});
+
+test('AC-PLUGIN-CENTRAL-05：无尾斜杠 /dsh-code-review/central 重定向至工作台且不泄露 controlToken，未知路由返回 404', async (t) => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), 'dcr-ctrl-route-'));
+    t.after(() => rm(dataDir, { recursive: true, force: true }));
+    const { ConnectionController } = await import(
+        '../packages/dsh-plugin/dist/connection/controller.js'
+    );
+    const controller = new ConnectionController({
+        directory: dataDir,
+        candidates: async () => [],
+    });
+    t.after(() => controller.stop());
+    const local = await listen(t, (req, res) => {
+        void controller.handle(req, res);
+    });
+    const bare = await fetch(`${local}/dsh-code-review/central?tab=queue`, {
+        redirect: 'manual',
+    });
+    assert.equal(bare.status, 302);
+    assert.equal(bare.headers.get('location'), '/dsh-code-review/central/?tab=queue');
+    assert.equal(await bare.text(), '');
+
+    const unknown = await fetch(`${local}/dsh-code-review/other`);
+    assert.equal(unknown.status, 404);
+    const unknownBody = await unknown.text();
+    assert.doesNotMatch(unknownBody, /controlToken/);
 });

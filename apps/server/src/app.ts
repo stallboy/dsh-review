@@ -327,7 +327,12 @@ async function buildCentralApp(
     });
     app.get('/api/v1/projects/:projectId/audits', async (req) => {
         const id = params(req).projectId!;
-        return { ...snapshots.view(id), items: snapshots.get(id)?.audits ?? [] };
+        const snapshot = snapshots.get(id);
+        return {
+            ...snapshots.view(id),
+            audits: snapshot?.audits ?? [],
+            errors: snapshot?.errors ?? [],
+        };
     });
     app.get('/api/v1/workbench', async () => ({
         projects: database

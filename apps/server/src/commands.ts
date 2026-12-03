@@ -299,6 +299,13 @@ export class Commands {
             const recoveryProjects = new Set(
                 all.filter((c) => c.state === 'recovery_required').map((c) => c.projectId),
             );
+            const auditOnlyRecoveryProjects = new Set(
+                [...recoveryProjects].filter((projectId) =>
+                    all
+                        .filter((c) => c.projectId === projectId && c.state === 'recovery_required')
+                        .every((c) => c.operation === 'audit'),
+                ),
+            );
             const busyProjects = new Set(all.map((c) => c.projectId));
             const canDispatchScheduled = (command: CommandRecord): boolean =>
                 !command.scheduledAudit ||
@@ -323,7 +330,11 @@ export class Commands {
                 }
                 if (
                     recoveryProjects.has(command.projectId) &&
-                    command.operation !== 'recovery-clear'
+                    command.operation !== 'recovery-clear' &&
+                    !(
+                        command.operation === 'audit-finalize' &&
+                        auditOnlyRecoveryProjects.has(command.projectId)
+                    )
                 ) {
                     return false;
                 }

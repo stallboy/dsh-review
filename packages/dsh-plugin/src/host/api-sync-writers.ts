@@ -207,8 +207,13 @@ export async function handleReviewersInit(
         op: 'write',
         paths: [relPath],
         text: content,
-        createOnly: true,
+        createExclusive: true,
     });
+    const writtenSnapshot = await auditFiles(runtime.root, {
+        op: 'snapshot',
+        paths: [relPath],
+    });
+    const writtenEntries = writtenSnapshot.entries ?? [];
 
     const expectedBlob = gitBlobHash(Buffer.from(content, 'utf8'));
     await host.recoveryStore.beginWriteWindow(runtime.root, {
@@ -233,7 +238,11 @@ export async function handleReviewersInit(
                 return committedText !== null && gitBlobHash(committedText) === expectedBlob;
             },
             restoreOnProvenNotCommitted: async () => {
-                await auditFiles(runtime.root, { op: 'remove', paths: [relPath] });
+                await auditFiles(runtime.root, {
+                    op: 'remove',
+                    paths: [relPath],
+                    entries: writtenEntries,
+                });
             },
             recoveryStore: host.recoveryStore,
             recoveryContext: { repoRoot: runtime.root, kind: 'commit' },

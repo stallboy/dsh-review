@@ -20,7 +20,11 @@ import type { DesktopAuditSessionCoordinator } from './desktop-audit-coordinator
 import { canonicalRepoKey, sameRepoRoot, type RepoRecoveryStore } from './recovery-store.js';
 import type { ReviewStore } from './store.js';
 import type { SharedCandidateSource } from './shared-facts.js';
-import { GitHeadCandidateSource, SvnBaseCandidateSource } from './shared-facts.js';
+import {
+    GitEmptySharedCandidateSource,
+    GitHeadCandidateSource,
+    SvnBaseCandidateSource,
+} from './shared-facts.js';
 import type { VcsAdapter } from './vcs.js';
 import type { RunAgentResult } from './runner.js';
 
@@ -162,7 +166,8 @@ export async function sharedViewFor(runtime: Runtime): Promise<SharedView | unde
     if (managed && sameRepoRoot(managed.root, runtime.root)) return managed.view;
     if (runtime.vcsType === 'git') {
         const source = await GitHeadCandidateSource.create(runtime.root).catch(() => null);
-        return source ? { source, snapshot: await source.snapshotId() } : undefined;
+        if (source) return { source, snapshot: await source.snapshotId() };
+        return { source: new GitEmptySharedCandidateSource(runtime.root), snapshot: null };
     }
     if (runtime.vcsType === 'svn') {
         const source = new SvnBaseCandidateSource(runtime.root);

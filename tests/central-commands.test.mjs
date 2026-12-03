@@ -109,6 +109,17 @@ describe('central-commands', { concurrency: testConcurrency(4) }, () => {
         });
         assert.equal(initResp.statusCode, 202, initResp.body);
         assert.equal(initResp.json().command.operation, 'reviewers-init');
+
+        // SPEC §6.2：GET /api/v1/projects/:projectId/audits 必须返回 { audits, errors }
+        const auditsResp = await app.inject({
+            method: 'GET',
+            url: `/api/v1/projects/${project.projectId}/audits`,
+            headers,
+        });
+        assert.equal(auditsResp.statusCode, 200, auditsResp.body);
+        const auditsJson = auditsResp.json();
+        assert.ok(Array.isArray(auditsJson.audits), auditsResp.body);
+        assert.ok(Array.isArray(auditsJson.errors), auditsResp.body);
     });
 
     test('指令幂等、项目写互斥，节点只能领取自己的项目', async (t) => {

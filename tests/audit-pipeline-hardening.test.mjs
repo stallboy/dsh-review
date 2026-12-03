@@ -1155,12 +1155,17 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
         });
         assert.equal(cFin.statusCode, 202, cFin.body);
         const finCmdId = cFin.json().command.commandId;
-        await app.inject({
+        const pollFin = await app.inject({
             method: 'POST',
             url: '/node-api/v1/commands/poll',
             headers: node.headers,
             payload: { instanceId: node.instanceId },
         });
+        assert.equal(pollFin.statusCode, 200, pollFin.body);
+        assert.ok(
+            pollFin.json().commands.some((cmd) => cmd.commandId === finCmdId),
+            `poll 必须实际下发恢复态 audit-finalize 指令：${pollFin.body}`,
+        );
         await app.inject({
             method: 'POST',
             url: `/node-api/v1/commands/${finCmdId}/ack`,

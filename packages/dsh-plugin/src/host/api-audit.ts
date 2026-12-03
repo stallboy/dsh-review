@@ -133,10 +133,10 @@ function createDesktopSessionLogForwarder(): {
 /** 统一根据收尾结果迁移审查租约并清理通道：仅成功落盘共享提交才释放租约，0 合法问题或恢复态保留 releasable。 */
 async function applyAuditLeaseOutcome(
     host: ApiHost,
-    runtime: Runtime,
+    _runtime: Runtime,
     lease: AuditLeaseRecord,
     outcome: { status: string; commitRevision: string | null; reason?: string },
-    options: { releaseOnCleanAbort?: boolean; keepActiveOnAbort?: boolean } = {},
+    options: { keepActiveOnAbort?: boolean } = {},
 ): Promise<void> {
     const { auditId, sessionId } = lease;
     if (
@@ -167,16 +167,7 @@ async function applyAuditLeaseOutcome(
         if (options.keepActiveOnAbort) {
             return;
         }
-        if (options.releaseOnCleanAbort) {
-            const cleanNow = await runtime.vcs.ensureCleanWorkspace().catch(() => null);
-            if (cleanNow?.clean && !lease.stageProcessActive) {
-                await host.auditLifecycle.transition(auditId, 'released', false);
-                await AuditStageSession.clearPersistedState(auditStateFilePath(host, auditId));
-                host.auditCoordinator.closeManualChannel(auditId);
-                if (sessionId) host.auditCoordinator.unbindStageSession(sessionId);
-                return;
-            }
-        }
+        // AC-SCHEDULE-01 / SPEC §5.7：取消或超时不自动释放持久化租约，统一降级为 releasable 保留持久化阶段状态与阻塞，仅经 audit-finalize 或 audit-release 释放。
         await host.auditLifecycle.markReleasable(auditId);
         host.auditCoordinator.closeManualChannel(auditId);
         if (sessionId) host.auditCoordinator.unbindStageSession(sessionId);
@@ -504,9 +495,7 @@ export async function handleAuditStart(
                 },
             });
 
-            await applyAuditLeaseOutcome(host, runtime, setup.lease, outcome, {
-                releaseOnCleanAbort: true,
-            });
+            await applyAuditLeaseOutcome(host, runtime, setup.lease, outcome);
             return outcome;
         } catch (error) {
             await host.auditLifecycle.markReleasable(setup.lease.auditId).catch(() => undefined);
@@ -977,7 +966,11 @@ export async function handleAuditFinalize(
                 'audit.md',
             );
             // 若原审查进程重启中断导致尚未调用 publishAuditArtifacts，尝试基于本机 DSH_HOME 增量持久态执行收缩发布。
-            if (!lease.stageSeal && !existsSync(reportDiskPath)) {
+            if (
+                !lease.stageSeal &&
+                !existsSync(reportDiskPath) &&
+                !host.recoveryStore.blockerFor(runtime.root)
+            ) {
                 const recoverySession = createStageSessionForLease({
                     host,
                     runtime,
@@ -989,8 +982,9 @@ export async function handleAuditFinalize(
                 });
                 const restored = await recoverySession.restoreFromDisk();
                 if (restored) {
-                    const recoveryPub = recoverySession.buildRecoveryPublication();
+                    const recoveryPub = await recoverySession.buildRecoveryPublication();
                     if (recoveryPub) {
+                        await runtime.vcs.revertBusinessWorkspace().catch(() => undefined);
                         const cleanNow = await runtime.vcs.ensureCleanWorkspace().catch(() => null);
                         if (cleanNow?.clean) {
                             try {

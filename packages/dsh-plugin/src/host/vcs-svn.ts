@@ -774,18 +774,13 @@ export class SvnAdapter implements VcsAdapter {
             };
         }
         try {
-            const after = await svnApprovalSnapshot(this.root, paths);
-            const changed = after.files.filter(
-                (file, index) => JSON.stringify(file) !== JSON.stringify(before.files[index]),
-            );
             const restore = async (): Promise<void> => {
-                if (
-                    JSON.stringify(await svnApprovalSnapshot(this.root, paths)) !==
-                    JSON.stringify(after)
-                ) {
-                    throw new Error('SVN 补丁路径已发生其他改动');
-                }
-                for (const file of [...changed].sort(
+                // 按本次补丁归属范围 paths 精确还原（允许门禁对补丁归属路径的二次修改被安全回滚，但绝不触碰 paths 外的并发草稿）。
+                const current = await svnApprovalSnapshot(this.root, paths);
+                const targets = current.files.filter(
+                    (file, index) => JSON.stringify(file) !== JSON.stringify(before.files[index]),
+                );
+                for (const file of [...targets].sort(
                     (left, right) => right.file.split('/').length - left.file.split('/').length,
                 )) {
                     const reverted = await svn(this.root, [

@@ -155,8 +155,23 @@ export async function handleApprove(
     const isManaged = Boolean(currentTrustedActor()?.commandId);
     const job = host.jobManager.start('approve', async (ctx) => {
         return host.withWriteLock(runtime.root, async () => {
+            const existingBlocker = host.recoveryStore.blockerFor(runtime.root);
+            if (existingBlocker) {
+                const reason: 'COMMIT_OUTCOME_UNKNOWN' | 'SYNC_STATE_UNKNOWN' | 'RESTORE_INCOMPLETE' =
+                    existingBlocker.reason === 'COMMIT_OUTCOME_UNKNOWN' ||
+                    existingBlocker.reason === 'SYNC_STATE_UNKNOWN' ||
+                    existingBlocker.reason === 'RESTORE_INCOMPLETE'
+                        ? existingBlocker.reason
+                        : 'COMMIT_OUTCOME_UNKNOWN';
+                return {
+                    jobId: ctx.id,
+                    status: 'RECOVERY_REQUIRED' as const,
+                    reason,
+                    detail: existingBlocker.detail,
+                    message: `操作需要人工恢复后才能继续：${existingBlocker.detail}`,
+                };
+            }
             try {
-                host.recoveryStore.assertNotBlocked(runtime.root);
                 host.ensureNoAuditRunning(runtime.root);
             } catch (error) {
                 return {

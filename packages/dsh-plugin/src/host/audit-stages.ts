@@ -611,22 +611,61 @@ export class AuditStageSession {
         return true;
     }
 
-    /** 基于本机持久态构建重启收缩发布载荷（仅纳入已确认 finding，未核验线索如实写入 coverage）。 */
-    buildRecoveryPublication(): Record<string, unknown> | null {
+    /** 基于本机持久态构建重启收缩发布载荷（仅纳入已确认 finding 与外部完成项复核，未核验线索与跳过重复项如实写入 coverage）。 */
+    async buildRecoveryPublication(): Promise<Record<string, unknown> | null> {
         const confirmed = [...this.verified.values()].filter((v) => v.verdict === 'confirmed');
         if (this.scanCount === 0 && this.verifiedExternal.size === 0) return null;
-        const findings = confirmed.map((record) => {
+        const history = await this.getHistory();
+        const reviewers = await this.getReviewers().catch(() => null);
+        const skippedDuplicates: string[] = [];
+        const findings: Array<Record<string, unknown>> = [];
+        for (const record of confirmed) {
             const lead = this.leads.get(record.subjectId);
             const proposals = this.proposalsBySubject.get(record.subjectId) ?? [];
             const hasProposals = proposals.length > 0;
-            return {
+            const findingId = proposals[0]?.findingId;
+            const auditType = proposals[0]?.proposal.auditType ?? 'bugfix';
+            const title = oneLine(
+                lead?.impact || lead?.entry || record.reason || `已核验问题 ${record.subjectId}`,
+            ).slice(0, 120);
+            const existingIssue = history.allCandidates.find(
+                (item) =>
+                    !item.parseError &&
+                    item.meta.findingId === (findingId ?? record.subjectId),
+            );
+            if (!existingIssue && reviewers?.valid) {
+                const candidateTargets = [
+                    ...new Set([
+                        ...record.evidence.map((e) => e.path),
+                        ...proposals.flatMap((p) => parsePatch(p.proposal.patchText).paths),
+                    ]),
+                ];
+                const resolvedMod = resolveIssueModule({ title, targetFiles: candidateTargets });
+                const fullTitle = ensureModuleTitlePrefix(resolvedMod, title);
+                const dup = findDuplicateRejection(
+                    {
+                        id: '',
+                        meta: {
+                            findingId: findingId ?? record.subjectId,
+                            module: resolvedMod,
+                            targetFiles: candidateTargets,
+                            auditType,
+                            title: fullTitle,
+                        },
+                    },
+                    history.allCandidates,
+                    reviewers.rejectionMemoryDays,
+                );
+                if (dup) {
+                    skippedDuplicates.push(`${record.subjectId}（命中负向记忆 ${dup.candidateId}）`);
+                    continue;
+                }
+            }
+            findings.push({
                 subjectId: record.subjectId,
-                title: oneLine(
-                    lead?.impact ||
-                        lead?.entry ||
-                        record.reason ||
-                        `已核验问题 ${record.subjectId}`,
-                ).slice(0, 120),
+                ...(findingId ? { findingId } : {}),
+                auditType,
+                title,
                 priority: lead?.priorityHint ?? 'P2',
                 kind: hasProposals ? 'repair' : 'confirm',
                 summary: record.reason,
@@ -634,17 +673,41 @@ export class AuditStageSession {
                 repairPlan: hasProposals
                     ? proposals[0]!.proposal.summary || record.reason
                     : `本轮审查因节点中断由持久化核验状态收缩交付；请根据复核证据处理：${record.reason}`,
-            };
-        });
+            });
+        }
+        const reviewedFindings: Array<Record<string, unknown>> = [];
+        const coveredExternal = new Set<string>();
+        for (const ext of this.verifiedExternal.values()) {
+            coveredExternal.add(ext.findingId);
+            reviewedFindings.push({
+                findingId: ext.findingId,
+                status: ext.verdict,
+                reason: ext.reason || '节点中断后沿用已完成的独立外部复核结果',
+            });
+        }
+        if (this.options.trigger === 'scheduled') {
+            for (const item of history.awaitingVerification) {
+                if (coveredExternal.has(item.findingId)) continue;
+                reviewedFindings.push({
+                    findingId: item.findingId,
+                    status: 'unverified',
+                    reason: '节点中断后基于持久化状态自动收缩交付，本项尚未完成独立复核',
+                });
+            }
+        }
         const unverifiedIds = [...this.leads.keys()].filter((id) => !this.verified.has(id));
         const coverage = [
-            `本轮审查在节点重启后基于持久化阶段状态完成收缩发布（已完成 ${String(this.scanCount)} 次初审，独立核验 ${String(this.verified.size)}/${String(this.leads.size)} 条线索，确认 ${String(confirmed.length)} 条）。`,
+            `本轮审查在节点重启后基于持久化阶段状态完成收缩发布（已完成 ${String(this.scanCount)} 次初审，独立核验 ${String(this.verified.size)}/${String(this.leads.size)} 条线索，确认 ${String(confirmed.length)} 条，外部复核 ${String(this.verifiedExternal.size)} 条）。`,
             ...(unverifiedIds.length > 0
                 ? [`未完成独立复核的悬置线索（不得直接采信）：${unverifiedIds.join(', ')}`]
+                : []),
+            ...(skippedDuplicates.length > 0
+                ? [`重启收缩发布跳过命中负向记忆的新发现：${skippedDuplicates.join('；')}`]
                 : []),
         ];
         return {
             findings,
+            reviewedFindings,
             coverage,
             requirements: [],
             history: ['重启后自动收缩交付，沿用本轮已核验阶段产物。'],

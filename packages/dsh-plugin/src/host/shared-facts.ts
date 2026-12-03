@@ -254,6 +254,67 @@ export class GitHeadCandidateSource implements SharedCandidateSource {
     }
 }
 
+/** Git 尚未产生有效 HEAD（如 unborn HEAD 或 rev-parse 不可用）时的空共享源：严禁把未提交磁盘文件当成共享事实（SPEC §5.1 / AC-READ-01）。 */
+export class GitEmptySharedCandidateSource implements SharedCandidateSource {
+    constructor(private readonly root: string) {}
+
+    async snapshotId(): Promise<string | null> {
+        return null;
+    }
+
+    async listCandidateDirs(): Promise<string[]> {
+        return [];
+    }
+
+    async listTopLevelReviewEntries(): Promise<string[]> {
+        try {
+            return (await readdir(path.join(this.root, '.ai-review'))).sort();
+        } catch {
+            return [];
+        }
+    }
+
+    async listDirEntries(): Promise<string[] | null> {
+        return null;
+    }
+
+    async readReviewText(): Promise<string | null> {
+        return null;
+    }
+
+    async readPatchBytes(): Promise<Buffer | null> {
+        return null;
+    }
+
+    async readPatchText(): Promise<string | null> {
+        return null;
+    }
+
+    async hasLocalChanges(): Promise<boolean> {
+        return true;
+    }
+
+    async localChangedCandidateIds(): Promise<Set<string> | null> {
+        return new Set(await listWorktreeCandidateDirs(this.root));
+    }
+
+    async listLocalOnlyDirs(): Promise<string[]> {
+        return listWorktreeCandidateDirs(this.root);
+    }
+
+    async listAuditDirs(): Promise<string[]> {
+        return [];
+    }
+
+    async readAuditText(): Promise<string | null> {
+        return null;
+    }
+
+    async readReviewersText(): Promise<string | null> {
+        return null;
+    }
+}
+
 export class SvnBaseCandidateSource implements SharedCandidateSource {
     private snapshot:
         | Promise<{ revision: string; url: string; files: Set<string> } | null>

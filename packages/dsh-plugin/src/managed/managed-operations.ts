@@ -1217,7 +1217,7 @@ export class ManagedOperations {
                 delivery: { state: 'pending' as const, commitRevision: commit },
             };
             if (session) restored.outcome = { ...restored.outcome, ...session };
-            if (result?.outcome.status === 'RECOVERY_REQUIRED') {
+            if (restored.outcome.status === 'RECOVERY_REQUIRED') {
                 return { ...restored, delivery: { state: 'unknown', commitRevision: commit } };
             }
             restored.delivery = await runtime.delivery.deliver(commit);

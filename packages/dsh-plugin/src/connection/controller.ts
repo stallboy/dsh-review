@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -1518,9 +1518,28 @@ export class ConnectionController {
         const url = new URL(req.url ?? '/', 'http://local');
         let draftToken: string | undefined;
         try {
+            if (url.pathname === CENTRAL_PREFIX) {
+                res.writeHead(302, {
+                    'cache-control': 'no-store',
+                    location: `${CENTRAL_PREFIX}/${url.search}`,
+                });
+                res.end();
+                return;
+            }
             if (url.pathname.startsWith(`${CENTRAL_PREFIX}/`)) {
                 if (this.phase !== 'ready') throw new Error('中央尚未就绪，请先检查连接');
                 await this.gateway.handle(req, res);
+                return;
+            }
+            if (
+                url.pathname !== CONNECTION_PREFIX &&
+                !url.pathname.startsWith(`${CONNECTION_PREFIX}/`)
+            ) {
+                res.writeHead(404, {
+                    'cache-control': 'no-store',
+                    'content-type': 'application/json; charset=utf-8',
+                });
+                res.end(JSON.stringify({ error: { code: 'not_found', message: '未找到路由' } }));
                 return;
             }
             const endpoint = url.pathname.slice(CONNECTION_PREFIX.length).replace(/\/$/, '');
@@ -1545,10 +1564,15 @@ export class ConnectionController {
                 );
                 return;
             }
-            if (
-                req.method !== 'POST' ||
-                req.headers['x-dsh-review-control'] !== this.controlToken
-            ) {
+            const headerToken = req.headers['x-dsh-review-control'];
+            const provided =
+                typeof headerToken === 'string' ? Buffer.from(headerToken, 'utf8') : null;
+            const expected = Buffer.from(this.controlToken, 'utf8');
+            const tokenMatches =
+                provided !== null &&
+                provided.length === expected.length &&
+                timingSafeEqual(provided, expected);
+            if (req.method !== 'POST' || !tokenMatches) {
                 res.writeHead(403, { 'content-type': 'application/json' });
                 res.end(JSON.stringify({ error: { message: '插件管理请求校验失败，请刷新页面' } }));
                 return;

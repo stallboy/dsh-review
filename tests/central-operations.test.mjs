@@ -187,7 +187,7 @@ describe('central-operations', { concurrency: testConcurrency(4) }, () => {
         journal.accept(command);
         const result = await operations.recover(command, undefined, project);
         assert.equal(result.outcome.status, 'RECOVERY_REQUIRED');
-        assert.equal(result.delivery.state, 'delivered');
+        assert.equal(result.delivery.state, 'unknown');
     });
 
     function auditCommand(project) {

@@ -14,7 +14,7 @@ import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
 import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
-import { commitCandidate, patchFixture, sha256Hex } from './fixtures/contract.mjs';
+import { commitCandidate, patchFixture, reviewFixture, sha256Hex } from './fixtures/contract.mjs';
 
 async function setupConflictingCandidate(t, options = {}) {
     const root = await createGitFixture();
@@ -700,5 +700,73 @@ describe('spec-v1-gaps', { concurrency: testConcurrency(4) }, () => {
             },
         });
         assert.equal(badFin.status, 409, JSON.stringify(badFin.body));
+    });
+
+    test('SPEC §6.3 / §5.1：.ai-review/ 已存在时 /reviewers/init 正常初始化，且 Git unborn HEAD 不将本地草稿暴露为共享事实', async (t) => {
+        // 1) .ai-review/ 已存在（例如已有空目录）但 reviewers.yml 不存在时，POST /reviewers/init 应成功
+        const root = await createGitFixture();
+        t.after(() => rm(root, { recursive: true, force: true }));
+        await mkdir(path.join(root, '.ai-review', 'audits'), { recursive: true });
+        await writeFile(path.join(root, '.ai-review', 'audits', '.keep'), '', 'utf8');
+        runCommand('git', ['add', '-A'], root);
+        runCommand('git', ['commit', '-qm', 'add ai-review dir'], root);
+        const api = new ReviewApi({
+            settings: {
+                ...DEFAULT_SETTINGS,
+                repoRoot: root,
+                owner: 'tester',
+                vcsType: 'git',
+                syncBeforeApprove: false,
+            },
+            saveSettings: async (v) => v,
+            statePath: path.join(root, '.tmp', 'rev-init-existing-dir.json'),
+        });
+        await api.init();
+        const initRes = await api.invoke({
+            method: 'POST',
+            path: '/reviewers/init',
+            body: { defaultOwner: 'tester' },
+        });
+        assert.equal(initRes.status, 200, JSON.stringify(initRes.body));
+        assert.equal(initRes.body.config.defaultOwner, 'tester');
+
+        // 2) Git unborn HEAD（尚无提交）：磁盘未提交 .ai-review 必须标为 localOnly，不进入共享 KPI 且详情 404
+        const emptyRoot = await mkdtemp(path.join(os.tmpdir(), 'dcr-unborn-git-'));
+        t.after(() => rm(emptyRoot, { recursive: true, force: true }));
+        runCommand('git', ['init', '-q'], emptyRoot);
+        const candDir = path.join(emptyRoot, '.ai-review', '2026-11', 'unborn-cand');
+        await mkdir(candDir, { recursive: true });
+        await writeFile(
+            path.join(candDir, 'review.md'),
+            reviewFixture('unborn-cand', {
+                baseRevision: JSON.stringify('0'.repeat(40)),
+                bodyLines: ['# 需人工判断项', '', '- 无'],
+            }),
+            'utf8',
+        );
+        await writeFile(path.join(candDir, '001.patch'), patchFixture(), 'utf8');
+        const unbornApi = new ReviewApi({
+            settings: {
+                ...DEFAULT_SETTINGS,
+                repoRoot: emptyRoot,
+                owner: 'tester',
+                vcsType: 'git',
+                syncBeforeApprove: false,
+            },
+            saveSettings: async (v) => v,
+            statePath: path.join(emptyRoot, '.tmp', 'unborn-state.json'),
+        });
+        await unbornApi.init();
+        const queueRes = await unbornApi.invoke({ method: 'GET', path: '/queue', query: { owner: '' } });
+        assert.equal(queueRes.status, 200);
+        assert.equal(queueRes.body.counts.open, 0);
+        const localItem = queueRes.body.items.find((i) => i.id === '2026-11/unborn-cand');
+        assert.ok(localItem?.localOnly, JSON.stringify(queueRes.body.items));
+        const candRes = await unbornApi.invoke({
+            method: 'GET',
+            path: '/candidate',
+            query: { id: '2026-11/unborn-cand' },
+        });
+        assert.equal(candRes.status, 404, JSON.stringify(candRes.body));
     });
 });

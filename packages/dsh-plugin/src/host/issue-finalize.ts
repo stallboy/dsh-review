@@ -129,19 +129,32 @@ export async function finalizeIssueAudit(
     const reportPath = `.ai-review/audits/${input.auditId}/audit.md`;
     const scope = input.targetPath || '.';
 
-    const recovery = (reason: AuditOutcome['reason'], detail: string): IssueFinalizeResult => ({
-        status: 'RECOVERY_REQUIRED',
-        reason,
-        detail,
-        commitRevision: null,
-        reportPath,
-        body: '',
-        issues: [],
-        created: [],
-        dataValidation,
-        warnings,
-        message: `审查收尾进入恢复态：${detail}`,
-    });
+    const recovery = async (
+        reason: AuditOutcome['reason'],
+        detail: string,
+        persist = true,
+    ): Promise<IssueFinalizeResult> => {
+        if (persist && deps.recoveryStore) {
+            await deps.recoveryStore.markRecoveryRequired(store.repoRoot, {
+                kind: 'audit',
+                reason: reason ?? 'SYNC_STATE_UNKNOWN',
+                detail,
+            });
+        }
+        return {
+            status: 'RECOVERY_REQUIRED',
+            reason,
+            detail,
+            commitRevision: null,
+            reportPath,
+            body: '',
+            issues: [],
+            created: [],
+            dataValidation,
+            warnings,
+            message: `审查收尾进入恢复态：${detail}`,
+        };
+    };
 
     const aborted = (message: string): IssueFinalizeResult => ({
         status: 'ABORTED',
@@ -172,6 +185,7 @@ export async function finalizeIssueAudit(
             return recovery(
                 reason,
                 blocker?.detail ?? '仓库处于待恢复态，禁止在收尾前还原业务工作区',
+                false,
             );
         }
     }
@@ -185,7 +199,7 @@ export async function finalizeIssueAudit(
     const clean = await vcs.ensureCleanWorkspace().catch(() => null);
     if (!clean?.clean) {
         return recovery(
-            'SYNC_STATE_UNKNOWN',
+            'RESTORE_INCOMPLETE',
             `收尾前业务工作区未完全还原干净：${clean?.dirtyPaths.join(', ') ?? '状态不可读'}`,
         );
     }
@@ -680,7 +694,7 @@ export async function finalizeIssueAudit(
             commitOutcome.reason === 'COMMIT_OUTCOME_UNKNOWN'
                 ? 'COMMIT_OUTCOME_UNKNOWN'
                 : 'SYNC_STATE_UNKNOWN';
-        return recovery(auditReason, commitOutcome.detail);
+        return recovery(auditReason, commitOutcome.detail, false);
     }
 
     return aborted(`审查收尾提交失败（未产生共享提交）：${commitOutcome.errorOutput}`);
