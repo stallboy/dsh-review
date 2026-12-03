@@ -282,11 +282,18 @@ export async function deriveSvnApprovalCommit(
                 // M/R 修订在父版本应存在历史文件，读取失败时保守判定历史不可读而非假定父提交无批准。
                 const prevTarget = toRepoRelative(input.reviewPath);
                 const rootUrlRes = await svn(vcs.root, ['info', '--show-item', 'url', '--', '.']);
-                const rootUrl = rootUrlRes.code === 0 ? rootUrlRes.stdout.trim().replace(/\/$/, '') : '';
+                const rootUrl =
+                    rootUrlRes.code === 0 ? rootUrlRes.stdout.trim().replace(/\/$/, '') : '';
                 const probeTarget = rootUrl
                     ? `${rootUrl}/${prevTarget.split('/').map(encodeURIComponent).join('/')}@${String(prevRev)}`
                     : `${prevTarget}@${String(prevRev)}`;
-                const infoRes = await svn(vcs.root, ['info', '-r', String(prevRev), '--', probeTarget]);
+                const infoRes = await svn(vcs.root, [
+                    'info',
+                    '-r',
+                    String(prevRev),
+                    '--',
+                    probeTarget,
+                ]);
                 const notFound =
                     infoRes.code !== 0 &&
                     /W160013|E160013|W170000|E170000|E200009|non-existent in revision|Unable to find repository location/i.test(

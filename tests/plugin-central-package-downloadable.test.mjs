@@ -1,93 +1,18 @@
 import assert from 'node:assert/strict';
-import { fork, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { setupCentral } from './central-helpers.mjs';
 import { createPackDir, installArchiveIsolated, runPackIsolated } from './pack-helpers.mjs';
 
-const root = fileURLToPath(new URL('../', import.meta.url));
-
 async function install(t, archivePath) {
     return installArchiveIsolated(t, archivePath, 'plugin-central-package-');
-}
-
-async function startOwned(t, entry, directory) {
-    const child = fork(entry, [], {
-        cwd: directory,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-        env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '', ELECTRON_RUN_AS_NODE: '1' },
-    });
-    let output = '';
-    child.stdout.on('data', (bytes) => {
-        output += bytes;
-    });
-    child.stderr.on('data', (bytes) => {
-        output += bytes;
-    });
-    const exit = new Promise((resolve) =>
-        child.once('exit', (code, signal) => resolve({ code, signal })),
-    );
-    t.after(async () => {
-        if (child.exitCode === null && child.signalCode === null) child.kill();
-        await exit;
-    });
-    const ready = new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-            child.kill();
-            reject(new Error(`安装包中央未通过 IPC 就绪：${output}`));
-        }, 10000);
-        child.once('message', (value) => {
-            clearTimeout(timer);
-            resolve(value);
-        });
-        child.once('error', (error) => {
-            clearTimeout(timer);
-            reject(error);
-        });
-        child.once('exit', (code) => {
-            clearTimeout(timer);
-            reject(new Error(`安装包中央就绪前退出（${code}）：${output}`));
-        });
-    });
-    child.send({
-        type: 'start',
-        dataDir: path.join(directory, 'data'),
-        reviewIdentity: '整合包审核者',
-        password: 'isolated-local-package-password',
-    });
-    const value = await ready;
-    assert.equal(value.type, 'ready', JSON.stringify(value));
-    assert.match(value.centerUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
-    assert.ok(value.centralId);
-    assert.ok(value.nodeId);
-    assert.ok(value.token);
-    return { child, exit, ready: value };
-}
-
-async function stopped(owned, reason) {
-    let timer;
-    try {
-        const result = await Promise.race([
-            owned.exit,
-            new Promise((_, reject) => {
-                timer = setTimeout(() => {
-                    owned.child.kill();
-                    reject(new Error(`安装包中央${reason}后仍有进程残留`));
-                }, 7000);
-            }),
-        ]);
-        assert.equal(result.code, 0);
-    } finally {
-        clearTimeout(timer);
-    }
 }
 
 test('可下载插件隔离安装后须明确确认，校验失败保留原连接，成功后可离线恢复', async (t) => {

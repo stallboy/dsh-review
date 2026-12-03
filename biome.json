@@ -25,7 +25,51 @@
         "lineEnding": "lf"
     },
     "linter": {
-        "enabled": false
+        "enabled": true,
+        "rules": {
+            "correctness": {
+                "noConstAssign": "error",
+                "noGlobalObjectCalls": "error",
+                "noInvalidBuiltinInstantiation": "error",
+                "noInvalidConstructorSuper": "error",
+                "noSelfAssign": "error",
+                "noUnreachable": "error",
+                "noUnreachableSuper": "error",
+                "noUnsafeFinally": "error",
+                "noUnusedImports": "error",
+                "noUnusedVariables": "error",
+                "useExhaustiveDependencies": "warn",
+                "useHookAtTopLevel": "error",
+                "useValidForDirection": "error"
+            },
+            "suspicious": {
+                "noDoubleEquals": "error",
+                "noDuplicateCase": "error",
+                "noDuplicateClassMembers": "error",
+                "noDuplicateObjectKeys": "error",
+                "noDuplicateParameters": "error",
+                "noEmptyBlockStatements": "warn",
+                "noExplicitAny": "error",
+                "noFallthroughSwitchClause": "error",
+                "noGlobalAssign": "error",
+                "noRedeclare": "error",
+                "noShadowRestrictedNames": "error",
+                "noUnsafeNegation": "error",
+                "noControlCharactersInRegex": "off"
+            },
+            "style": {
+                "useImportType": "error"
+            },
+            "a11y": {
+                "useButtonType": "warn",
+                "noSvgWithoutTitle": "off",
+                "noAutofocus": "off",
+                "useAriaPropsSupportedByRole": "warn"
+            },
+            "complexity": {
+                "useLiteralKeys": "off"
+            }
+        }
     },
     "assist": {
         "enabled": false

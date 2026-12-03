@@ -314,7 +314,7 @@ async function verifyAndCommitModeBProposal(params: {
         detail: `修订方案 ${selection.optionId}，追加补丁 ${newPatch!.patch}`,
         candidateId: id,
     });
-    let commitOutcome;
+    let commitOutcome: Awaited<ReturnType<typeof commitWithThreeBranchRecovery>>;
     try {
         commitOutcome = await commitWithThreeBranchRecovery({
             vcs: runtime.vcs,
@@ -457,7 +457,7 @@ export async function runModeBJob(params: {
                 };
             }
 
-            let detail;
+            let detail: Awaited<ReturnType<typeof runtime.store.get>>;
             try {
                 detail = await runtime.store.get(id, currentBase, source, undefined, selection);
             } catch (error) {

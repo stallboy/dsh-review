@@ -19,7 +19,6 @@ import {
 } from '../packages/dsh-plugin/dist/host/frontmatter.js';
 import { buildIssuePublication } from '../packages/dsh-plugin/dist/host/issue-publication.js';
 import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/recovery-store.js';
-import { loadReviewers } from '../packages/dsh-plugin/dist/host/reviewers.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';

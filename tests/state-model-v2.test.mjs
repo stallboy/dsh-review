@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import path from 'node:path';
 import { rm } from 'node:fs/promises';
 import {
     blockingUnresolvedCommentsForOption,

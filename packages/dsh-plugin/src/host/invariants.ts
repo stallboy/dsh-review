@@ -523,7 +523,10 @@ function validateObservationsAndDecisions(
         parseTime(decision.at, `${field}.at`, errors);
         const isRevertingExternalCompleted =
             decision.action === 'human_takeover' && lastLifecycleAction === 'external_completed';
-        if ((decision.action !== 'human_takeover' || isRevertingExternalCompleted) && !decision.reason.trim()) {
+        if (
+            (decision.action !== 'human_takeover' || isRevertingExternalCompleted) &&
+            !decision.reason.trim()
+        ) {
             errors.push(`${field}（${decision.action}）的 reason 不能为空`);
         }
         if (decision.action !== 'add_repair_hint') {

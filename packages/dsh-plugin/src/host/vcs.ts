@@ -4,7 +4,7 @@
 
 import type { VcsType } from './types.js';
 import { GitAdapter } from './vcs-git.js';
-import { SvnAdapter, classifySvnApprovalPatch, svnPatchReportsConflict } from './vcs-svn.js';
+import { SvnAdapter } from './vcs-svn.js';
 import type { VcsAdapter } from './vcs-types.js';
 
 export * from './vcs-types.js';

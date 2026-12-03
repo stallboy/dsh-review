@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ConnectionController } from '../packages/dsh-plugin/dist/connection/controller.js';
-import { apply } from '../packages/dsh-plugin/dist/host/index.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedNode } from '../packages/dsh-plugin/dist/managed/managed-node.js';
 import { startManagedNode } from '../packages/dsh-plugin/dist/managed/managed-config.js';
@@ -117,54 +114,6 @@ test('AC-PLUGIN-CENTRAL-02 ACK 迟到时停止节点保留 accepted，恢复后�
     assert.equal(executions, 1);
     assert.equal(journal.get(command.commandId).phase, 'completed');
 });
-
-async function host(directory, root) {
-    const previous = process.env.DSH_HOME;
-    process.env.DSH_HOME = directory;
-    const routes = [],
-        cleanups = [];
-    apply({
-        webServer: {
-            register: (route) => {
-                routes.push(route);
-                return () => {};
-            },
-        },
-        effect: (callback) => {
-            const cleanup = callback();
-            if (cleanup) cleanups.push(cleanup);
-        },
-        get: (name) =>
-            name === 'workspaceRegistry'
-                ? { list: () => [{ id: 'workspace-a', path: root }] }
-                : undefined,
-    });
-    const server = createServer((req, res) => {
-        const route = routes
-            .filter((route) => new URL(req.url, 'http://local').pathname.startsWith(route.path))
-            .sort((a, b) => b.path.length - a.path.length)[0];
-        if (route)
-            void Promise.resolve(route.handler(req, res)).catch((error) => {
-                res.statusCode = 500;
-                res.end(error.message);
-            });
-        else {
-            res.statusCode = 404;
-            res.end();
-        }
-    });
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const stop = async () => {
-        for (const cleanup of cleanups.reverse()) await cleanup();
-        await new Promise((resolve) => {
-            server.closeAllConnections();
-            server.close(resolve);
-        });
-        if (previous === undefined) delete process.env.DSH_HOME;
-        else process.env.DSH_HOME = previous;
-    };
-    return { base: `http://127.0.0.1:${server.address().port}/dsh-code-review`, stop };
-}
 
 test('AC-PLUGIN-CENTRAL-07 节点在线状态要求中央仍接纳当前活动实例', async (t) => {
     let value;

@@ -50,13 +50,6 @@ const ALL_GIT_OP_MARKERS = [
     'rebase-apply',
     'sequencer',
 ] as const;
-const NON_MERGE_GIT_OP_MARKERS = [
-    'CHERRY_PICK_HEAD',
-    'REVERT_HEAD',
-    'rebase-merge',
-    'rebase-apply',
-    'sequencer',
-] as const;
 const MERGE_STATE_MARKERS = ['MERGE_HEAD', 'MERGE_MSG', 'MERGE_MODE'] as const;
 
 interface GitMetaPaths {
@@ -1047,7 +1040,9 @@ export class GitAdapter implements VcsAdapter {
             () => undefined,
         );
         if (diff.processTreeStopped === false) {
-            throw new Error(`导出工作区 diff 退出后无法确认进程树完全停止：${describeProcess(diff)}`);
+            throw new Error(
+                `导出工作区 diff 退出后无法确认进程树完全停止：${describeProcess(diff)}`,
+            );
         }
         if (diff.truncated) {
             throw new Error('导出工作区 diff 输出超过 8 MiB 上限被截断，拒绝消费不完整补丁');

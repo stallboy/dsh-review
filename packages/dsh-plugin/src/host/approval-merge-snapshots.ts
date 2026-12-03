@@ -5,7 +5,6 @@ import type { VcsAdapter } from './vcs.js';
 
 const MAX_INPUT_BYTES = 8 * 1024 * 1024;
 const COMMAND_TIMEOUT_MS = 180_000;
-const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export const SVN_APPROVAL_SOURCE = 'svn_approval_source';
 
@@ -13,7 +12,6 @@ export interface SvnApprovalBinding {
     uuid: string;
     relativeUrl: string;
 }
-
 
 async function command(
     exe: string,
@@ -137,4 +135,3 @@ export async function stampSvnApprovalSource(
     delete patchEntry.svnApprovalSource;
     return true;
 }
-

@@ -13,7 +13,7 @@ import {
     type ProjectSnapshot,
     type WorkspaceRegistration,
 } from '@dsh-review/protocol';
-import { ManagedJournal } from './managed-journal.js';
+import type { ManagedJournal } from './managed-journal.js';
 
 export type SnapshotPayload = Pick<
     ProjectSnapshot,

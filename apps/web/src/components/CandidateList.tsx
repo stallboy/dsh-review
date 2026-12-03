@@ -35,7 +35,9 @@ export function CandidateList({ items, loading }: { items: QueueItem[]; loading?
                                 <span>
                                     复查条件：
                                     {[
-                                        item.pause.reviewAfter ? `日期 ${item.pause.reviewAfter}` : '',
+                                        item.pause.reviewAfter
+                                            ? `日期 ${item.pause.reviewAfter}`
+                                            : '',
                                         item.pause.reviewWhen ?? '',
                                     ]
                                         .filter(Boolean)

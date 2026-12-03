@@ -32,7 +32,7 @@ import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
 import { runGateChecks } from '../packages/dsh-plugin/dist/host/validator.js';
 import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs-git.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
-import { patchFixture, reviewFixture, sha256Hex, writeCandidate } from './fixtures/contract.mjs';
+import { patchFixture, reviewFixture, writeCandidate } from './fixtures/contract.mjs';
 
 test('Phase1 P0-7: GIT binary patch 空行后非 diff --git 块不得绕过禁止路径与模式校验', () => {
     const crafted = [

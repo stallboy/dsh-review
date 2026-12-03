@@ -5,10 +5,9 @@
  */
 
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { isRepoRelativePath } from './invariants.js';
 import { isAiReviewPath } from './patch.js';
 import { runProcess, tailLines } from './shell.js';
 import {
@@ -435,4 +434,3 @@ export async function gitMergePatchFromBase(params: {
         );
     }
 }
-

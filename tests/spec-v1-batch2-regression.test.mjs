@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
@@ -10,11 +10,7 @@ import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/recovery-sto
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import {
-    collectCommitEntries,
-    GitAdapter,
-    gitBlobHash,
-} from '../packages/dsh-plugin/dist/host/vcs.js';
+import { GitAdapter, gitBlobHash } from '../packages/dsh-plugin/dist/host/vcs.js';
 import { commitCandidate, patchFixture } from './fixtures/contract.mjs';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 

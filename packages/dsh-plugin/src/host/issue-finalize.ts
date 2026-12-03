@@ -4,7 +4,7 @@
  * 补丁 sha256 与只读应用预检（绝不应用待审补丁或跑修复门禁）→ 写入唯一插件核验块 → 原子提交并释放租约。
  */
 
-import { lstat, readdir, readFile } from 'node:fs/promises';
+import { lstat, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import {
     AuditArchive,
@@ -662,7 +662,7 @@ export async function finalizeIssueAudit(
         reason: 'AUDIT_FINALIZE_COMMIT',
         detail: `审查收尾提交 ${input.auditId}`,
     });
-    let commitOutcome;
+    let commitOutcome: Awaited<ReturnType<typeof commitWithThreeBranchRecovery>>;
     try {
         commitOutcome = await commitWithThreeBranchRecovery({
             vcs,

@@ -5,9 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { Readable } from 'node:stream';
 import test, { describe } from 'node:test';
-import { pathToFileURL } from 'node:url';
 import { createGitFixture, testConcurrency } from './helpers.mjs';
 import { setupCentral } from './central-helpers.mjs';
 

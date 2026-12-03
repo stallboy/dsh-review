@@ -491,7 +491,10 @@ export class SvnBaseCandidateSource implements SharedCandidateSource {
         url: string;
         files: Set<string>;
     } | null> {
-        return (this.snapshot ??= this.captureSnapshot());
+        if (!this.snapshot) {
+            this.snapshot = this.captureSnapshot();
+        }
+        return this.snapshot;
     }
 
     private async captureSnapshot(): Promise<{

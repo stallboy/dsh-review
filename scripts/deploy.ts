@@ -440,6 +440,8 @@ async function main(): Promise<void> {
     let published = false;
     let node: NodeConfigResult | undefined;
     const app = path.join(target, 'app');
+    let mainError: unknown;
+    let hasMainError = false;
     try {
         await assertStopped(target);
         old = await readJson<DeploymentConfig>(path.join(target, 'deployment.json'));
@@ -533,7 +535,12 @@ async function main(): Promise<void> {
             console.log(
                 `首次请在 DSH 插件管理器启用：${path.join(app, 'node_modules/dsh-code-review')}\n连接凭据由 tokenReference 解析；部署完成不代表节点已在线。`,
             );
+    } catch (error) {
+        mainError = error;
+        hasMainError = true;
     } finally {
+        let cleanupError: unknown;
+        let hasCleanupError = false;
         try {
             const results = await Promise.allSettled([
                 stage ? rm(stage, { recursive: true, force: true }) : undefined,
@@ -543,11 +550,23 @@ async function main(): Promise<void> {
             const failure = results.find(
                 (result): result is PromiseRejectedResult => result.status === 'rejected',
             );
-            if (failure) throw failure.reason;
+            if (failure) {
+                cleanupError = failure.reason;
+                hasCleanupError = true;
+            }
         } finally {
             await release();
         }
+        if (hasCleanupError) {
+            if (hasMainError) {
+                console.error(`部署清理失败：${getErrorMessage(cleanupError)}`);
+            } else {
+                mainError = cleanupError;
+                hasMainError = true;
+            }
+        }
     }
+    if (hasMainError) throw mainError;
 }
 
 main().catch((error: unknown) => {

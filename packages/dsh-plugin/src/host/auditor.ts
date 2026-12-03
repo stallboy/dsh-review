@@ -225,7 +225,7 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
 
     const fullPrompt = [orchestratorPrompt, '', channel.instructions].join('\n');
 
-    let runResult;
+    let runResult: Awaited<ReturnType<typeof runAgent>>;
     try {
         runResult = await runAgent({
             kind: settings.runner === 'dsh' ? 'dsh' : 'external',

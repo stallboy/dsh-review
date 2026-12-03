@@ -7,7 +7,6 @@ import {
     ProtocolError,
     record,
     SCHEDULED_AUDIT_ACTOR,
-    textValue,
     validateCommand,
     validateManagedResult,
     type Actor,
@@ -22,7 +21,7 @@ import {
 } from '@dsh-review/protocol';
 import { digest, stableJson } from './auth.js';
 import {
-    CentralDatabase,
+    type CentralDatabase,
     CentralError,
     rowNum,
     rowOptStr,
@@ -30,7 +29,7 @@ import {
     type Row,
     type User,
 } from './database.js';
-import { AuditSchedules } from './audit-schedule.js';
+import type { AuditSchedules } from './audit-schedule.js';
 
 const APPROVAL_STAGE_SET = new Set<string>(APPROVAL_STAGE_ORDER);
 const STAGE_STATUS_SET = new Set<string>(['pending', 'running', 'completed', 'skipped', 'failed']);

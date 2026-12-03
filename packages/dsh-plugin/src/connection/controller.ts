@@ -26,12 +26,7 @@ import {
     type ConnectionConfig,
     type ConnectionSecrets,
 } from './config.js';
-import {
-    CentralGateway,
-    CENTRAL_PREFIX,
-    PayloadTooLargeError,
-    requestBody,
-} from './gateway.js';
+import { CentralGateway, CENTRAL_PREFIX, PayloadTooLargeError, requestBody } from './gateway.js';
 import { LocalCentralProcess } from './local-process.js';
 import { LocalCentralRuntime, type RuntimeProgress } from './local-runtime.js';
 import {
@@ -294,12 +289,12 @@ export class ConnectionController {
             });
     }
 
-    private async request(
+    private async request<T = Record<string, unknown>>(
         centerUrl: string,
         pathname: string,
         token?: string,
         payload?: unknown,
-    ): Promise<any> {
+    ): Promise<T> {
         const response = await fetch(new URL(pathname.replace(/^\//, ''), centerUrl), {
             method: payload === undefined ? 'GET' : 'POST',
             headers: {
@@ -323,7 +318,7 @@ export class ConnectionController {
                 typeof value?.error?.code === 'string' ? value.error.code : undefined,
             );
         }
-        return await response.json();
+        return (await response.json()) as T;
     }
 
     private address(value: unknown): string {
@@ -341,7 +336,11 @@ export class ConnectionController {
     }
 
     private async inspectCentral(centerUrl: string): Promise<CentralCheck> {
-        const info = await this.request(centerUrl, 'api/v1/info').catch((error) => {
+        const info = await this.request<{
+            protocolVersion?: unknown;
+            centralId?: unknown;
+            registrationCapabilities?: { executionConfigHash?: unknown };
+        }>(centerUrl, 'api/v1/info').catch((error) => {
             if (isCentralOffline(error)) throw new CentralOfflineError();
             throw new ConnectionIssueError(
                 'server',
@@ -384,19 +383,22 @@ export class ConnectionController {
         token: string,
         nodeId?: string,
     ): Promise<NodeStatus> {
-        const status = await this.request(centerUrl, 'node-api/v1/status', token, {}).catch(
-            (error) => {
-                const httpStatus = error instanceof CentralRequestError ? error.status : undefined;
-                const rejected = httpStatus === 401 || httpStatus === 403;
-                throw new ConnectionIssueError(
-                    'credentials',
-                    rejected ? 'credential_rejected' : 'credential_check_failed',
-                    rejected ? '中央服务器拒绝了节点凭据' : '暂时无法验证节点凭据',
-                    httpStatus ? `HTTP ${httpStatus}` : undefined,
-                    info.registrationCompatibility,
-                );
-            },
-        );
+        const status = await this.request<NodeStatus>(
+            centerUrl,
+            'node-api/v1/status',
+            token,
+            {},
+        ).catch((error) => {
+            const httpStatus = error instanceof CentralRequestError ? error.status : undefined;
+            const rejected = httpStatus === 401 || httpStatus === 403;
+            throw new ConnectionIssueError(
+                'credentials',
+                rejected ? 'credential_rejected' : 'credential_check_failed',
+                rejected ? '中央服务器拒绝了节点凭据' : '暂时无法验证节点凭据',
+                httpStatus ? `HTTP ${httpStatus}` : undefined,
+                info.registrationCompatibility,
+            );
+        });
         if (status?.centralId !== info.centralId)
             throw new ConnectionIssueError(
                 'server',
@@ -571,10 +573,14 @@ export class ConnectionController {
                 credentials.nodeId,
             );
             this.requireRegistrationSupport(verified);
-            const profile = (config.profiles[config.centralId] ??= {
-                nodeId: credentials.nodeId,
-                workspaces: [],
-            });
+            let profile = config.profiles[config.centralId];
+            if (!profile) {
+                profile = {
+                    nodeId: credentials.nodeId,
+                    workspaces: [],
+                };
+                config.profiles[config.centralId] = profile;
+            }
             if (profile.nodeId !== credentials.nodeId)
                 throw new Error('节点身份不匹配，拒绝复用原工作副本绑定');
             await this.persist();
@@ -704,33 +710,27 @@ export class ConnectionController {
         });
         for (const workspace of active) {
             if (this.node.workspaceIssue(workspace.workspaceId)) continue;
-            let result = await this.request(
-                config.centerUrl,
-                'node-api/v1/projects/ensure',
-                credentials.token,
-                {
-                    instanceId: this.node.instanceId,
-                    workspaceId: workspace.workspaceId,
-                    name: workspace.label,
-                    enabled: workspace.enabled,
-                    restore: true,
-                },
-            );
+            let result = await this.request<{
+                project: { projectId: string; name: string; enabled: boolean };
+            }>(config.centerUrl, 'node-api/v1/projects/ensure', credentials.token, {
+                instanceId: this.node.instanceId,
+                workspaceId: workspace.workspaceId,
+                name: workspace.label,
+                enabled: workspace.enabled,
+                restore: true,
+            });
             if (
                 change?.workspaceId === workspace.workspaceId &&
                 change.enabled !== result.project.enabled
             ) {
-                result = await this.request(
-                    config.centerUrl,
-                    'node-api/v1/projects/ensure',
-                    credentials.token,
-                    {
-                        instanceId: this.node.instanceId,
-                        workspaceId: workspace.workspaceId,
-                        name: result.project.name,
-                        enabled: change.enabled,
-                    },
-                );
+                result = await this.request<{
+                    project: { projectId: string; name: string; enabled: boolean };
+                }>(config.centerUrl, 'node-api/v1/projects/ensure', credentials.token, {
+                    instanceId: this.node.instanceId,
+                    workspaceId: workspace.workspaceId,
+                    name: result.project.name,
+                    enabled: change.enabled,
+                });
             }
             workspace.projectId = result.project.projectId;
             workspace.label = result.project.name;
@@ -1011,11 +1011,11 @@ export class ConnectionController {
         const prior = this.config;
         if (prior?.mode === 'external') {
             const priorNode = this.secrets.nodes[prior.centralId];
-            const priorProfile =
-                profiles[prior.centralId] ??
-                (priorNode
-                    ? (profiles[prior.centralId] = { nodeId: priorNode.nodeId, workspaces: [] })
-                    : undefined);
+            let priorProfile = profiles[prior.centralId];
+            if (!priorProfile && priorNode) {
+                priorProfile = { nodeId: priorNode.nodeId, workspaces: [] };
+                profiles[prior.centralId] = priorProfile;
+            }
             if (priorProfile) priorProfile.centerUrl = prior.centerUrl;
         }
         this.claimed = true;
@@ -1034,10 +1034,14 @@ export class ConnectionController {
         };
         if (credentials) {
             this.secrets.nodes[centralId] = credentials;
-            const profile = (profiles[centralId] ??= {
-                nodeId: credentials.nodeId,
-                workspaces: [],
-            });
+            let profile = profiles[centralId];
+            if (!profile) {
+                profile = {
+                    nodeId: credentials.nodeId,
+                    workspaces: [],
+                };
+                profiles[centralId] = profile;
+            }
             profile.centerUrl = centerUrl;
             if (label !== undefined) profile.label = label || undefined;
         } else {

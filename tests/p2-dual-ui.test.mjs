@@ -9,59 +9,6 @@ import ts from 'typescript';
 import * as protocol from '../packages/protocol/dist/index.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const clientDir = path.join(root, 'packages/dsh-plugin/src/client');
-
-/** 透明加载 packages/dsh-plugin/src/client/*.ts（CommonJS + 共享上下文），无需依赖预编译 IIFE 产物。 */
-function loadClientSuite(globals = {}) {
-    const cache = new Map();
-    const ctx = vm.createContext({
-        URL,
-        URLSearchParams,
-        AbortController,
-        setTimeout,
-        clearTimeout,
-        setInterval,
-        clearInterval,
-        console,
-        structuredClone,
-        document: { baseURI: 'http://127.0.0.1:13889/' },
-        window: { addEventListener() {}, removeEventListener() {} },
-        navigator: { clipboard: { writeText: async () => undefined } },
-        ...globals,
-    });
-
-    function loadModule(moduleName) {
-        const clean = moduleName.replace(/^\.\//, '').replace(/\.js$/, '');
-        if (cache.has(clean)) return cache.get(clean);
-        const filePath = path.join(clientDir, `${clean}.ts`);
-        const source = readFileSync(filePath, 'utf8');
-        const js = ts.transpileModule(source, {
-            compilerOptions: {
-                module: ts.ModuleKind.CommonJS,
-                target: ts.ScriptTarget.ES2022,
-                esModuleInterop: true,
-            },
-        }).outputText;
-        const mod = { exports: {} };
-        cache.set(clean, mod.exports);
-        const fn = vm.runInContext(`(function(exports, require, module) {\n${js}\n})`, ctx, {
-            filename: filePath,
-        });
-        fn(
-            mod.exports,
-            (spec) => {
-                if (spec === '@dsh-review/protocol') return protocol;
-                if (spec.startsWith('./')) return loadModule(spec);
-                throw new Error(`Unexpected import in client module: ${spec}`);
-            },
-            mod,
-        );
-        cache.set(clean, mod.exports);
-        return mod.exports;
-    }
-
-    return { loadModule };
-}
 
 function createMiniReact() {
     let current = null;
@@ -254,24 +201,6 @@ async function flushMicrotasks(rounds = 8) {
     for (let i = 0; i < rounds; i++) {
         await new Promise((resolve) => setImmediate(resolve));
     }
-}
-
-function makeSettings(overrides = {}) {
-    return {
-        repoRoot: '/repo',
-        owner: 'alice',
-        vcsType: 'git',
-        shadowGitRoot: '',
-        baseBranch: 'master',
-        runner: 'dsh',
-        dshCommand: '',
-        externalCommand: '',
-        autoFixOnFailure: true,
-        gateTimeoutMs: 600_000,
-        syncBeforeApprove: true,
-        stageExecutors: ['codex', 'claude'],
-        ...overrides,
-    };
 }
 
 function makeCandidateDetail(overrides = {}) {
@@ -489,73 +418,6 @@ function makeFinding(overrides = {}) {
         repairHints: [],
         repairAttempts: [],
         ...overrides,
-    };
-}
-
-function createLocalAppFixture(fetchHandler) {
-    const intervals = [];
-    const requests = [];
-    const fetch = async (rawUrl, init = {}) => {
-        const url = new URL(String(rawUrl));
-        const method = (init.method ?? 'GET').toUpperCase();
-        const body = init.body ? JSON.parse(String(init.body)) : undefined;
-        const pathOnly = url.pathname.replace(/^\/dsh-code-review\/api/, '');
-        const entry = { method, path: pathOnly, search: url.search, url, body };
-        requests.push(entry);
-        const result = await fetchHandler(entry);
-        const status = result?.status ?? 200;
-        const payload = result?.body !== undefined ? result.body : result;
-        return {
-            ok: status >= 200 && status < 300,
-            status,
-            text: async () => (payload === undefined ? '' : JSON.stringify(payload)),
-        };
-    };
-
-    const suite = loadClientSuite({
-        fetch,
-        setInterval: (fn, ms) => {
-            const handle = { fn, ms, cleared: false };
-            intervals.push(handle);
-            return handle;
-        },
-        clearInterval: (handle) => {
-            if (handle) handle.cleared = true;
-        },
-    });
-
-    const { React, mount } = createMiniReact();
-    const RichText = suite.loadModule('./rich-text.js').createRichText(React);
-    const FindingCard = suite.loadModule('./finding-card.js').createFindingCard(React, RichText);
-    const DiffView = suite.loadModule('./diff-view.js').createDiffView(React, RichText);
-    const SettingsView = suite.loadModule('./settings-view.js').createSettingsView(React);
-    const QueueView = suite.loadModule('./queue-view.js').createQueueView(React, FindingCard);
-    const DetailView = suite
-        .loadModule('./detail-view.js')
-        .createDetailView(React, RichText, FindingCard, DiffView);
-    const App = suite.loadModule('./app.js').createApp(React, SettingsView, QueueView, DetailView);
-
-    const mounted = mount(() => React.createElement(App, { onRepoChange: () => {} }));
-    const settle = async (rounds = 8) => {
-        for (let i = 0; i < rounds; i++) {
-            mounted.commit();
-            await flushMicrotasks(2);
-            mounted.commit();
-        }
-    };
-
-    return {
-        mounted,
-        settle,
-        requests,
-        intervals,
-        nodes: () => collectNodes(mounted.tree()),
-        text: () => textOf(mounted.tree()),
-        button: (label) =>
-            collectNodes(mounted.tree()).find(
-                (n) => n.type === 'button' && textOf(n).includes(label),
-            ),
-        unmount: () => mounted.unmount(),
     };
 }
 

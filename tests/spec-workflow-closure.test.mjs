@@ -12,13 +12,6 @@ import {
     serializeReviewMarkdown,
 } from '../packages/dsh-plugin/dist/host/frontmatter.js';
 import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invariants.js';
-import { AuditLifecycle } from '../packages/dsh-plugin/dist/host/audit-lifecycle.js';
-import { SvnAdapter, createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
-import { previewAuditPrompt } from '../packages/dsh-plugin/dist/host/auditor.js';
-import { finalizeIssueAudit } from '../packages/dsh-plugin/dist/host/issue-finalize.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/history-guard.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';

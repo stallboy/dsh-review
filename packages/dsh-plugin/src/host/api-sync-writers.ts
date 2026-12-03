@@ -86,7 +86,7 @@ async function commitSingleReviewWithRecovery(
         detail: commitMessage,
         candidateId: candidate.id,
     });
-    let outcome;
+    let outcome: Awaited<ReturnType<typeof commitWithThreeBranchRecovery>>;
     try {
         outcome = await commitWithThreeBranchRecovery({
             vcs: runtime.vcs,
@@ -525,7 +525,7 @@ export async function handleSync(
         reason: 'SYNC_STATE_UNKNOWN',
         detail: '同步远端基线',
     });
-    let result;
+    let result: Awaited<ReturnType<typeof runtime.vcs.syncAndGetLatestBase>>;
     try {
         result = await runtime.vcs.syncAndGetLatestBase();
     } finally {

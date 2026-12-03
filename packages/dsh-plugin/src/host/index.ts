@@ -55,7 +55,7 @@ export interface HostContext {
     effect(callback: () => void | (() => void | Promise<void>), label?: string): void;
     inject(services: string[], callback: (ctx: HostContext) => void): void;
     get(name: string): unknown;
-    on?(event: string, listener: (...args: any[]) => void): (() => void) | void;
+    on?(event: string, listener: (...args: never[]) => void): (() => void) | void;
     logger?: HostLogger;
 }
 
@@ -114,7 +114,7 @@ interface ApprovalLike {
 
 export interface AuditSessionHost {
     get(name: string): unknown;
-    on?(event: string, listener: (...args: any[]) => void): (() => void) | void;
+    on?(event: string, listener: (...args: never[]) => void): (() => void) | void;
     logger?: HostLogger;
 }
 

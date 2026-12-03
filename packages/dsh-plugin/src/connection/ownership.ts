@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { PendingCommandSummary, ProjectRecord } from '@dsh-review/protocol';
 import type { ManagedHandle } from '../managed/managed-config.js';
 import { ManagedJournal, type UnconfirmedEvents } from '../managed/managed-journal.js';
-import { NodeRegistrationError } from '../managed/managed-node.js';
+import type { NodeRegistrationError } from '../managed/managed-node.js';
 import { readJson } from './config.js';
 
 export interface NodeStatus {

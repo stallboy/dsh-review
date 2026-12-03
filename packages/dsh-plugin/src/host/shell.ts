@@ -228,7 +228,7 @@ export function runProcess(
             return;
         }
         const target = resolveSpawnTarget(exe, args, options.cwd);
-        let child;
+        let child: ReturnType<typeof spawn>;
         try {
             child = spawn(target.command, target.args, {
                 cwd: options.cwd,
@@ -418,7 +418,7 @@ export function runProcessBuffer(
             return;
         }
         const target = resolveSpawnTarget(exe, args, options.cwd);
-        let child;
+        let child: ReturnType<typeof spawn>;
         try {
             child = spawn(target.command, target.args, {
                 cwd: options.cwd,

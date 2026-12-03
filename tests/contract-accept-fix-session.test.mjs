@@ -2,7 +2,7 @@ import test, { describe, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
@@ -104,8 +104,6 @@ async function candidateFixture(root, slug, { review = {}, comments = [] } = {})
         },
     });
 }
-
-const fixReq = (id) => ({ ...guardFixture(id), optionId: 'opt-a', patchId: 1 });
 
 describe('contract-accept-fix-session', { concurrency: testConcurrency(4) }, () => {
     test('§5.4：buildModeBPrompt 显式绑定方案与补丁且包含不可变账本与严禁运行修复门禁约束', () => {

@@ -243,4 +243,3 @@ export async function scheduledReviewDataClean(
 ): Promise<boolean> {
     return (await scheduledReviewDataStatus(runtime, recoveryStore)).clean;
 }
-

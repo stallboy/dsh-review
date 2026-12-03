@@ -24,14 +24,11 @@ import { withSharedView } from '../host/api-context.js';
 import type { ManagedAuditSessions } from './managed-config.js';
 import { AuditArchive } from '../host/audit-archive.js';
 import { ManagedDelivery, decorateManagedVcs } from './managed-delivery.js';
-import { ManagedJournal } from './managed-journal.js';
+import type { ManagedJournal } from './managed-journal.js';
 import { managedSource } from './managed-source.js';
 import { DEFAULT_SETTINGS, inspectVcsDirectory } from '../host/settings.js';
 import { validateExternalShadowGitPath } from '../host/svn-shadow-git.js';
-import {
-    scheduledReviewDataClean,
-    scheduledReviewDataStatus,
-} from '../host/scheduled-audit-vcs.js';
+import { scheduledReviewDataStatus } from '../host/scheduled-audit-vcs.js';
 import { readSvnAuditUrl } from '../host/audit-stage-artifacts.js';
 import { sameRepoRoot } from '../host/recovery-store.js';
 import { runProcess } from '../host/shell.js';

@@ -251,7 +251,7 @@ export async function validateApprovalPreconditions(
 
     const source = await deps.sharedSource();
     const base = await vcs.getCurrentBase();
-    let detail;
+    let detail: Awaited<ReturnType<typeof store.get>>;
     try {
         detail = await store.get(input.id, base, source, undefined, {
             optionId: input.optionId,

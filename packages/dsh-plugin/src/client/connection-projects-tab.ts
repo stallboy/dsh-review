@@ -205,10 +205,13 @@ export function createConnectionProjectsTab(
                                           return;
                                       }
                                       const diff: Partial<NodeExecutionSettings> = {};
-                                      for (const key of Object.keys(
-                                          next,
-                                      ) as Array<keyof NodeExecutionSettings>) {
-                                          if (JSON.stringify(next[key]) !== JSON.stringify(base[key])) {
+                                      for (const key of Object.keys(next) as Array<
+                                          keyof NodeExecutionSettings
+                                      >) {
+                                          if (
+                                              JSON.stringify(next[key]) !==
+                                              JSON.stringify(base[key])
+                                          ) {
                                               (diff as Record<string, unknown>)[key] = next[key];
                                           }
                                       }

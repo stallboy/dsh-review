@@ -11,7 +11,14 @@ import {
     type QueryKind,
 } from '@dsh-review/protocol';
 import { digest, stableJson } from './auth.js';
-import { CentralDatabase, CentralError, rowNum, rowOptStr, rowStr, type Row } from './database.js';
+import {
+    type CentralDatabase,
+    CentralError,
+    rowNum,
+    rowOptStr,
+    rowStr,
+    type Row,
+} from './database.js';
 import type { AuditSchedules } from './audit-schedule.js';
 
 const MAX_RETIRED_QUERIES_PER_PROJECT = 16;

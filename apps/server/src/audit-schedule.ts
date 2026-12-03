@@ -16,7 +16,7 @@ import {
 } from '@dsh-review/protocol';
 import { digest, stableJson } from './auth.js';
 import {
-    CentralDatabase,
+    type CentralDatabase,
     CentralError,
     rowNum,
     rowOptStr,

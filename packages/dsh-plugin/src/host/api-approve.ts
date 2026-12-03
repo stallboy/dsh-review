@@ -157,7 +157,10 @@ export async function handleApprove(
         return host.withWriteLock(runtime.root, async () => {
             const existingBlocker = host.recoveryStore.blockerFor(runtime.root);
             if (existingBlocker) {
-                const reason: 'COMMIT_OUTCOME_UNKNOWN' | 'SYNC_STATE_UNKNOWN' | 'RESTORE_INCOMPLETE' =
+                const reason:
+                    | 'COMMIT_OUTCOME_UNKNOWN'
+                    | 'SYNC_STATE_UNKNOWN'
+                    | 'RESTORE_INCOMPLETE' =
                     existingBlocker.reason === 'COMMIT_OUTCOME_UNKNOWN' ||
                     existingBlocker.reason === 'SYNC_STATE_UNKNOWN' ||
                     existingBlocker.reason === 'RESTORE_INCOMPLETE'

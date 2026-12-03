@@ -1674,7 +1674,7 @@ export class AuditStageSession {
                 expectedBehavior,
             });
 
-            let outcome;
+            let outcome: Awaited<ReturnType<typeof runWithHandoffCleanup>>;
             try {
                 outcome = await runWithHandoffCleanup(
                     taskId,

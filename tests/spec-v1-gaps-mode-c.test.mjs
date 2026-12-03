@@ -1,20 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import os from 'node:os';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import test, { describe } from 'node:test';
-import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
 import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
-import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invariants.js';
-import { resolveIssueModule } from '../packages/dsh-plugin/dist/host/issue-publication.js';
-import { serializeReviewMarkdown } from '../packages/dsh-plugin/dist/host/frontmatter.js';
-import { parsePatch } from '../packages/dsh-plugin/dist/host/patch.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
 import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
-import { commitCandidate, patchFixture, sha256Hex } from './fixtures/contract.mjs';
+import { commitCandidate } from './fixtures/contract.mjs';
 
 async function setupConflictingCandidate(t, options = {}) {
     const root = await createGitFixture();

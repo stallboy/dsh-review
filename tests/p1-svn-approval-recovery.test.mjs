@@ -17,7 +17,7 @@ import {
     mergeSvnPatchWithShadowGit,
     resolveShadowGitDir,
 } from '../packages/dsh-plugin/dist/host/svn-shadow-git.js';
-import { createVcs, gitBlobHash, svnLocaleEnv } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
 import { reviewFixture, sha256Hex } from './fixtures/contract.mjs';
 import { cloneEmptySvnRepo, createEmptyGitRepo, runCommand, testConcurrency } from './helpers.mjs';
 

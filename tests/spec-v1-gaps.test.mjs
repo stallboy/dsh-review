@@ -1,57 +1,16 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
 import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
-import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
 import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invariants.js';
 import { resolveIssueModule } from '../packages/dsh-plugin/dist/host/issue-publication.js';
 import { serializeReviewMarkdown } from '../packages/dsh-plugin/dist/host/frontmatter.js';
 import { parsePatch } from '../packages/dsh-plugin/dist/host/patch.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
-import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 import { commitCandidate, patchFixture, reviewFixture, sha256Hex } from './fixtures/contract.mjs';
-
-async function setupConflictingCandidate(t, options = {}) {
-    const root = await createGitFixture();
-    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
-    const oldBase = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
-    const candidate = await commitCandidate(root, options.slug ?? '20261126-mode-c', {
-        review: {
-            findingId: options.findingId ?? 'mode-c-issue',
-            baseRevision: JSON.stringify(oldBase),
-            gateChecks: JSON.stringify(options.gateChecks ?? ['node --version']),
-            bodyLines: ['# 需人工判断项', '', '- 无'],
-        },
-    });
-    // 让业务文件与补丁上下文产生真实冲突，从而触发 Mode C
-    await writeFile(
-        path.join(root, 'src', 'math.js'),
-        'export const add = (x, y) => x * y;\n',
-        'utf8',
-    );
-    runCommand('git', ['add', 'src/math.js'], root);
-    runCommand('git', ['commit', '-qm', 'conflicting business edit'], root);
-    const preHead = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
-    const vcs = new GitAdapter(root);
-    const store = new ReviewStore(root);
-    const detail = await store.get(
-        candidate.id,
-        preHead,
-        await GitHeadCandidateSource.create(root),
-    );
-    const meta = detail.candidate.meta;
-    const guard = {
-        expectedRevision: meta.recordRevision,
-        expectedOwner: meta.owner,
-        expectedUpdatedAt: meta.updatedAt,
-    };
-    return { root, vcs, store, candidate, meta, guard, preHead, oldBase };
-}
 
 describe('spec-v1-gaps', { concurrency: testConcurrency(4) }, () => {
     test('SPEC §4.1–§4.2：门禁失败保持 open 并永久封禁补丁、评论保态、非暂停 open 禁 resume_review、双方案直接改选与全状态转移', async (t) => {

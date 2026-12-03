@@ -197,7 +197,7 @@ function writeLeaf(
     const temp = `.audit-${randomUUID()}.tmp`;
     const fd = openSync(temp, 'wx');
     try {
-        let created;
+        let created: import('node:fs').BigIntStats;
         try {
             writeFileSync(fd, content);
             created = fstatSync(fd, { bigint: true });

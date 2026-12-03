@@ -1,8 +1,7 @@
 import test, { describe, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { pathToFileURL } from 'node:url';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
@@ -11,7 +10,6 @@ import {
     parseReviewMarkdown,
     serializeReviewMarkdown,
 } from '../packages/dsh-plugin/dist/host/frontmatter.js';
-import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invariants.js';
 import { AuditLifecycle } from '../packages/dsh-plugin/dist/host/audit-lifecycle.js';
 import { SvnAdapter, createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
 import { previewAuditPrompt } from '../packages/dsh-plugin/dist/host/auditor.js';
@@ -19,8 +17,6 @@ import { finalizeIssueAudit } from '../packages/dsh-plugin/dist/host/issue-final
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
 import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/history-guard.js';
-import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
-import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 import {
     commitCandidate,
@@ -91,91 +87,6 @@ async function waitJob(base, jobId, attempts = 400) {
         await new Promise((resolve) => setTimeout(resolve, 50));
     }
     return job;
-}
-
-async function prepareTwoOptionIssue(root) {
-    const baseRev = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
-    const p1 = patchFixture();
-    const p2 = patchFixture({ to: 'export const add = (a, b) => Number(a) + Number(b);' });
-    const dir = path.join(root, '.ai-review', '2026-11', 'parallel-options');
-    await mkdir(dir, { recursive: true });
-    await writeFile(path.join(dir, '001.patch'), p1, 'utf8');
-    await writeFile(path.join(dir, '002.patch'), p2, 'utf8');
-    const meta = {
-        schemaVersion: 1,
-        findingId: 'parallel-options',
-        title: 'math: 并行方案测试',
-        module: 'math',
-        auditType: 'bugfix',
-        issueKind: 'repair',
-        dependsOn: null,
-        priority: 'P1',
-        baseRevision: baseRev,
-        createdAt: '2026-11-01T10:00:00Z',
-        updatedAt: '2026-11-01T10:00:00Z',
-        owner: 'tester',
-        tags: [],
-        ticket: null,
-        status: 'open',
-        pause: null,
-        verification: null,
-        resolution: null,
-        targetFiles: ['src/math.js'],
-        recordRevision: 1,
-        patches: [
-            {
-                id: 1,
-                patch: '001.patch',
-                optionId: 'opt-a',
-                baseRevision: baseRev,
-                author: 'ai',
-                sha256: sha256Hex(p1),
-            },
-            {
-                id: 2,
-                patch: '002.patch',
-                optionId: 'opt-b',
-                baseRevision: baseRev,
-                author: 'ai',
-                sha256: sha256Hex(p2),
-            },
-        ],
-        options: [
-            {
-                id: 'opt-a',
-                title: '方案 A',
-                tradeoff: '直接修正',
-                confidence: 0.9,
-                currentPatch: 1,
-                gateChecks: ['node --version'],
-            },
-            {
-                id: 'opt-b',
-                title: '方案 B',
-                tradeoff: '数值转换',
-                confidence: 0.85,
-                currentPatch: 2,
-                gateChecks: ['node --version'],
-            },
-        ],
-        observations: [],
-        decisions: [],
-        repairAttempts: [],
-        comments: [],
-        humanDecisions: [],
-        approval: null,
-        approvalHistory: [],
-        rejection: null,
-        commitMessage: 'math: 并行方案测试',
-    };
-    await writeFile(
-        path.join(dir, 'review.md'),
-        serializeReviewMarkdown(meta, '# 问题与影响\n测试\n\n# 需人工判断项\n- 无\n'),
-        'utf8',
-    );
-    runCommand('git', ['add', '-A', '.ai-review'], root);
-    runCommand('git', ['commit', '-qm', 'publish two options'], root);
-    return { id: '2026-11/parallel-options', meta };
 }
 
 describe('spec-workflow-closure-audit', { concurrency: testConcurrency(4) }, () => {

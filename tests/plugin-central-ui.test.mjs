@@ -1409,7 +1409,10 @@ test('中央工作台 iframe 内部切页后触发 3 秒轮询不会变更 key/s
     // 切离中央工作台再切回时，应从最新持久化的路由恢复。
     panel.button('中央连接').props.onClick();
     await panel.flush();
-    assert.equal(panel.nodes().find((node) => node.type === 'iframe'), undefined);
+    assert.equal(
+        panel.nodes().find((node) => node.type === 'iframe'),
+        undefined,
+    );
 
     panel.button('中央工作台').props.onClick();
     await panel.flush();

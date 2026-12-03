@@ -423,7 +423,9 @@ async function executeWin32Job(
     try {
         let exitCode: number | undefined;
         let pollAttempt = 0;
-        while ((exitCode = mod.pollProcessExit(api, child.process)) === undefined) {
+        for (;;) {
+            exitCode = mod.pollProcessExit(api, child.process);
+            if (exitCode !== undefined) break;
             await sleepWakeable(
                 POLL_BACKOFF_MS[Math.min(pollAttempt, POLL_BACKOFF_MS.length - 1)]!,
             );

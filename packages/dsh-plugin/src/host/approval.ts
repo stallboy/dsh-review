@@ -321,7 +321,7 @@ export async function runApprovalTransaction(
 
             // 从已校验共享快照 rawBytes 物化临时补丁文件执行严格应用，不直接依赖磁盘补丁路径。
             const tempPatchDir = await mkdtemp(path.join(tmpdir(), 'dcr-approve-patch-'));
-            let strict;
+            let strict: Awaited<ReturnType<NonNullable<typeof vcs.applyPatchForApproval>>>;
             try {
                 const tempPatchFile = path.join(tempPatchDir, patchEntry.patch);
                 await writeFile(tempPatchFile, rawBytes);

@@ -50,7 +50,9 @@ export function registerAuditStageTools(
         if (value && typeof value === 'object' && !Array.isArray(value)) {
             const serialized = JSON.stringify(value);
             if (serialized.length > maxBytes)
-                throw new Error(`阶段工具参数对象超过 ${String(Math.round(maxBytes / 1024))}KB 上限`);
+                throw new Error(
+                    `阶段工具参数对象超过 ${String(Math.round(maxBytes / 1024))}KB 上限`,
+                );
             return value;
         }
         if (typeof value !== 'string' || !value || value.length > maxBytes)
@@ -70,10 +72,7 @@ export function registerAuditStageTools(
                     enum: ['codex', 'claude', 'claude-code', 'dsh-subagent'],
                 },
                 task: {
-                    oneOf: [
-                        { type: 'object', additionalProperties: true },
-                        { type: 'string' },
-                    ],
+                    oneOf: [{ type: 'object', additionalProperties: true }, { type: 'string' }],
                     description:
                         '按 stage 传入结构化字段：scan={taskScope:string[], scenarios:string[], questions?:string[], constraints?:string[]}；verify={subjectId:string, scenario?:string, navigation?:{path:string,line?:number,symbol?:string}, expectationIndexes?:number[]}（或批量 items：重度模式 1..3，经济模式 1..20）；patch={subjectId:string, auditType:string, allowedPaths:string[], acceptance:string[], gateCommands:string[], optionId?:string, approach?:string, findingId?:string}（经济模式支持批量 items:[1..10]，与单条互斥）。',
                 },
