@@ -1,7 +1,7 @@
 import { isRepoRelativePath } from './invariants.js';
-import { runProcessBuffer } from './shell.js';
+import { runProcessBuffer } from './runtime/shell.js';
 import type { PatchEntry } from '@dsh-review/protocol';
-import type { VcsAdapter } from './vcs.js';
+import type { VcsAdapter } from './vcs/index.js';
 
 const MAX_INPUT_BYTES = 8 * 1024 * 1024;
 const COMMAND_TIMEOUT_MS = 180_000;

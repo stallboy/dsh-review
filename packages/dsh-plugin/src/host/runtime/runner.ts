@@ -5,9 +5,7 @@
 
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { DshEventStreamParser } from './dsh-stream.js';
-import { formatPatchFilename } from './issue-review.js';
-import { runProcess, tailLines } from './shell.js';
+import { DshEventStreamParser } from '../dsh-stream.js';
 import type {
     AppSettings,
     PatchEntry,
@@ -15,7 +13,8 @@ import type {
     ReviewCandidate,
     ReviewComment,
     VcsType,
-} from './types.js';
+} from '../types.js';
+import { runProcess, tailLines } from './shell.js';
 
 export interface RunAgentInput {
     kind: 'dsh' | 'external';
@@ -47,7 +46,7 @@ export interface ModeCVerdict {
 }
 
 function packageRoot(): string {
-    return path.resolve(import.meta.dirname, '../..');
+    return path.resolve(import.meta.dirname, '../../..');
 }
 
 export function wrapAgentPrompt(systemPrompt: string, userPrompt: string): string {
@@ -113,7 +112,7 @@ export function buildModeBPrompt(input: BuildModeBPromptInput): string {
     const { candidate, option, patchEntry, patchText, targetBase, vcsType, intent, mode } = input;
     const meta = candidate.meta;
     const nextPatchId = meta.patches.length + 1;
-    const nextPatchFile = formatPatchFilename(nextPatchId);
+    const nextPatchFile = `${String(nextPatchId).padStart(3, '0')}.patch`;
     const unresolved = unresolvedCommentsForOption(meta.comments, option.id);
 
     const commentLines =

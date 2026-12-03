@@ -1,8 +1,8 @@
 import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { FilesystemCandidateSource, type CandidateSource } from './store.js';
-import { runProcess, runProcessBuffer, type ProcessResult } from './shell.js';
-import { decodeXmlEntities } from './vcs-types.js';
+import { runProcess, runProcessBuffer, type ProcessResult } from './runtime/shell.js';
+import { decodeXmlEntities } from './vcs/types.js';
 
 function listWorktreeCandidateDirs(root: string): Promise<string[]> {
     return new FilesystemCandidateSource(root).listCandidateDirs();

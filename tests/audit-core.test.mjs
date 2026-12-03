@@ -10,10 +10,10 @@ import {
 } from '../packages/dsh-plugin/dist/host/auditor.js';
 import { parseAuditMarkdown } from '../packages/dsh-plugin/dist/host/audit-archive.js';
 import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import {
     createFakeDshCommand,
     createGitFixture,

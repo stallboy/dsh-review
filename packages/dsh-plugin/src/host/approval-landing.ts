@@ -8,7 +8,7 @@ import { summarizeGateFailureOutput } from '@dsh-review/protocol';
 import { auditFiles } from './audit-files.js';
 import { commitWithThreeBranchRecovery } from './commit-recovery.js';
 import { nextUpdatedAt } from './issue-review.js';
-import { gitBlobHash, type ExpectedCommitEntry } from './vcs.js';
+import { gitBlobHash, type ExpectedCommitEntry } from './vcs/index.js';
 import type {
     ApprovalInfo,
     ApprovalOutcome,

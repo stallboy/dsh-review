@@ -13,7 +13,7 @@ import {
     STAGE_MAX_TIMEOUT_MS,
     VERIFY_BATCH_LIMIT,
 } from '../packages/dsh-plugin/dist/host/audit-stages.js';
-import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs-git.js';
+import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs/git.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
 import { CentralDatabase } from '../apps/server/dist/database.js';
 import { AuditSchedules } from '../apps/server/dist/audit-schedule.js';

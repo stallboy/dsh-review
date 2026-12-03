@@ -8,7 +8,7 @@ import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invarian
 import { resolveIssueModule } from '../packages/dsh-plugin/dist/host/issue-publication.js';
 import { serializeReviewMarkdown } from '../packages/dsh-plugin/dist/host/frontmatter.js';
 import { parsePatch } from '../packages/dsh-plugin/dist/host/patch.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 import { commitCandidate, patchFixture, reviewFixture, sha256Hex } from './fixtures/contract.mjs';
 

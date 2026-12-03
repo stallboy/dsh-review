@@ -8,9 +8,9 @@ import {
     compatibleAuditBase,
     readSvnAuditUrl,
 } from '../packages/dsh-plugin/dist/host/audit-stage-artifacts.js';
-import { SvnAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { SvnAdapter } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
 import { fullPatch, taskData } from './fixtures/proposal-patch.mjs';
 import { runAuditChannel } from './fixtures/phased-audit-agent.mjs';

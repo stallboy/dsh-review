@@ -1,5 +1,5 @@
 import { performance } from 'node:perf_hooks';
-import { runShell, tailLines } from './shell.js';
+import { runShell, tailLines } from './runtime/shell.js';
 import type { GateCheckResult } from './types.js';
 
 export interface GateOptions {

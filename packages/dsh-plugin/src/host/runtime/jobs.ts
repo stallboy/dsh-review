@@ -1,4 +1,5 @@
-import type { ApprovalStage, ApprovalStageEntry, JobRecord } from './types.js';
+import { randomUUID } from 'node:crypto';
+import type { ApprovalStage, ApprovalStageEntry, JobRecord } from '../types.js';
 
 export type JobType = JobRecord['type'];
 
@@ -35,7 +36,7 @@ export class JobManager {
     private readonly controllers = new Map<string, AbortController>();
 
     start(type: JobType, task: (ctx: JobContext) => Promise<unknown>): JobRecord {
-        const id = `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+        const id = `job-${Date.now().toString(36)}-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
         const controller = new AbortController();
         this.controllers.set(id, controller);
         const record: JobRecord = {
@@ -128,6 +129,13 @@ export class JobManager {
         if (!controller) return false;
         controller.abort();
         return true;
+    }
+
+    /** 宿主关闭或停机时统一中止全部在途后台任务。 */
+    abortAll(): void {
+        for (const controller of this.controllers.values()) {
+            controller.abort();
+        }
     }
 
     private prune(): void {

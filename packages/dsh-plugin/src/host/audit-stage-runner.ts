@@ -9,10 +9,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { AuditStage } from './audit-prompts.js';
-import { debugLog } from './debug-log.js';
+import { debugLog } from './runtime/debug-log.js';
 import { DshEventStreamParser, parseJsonPayload } from './dsh-stream.js';
-import { splitCommandLine } from './runner.js';
-import { commandExists, runProcess } from './shell.js';
+import { splitCommandLine } from './runtime/runner.js';
+import { commandExists, runProcess } from './runtime/shell.js';
 import type { StageFallbackPolicy } from './types.js';
 
 export type AuditExecutor = 'codex' | 'claude' | 'claude-code' | 'dsh-subagent';

@@ -7,9 +7,9 @@
 import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { atomicWriteJson } from './settings.js';
+import { atomicWriteJson } from './runtime/settings.js';
 import { ApiError } from './types.js';
-import type { VcsAdapter } from './vcs-types.js';
+import type { VcsAdapter } from './vcs/types.js';
 
 export type RecoveryKind = 'approve' | 'commit' | 'sync' | 'audit';
 

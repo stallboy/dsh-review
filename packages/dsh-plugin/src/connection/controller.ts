@@ -3,13 +3,13 @@ import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { PROTOCOL_VERSION } from '@dsh-review/protocol';
-import { debugLog } from '../host/debug-log.js';
+import { debugLog } from '../host/runtime/debug-log.js';
 import {
     inspectVcsDirectory,
     normalizeNodeExecutionSettings,
     normalizePartialNodeExecutionSettings,
     validateNodeExecutionSettings,
-} from '../host/settings.js';
+} from '../host/runtime/settings.js';
 import type { NodeExecutionSettings } from '../host/types.js';
 import {
     startManagedNode,

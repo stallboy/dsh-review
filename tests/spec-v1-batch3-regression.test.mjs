@@ -11,9 +11,9 @@ import {
 import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
 import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/dsh-stream.js';
 import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/history-guard.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { reviewFixture, writeCandidate } from './fixtures/contract.mjs';
 import { createGitFixture, runCommand } from './helpers.mjs';
 

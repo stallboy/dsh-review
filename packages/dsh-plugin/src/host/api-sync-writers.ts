@@ -24,7 +24,7 @@ import { buildFindingView, parseDecisionRequest } from './issue-review.js';
 import { anchorFromPatch } from './patch.js';
 import type { SharedCandidateSource } from './shared-facts.js';
 import type { AddCommentInput } from './store.js';
-import { gitBlobHash } from './vcs.js';
+import { gitBlobHash } from './vcs/index.js';
 import {
     ApiError,
     type CommentAnchor,

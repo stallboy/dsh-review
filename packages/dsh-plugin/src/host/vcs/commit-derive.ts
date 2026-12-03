@@ -1,24 +1,36 @@
 /**
  * 批准提交派生（AC-APPROVE-01 / SPEC §4.4）：
- * 按具体批准快照身份精确派生单次原子业务提交，优先按所选方案补丁的业务路径核验，
- * 并以目标提交 C 当时的 review.md 补丁账本检查补丁留存。
+ * - 按具体批准快照身份精确派生单次原子业务提交，优先按所选方案补丁业务路径核验；
+ * - Git 使用单次 `git ls-tree` 批查补丁留存（替代逐补丁 `cat-file -e` 循环）；
+ * - SVN 在循环外缓存 rootUrl，全面迁移至结构化 `parseSvnLogXml` / `joinSvnUrl` / `isSvnNotFoundStderr`。
  */
 
-import { parseReviewMarkdown } from './frontmatter.js';
+import { parseReviewMarkdown } from '../frontmatter.js';
+import type { ApprovalCommitLookup, ApprovalInfo } from '../types.js';
+import { isSvnNotFoundStderr, joinSvnUrl, parseSvnLogXml, svnPeg } from './svn-xml.js';
 import {
     approvalIdentityKey,
     decodeSvnPath,
-    decodeXmlEntities,
     describeProcess,
-    extractReviewApproval,
     git,
     svn,
     svnRepoPath,
     toRepoRelative,
     type ApprovalDeriveInput,
     type VcsAdapter,
-} from './vcs-types.js';
-import type { ApprovalCommitLookup } from './types.js';
+} from './types.js';
+
+export function extractReviewApproval(text: string | null): ApprovalInfo | null {
+    if (!text) return null;
+    try {
+        const parsed = parseReviewMarkdown(text);
+        return parsed.meta.status === 'closed' && parsed.meta.resolution === 'approved'
+            ? parsed.meta.approval
+            : null;
+    } catch {
+        return null;
+    }
+}
 
 function reviewDirPrefix(reviewPath: string): string {
     const normalized = toRepoRelative(reviewPath);
@@ -68,7 +80,6 @@ export async function deriveGitApprovalCommit(
     }
 
     const expectedKey = approvalIdentityKey(targetApproval);
-    // --full-history 防止合并简化跳过侧分支上曾写入审批快照的提交。
     const history = await git(vcs.root, [
         'log',
         '-m',
@@ -137,25 +148,30 @@ export async function deriveGitApprovalCommit(
         }
         if (parentAlreadyApproved) continue;
 
-        // 仅校验目标提交 C 当时的 review.md 所声明的补丁文件（避免重开追加新补丁后破坏旧批准派生）
         const expectedPatchesAtCommit = patchPathsFromReviewText(
             input.reviewPath,
             reviewTextAtCommit,
             input.patchPaths,
-        );
-        let allPatchesPresent = true;
-        for (const patchPath of expectedPatchesAtCommit) {
-            const exists = await git(vcs.root, [
-                'cat-file',
-                '-e',
-                `${commit}:${toRepoRelative(patchPath)}`,
+        ).map(toRepoRelative);
+        if (expectedPatchesAtCommit.length > 0) {
+            const treeCheck = await git(vcs.root, [
+                '--literal-pathspecs',
+                'ls-tree',
+                '--name-only',
+                '-z',
+                commit,
+                '--',
+                ...expectedPatchesAtCommit,
             ]);
-            if (exists.code !== 0) {
-                allPatchesPresent = false;
-                break;
-            }
+            if (treeCheck.code !== 0) continue;
+            const present = new Set(
+                treeCheck.stdout
+                    .split('\0')
+                    .map((item) => toRepoRelative(item))
+                    .filter(Boolean),
+            );
+            if (!expectedPatchesAtCommit.every((p) => present.has(p))) continue;
         }
-        if (!allPatchesPresent) continue;
 
         const changed = await vcs.listCommitPaths?.(commit);
         if (!changed) {
@@ -189,8 +205,9 @@ export async function deriveGitApprovalCommit(
             diagnostic: '浅克隆缺少父提交对象，无法证明批准提交唯一性',
         };
     }
-    if (matches.length === 1 && matches[0] !== undefined)
+    if (matches.length === 1 && matches[0] !== undefined) {
         return { revision: matches[0], lookup: 'found' };
+    }
     return { revision: null, lookup: 'unknown', diagnostic: '历史中未找到满足条件的批准提交' };
 }
 
@@ -235,25 +252,29 @@ export async function deriveSvnApprovalCommit(
         ? normalizedReview.slice(0, normalizedReview.lastIndexOf('/'))
         : normalizedReview;
     const upperRev = probe ?? (await vcs.getCurrentBase()) ?? 'HEAD';
-    const dirTarget = dir.includes('@') ? `${dir}@` : dir;
-    const log = await svn(vcs.root, ['log', '-v', '--xml', '-r', `${upperRev}:1`, '--', dirTarget]);
-    if (log.code !== 0 || log.truncated)
+    const log = await svn(vcs.root, [
+        'log',
+        '-v',
+        '--xml',
+        '-r',
+        `${upperRev}:1`,
+        '--',
+        svnPeg(dir),
+    ]);
+    if (log.code !== 0 || log.truncated) {
         return {
             revision: null,
             lookup: 'unknown',
             diagnostic: `svn log 不可读：${describeProcess(log)}`,
         };
+    }
 
-    const entries = [...log.stdout.matchAll(/<logentry\s+revision="(\d+)"[\s\S]*?<\/logentry>/g)];
+    const entries = parseSvnLogXml(log.stdout);
     const matches: string[] = [];
     for (const entry of entries) {
-        const revision = entry[1] ?? '';
-        const body = entry[0] ?? '';
-        const paths = [
-            ...body.matchAll(/<path\b[^>]*\baction="([AMDR])"[^>]*>([^<]+)<\/path>/g),
-        ].map((match) => ({
-            action: match[1] ?? '',
-            path: decodeSvnPath(decodeXmlEntities((match[2] ?? '').trim())),
+        const paths = entry.paths.map((item) => ({
+            action: item.action,
+            path: decodeSvnPath(item.path),
         }));
         const reviewModified = paths.some(
             (item) => (item.action === 'M' || item.action === 'R') && item.path === reviewRepoPath,
@@ -261,15 +282,24 @@ export async function deriveSvnApprovalCommit(
         const touchesTarget = targetRepoPaths.some((target) =>
             paths.some((item) => item.path === target),
         );
-        if (reviewModified && touchesTarget) matches.push(revision);
+        if (reviewModified && touchesTarget && entry.revision) matches.push(entry.revision);
     }
+
+    // 循环外按需懒加载缓存 rootUrl，避免每次探测重复 spawn `svn info`。
+    let cachedRootUrl: string | undefined;
+    const getRootUrl = async (): Promise<string> => {
+        if (cachedRootUrl === undefined) {
+            const res = await svn(vcs.root, ['info', '--show-item', 'url', '--', '.']);
+            cachedRootUrl = res.code === 0 ? res.stdout.trim().replace(/\/+$/, '') : '';
+        }
+        return cachedRootUrl;
+    };
 
     const verified: string[] = [];
     let transientReadFailure: string | null = null;
     for (const revision of matches) {
         const reviewTextAtCommit = await vcs.readFileAt(revision, input.reviewPath);
         if (reviewTextAtCommit === null) {
-            // 该版本在 svn log 中已确认修改/替换了 review.md，读取失败多为瞬时错误，保守返回 unknown。
             transientReadFailure = `无法读取 SVN r${revision} 的 ${input.reviewPath}`;
             continue;
         }
@@ -279,13 +309,10 @@ export async function deriveSvnApprovalCommit(
         if (prevRev >= 1) {
             const parentText = await vcs.readFileAt(String(prevRev), input.reviewPath);
             if (parentText === null) {
-                // M/R 修订在父版本应存在历史文件，读取失败时保守判定历史不可读而非假定父提交无批准。
                 const prevTarget = toRepoRelative(input.reviewPath);
-                const rootUrlRes = await svn(vcs.root, ['info', '--show-item', 'url', '--', '.']);
-                const rootUrl =
-                    rootUrlRes.code === 0 ? rootUrlRes.stdout.trim().replace(/\/$/, '') : '';
+                const rootUrl = await getRootUrl();
                 const probeTarget = rootUrl
-                    ? `${rootUrl}/${prevTarget.split('/').map(encodeURIComponent).join('/')}@${String(prevRev)}`
+                    ? joinSvnUrl(rootUrl, prevTarget, String(prevRev))
                     : `${prevTarget}@${String(prevRev)}`;
                 const infoRes = await svn(vcs.root, [
                     'info',
@@ -294,11 +321,7 @@ export async function deriveSvnApprovalCommit(
                     '--',
                     probeTarget,
                 ]);
-                const notFound =
-                    infoRes.code !== 0 &&
-                    /W160013|E160013|W170000|E170000|E200009|non-existent in revision|Unable to find repository location/i.test(
-                        infoRes.stderr,
-                    );
+                const notFound = infoRes.code !== 0 && isSvnNotFoundStderr(infoRes.stderr);
                 if (!notFound) {
                     transientReadFailure = `无法读取 SVN 父版本 r${String(prevRev)} 的 ${input.reviewPath}`;
                     continue;
@@ -316,20 +339,13 @@ export async function deriveSvnApprovalCommit(
         for (const patchFile of expectedPatchesAtCommit) {
             const patchText = await vcs.readFileAt(revision, patchFile);
             if (patchText === null) {
-                // 区分路径确实不存在与瞬时读取异常：优先按远端 URL@rev 探测（与 readFileAt 一致）
                 const target = toRepoRelative(patchFile);
-                const rootUrlRes = await svn(vcs.root, ['info', '--show-item', 'url', '--', '.']);
-                const probeTarget =
-                    rootUrlRes.code === 0 && rootUrlRes.stdout.trim()
-                        ? `${rootUrlRes.stdout.trim().replace(/\/$/, '')}/${target.split('/').map(encodeURIComponent).join('/')}@${revision}`
-                        : `${target}@${revision}`;
+                const rootUrl = await getRootUrl();
+                const probeTarget = rootUrl
+                    ? joinSvnUrl(rootUrl, target, revision)
+                    : `${target}@${revision}`;
                 const probeExist = await svn(vcs.root, ['info', '-r', revision, '--', probeTarget]);
-                if (
-                    probeExist.code !== 0 &&
-                    !/W155010|E155010|E160013|E170000|E200009|was not found|does not exist/i.test(
-                        probeExist.stderr,
-                    )
-                ) {
+                if (probeExist.code !== 0 && !isSvnNotFoundStderr(probeExist.stderr)) {
                     transientReadFailure = `无法核验 SVN r${revision} 的补丁 ${patchFile}：${describeProcess(probeExist)}`;
                 }
                 allPatchesPresent = false;
@@ -344,11 +360,12 @@ export async function deriveSvnApprovalCommit(
         return { revision: null, lookup: 'unknown', diagnostic: transientReadFailure };
     }
     if (verified.length === 1) return { revision: verified[0] ?? null, lookup: 'found' };
-    if (verified.length > 1)
+    if (verified.length > 1) {
         return {
             revision: null,
             lookup: 'ambiguous',
             diagnostic: `${String(verified.length)} 个提交同时满足派生条件，需人工确认`,
         };
+    }
     return { revision: null, lookup: 'unknown', diagnostic: '路径历史中未找到满足条件的批准提交' };
 }

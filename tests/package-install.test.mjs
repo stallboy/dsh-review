@@ -48,9 +48,9 @@ describe('独立包离线安装验证', { concurrency: testConcurrency(2) }, () 
         assert.equal(manifest.dsh.client.platform, 'web');
         const packageRoot = path.dirname(require.resolve('dsh-code-review/package.json'));
         const { previewAuditPrompt } = await import('./node_modules/dsh-code-review/dist/host/auditor.js');
-        const { loadProposalSystemPrompt, loadModeCSystemPrompt } = await import('./node_modules/dsh-code-review/dist/host/runner.js');
+        const { loadProposalSystemPrompt, loadModeCSystemPrompt } = await import('./node_modules/dsh-code-review/dist/host/runtime/runner.js');
         const { ReviewStore } = await import('./node_modules/dsh-code-review/dist/host/store.js');
-        const { createVcs } = await import('./node_modules/dsh-code-review/dist/host/vcs.js');
+        const { createVcs } = await import('./node_modules/dsh-code-review/dist/host/vcs/index.js');
         assert.ok((await loadProposalSystemPrompt()).length > 100);
         assert.ok((await loadModeCSystemPrompt()).length > 100);
         assert.match(readFileSync(require.resolve('dsh-code-review/client'), 'utf8'), /__ModuleLoader__/);

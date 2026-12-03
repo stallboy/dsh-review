@@ -1,9 +1,9 @@
-import type { VcsAdapter } from './vcs.js';
+import type { VcsAdapter } from './vcs/index.js';
 import path from 'node:path';
 import { auditFiles, AuditFilesRollbackError, type StagePublishFile } from './audit-files.js';
 import { isRepoRelativePath, MONTH_PATTERN, SLUG_PATTERN } from './invariants.js';
 import { parseReviewMarkdown } from './frontmatter.js';
-import { runProcess } from './shell.js';
+import { runProcess } from './runtime/shell.js';
 import type { AuditType } from './types.js';
 import { AuditStopUnknown } from './audit-stage-runner.js';
 

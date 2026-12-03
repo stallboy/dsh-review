@@ -13,10 +13,10 @@ import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invarian
 import { finalizeIssueAudit } from '../packages/dsh-plugin/dist/host/issue-finalize.js';
 import { buildIssuePublication } from '../packages/dsh-plugin/dist/host/issue-publication.js';
 import { applyIssueDecision } from '../packages/dsh-plugin/dist/host/issue-review.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 import { patchFixture, reviewFixture, sha256Hex } from './fixtures/contract.mjs';
 

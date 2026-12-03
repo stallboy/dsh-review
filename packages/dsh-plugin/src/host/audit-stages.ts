@@ -38,7 +38,7 @@ import {
     type ExecuteAuditStage,
     type StageRunRequest,
 } from './audit-stage-runner.js';
-import { debugLog } from './debug-log.js';
+import { debugLog } from './runtime/debug-log.js';
 import { AUDIT_TYPES, ISSUE_KINDS, REVIEW_PRIORITIES } from './frontmatter.js';
 import { lintGateCommandsStatic } from './gate-command-lint.js';
 import { FINDING_ID_PATTERN, OPTION_ID_PATTERN } from './invariants.js';
@@ -54,10 +54,10 @@ import {
 import { findDuplicateRejection } from './memory.js';
 import { isAiReviewPath, parsePatch } from './patch.js';
 import { loadReviewers, type ReviewersConfig } from './reviewers.js';
-import { atomicWriteJson } from './settings.js';
+import { atomicWriteJson } from './runtime/settings.js';
 import type { SharedCandidateSource } from './shared-facts.js';
 import type { ReviewStore } from './store.js';
-import type { VcsAdapter } from './vcs.js';
+import type { VcsAdapter } from './vcs/index.js';
 import type {
     AuditType,
     HumanDecision,

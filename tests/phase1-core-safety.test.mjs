@@ -28,9 +28,9 @@ import { parseReviewMarkdown } from '../packages/dsh-plugin/dist/host/frontmatte
 import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invariants.js';
 import { isAiReviewPath, parsePatch } from '../packages/dsh-plugin/dist/host/patch.js';
 import { validateReviewData } from '../packages/dsh-plugin/dist/host/review-data-validation.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { runGateChecks } from '../packages/dsh-plugin/dist/host/validator.js';
-import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs-git.js';
+import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs/git.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
 import { patchFixture, reviewFixture, writeCandidate } from './fixtures/contract.mjs';
 

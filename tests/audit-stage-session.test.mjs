@@ -15,9 +15,9 @@ import {
 import { fullPatch, taskData } from './fixtures/proposal-patch.mjs';
 import { parseReviewMarkdown } from '../packages/dsh-plugin/dist/host/frontmatter.js';
 import { compatibleAuditBase } from '../packages/dsh-plugin/dist/host/audit-stage-artifacts.js';
-import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
 
 const sourcePath = 'src/retry.cjs';
@@ -376,7 +376,8 @@ test('阶段业务基线允许仅评审元数据推进，拒绝业务文件推�
 });
 
 test('执行器提前退出、取消或超时时，输入管道错误不会终止宿主', () => {
-    const shell = new URL('../packages/dsh-plugin/dist/host/shell.js', import.meta.url).href;
+    const shell = new URL('../packages/dsh-plugin/dist/host/runtime/shell.js', import.meta.url)
+        .href;
     const script = [
         'import { runProcess } from ' + JSON.stringify(shell),
         "const options = { cwd: process.cwd(), input: 'x'.repeat(1024 * 1024) };",

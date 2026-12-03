@@ -29,9 +29,9 @@ import {
     mergeSvnPatchWithShadowGit,
     resolveShadowGitDir,
     type ShadowGitHandle,
-} from './svn-shadow-git.js';
+} from './vcs/index.js';
 import { runGateChecks } from './validator.js';
-import { collectCommitEntries } from './vcs.js';
+import { collectCommitEntries } from './vcs/index.js';
 import type {
     ApprovalOutcome,
     ApprovalRecoveryReason,

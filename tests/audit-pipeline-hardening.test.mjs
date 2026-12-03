@@ -17,9 +17,9 @@ import { runAuditSelfTest } from '../packages/dsh-plugin/dist/host/audit-self-te
 import {
     DEFAULT_SETTINGS,
     normalizeNodeExecutionSettings,
-} from '../packages/dsh-plugin/dist/host/settings.js';
+} from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { ConnectionController } from '../packages/dsh-plugin/dist/connection/controller.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedNode } from '../packages/dsh-plugin/dist/managed/managed-node.js';

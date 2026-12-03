@@ -5,7 +5,7 @@
  */
 
 import type { RecoveryCommitProbe, RecoveryKind, RepoRecoveryStore } from './recovery-store.js';
-import type { CommitInput, CommitResult, VcsAdapter } from './vcs-types.js';
+import type { CommitInput, CommitResult, VcsAdapter } from './vcs/types.js';
 
 export type ThreeBranchCommitOutcome =
     | { status: 'committed'; commitRevision: string; recoveredFromProbe?: boolean }

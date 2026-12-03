@@ -13,10 +13,10 @@ import {
 import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/history-guard.js';
 import { finalizeIssueAudit } from '../packages/dsh-plugin/dist/host/issue-finalize.js';
 import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/recovery-store.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 import {
     commitCandidate,

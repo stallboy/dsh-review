@@ -11,7 +11,7 @@ import {
 } from '../packages/dsh-plugin/dist/host/audit-archive.js';
 import { parseReviewMarkdown } from '../packages/dsh-plugin/dist/host/frontmatter.js';
 import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invariants.js';
-import { JobManager } from '../packages/dsh-plugin/dist/host/jobs.js';
+import { JobManager } from '../packages/dsh-plugin/dist/host/runtime/jobs.js';
 import {
     anchorFromPatch,
     isAiReviewPath,

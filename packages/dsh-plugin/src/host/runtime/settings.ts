@@ -3,21 +3,41 @@ import { existsSync } from 'node:fs';
 import { mkdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import type {
-    AppSettings,
-    NodeExecutionSettings,
-    RunnerType,
-    StageFallbackPolicy,
-    VcsType,
-} from './types.js';
+import type { NodeExecutionSettings, StageFallbackPolicy } from '@dsh-review/protocol';
+import type { AppSettings, RunnerType, VcsType } from '../types.js';
 
-/** 原子写入 JSON 文件（UUID 临时文件防同毫秒碰撞，失败自动清理）。 */
-export async function atomicWriteJson(filePath: string, value: unknown): Promise<void> {
-    await mkdir(path.dirname(filePath), { recursive: true });
+const RENAME_RETRY_DELAYS_MS = [15, 35, 70, 120, 200] as const;
+
+/** 原子写入 JSON 文件（UUID 临时文件防同毫秒碰撞，支持权限位与 Windows rename 瞬态重试，失败自动清理）。 */
+export async function atomicWriteJson(
+    filePath: string,
+    value: unknown,
+    options?: { dirMode?: number; fileMode?: number },
+): Promise<void> {
+    await mkdir(path.dirname(filePath), {
+        recursive: true,
+        ...(options?.dirMode !== undefined ? { mode: options.dirMode } : {}),
+    });
     const temp = `${filePath}.${String(process.pid)}.${randomUUID()}.tmp`;
     try {
-        await writeFile(temp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-        await rename(temp, filePath);
+        await writeFile(temp, `${JSON.stringify(value, null, 2)}\n`, {
+            encoding: 'utf8',
+            ...(options?.fileMode !== undefined ? { mode: options.fileMode } : {}),
+        });
+        for (let attempt = 0; ; attempt += 1) {
+            try {
+                await rename(temp, filePath);
+                break;
+            } catch (error) {
+                const code = (error as NodeJS.ErrnoException).code;
+                const retryable =
+                    process.platform === 'win32' &&
+                    (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY');
+                const delayMs = RENAME_RETRY_DELAYS_MS[attempt];
+                if (!retryable || delayMs === undefined) throw error;
+                await new Promise((resolve) => setTimeout(resolve, delayMs));
+            }
+        }
     } catch (error) {
         await rm(temp, { force: true }).catch(() => undefined);
         throw error;

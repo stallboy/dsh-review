@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import type { ExpectedCommitEntry } from './vcs.js';
+import type { ExpectedCommitEntry } from './vcs/index.js';
 
 export interface StagePublishFile {
     path: string;

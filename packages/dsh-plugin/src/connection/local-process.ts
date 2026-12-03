@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { access } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { debugLog } from '../host/debug-log.js';
+import { debugLog } from '../host/runtime/debug-log.js';
 
 export interface LocalReady {
     centerUrl: string;

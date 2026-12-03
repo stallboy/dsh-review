@@ -7,10 +7,14 @@ import test, { describe } from 'node:test';
 import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
 import { readSvnApprovalBinding } from '../packages/dsh-plugin/dist/host/approval-merge-snapshots.js';
 import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/recovery-store.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { SvnBaseCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { createVcs, gitBlobHash, svnLocaleEnv } from '../packages/dsh-plugin/dist/host/vcs.js';
+import {
+    createVcs,
+    gitBlobHash,
+    svnLocaleEnv,
+} from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { reviewFixture, sha256Hex } from './fixtures/contract.mjs';
 import { cloneEmptySvnRepo, createEmptyGitRepo, runCommand, testConcurrency } from './helpers.mjs';
 

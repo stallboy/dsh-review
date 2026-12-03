@@ -19,7 +19,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import type { AuditFilesRequest, AuditFilesResult, StageWrittenFile } from './audit-files.js';
-import type { ExpectedCommitEntry } from './vcs.js';
+import type { ExpectedCommitEntry } from './vcs/index.js';
 
 const rootIdentity = statSync('.', { bigint: true });
 

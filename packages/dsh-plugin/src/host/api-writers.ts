@@ -30,8 +30,8 @@ import {
     runAgent,
     unresolvedCommentsForOption,
     wrapAgentPrompt,
-} from './runner.js';
-import { gitBlobHash } from './vcs.js';
+} from './runtime/runner.js';
+import { gitBlobHash } from './vcs/index.js';
 import {
     ApiError,
     type AiFixOutcome,

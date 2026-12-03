@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { inspectVcsDirectory } from '../host/settings.js';
-import { runProcess } from '../host/shell.js';
+import { inspectVcsDirectory } from '../host/runtime/settings.js';
+import { runProcess } from '../host/runtime/shell.js';
 import type { NodeExecutionSettings } from '../host/types.js';
 
 export const AMBIGUOUS_VCS_ERROR =

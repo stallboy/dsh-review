@@ -10,12 +10,12 @@ import {
     readSvnApprovalBinding,
     stampSvnApprovalSource,
 } from '../packages/dsh-plugin/dist/host/approval-merge-snapshots.js';
-import { parseReviewersYaml } from '../packages/dsh-plugin/dist/host/reviewers.js';
+import { loadReviewers, parseReviewersYaml } from '../packages/dsh-plugin/dist/host/reviewers.js';
 import {
     DEFAULT_SETTINGS,
     inspectVcsDirectory,
     validateSettings,
-} from '../packages/dsh-plugin/dist/host/settings.js';
+} from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { SvnBaseCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
 import {
@@ -24,8 +24,8 @@ import {
     ensureSvnShadowBaseline,
     resolveShadowGitDir,
     validateExternalShadowGitPath,
-} from '../packages/dsh-plugin/dist/host/svn-shadow-git.js';
-import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
+} from '../packages/dsh-plugin/dist/host/vcs/index.js';
+import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { cloneEmptySvnRepo, runCommand, testConcurrency } from './helpers.mjs';
 import { reviewFixture, sha256Hex } from './fixtures/contract.mjs';
 
@@ -230,6 +230,7 @@ describe('Phase 2B SVN 影子 Git 并发用例', { concurrency: testConcurrency(
             svnRoot: wc,
             currentSvnRev: baseRev,
             shadowGitRoot: shadowRoot,
+            config: (await loadReviewers(wc)).shadowGit,
         });
         assert.equal(baseline.ok, true, JSON.stringify(baseline));
         assert.equal(existsSync(path.join(wc, '.git')), false, '严禁在 SVN 工作副本内部创建 .git');

@@ -6,15 +6,15 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import {
     buildCommitDetails,
     buildCommitSubject,
     composeCommitMessage,
     normalizeCommitDetail,
 } from '../packages/dsh-plugin/dist/host/commit-message.js';
-import { buildModeBPrompt } from '../packages/dsh-plugin/dist/host/runner.js';
-import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { buildModeBPrompt } from '../packages/dsh-plugin/dist/host/runtime/runner.js';
+import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 import {
     commitCandidate,

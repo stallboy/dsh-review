@@ -63,10 +63,15 @@ import { AuditLifecycle, type AuditLeaseRecord, type LeaseStore } from './audit-
 import type { AuditStage } from './audit-prompts.js';
 import type { AuditExecutor } from './audit-stage-runner.js';
 import { DesktopAuditSessionCoordinator } from './desktop-audit-coordinator.js';
-import { JobManager } from './jobs.js';
+import { JobManager } from './runtime/jobs.js';
 import { canonicalRepoKey, RepoRecoveryStore, sameRepoRoot } from './recovery-store.js';
 import { matchRoute } from './routes.js';
-import { atomicWriteJson, dshHome, inspectVcsDirectory, validateSettings } from './settings.js';
+import {
+    atomicWriteJson,
+    dshHome,
+    inspectVcsDirectory,
+    validateSettings,
+} from './runtime/settings.js';
 import { ReviewStore } from './store.js';
 import {
     ApiError,
@@ -76,7 +81,7 @@ import {
     type JobRecord,
     type VcsType,
 } from './types.js';
-import { createVcs } from './vcs.js';
+import { createVcs } from './vcs/index.js';
 
 export {
     API_PREFIX,

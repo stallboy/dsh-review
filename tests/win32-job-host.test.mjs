@@ -3,12 +3,12 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { debugLog, debugLogFilePath } from '../packages/dsh-plugin/dist/host/debug-log.js';
-import { runProcess, runProcessBuffer } from '../packages/dsh-plugin/dist/host/shell.js';
+import { debugLog, debugLogFilePath } from '../packages/dsh-plugin/dist/host/runtime/debug-log.js';
+import { runProcess, runProcessBuffer } from '../packages/dsh-plugin/dist/host/runtime/shell.js';
 import {
     WIN32_CREATE_NO_WINDOW,
     withNoWindowCreateProcess,
-} from '../packages/dsh-plugin/dist/host/win32-job-host.js';
+} from '../packages/dsh-plugin/dist/host/runtime/win32-job-host.js';
 
 test('withNoWindowCreateProcess 强制附加 CREATE_NO_WINDOW (0x08000000) 且透传其余参数', () => {
     let capturedFlags = 0;

@@ -4,7 +4,7 @@ import {
     SvnBaseCandidateSource,
     type SharedCandidateSource,
 } from '../host/shared-facts.js';
-import { runProcess, runProcessBuffer } from '../host/shell.js';
+import { runProcess, runProcessBuffer } from '../host/runtime/shell.js';
 
 export class SvnRevisionSource extends SvnBaseCandidateSource {
     constructor(

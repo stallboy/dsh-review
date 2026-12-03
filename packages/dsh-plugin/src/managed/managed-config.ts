@@ -9,7 +9,7 @@ import {
     dshHome,
     normalizeNodeExecutionSettings,
     normalizePartialNodeExecutionSettings,
-} from '../host/settings.js';
+} from '../host/runtime/settings.js';
 import type { NodeExecutionSettings } from '../host/types.js';
 
 export type ManagedAuditSessions = Pick<

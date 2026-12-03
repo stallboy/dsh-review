@@ -20,8 +20,8 @@ import {
     parseModeCOutput,
     runAgent,
     wrapAgentPrompt,
-} from './runner.js';
-import { gitBlobHash } from './vcs.js';
+} from './runtime/runner.js';
+import { gitBlobHash } from './vcs/index.js';
 import type { ApprovalOutcome, PatchEntry, ReviewFrontmatter } from './types.js';
 import {
     digestAiReviewDir,

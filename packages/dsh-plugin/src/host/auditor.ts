@@ -17,10 +17,10 @@ import type { StageSeal } from './audit-stage-artifacts.js';
 import { finalizeIssueAudit } from './issue-finalize.js';
 import type { RepoRecoveryStore } from './recovery-store.js';
 import { loadReviewers } from './reviewers.js';
-import { runAgent } from './runner.js';
+import { runAgent } from './runtime/runner.js';
 import type { SharedCandidateSource } from './shared-facts.js';
 import type { ReviewStore } from './store.js';
-import type { VcsAdapter } from './vcs.js';
+import type { VcsAdapter } from './vcs/index.js';
 import { ApiError, type AppSettings, type AuditOutcome } from './types.js';
 
 export function normalizeAuditTarget(

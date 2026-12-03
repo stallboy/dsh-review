@@ -1,14 +1,13 @@
 /**
  * VCS 适配层公共类型与底层原语：
- * 定义 VcsAdapter 契约、Git/SVN 共享工具（受控进程执行、逐文件 lstat 核对、路径归一化与审批快照识别）。
+ * 定义 VcsAdapter 契约、Git/SVN 共享受控命令执行器、逐文件 lstat 核对与路径归一化。
  */
 
+import { createHash } from 'node:crypto';
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
-import { parseReviewMarkdown } from './frontmatter.js';
-import { isAiReviewPath, parsePatch } from './patch.js';
-import { runProcess, type ProcessResult } from './shell.js';
+import { isAiReviewPath, parsePatchMetadata } from '@dsh-review/protocol';
+import { runProcess, type ProcessResult } from '../runtime/shell.js';
 import type {
     ApplyPatchResult,
     ApprovalCommitLookup,
@@ -17,10 +16,23 @@ import type {
     AuthorStats,
     InterRevisionDiff,
     VcsType,
-} from './types.js';
+} from '../types.js';
+import { decodeXmlEntities } from './svn-xml.js';
+
+export { decodeXmlEntities };
 
 export const VCS_TIMEOUT_MS = 180_000;
+const DEFAULT_VCS_MAX_BYTES = 8 * 1024 * 1024;
 const IGNORED_PREFIXES = ['.ai-review/'];
+
+export type ActiveGitOperation =
+    | 'none'
+    | 'merge'
+    | 'rebase'
+    | 'cherry-pick'
+    | 'revert'
+    | 'sequencer'
+    | 'unknown';
 
 export interface DiffInput {
     fromRevision: number;
@@ -117,6 +129,7 @@ export interface VcsAdapter {
     ): Promise<Array<{ action: string; path: string }> | null>;
     commitExists?(revision: string): Promise<boolean>;
     checkoutBranch?(branch: string): Promise<void>;
+    getActiveGitOperation?(): Promise<ActiveGitOperation>;
     hasActiveGitOperation?(): Promise<boolean>;
     hasNonMergeGitOperation?(): Promise<boolean>;
     clearMergeState?(): Promise<void>;
@@ -173,18 +186,6 @@ export function approvalIdentityKey(approval: ApprovalInfo): string {
     ]);
 }
 
-export function extractReviewApproval(text: string | null): ApprovalInfo | null {
-    if (!text) return null;
-    try {
-        const parsed = parseReviewMarkdown(text);
-        return parsed.meta.status === 'closed' && parsed.meta.resolution === 'approved'
-            ? parsed.meta.approval
-            : null;
-    } catch {
-        return null;
-    }
-}
-
 export function toRepoRelative(value: string): string {
     return value
         .trim()
@@ -201,13 +202,6 @@ export function gitBlobHash(content: Buffer | string): string {
         .update(`blob ${String(buffer.length)}\0`)
         .update(buffer)
         .digest('hex');
-}
-
-export function decodeXmlEntities(value: string): string {
-    return value.replace(
-        /&(amp|lt|gt|quot|apos);/g,
-        (_, name: string) => ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[name] ?? '',
-    );
 }
 
 export function normalizeCommitPath(root: string, value: string): string {
@@ -311,11 +305,20 @@ export function svnRepoPathToRelative(prefix: string, repoPath: string): string 
     return target.slice(base.length + 1);
 }
 
+export interface VcsCommandOptions {
+    timeoutMs?: number;
+    maxBytes?: number;
+    signal?: AbortSignal;
+    env?: Record<string, string>;
+}
+
 export async function git(
     root: string,
     args: string[],
-    timeoutMs = VCS_TIMEOUT_MS,
+    timeoutOrOptions: number | VcsCommandOptions = VCS_TIMEOUT_MS,
 ): Promise<ProcessResult> {
+    const opts: VcsCommandOptions =
+        typeof timeoutOrOptions === 'number' ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
     return runProcess(
         'git',
         [
@@ -328,7 +331,14 @@ export async function git(
             'core.fsmonitor=false',
             ...args,
         ],
-        { cwd: root, timeoutMs, maxBytes: 8 * 1024 * 1024, killTreeOnExit: true },
+        {
+            cwd: root,
+            timeoutMs: opts.timeoutMs ?? VCS_TIMEOUT_MS,
+            maxBytes: opts.maxBytes ?? DEFAULT_VCS_MAX_BYTES,
+            ...(opts.env ? { env: opts.env } : {}),
+            ...(opts.signal ? { signal: opts.signal } : {}),
+            killTreeOnExit: true,
+        },
     );
 }
 
@@ -346,26 +356,42 @@ export function svnLocaleEnv(baseEnv: NodeJS.ProcessEnv = process.env): Record<s
 export async function svn(
     root: string,
     args: string[],
-    timeoutMs = VCS_TIMEOUT_MS,
+    timeoutOrOptions: number | VcsCommandOptions = VCS_TIMEOUT_MS,
 ): Promise<ProcessResult> {
+    const opts: VcsCommandOptions =
+        typeof timeoutOrOptions === 'number' ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
     return runProcess('svn', ['--non-interactive', ...args], {
         cwd: root,
-        timeoutMs,
-        maxBytes: 8 * 1024 * 1024,
-        env: svnLocaleEnv(),
+        timeoutMs: opts.timeoutMs ?? VCS_TIMEOUT_MS,
+        maxBytes: opts.maxBytes ?? DEFAULT_VCS_MAX_BYTES,
+        env: { ...svnLocaleEnv(), ...(opts.env ?? {}) },
+        ...(opts.signal ? { signal: opts.signal } : {}),
         killTreeOnExit: true,
     });
 }
 
-export function describeProcess(result: ProcessResult): string {
+export function describeProcess(result: ProcessResult, timeoutMs = VCS_TIMEOUT_MS): string {
     const output = [result.stdout, result.stderr]
         .filter((part) => part.trim().length > 0)
         .join('\n')
         .trim();
-    const suffix = result.truncated ? '\n（输出超过 8 MiB 上限已截断）' : '';
+    const suffix = result.truncated ? '\n（输出超过上限已截断）' : '';
     if (result.error) return [result.error, output].filter(Boolean).join('\n') + suffix;
-    if (result.timedOut) return `命令超时（${String(VCS_TIMEOUT_MS)}ms）\n${output}${suffix}`;
+    if (result.timedOut) return `命令超时（${String(timeoutMs)}ms）\n${output}${suffix}`;
     return (output || `退出码 ${String(result.code ?? 'null')}`) + suffix;
+}
+
+/** 解析 `git config --list -z`（退出码恒 0，避免 `--get` 非零退出触发 Windows PcaSvc）。 */
+export function parseGitConfigListZ(stdout: string): Map<string, string> {
+    const map = new Map<string, string>();
+    for (const entry of stdout.split('\0')) {
+        if (!entry) continue;
+        const nl = entry.indexOf('\n');
+        const key = (nl >= 0 ? entry.slice(0, nl) : entry).trim().toLowerCase();
+        const value = nl >= 0 ? entry.slice(nl + 1) : '';
+        if (key) map.set(key, value);
+    }
+    return map;
 }
 
 /** 解析 git status --porcelain=v1 -z 输出（正确拆解 R/C 重命名与复制的双路径记录）。 */
@@ -409,5 +435,5 @@ export function tallyAuthors(output: string): AuthorStatBucket[] {
 }
 
 export function patchTouchesReviewData(text: string): boolean {
-    return parsePatch(text).paths.some(isAiReviewPath);
+    return parsePatchMetadata(text).paths.some(isAiReviewPath);
 }

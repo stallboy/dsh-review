@@ -15,7 +15,7 @@ import {
     type VcsType,
 } from './types.js';
 import { parseIsoTimestamp } from './frontmatter.js';
-import type { JobManager } from './jobs.js';
+import type { JobManager } from './runtime/jobs.js';
 import type { AuditLifecycle, AuditLeaseRecord } from './audit-lifecycle.js';
 import type { DesktopAuditSessionCoordinator } from './desktop-audit-coordinator.js';
 import { canonicalRepoKey, sameRepoRoot, type RepoRecoveryStore } from './recovery-store.js';
@@ -26,8 +26,8 @@ import {
     GitHeadCandidateSource,
     SvnBaseCandidateSource,
 } from './shared-facts.js';
-import type { VcsAdapter } from './vcs.js';
-import type { RunAgentResult } from './runner.js';
+import type { VcsAdapter } from './vcs/index.js';
+import type { RunAgentResult } from './runtime/runner.js';
 
 export const API_PREFIX = '/dsh-code-review/api';
 export const APP_VERSION = '1.0.0';

@@ -5,13 +5,13 @@ import path from 'node:path';
 import test, { describe } from 'node:test';
 import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
 import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/recovery-store.js';
-import { parseModeCOutput, runAgent } from '../packages/dsh-plugin/dist/host/runner.js';
-import { syncScheduledAudit } from '../packages/dsh-plugin/dist/host/scheduled-audit-vcs.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { parseModeCOutput, runAgent } from '../packages/dsh-plugin/dist/host/runtime/runner.js';
+import { syncScheduledAudit } from '../packages/dsh-plugin/dist/host/vcs/scheduled-vcs.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { deriveGitApprovalCommit } from '../packages/dsh-plugin/dist/host/vcs-commit-derive.js';
-import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { deriveGitApprovalCommit } from '../packages/dsh-plugin/dist/host/vcs/commit-derive.js';
+import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { commitCandidate, patchFixture, reviewFixture, sha256Hex } from './fixtures/contract.mjs';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 

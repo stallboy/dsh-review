@@ -17,11 +17,11 @@ export { validateHumanDecisionsCoverage };
 import { isPatchBanned, isPaused, requireExplicitSelection, sha256Hex } from './issue-review.js';
 import { isAiReviewPath, parsePatch } from './patch.js';
 import type { RepoRecoveryStore } from './recovery-store.js';
-import type { RunAgentResult } from './runner.js';
+import type { RunAgentResult } from './runtime/runner.js';
 import type { SharedCandidateSource } from './shared-facts.js';
 import type { ReviewStore } from './store.js';
 import type { runGateChecks } from './validator.js';
-import { collectCommitEntries, type VcsAdapter } from './vcs.js';
+import { collectCommitEntries, type VcsAdapter } from './vcs/index.js';
 import type {
     ApprovalOutcome,
     ApprovalStage,

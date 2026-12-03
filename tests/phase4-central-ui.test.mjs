@@ -24,7 +24,7 @@ import { createCentralApp } from '../apps/server/dist/app.js';
 import { CentralDatabase } from '../apps/server/dist/database.js';
 import { CentralGateway, CENTRAL_PREFIX } from '../packages/dsh-plugin/dist/connection/gateway.js';
 import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { ManagedDelivery } from '../packages/dsh-plugin/dist/managed/managed-delivery.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';

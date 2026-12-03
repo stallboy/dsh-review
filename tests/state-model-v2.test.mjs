@@ -17,7 +17,7 @@ import {
 } from '../packages/dsh-plugin/dist/host/frontmatter.js';
 import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/history-guard.js';
 import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invariants.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { commitCandidate, reviewFixture, sha256Hex, patchFixture } from './fixtures/contract.mjs';
 import { createGitFixture, createIsolatedStatePath, runCommand } from './helpers.mjs';
 

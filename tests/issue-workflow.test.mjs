@@ -6,10 +6,10 @@ import path from 'node:path';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { GitAdapter, SvnAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { GitAdapter, SvnAdapter } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
 import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import {
     parseReviewMarkdown,
     serializeReviewMarkdown,

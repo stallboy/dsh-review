@@ -9,13 +9,13 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { isAiReviewPath } from './patch.js';
-import { runProcess, tailLines } from './shell.js';
+import { runProcess, tailLines } from './runtime/shell.js';
 import {
     describeProcess,
     parseGitPorcelainZ,
     toRepoRelative,
     VCS_TIMEOUT_MS,
-} from './vcs-types.js';
+} from './vcs/types.js';
 
 const MAX_OUTPUT = 8 * 1024 * 1024;
 

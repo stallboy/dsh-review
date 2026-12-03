@@ -34,7 +34,7 @@ import { DEFAULT_REJECTION_MEMORY_DAYS, loadReviewers } from './reviewers.js';
 import { validateReviewData } from './review-data-validation.js';
 import type { SharedCandidateSource } from './shared-facts.js';
 import type { ReviewStore } from './store.js';
-import { gitBlobHash, type VcsAdapter } from './vcs.js';
+import { gitBlobHash, type VcsAdapter } from './vcs/index.js';
 import type {
     AuditCandidateResult,
     AuditOutcome,

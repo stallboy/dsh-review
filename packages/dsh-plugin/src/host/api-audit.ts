@@ -33,7 +33,7 @@ import {
     resolveAuditTarget,
     runHeadlessPhasedAudit,
 } from './auditor.js';
-import { debugLog } from './debug-log.js';
+import { debugLog } from './runtime/debug-log.js';
 import { finalizeIssueAudit } from './issue-finalize.js';
 import { sameRepoRoot } from './recovery-store.js';
 import { loadReviewers } from './reviewers.js';
@@ -42,9 +42,9 @@ import {
     matchesAuditTarget,
     scheduledReviewDataClean,
     syncScheduledAudit,
-} from './scheduled-audit-vcs.js';
+} from './vcs/scheduled-vcs.js';
 import type { SharedCandidateSource } from './shared-facts.js';
-import { ensureSvnShadowBaseline } from './svn-shadow-git.js';
+import { ensureSvnShadowBaseline } from './vcs/index.js';
 import { ApiError } from './types.js';
 
 export function runAuditStageForSession(
@@ -328,12 +328,14 @@ async function prepareAuditRun(params: {
             ? await readSvnAuditUrl(runtime.root).catch(() => undefined)
             : undefined;
     if (runtime.vcsType === 'svn') {
+        const shadowConfig = (await loadReviewers(runtime.root).catch(() => null))?.shadowGit;
         await ensureSvnShadowBaseline({
             svnRoot: runtime.root,
             currentSvnRev: base,
             ...(host.currentSettings().shadowGitRoot
                 ? { shadowGitRoot: host.currentSettings().shadowGitRoot }
                 : {}),
+            ...(shadowConfig ? { config: shadowConfig } : {}),
         }).catch(() => undefined);
     }
     const candidateIdsBefore = await runtime.store.listCandidateIds();
