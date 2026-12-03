@@ -359,3 +359,229 @@ test('AC-UI-01 已批准候选展示派生业务提交及三态诊断并保留�
         assert.match(view.text(), /exitCode/);
     }
 });
+
+const reportsSource = readFileSync(
+    new URL('../apps/web/src/views/Reports.tsx', import.meta.url),
+    'utf8',
+);
+
+class FakeApiError extends Error {
+    constructor(status, code, message) {
+        super(message);
+        this.status = status;
+        this.code = code;
+    }
+}
+
+function reportsFixture({
+    projectId = 'project-a',
+    auditId = '20261203-042341-repo',
+    vcsSnapshot = 'snap-1',
+    projectsPending = false,
+    reportState = {},
+} = {}) {
+    const queryCalls = [];
+    const invalidated = [];
+    const intervals = [];
+    const cleared = [];
+    let nextTimerId = 1;
+    let effectCleanups = [];
+    const hooks = [];
+    let hookIndex = 0;
+
+    const moduleExports = loadComponent(reportsSource, {
+        setInterval: (fn, ms) => {
+            const id = nextTimerId++;
+            intervals.push({ id, fn, ms });
+            return id;
+        },
+        clearInterval: (id) => {
+            cleared.push(id);
+        },
+        require: (name) => {
+            if (name === 'react/jsx-runtime') return jsx;
+            if (name === '@dsh-review/protocol') return protocol;
+            if (name === 'react') {
+                return {
+                    useEffect: (effect, deps) => {
+                        const slot = hookIndex++;
+                        if (
+                            !hooks[slot] ||
+                            deps.some((item, i) => !Object.is(item, hooks[slot][i]))
+                        ) {
+                            hooks[slot] = deps;
+                            const cleanup = effect();
+                            if (typeof cleanup === 'function') effectCleanups.push(cleanup);
+                        }
+                    },
+                };
+            }
+            if (name === 'react-router-dom') {
+                return {
+                    Link: ({ to, children }) => ({ type: 'a', props: { href: to, children } }),
+                    useSearchParams: () => [new URLSearchParams({ projectId, auditId }), () => {}],
+                };
+            }
+            if (name === '@tanstack/react-query') {
+                return {
+                    useQueryClient: () => ({
+                        invalidateQueries: (filter) => {
+                            invalidated.push(filter);
+                            return Promise.resolve();
+                        },
+                    }),
+                    useQuery: (options) => {
+                        queryCalls.push(options);
+                        if (options.queryKey[0] === 'report') {
+                            return {
+                                isPending: false,
+                                data: undefined,
+                                error: null,
+                                refetch: () => Promise.resolve(),
+                                ...reportState,
+                            };
+                        }
+                        return { data: { tasks: [] }, error: null, isPending: false };
+                    },
+                };
+            }
+            if (name === '../api.js') {
+                return {
+                    ApiError: FakeApiError,
+                    detail: async () => ({}),
+                    request: async () => ({ tasks: [] }),
+                };
+            }
+            if (name === '../components/Common.js') {
+                return {
+                    Badge: ({ value }) => ({ type: 'span', props: { children: value } }),
+                    candidateUrl: (pid, id) => `/projects/${pid}/candidates/${id}`,
+                    Empty: ({ children }) => ({ type: 'div', props: { role: 'empty', children } }),
+                    ErrorBox: ({ error }) =>
+                        error
+                            ? { type: 'div', props: { role: 'alert', children: error.message } }
+                            : null,
+                    Heading: ({ title, children }) => ({
+                        type: 'header',
+                        props: { children: [title, children] },
+                    }),
+                    Panel: ({ title, children }) => ({
+                        type: 'section',
+                        props: { title, children },
+                    }),
+                    time: (v) => String(v),
+                    useProjects: () => ({
+                        isPending: projectsPending,
+                        error: null,
+                        data: projectsPending
+                            ? undefined
+                            : {
+                                  projects: [
+                                      {
+                                          project: { projectId: 'project-a', name: '示例项目' },
+                                          vcsSnapshot,
+                                          snapshot: {
+                                              queue: [],
+                                              audits: [
+                                                  {
+                                                      auditId: '20261203-042341-repo',
+                                                      scope: '.',
+                                                      createdAt: '2026-12-03T04:23:41.000Z',
+                                                      issueCount: 2,
+                                                  },
+                                              ],
+                                          },
+                                      },
+                                  ],
+                              },
+                    }),
+                };
+            }
+            return { default: {} };
+        },
+    }).exports;
+
+    const renderTree = (node) => {
+        if (Array.isArray(node)) return node.map(renderTree);
+        if (node && typeof node === 'object') {
+            if (typeof node.type === 'function') return renderTree(node.type(node.props ?? {}));
+            if (node.props && 'children' in node.props) {
+                return {
+                    ...node,
+                    props: { ...node.props, children: renderTree(node.props.children) },
+                };
+            }
+        }
+        return node;
+    };
+    const tree = renderTree(moduleExports.Reports());
+    const reportOptions = queryCalls.find((call) => call.queryKey[0] === 'report');
+    return {
+        tree,
+        reportOptions,
+        invalidated,
+        intervals,
+        cleared,
+        cleanup: () => {
+            for (const fn of effectCleanups) fn();
+            effectCleanups = [];
+        },
+        alerts: () => nodes(tree).filter((n) => n.props?.role === 'alert'),
+        text: () => text(tree),
+    };
+}
+
+test('AC-CENTRAL-05 审查报告查询绑定 vcsSnapshot，同报告刷新保留占位数据且跨报告不串数据', () => {
+    const view = reportsFixture({ vcsSnapshot: 'snap-2' });
+    assert.deepEqual(
+        [...view.reportOptions.queryKey],
+        ['report', 'project-a', '20261203-042341-repo', 'snap-2'],
+    );
+    assert.equal(view.reportOptions.enabled, true);
+    const prevReport = {
+        body: '旧快照报告内容',
+        meta: { auditId: '20261203-042341-repo', issues: [] },
+    };
+    assert.equal(
+        view.reportOptions.placeholderData(prevReport, {
+            queryKey: ['report', 'project-a', '20261203-042341-repo', 'snap-1'],
+        }),
+        prevReport,
+    );
+    assert.equal(
+        view.reportOptions.placeholderData(prevReport, {
+            queryKey: ['report', 'project-a', '20261202-000000-other', 'snap-1'],
+        }),
+        undefined,
+    );
+
+    const unsynced = reportsFixture({ vcsSnapshot: null });
+    assert.equal(unsynced.reportOptions.enabled, false);
+    assert.match(unsynced.text(), /项目快照尚未同步/);
+});
+
+test('AC-CENTRAL-05 审查报告遇到 snapshot_moved 时不渲染错误红框，而是主动刷新项目快照并展示过渡提示', () => {
+    const view = reportsFixture({
+        reportState: {
+            error: new FakeApiError(409, 'snapshot_moved', '仓库版本已变化，请刷新后查看'),
+        },
+    });
+    assert.equal(view.alerts().length, 0);
+    assert.match(view.text(), /仓库版本已更新，正在同步最新快照并重新读取报告/);
+    assert.match(view.text(), /立即重试/);
+    assert.deepEqual(JSON.parse(JSON.stringify(view.invalidated)), [{ queryKey: ['projects'] }]);
+    assert.equal(view.intervals.length, 1);
+    view.intervals[0].fn();
+    assert.equal(view.invalidated.length, 2);
+    view.cleanup();
+    assert.deepEqual(view.cleared, [view.intervals[0].id]);
+
+    const realError = reportsFixture({
+        reportState: {
+            error: new FakeApiError(502, 'query_failed', '节点读取失败，请重试'),
+        },
+    });
+    assert.equal(realError.alerts().length, 1);
+    assert.match(realError.text(), /节点读取失败，请重试/);
+    assert.equal(realError.invalidated.length, 0);
+});
