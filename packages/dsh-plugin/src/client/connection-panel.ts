@@ -801,7 +801,7 @@ export function createReviewPanel(React: ReactLike): () => unknown {
                 onOpenProject: openProject,
                 onSaveWorkspaceSettings: (
                     workspaceId: string,
-                    settings: NodeExecutionSettings | null,
+                    settings: Partial<NodeExecutionSettings> | null,
                 ) => {
                     void write('/settings', { scope: 'workspace', workspaceId, settings });
                 },

@@ -516,12 +516,18 @@ function validateObservationsAndDecisions(
         });
     });
 
+    let lastLifecycleAction: string | null = null;
     meta.decisions.forEach((decision, idx) => {
         const field = `decisions[${String(idx)}]`;
         if (!decision.actor.trim()) errors.push(`${field}.actor 不能为空`);
         parseTime(decision.at, `${field}.at`, errors);
-        if (decision.action !== 'human_takeover' && !decision.reason.trim()) {
+        const isRevertingExternalCompleted =
+            decision.action === 'human_takeover' && lastLifecycleAction === 'external_completed';
+        if ((decision.action !== 'human_takeover' || isRevertingExternalCompleted) && !decision.reason.trim()) {
             errors.push(`${field}（${decision.action}）的 reason 不能为空`);
+        }
+        if (decision.action !== 'add_repair_hint') {
+            lastLifecycleAction = decision.action;
         }
         if (decision.action !== 'defer') {
             if (decision.reviewAfter !== undefined)

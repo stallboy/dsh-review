@@ -131,9 +131,13 @@ async function buildCentralApp(
 
     app.setErrorHandler((error, _req, reply) => {
         if (error instanceof CentralError)
-            return reply
-                .status(error.status)
-                .send({ error: { code: error.code, message: error.message } });
+            return reply.status(error.status).send({
+                error: {
+                    code: error.code,
+                    message: error.message,
+                    ...(error.details !== undefined ? { details: error.details } : {}),
+                },
+            });
         if (error instanceof ProtocolError)
             return reply
                 .status(422)

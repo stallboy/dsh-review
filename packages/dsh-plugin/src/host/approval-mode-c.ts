@@ -181,10 +181,10 @@ export async function runModeCAssist(params: {
                 'Mode C 结束后无法核验 SVN 工作副本完整修订状态，严禁盲目还原，已保留现场',
             );
         }
-        if (postSvnMaxWcRev > preSvnMaxWcRev) {
+        if (postSvnMaxWcRev !== preSvnMaxWcRev) {
             return recoverOutcome(
                 'RESTORE_INCOMPLETE',
-                `Mode C 执行期间 SVN 工作副本最大 revision 从 r${String(preSvnMaxWcRev)} 推进至 r${String(postSvnMaxWcRev)}，检测到违例提交，已保留现场`,
+                `Mode C 执行期间 SVN 工作副本最大 revision 发生变化（r${String(preSvnMaxWcRev)} -> r${String(postSvnMaxWcRev)}），检测到违例操作，已保留现场`,
             );
         }
         const postRemote = (await vcs.getRemoteCommitProbe?.('.').catch(() => null)) ?? null;

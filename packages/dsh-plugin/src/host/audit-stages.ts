@@ -128,6 +128,7 @@ export interface PersistedAuditStageState {
     proposals: Array<{
         subjectId: string;
         findingId?: string;
+        patchBytesBase64?: string;
         proposal: Omit<PublishedPatchProposal, 'patchBytes'>;
     }>;
     failedRunners: Array<[AuditExecutor, string]>;
@@ -541,10 +542,11 @@ export class AuditStageSession {
         const proposals: PersistedAuditStageState['proposals'] = [];
         for (const list of this.proposalsBySubject.values()) {
             for (const item of list) {
-                const { patchBytes: _bytes, ...restProposal } = item.proposal;
+                const { patchBytes, ...restProposal } = item.proposal;
                 proposals.push({
                     subjectId: item.subjectId,
                     ...(item.findingId ? { findingId: item.findingId } : {}),
+                    patchBytesBase64: patchBytes.toString('base64'),
                     proposal: restProposal,
                 });
             }
@@ -598,7 +600,9 @@ export class AuditStageSession {
                 ...(item.findingId ? { findingId: item.findingId } : {}),
                 proposal: {
                     ...item.proposal,
-                    patchBytes: Buffer.from(item.proposal.patchText, 'utf8'),
+                    patchBytes: item.patchBytesBase64
+                        ? Buffer.from(item.patchBytesBase64, 'base64')
+                        : Buffer.from(item.proposal.patchText, 'utf8'),
                 },
             });
             this.proposalsBySubject.set(item.subjectId, list);
@@ -1068,7 +1072,19 @@ export class AuditStageSession {
             }
         }
 
-        const remainingMs = Math.max(10_000, Date.parse(this.options.deadlineAt) - Date.now());
+        const rawRemainingMs = Date.parse(this.options.deadlineAt) - Date.now();
+        if (rawRemainingMs <= 0) {
+            return {
+                ok: false,
+                stage,
+                taskId: `${stage}-${String(this.taskSeq + 1)}`,
+                reason: 'timeout',
+                diagnostic: '本轮审查总时间预算（3 小时）已耗尽，请立即整理已有成果调用 publishAuditArtifacts 收口发布',
+                circuitOpenRunners: [...this.failedRunners.keys()],
+                clock: this.buildClock(),
+            };
+        }
+        const remainingMs = Math.max(10_000, rawRemainingMs);
         const execute = this.options.executor ?? executeAuditCli;
 
         const recordRunnerOutcome = (
@@ -1082,7 +1098,7 @@ export class AuditStageSession {
             if (!outcome.ok && usedRunner !== 'dsh-subagent') {
                 if (outcome.reason === 'unavailable' || outcome.reason === 'auth') {
                     this.failedRunners.set(usedRunner, outcome.diagnostic || outcome.reason);
-                } else if (outcome.reason === 'failed') {
+                } else if (outcome.reason === 'failed' || outcome.reason === 'invalid_output') {
                     const count = (this.runnerFailureCounts.get(usedRunner) ?? 0) + 1;
                     this.runnerFailureCounts.set(usedRunner, count);
                     if (count >= 2) {
@@ -1103,13 +1119,13 @@ export class AuditStageSession {
                         outcome.degradedFrom,
                         `外部执行器不可用或鉴权失败（${reason}），已降级至 dsh-subagent`,
                     );
-                } else if (reason === 'failed') {
+                } else if (reason === 'failed' || reason === 'invalid_output') {
                     const count = (this.runnerFailureCounts.get(outcome.degradedFrom) ?? 0) + 1;
                     this.runnerFailureCounts.set(outcome.degradedFrom, count);
                     if (count >= 2) {
                         this.failedRunners.set(
                             outcome.degradedFrom,
-                            '外部执行器连续失败并已降级至 dsh-subagent',
+                            '外部执行器连续失败或输出非法并已降级至 dsh-subagent',
                         );
                     }
                 }
@@ -1800,14 +1816,18 @@ export class AuditStageSession {
             // 证据门控：confirmed 必须具备经 Host 在固定基线核验通过的真实证据且落在 scope 内
             let finalVerdict: VerifiedLead['verdict'] = rawVerdict;
             if (rawVerdict === 'confirmed') {
-                if (
-                    checked.valid.length === 0 ||
+                if (checked.valid.length === 0) {
+                    finalVerdict = 'insufficient_evidence';
+                } else if (
                     !scopeCovers(
                         this.options.scope,
                         checked.valid.map((e) => e.path),
                     )
                 ) {
                     finalVerdict = 'insufficient_evidence';
+                    checked.errors.push(
+                        `核验通过的证据路径超出本轮审查范围 "${this.options.scope || '.'}"，已降级为 insufficient_evidence`,
+                    );
                 }
             }
 

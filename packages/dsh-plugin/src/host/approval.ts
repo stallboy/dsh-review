@@ -918,6 +918,7 @@ export async function runApprovalTransaction(
             }
 
             if (contentChanged) {
+                emitStage('commit', 'failed', '门禁执行期间业务文件内容发生变化');
                 const rev = await revertAndVerifyClean({
                     vcs,
                     preHead,
@@ -958,9 +959,19 @@ export async function runApprovalTransaction(
                 maxRetries: MAX_COMMIT_RETRIES,
             });
             if (landed.retry) {
-                // 上一轮撞车已证实未落地并安全还原，关闭写入窗口避免下一轮 Step 1–6 中断时继承旧 attemptSnapshot / commitProbe。
+                // 上一轮撞车已证实未落地并安全还原，关闭写入窗口并重置后续阶段进度准备重试。
                 await recoveryStore?.finishWriteWindow(vcs.root);
                 writeWindowOpened = false;
+                for (const resetStage of [
+                    'workspace_check',
+                    'sync',
+                    'apply',
+                    'agent_assist',
+                    'gate_checks',
+                    'commit',
+                ] as const) {
+                    emitStage(resetStage, 'pending');
+                }
                 emitStage('commit', 'running', '提交撞车，准备重试');
                 continue;
             }

@@ -14,6 +14,7 @@ import {
     type ReviewStatus,
     type VcsType,
 } from './types.js';
+import { parseIsoTimestamp } from './frontmatter.js';
 import type { JobManager } from './jobs.js';
 import type { AuditLifecycle, AuditLeaseRecord } from './audit-lifecycle.js';
 import type { DesktopAuditSessionCoordinator } from './desktop-audit-coordinator.js';
@@ -238,14 +239,14 @@ export function guardFrom(body: Record<string, unknown>): ConcurrencyGuard {
     const expectedRevision = numberField(body, 'expectedRevision');
     const expectedOwner = stringField(body, 'expectedOwner');
     const expectedUpdatedAt = stringField(body, 'expectedUpdatedAt');
-    if (expectedRevision <= 0 || !expectedOwner) {
+    if (!Number.isInteger(expectedRevision) || expectedRevision <= 0 || !expectedOwner) {
         throw new ApiError(
             400,
             'bad_request',
-            '缺少并发校验信息（expectedRevision / expectedOwner）',
+            '缺少或非法的并发校验信息（expectedRevision / expectedOwner）',
         );
     }
-    if (!expectedUpdatedAt || Number.isNaN(new Date(expectedUpdatedAt).getTime())) {
+    if (!expectedUpdatedAt || parseIsoTimestamp(expectedUpdatedAt) === null) {
         throw new ApiError(400, 'bad_request', '缺少或非法的并发校验信息（expectedUpdatedAt）');
     }
     return { expectedRevision, expectedOwner, expectedUpdatedAt };

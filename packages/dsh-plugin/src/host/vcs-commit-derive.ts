@@ -182,8 +182,6 @@ export async function deriveGitApprovalCommit(
             diagnostic: `提交 ${unreadableCommit.slice(0, 12)} 变更路径或父提交信息不可读（可能输出截断），无法证明批准提交唯一性`,
         };
     }
-    if (matches.length === 1 && matches[0] !== undefined)
-        return { revision: matches[0], lookup: 'found' };
     if (shallowSkipped) {
         return {
             revision: null,
@@ -191,6 +189,8 @@ export async function deriveGitApprovalCommit(
             diagnostic: '浅克隆缺少父提交对象，无法证明批准提交唯一性',
         };
     }
+    if (matches.length === 1 && matches[0] !== undefined)
+        return { revision: matches[0], lookup: 'found' };
     return { revision: null, lookup: 'unknown', diagnostic: '历史中未找到满足条件的批准提交' };
 }
 
@@ -278,6 +278,25 @@ export async function deriveSvnApprovalCommit(
         const prevRev = Number(revision) - 1;
         if (prevRev >= 1) {
             const parentText = await vcs.readFileAt(String(prevRev), input.reviewPath);
+            if (parentText === null) {
+                // M/R 修订在父版本应存在历史文件，读取失败时保守判定历史不可读而非假定父提交无批准。
+                const prevTarget = toRepoRelative(input.reviewPath);
+                const rootUrlRes = await svn(vcs.root, ['info', '--show-item', 'url', '--', '.']);
+                const rootUrl = rootUrlRes.code === 0 ? rootUrlRes.stdout.trim().replace(/\/$/, '') : '';
+                const probeTarget = rootUrl
+                    ? `${rootUrl}/${prevTarget.split('/').map(encodeURIComponent).join('/')}@${String(prevRev)}`
+                    : `${prevTarget}@${String(prevRev)}`;
+                const infoRes = await svn(vcs.root, ['info', '-r', String(prevRev), '--', probeTarget]);
+                const notFound =
+                    infoRes.code !== 0 &&
+                    /W160013|E160013|W170000|E170000|E200009|non-existent in revision|Unable to find repository location/i.test(
+                        infoRes.stderr,
+                    );
+                if (!notFound) {
+                    transientReadFailure = `无法读取 SVN 父版本 r${String(prevRev)} 的 ${input.reviewPath}`;
+                    continue;
+                }
+            }
             const parentApproval = extractReviewApproval(parentText);
             if (parentApproval && approvalIdentityKey(parentApproval) === expectedKey) continue;
         }

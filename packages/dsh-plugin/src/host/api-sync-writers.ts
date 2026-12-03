@@ -675,7 +675,17 @@ export async function handleSync(
     url: URL,
 ): Promise<void> {
     const runtime = await host.runtimeFor(url);
-    const result = await runtime.vcs.syncAndGetLatestBase();
+    await host.recoveryStore.beginWriteWindow(runtime.root, {
+        kind: 'sync',
+        reason: 'SYNC_STATE_UNKNOWN',
+        detail: '同步远端基线',
+    });
+    let result;
+    try {
+        result = await runtime.vcs.syncAndGetLatestBase();
+    } finally {
+        await host.recoveryStore.finishWriteWindow(runtime.root).catch(() => undefined);
+    }
     if (result.uncertain) {
         await host.recoveryStore.markRecoveryRequired(runtime.root, {
             kind: 'sync',

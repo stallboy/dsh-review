@@ -475,8 +475,8 @@ export class ReviewApi implements ApiHost {
                         return sendJson(res, 200, { jobs: this.jobManager.list() });
                     case 'GET /jobs/:id': {
                         const jobId = decodeURIComponent(params[0] ?? '');
-                        const sinceRaw = url.searchParams.get('since');
-                        const since = sinceRaw !== null ? Number(sinceRaw) : undefined;
+                        const sinceRaw = url.searchParams.get('since')?.trim() ?? '';
+                        const since = sinceRaw !== '' ? Number(sinceRaw) : undefined;
                         const payload = this.jobManager.getIncremental(
                             jobId,
                             Number.isFinite(since) ? since : undefined,

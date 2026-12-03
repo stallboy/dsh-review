@@ -1,6 +1,6 @@
 /**
  * 评审存储层（唯一契约 schema_version: 1）：
- * 管理 .ai-review/ 下的问题记录读写、快照一致性、不变量校验、评论/接管/处置/批准落盘与 8 状态统计。
+ * 管理 .ai-review/ 下的问题记录读写、快照一致性、不变量校验、评论/接管/处置/批准落盘与 4 状态统计。
  */
 
 import { readdir, readFile } from 'node:fs/promises';

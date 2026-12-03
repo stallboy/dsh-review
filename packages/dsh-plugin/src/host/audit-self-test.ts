@@ -695,7 +695,18 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
             }
         }
 
-        // 统一核验生产 AuditStageSession 发布产物、真实基线证据、还原状态与零业务提交边界
+        // 统一核验生产 AuditStageSession 子进程树停止状态、发布产物、真实基线证据、还原状态与零业务提交边界
+        const stopUnknown = session.getStopUnknownReason();
+        if (stopUnknown) {
+            markSubagent(false, stopUnknown);
+            return {
+                status: 'ABORTED',
+                step: 'tempCleanup',
+                message: `生产阶段会话存在未确认停止的子进程树：${stopUnknown}`,
+                executors: executorReports,
+                checks,
+            };
+        }
         if (
             !session.isPublished ||
             session.getScanCount() === 0 ||

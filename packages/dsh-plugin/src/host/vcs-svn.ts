@@ -285,7 +285,7 @@ export class SvnAdapter implements VcsAdapter {
     constructor(readonly root: string) {}
 
     async ensureCleanWorkspace(): Promise<CleanResult> {
-        const result = await svn(this.root, ['status']);
+        const result = await svn(this.root, ['status', '--ignore-externals']);
         if (result.code !== 0 || result.truncated) {
             return {
                 clean: false,

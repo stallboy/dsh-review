@@ -306,33 +306,11 @@ export async function validateSettings(settings: AppSettings): Promise<SettingsV
         }
     }
     if (settings.repoRoot && settings.shadowGitRoot && settings.shadowGitRoot.trim().length > 0) {
-        const resolveNearest = async (input: string): Promise<string> => {
-            const abs = path.resolve(input);
-            const tail: string[] = [];
-            let cur = abs;
-            while (true) {
-                try {
-                    const real = await realpath(cur);
-                    return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
-                } catch {
-                    const parent = path.dirname(cur);
-                    if (parent === cur) return abs;
-                    tail.push(path.basename(cur));
-                    cur = parent;
-                }
-            }
-        };
-        const resolvedRepo = await resolveNearest(settings.repoRoot);
-        const resolvedShadow = await resolveNearest(settings.shadowGitRoot);
-        const norm = (p: string): string => {
-            const s = p.replaceAll('\\', '/').replace(/\/+$/, '');
-            return process.platform === 'win32' ? s.toLowerCase() : s;
-        };
-        const r = norm(resolvedRepo);
-        const s = norm(resolvedShadow);
-        if (s === r || s.startsWith(`${r}/`)) {
-            errors.push(`shadowGitRoot 不能位于仓库工作副本内部（${settings.shadowGitRoot}）。`);
-        }
+        const shadowErr = await validateShadowGitRootOutsideRepo(
+            settings.repoRoot,
+            settings.shadowGitRoot,
+        );
+        if (shadowErr) errors.push(shadowErr);
     }
     if (!settings.owner) {
         errors.push('未配置当前操作者账号（owner）。');

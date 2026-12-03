@@ -161,7 +161,7 @@ export const ROUTES: readonly RouteDefinition[] = [
         requiresRepoLock: false,
     },
 
-    // 11 个问题共享写操作 + candidate/finalize + sync（统一 {id, ...guard}）
+    // 9 个问题共享写操作 + candidate/finalize + sync（统一 {id, ...guard}）
     {
         method: 'POST',
         path: '/comments',

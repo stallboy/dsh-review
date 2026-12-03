@@ -226,8 +226,11 @@ export function Diff({
                                                         <div className={s.inlineComment}>
                                                             <b>{comment.author}</b>
                                                             <small>
-                                                                记录 {comment.revision} ·{' '}
-                                                                {comment.side ?? 'RIGHT'} ·{' '}
+                                                                记录 {comment.revision}
+                                                                {comment.patchId
+                                                                    ? ` · patch ${comment.patchId}`
+                                                                    : ''}{' '}
+                                                                · {comment.side ?? 'RIGHT'} ·{' '}
                                                                 {commentStatusLabel(comment.status)}
                                                                 {partition.relocatedIds.has(
                                                                     comment.id,

@@ -17,7 +17,10 @@ export interface ConnectionProjectsTabProps {
     onAddCandidate(candidateId: string): void;
     onToggleProject(workspaceId: string, enabled: boolean): void;
     onOpenProject(projectId: string, event: { preventDefault(): void }): void;
-    onSaveWorkspaceSettings(workspaceId: string, settings: NodeExecutionSettings | null): void;
+    onSaveWorkspaceSettings(
+        workspaceId: string,
+        settings: Partial<NodeExecutionSettings> | null,
+    ): void;
 }
 
 export function createConnectionProjectsTab(
@@ -195,8 +198,25 @@ export function createConnectionProjectsTab(
                                   value: effective,
                                   disabled,
                                   hasOverride,
-                                  onSave: (next: NodeExecutionSettings) =>
-                                      onSaveWorkspaceSettings(project.workspaceId, next),
+                                  onSave: (next: NodeExecutionSettings) => {
+                                      const base = status?.executionSettings;
+                                      if (!base) {
+                                          onSaveWorkspaceSettings(project.workspaceId, next);
+                                          return;
+                                      }
+                                      const diff: Partial<NodeExecutionSettings> = {};
+                                      for (const key of Object.keys(
+                                          next,
+                                      ) as Array<keyof NodeExecutionSettings>) {
+                                          if (JSON.stringify(next[key]) !== JSON.stringify(base[key])) {
+                                              (diff as Record<string, unknown>)[key] = next[key];
+                                          }
+                                      }
+                                      onSaveWorkspaceSettings(
+                                          project.workspaceId,
+                                          Object.keys(diff).length > 0 ? diff : null,
+                                      );
+                                  },
                                   onReset: () => onSaveWorkspaceSettings(project.workspaceId, null),
                               })
                             : null,
