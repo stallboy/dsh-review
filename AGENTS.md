@@ -61,7 +61,14 @@
 
 - **全量测试（`node scripts/run-tests.ts`）必须经用户明确授意**：**未经用户明确指示，严禁自行启动全量测试**；确需全量回归（如改动跨包公共协议、打包/部署/启动脚本、核心状态机或 VCS 事务、批次收口或推送前）时，应先汇报定向验证结果并请示用户，获明确授权后再执行；同一精确 SHA 已有可复现验证记录的直接复用，无代码变更或疑点时不机械重跑。
 
-### 4.2 提交、推送与发布门禁
+### 4.2 测试编写与 Windows 进程开销红线
+
+- **优先内存单测、复用仓模板并控制单文件耗时**：纯逻辑/协议/解析/状态校验优先写无外部 VCS 的单测归入 `unit`；确需建仓时统一复用 `tests/helpers.mjs` 的模板拷贝（`createGitFixture` / `createEmptyGitRepo` / `cloneEmptySvnRepo`），不手写 `git init` / `svnadmin create`；单文件耗时偏高（>90s）时按职责拆分并同步更新 `scripts/run-tests.ts` 的 `HEAVY_PRIORITY`。
+- **宿主层合并 VCS 命令、避免高频非零退出探测**：Windows 下高频短生命周期 `git`/`svn` 子进程及非零退出码（如 `diff --quiet` 的 `exit 1`、`git hook run -h` 的 `exit 129`）会触发系统进程兼容助手（`PcaSvc`）持续扫描并拖卡整机；新增 VCS 逻辑优先合并 `rev-parse` / `diff --name-status -z` / `config --get-regexp`，对不可变提交对象与仓库固定路径复用只读缓存（严禁缓存本地工作区脏态）。
+- **保持 Windows 温和并发与低优先级保护**：不要随意调高 `scripts/run-tests.ts` 的 Windows 默认并发度，也不要在多文件并行时叠加文件内并发（易触发 NTFS/进程创建负扩展与超时）；保留 `tests/test-env-setup.mjs` 对 `Git\mingw64\bin\git.exe` 的直调优化与 `PRIORITY_BELOW_NORMAL` 调度优先级。
+- **新测试须显式归组**：新增依赖真实 `svn`/`svnadmin`、打包部署或纯内存的测试文件须同步登记到 `scripts/run-tests.ts` 对应集合（未显式登记的文件默认归入 `git`），避免慢测试误入 `test:fast` 或 `test:unit`。
+
+### 4.3 提交、推送与发布门禁
 
 - **提交信息**：使用中文，格式 `type(scope): 摘要`（如 `refactor(audit): 收口阶段调度边界`）；正文写清 **改了什么 / 为什么 / 如何验证**，涉及契约时标注 `AC-*` / `G<n>` / `I<n>`。
 - **推送与发布授权**：默认只 `commit` 不 `push`；推送以及任何发版动作（修改版本号、创建/推送版本标签、发布 GitHub Release、上传产物）均须经用户明确授权。
