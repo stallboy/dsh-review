@@ -2,7 +2,7 @@
 
 > **文档状态**：首版正式目标契约（`schema_version: 1`）。本项目尚未正式发布，**不保留任何开发期旧格式（历史 v1/v2/v3）读写兼容或迁移逻辑**。
 > **规范优先级**：本文是实现与验收的唯一权威契约；协作、worktree 与验证纪律见 [AGENTS.md](AGENTS.md)。
-> **修订日期**：2026-12-02
+> **修订日期**：2026-12-03
 
 `dsh-code-review` 是 DeepSeek Harness（DSH）的代码审核插件与中央托管工作台，统一采用**中央托管架构**，支持**本机托管中央**（单机由插件自动拉起本地中央子进程）与**已有独立中央**两种部署拓扑。AI 在完整 Harness 环境下自主调查仓库，交付带代码证据的问题记录与可选修复补丁；人类在中央 Web UI 中审核并决定应用补丁、本次不修改或人工接手；DSH 插件本地仅保留中央连接、项目接入、节点执行配置管理、内嵌中央工作台与真实工作副本执行能力；获批补丁由节点优先程序性应用、复算门禁、原子提交并核验交付。
 
@@ -856,7 +856,7 @@ Host 必须按**任务意图与批准上下文**绑定 Runner，严禁混用提�
 
 | 任务意图 | 触发入口 | 权限与行为 | 收尾契约 |
 | --- | --- | --- | --- |
-| **审查与提案修订（Mode A / Mode B）** | 审查调度、`ai-fix`、`rebase`、`comments(autoFix)` | 完整 Harness 本地读写，采用「软引导 + Host 强还原」策略（提示词指引优先写 `.ai-review/` 与 `.ai-review/.tmp/`，不硬拦截项目目录写入；禁止应用待审补丁验证修复、禁止 VCS commit/push/切分支）。绑定原 guard、`optionId`、`patchId`，仅处理总体及所选方案评论。 | Host 确认进程/子任务停止、还原全部非 `.ai-review/` 改动并清理 `.ai-review/.tmp/`、校验新补丁与只读预检后，仅提交 `.ai-review/`，保持 `status: open` 与原有 `pause`。 |
+| **审查与提案修订（Mode A / Mode B）** | 审查调度、`ai-fix`、`rebase` | 完整 Harness 本地读写，采用「软引导 + Host 强还原」策略（提示词指引优先写 `.ai-review/` 与 `.ai-review/.tmp/`，不硬拦截项目目录写入；禁止应用待审补丁验证修复、禁止 VCS commit/push/切分支）。绑定原 guard、`optionId`、`patchId`，仅处理总体及所选方案评论。 | Host 确认进程/子任务停止、还原全部非 `.ai-review/` 改动并清理 `.ai-review/.tmp/`、校验新补丁与只读预检后，仅提交 `.ai-review/`，保持 `status: open` 与原有 `pause`。 |
 | **获批冲突解决（Mode C）** | 批准事务中 Host 基于 `Base` 合并产生冲突且 `autoFixOnFailure=true` | 绑定本次批准快照、所选补丁、目标基线与工作区标准冲突标记；在绑定项目根目录给予完整本地读写/搜索/诊断能力以解决冲突，**严禁修改 `.ai-review/`，严禁自行执行 VCS `commit / merge / push / 切分支`**。 | 必须输出结构化 JSON `{verdict: "equivalent" \| "material_change", summary: string}`，交 Host 按 §5.5 工作区与范围硬护栏核验。绝不响应门禁失败。 |
 
 **多执行器优先与可配置降级策略**：
@@ -869,7 +869,7 @@ Host 必须按**任务意图与批准上下文**绑定 Runner，严禁混用提�
 - `external`：执行 `externalCommand`，提示词经 stdin 投递，所需凭据仅经 Host credentials 服务解析。
 
 **提案修订执行方式（Mode B，绝不具获批修复授权）**：
-- **进程型 Runner**（`ai-fix`、`comments(autoFix)`、`rebase`）：在 `ai_fix` Job 内完整运行并由 Host 校验收尾，默认超时 30 分钟；外部手工产出修订补丁时可经 `candidate-finalize` 校验并仅提交 `.ai-review/`。原纯本地交互式 `/fix-session` 与 `/fix-prompt` 入口已废止。
+- **进程型 Runner**（`ai-fix`、`rebase`）：在 `ai_fix` Job 内完整运行并由 Host 校验收尾，默认超时 30 分钟；外部手工产出修订补丁时可经 `candidate-finalize` 校验并仅提交 `.ai-review/`。原纯本地交互式 `/fix-session` 与 `/fix-prompt` 入口已废止。
 
 ### 5.5 批准编排（11 步原子事务）
 
@@ -1011,8 +1011,8 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 | `audit-release` | `{auditId, confirmStopped: true}` | 仅已取消/超时/重启降级为 `releasable` 的租约可用，核验停止与业务工作区干净后释放。 |
 | `recovery-clear` | `{confirmWorkspaceChecked?: true}` | 在 repo 锁内解除持久化 `RECOVERY_REQUIRED` 写阻塞（显式传 `confirmWorkspaceChecked: false` 返回 422 `bad_request`；不受项目 `RECOVERY_REQUIRED` 与 `auditLease` 阻塞），**必须同时核验业务工作区干净、`.ai-review/` 无未提交改动且无未完成 VCS 合并/变基态**，任一不满足返回 409 `conflict`。 |
 | `candidate-finalize` | `{id, optionId, patchId}`（`patchId` 为修订前的原补丁编号） | 校验并仅提交外部 Mode B 修订产生的新补丁与 `review.md`。 |
-| `comments` | `{id, content, revision?, optionId?, patchId?, file?, line?, side?, anchor?, autoFix?}` | 仅允许 `status == open`；`revision` 缺省为提交前当前 `record_revision`（越界返回 422）；行内须明确方案与补丁；`autoFix` 仅触发 Mode B 提案修订。 |
-| `comments-batch` | `{id, optionId?, patchId?, comments: [...], autoFix?}` | 可混装总体与行内评论，全有或全无、一次共享提交；顶层 `optionId`/`patchId` 作为 `autoFix: true` 的必填目标方案（并可作缺省行内方案默认值）；仅推进一次 `record_revision`。 |
+| `comments` | `{id, content, revision?, optionId?, patchId?, file?, line?, side?, anchor?}` | 仅允许 `status == open`；`revision` 缺省为提交前当前 `record_revision`（越界返回 422）；行内须明确方案与补丁；仅提交评论，触发 Mode B 提案修订须单独发起 `ai-fix`。 |
+| `comments-batch` | `{id, optionId?, patchId?, comments: [...]}` | 可混装总体与行内评论，全有或全无、一次共享提交；顶层 `optionId`/`patchId` 可作缺省行内方案默认值；仅推进一次 `record_revision`。 |
 | `comment-status` | `{id, commentId, status}` | 更新单条评论状态并推进 `record_revision`。 |
 | `takeover` | `{id, owner?}` | 唯一允许非 Owner 执行的问题共享写；`owner` 缺省当前操作者，支持显式转派给其他合法 `reviewIdentity`。 |
 | `finding-decision` | `{id, action, reason?, category?, reviewAfter?, reviewWhen?, hint?}` | 按 §4.2 更新原 `review.md`，由当前共享 Owner 授权。 |
@@ -1189,7 +1189,7 @@ Host 必须在每次启动及阶段派发时，将本章及 §0–§4 中全部�
 
 ### 9.8 HTTP 与持久化
 
-- 用户 API 前缀 `/api/v1`：项目级**只读查询端点**逐一挂载于 `/api/v1/projects/:projectId/...`（`/queue`、`/candidate`、`/patch`、`/diff`、`/audits`、`/findings`、`/reviewers`，其中 `/findings?scope=` 采用 `some` 有交集匹配，`/queue` 附带 `auditLease?`）；项目级**写操作**统一经指令信封端点 `POST /api/v1/projects/:projectId/commands` 提交（携带 `operation`、`payload`、`guard`、`idempotencyKey`，若请求同时带 `Idempotency-Key` 头则须与 body `idempotencyKey` 一致否则返回 422 `bad_request`；规范 `operation` 包含 `comments`、`comments-batch`、`comment-status`、`takeover`、`finding-decision`、`approve`、`ai-fix`、`rebase`、`candidate-finalize`、`audit`、`audit-finalize`、`audit-release`、`reviewers-init`、`recovery-clear`（不受项目 `recovery_required` 写阻塞拦截）、`sync`，业务语义与 §6 对齐），另设定时计划管理 `/api/v1/projects/:projectId/audit-plans` 与节点自检 `POST /api/v1/test`。节点 API 前缀 `/node-api/v1`，分别鉴权。同源内嵌网关必须透传 `Idempotency-Key` 请求头。写操作受理与详情回源返回 202；版本、绑定、幂等或占用冲突返回 409；明确区分节点不可用与资源不存在。
+- 用户 API 前缀 `/api/v1`：项目级**只读查询端点**逐一挂载于 `/api/v1/projects/:projectId/...`（`/queue`、`/candidate`、`/patch`、`/diff`、`/audits`、`/findings`、`/reviewers`，其中 `/findings?scope=` 采用 `some` 有交集匹配，`/queue` 附带 `auditLease?`）；项目级**写操作**统一经指令信封端点 `POST /api/v1/projects/:projectId/commands` 提交（携带 `operation`、`payload`、`guard`、`idempotencyKey`，若请求同时带 `Idempotency-Key` 头则须与 body `idempotencyKey` 一致否则返回 422 `bad_request`；规范 `operation` 包含 `comments`、`comments-batch`、`comment-status`、`takeover`、`finding-decision`、`approve`、`ai-fix`、`rebase`、`candidate-finalize`、`audit`、`audit-finalize`（当项目在中央仅存在处于 `recovery_required` 态的中断 `audit` 指令时放行跨重启收缩发布，落地交付后同步收束原中断审查；若节点侧本身存在持久化 `RECOVERY_REQUIRED` 阻塞仍按 §8.3 拒绝）、`audit-release`、`reviewers-init`、`recovery-clear`（不受项目 `recovery_required` 写阻塞拦截）、`sync`，业务语义与 §6 对齐），另设定时计划管理 `/api/v1/projects/:projectId/audit-plans` 与节点自检 `POST /api/v1/test`。节点 API 前缀 `/node-api/v1`，分别鉴权。同源内嵌网关必须透传 `Idempotency-Key` 请求头。写操作受理与详情回源返回 202；版本、绑定、幂等或占用冲突返回 409；明确区分节点不可用与资源不存在。
 - 中央数据库持久化账号、节点、项目、绑定、指令、事件与查询视图，附件存受控数据目录；节点运行时记录、租约与未确认回报存于本机 `DSH_HOME` 独立目录，严禁进入被审仓库。
 
 ### 9.9 正式发布后的双向滚动升级
