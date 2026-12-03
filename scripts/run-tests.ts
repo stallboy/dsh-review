@@ -2,12 +2,14 @@
  * 统一并行测试运行器：
  * - 基于 Node.js 原生 node:test 编程式 run() 严格按 LPT（最长耗时文件优先）顺序调度，
  *   绕过 `node --test` CLI 强制按字母序重排导致重型文件堆积在尾部的限制；
+ * - 支持按职责分层的正交套件（unit / git / audit / central / svn / deploy / upgrade）及逗号组合，
+ *   并提供 `fast`（排除 svn/deploy/upgrade）与 `all` 快捷别名；
  * - 通过 execArgv 注入 tests/test-env-setup.mjs，为每个测试 worker 进程分配独立 DSH_HOME、TMPDIR 并禁用 Git fsmonitor；
- * - 当待测集合包含多个部署测试文件时，预先一次性打包只读 central/plugin 归档供共享；
- * - 结束或收到终止信号时统一回收本次运行的整个沙箱根目录，根治系统 %TEMP% 累积残留。
+ * - 当待测集合包含多个部署/打包测试文件时，并发预打包只读 central/plugin 归档供复用；
+ * - 结束或收到终止信号时统一回收本次运行的整个沙箱根目录，并向 stderr 输出最慢文件耗时摘要。
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -16,13 +18,16 @@ import { run } from 'node:test';
 import * as reporters from 'node:test/reporters';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export type TestSuite = 'all' | 'fast' | 'deploy';
+export type PrimaryTestSuite = 'unit' | 'git' | 'audit' | 'central' | 'svn' | 'deploy' | 'upgrade';
+
+export type TestSuite = 'all' | 'fast' | PrimaryTestSuite;
 
 export interface ParsedCliArgs {
     concurrency: number | null;
     reporter: string;
     timeout: number | null;
-    suite: TestSuite;
+    suite: string;
+    suites: TestSuite[];
     listOnly: boolean;
     targetFiles: string[];
 }
@@ -32,20 +37,121 @@ const TESTS_DIR = path.join(ROOT, 'tests');
 const SETUP_HOOK = pathToFileURL(path.join(TESTS_DIR, 'test-env-setup.mjs')).href;
 const PACK_SCRIPT = path.join(ROOT, 'scripts/pack.ts');
 
-const VALID_SUITES = new Set<string>(['all', 'fast', 'deploy']);
+export const PRIMARY_SUITES: readonly PrimaryTestSuite[] = [
+    'unit',
+    'git',
+    'audit',
+    'central',
+    'svn',
+    'deploy',
+    'upgrade',
+];
+
+const VALID_SUITES = new Set<string>(['all', 'fast', ...PRIMARY_SUITES]);
 
 function isTestSuite(value: string): value is TestSuite {
     return VALID_SUITES.has(value);
 }
 
-/** 打包、安装与部署 E2E 测试集：由 `--suite deploy` 专项执行，由 `--suite fast` 排除。 */
+/** 跨版本滚动升级矩阵（需外部传入上一版本包路径，默认仅由 --suite upgrade 或显式环境变量启用）。 */
+const UPGRADE_SUITE_FILES = new Set<string>(['central-rolling-upgrade.test.mjs']);
+
+/** 打包、安装与部署 E2E 测试集：由 `--suite deploy` 专项执行。 */
 const DEPLOY_SUITE_FILES = new Set<string>([
     'deployment.test.mjs',
     'deployment-central.test.mjs',
+    'deployment-central-public.test.mjs',
     'deployment-central-recovery.test.mjs',
     'package-install.test.mjs',
     'plugin-central-package.test.mjs',
     'plugin-central-package-downloadable.test.mjs',
+]);
+
+/** 依赖真实 svn / svnadmin 子进程的重型测试集：由 `--suite svn` 专项执行，`--suite fast` 默认排除。 */
+const SVN_SUITE_FILES = new Set<string>([
+    'approval-merge-snapshots.test.mjs',
+    'audit-unified-flow.test.mjs',
+    'central-scheduled-audit-integrity.test.mjs',
+    'central-svn.test.mjs',
+    'contract-accept-fix-session.test.mjs',
+    'contract-approval-merge-guards.test.mjs',
+    'contract-approval-merge.test.mjs',
+    'contract-svn-approval-conflict.test.mjs',
+    'contract-vcs-derived.test.mjs',
+    'harness-review-boundaries.test.mjs',
+    'issue-workflow.test.mjs',
+    'p1-central-selftest.test.mjs',
+    'p1-svn-approval.test.mjs',
+    'p1-svn-approval-recovery.test.mjs',
+    'phase2b-svn-shadow-git.test.mjs',
+    'review-fixes-svn.test.mjs',
+    'spec-workflow-closure.test.mjs',
+    'vcs.test.mjs',
+]);
+
+/** 纯内存协议、解析、不变量、UI 逻辑与静态校验测试集：秒级反馈。 */
+const UNIT_SUITE_FILES = new Set<string>([
+    'approval-merge.test.mjs',
+    'audit-direct-prompt.test.mjs',
+    'audit-lifecycle.test.mjs',
+    'audit-session-idle.test.mjs',
+    'central-diff-ui.test.mjs',
+    'central-protocol.test.mjs',
+    'central-web.test.mjs',
+    'client-bundle.test.mjs',
+    'contract-lock.test.mjs',
+    'contract-p1.test.mjs',
+    'human-judgment.test.mjs',
+    'issue-review.test.mjs',
+    'p2-dual-ui.test.mjs',
+    'package-boundaries.test.mjs',
+    'patch.test.mjs',
+    'phase5b-repo-hygiene.test.mjs',
+    'plugin-central-ui.test.mjs',
+    'review-data-validation.test.mjs',
+    'review-fixes-web.test.mjs',
+    'run-tests-runner.test.mjs',
+    'win32-job-host.test.mjs',
+]);
+
+/** 审查引擎、阶段工具、流水线与会话协调测试集（不含已归入 svn/unit 的文件）。 */
+const AUDIT_SUITE_FILES = new Set<string>([
+    'audit-api.test.mjs',
+    'audit-core.test.mjs',
+    'audit-modes-and-batch-patch.test.mjs',
+    'audit-pipeline-hardening.test.mjs',
+    'audit-stage-session.test.mjs',
+    'contract-audit-finalize.test.mjs',
+    'p2-host-audit-modeb.test.mjs',
+    'phase3-audit-tools.test.mjs',
+    'session.test.mjs',
+    'spec-workflow-closure-audit.test.mjs',
+]);
+
+/** 中央服务、定时调度与插件连接/网关/工作区管理测试集（不含已归入 svn/deploy/upgrade/unit 的文件）。 */
+const CENTRAL_SUITE_FILES = new Set<string>([
+    'central-audit-schedule.test.mjs',
+    'central-audit-self-test.test.mjs',
+    'central-commands.test.mjs',
+    'central-delivery.test.mjs',
+    'central-node.test.mjs',
+    'central-operations.test.mjs',
+    'central-review.test.mjs',
+    'central-scheduled-audit-node.test.mjs',
+    'central-server.test.mjs',
+    'central-snapshots.test.mjs',
+    'p2-central-connection.test.mjs',
+    'phase4-central-ui.test.mjs',
+    'plugin-central-connection-switch.test.mjs',
+    'plugin-central-connection.test.mjs',
+    'plugin-central-gateway.test.mjs',
+    'plugin-central-host.test.mjs',
+    'plugin-central-lifecycle.test.mjs',
+    'plugin-central-lock.test.mjs',
+    'plugin-central-server.test.mjs',
+    'plugin-central-workspaces.test.mjs',
+    'review-fixes-central.test.mjs',
+    'review-fixes-node.test.mjs',
 ]);
 
 export function isDeployTestFile(file: string): boolean {
@@ -53,41 +159,68 @@ export function isDeployTestFile(file: string): boolean {
     return DEPLOY_SUITE_FILES.has(name) || /^deployment(?:-[^\\/]+)?\.test\.mjs$/.test(name);
 }
 
+/** 将任意测试文件精确划分到唯一主套件；未显式列出的新文件默认归入 `git`，避免被静默遗漏。 */
+export function classifyTestFile(file: string): PrimaryTestSuite {
+    const name = path.basename(file);
+    if (UPGRADE_SUITE_FILES.has(name)) return 'upgrade';
+    if (isDeployTestFile(name)) return 'deploy';
+    if (SVN_SUITE_FILES.has(name)) return 'svn';
+    if (UNIT_SUITE_FILES.has(name)) return 'unit';
+    if (AUDIT_SUITE_FILES.has(name)) return 'audit';
+    if (CENTRAL_SUITE_FILES.has(name)) return 'central';
+    return 'git';
+}
+
 /**
  * 重型测试文件优先权重（值越大越早调度）。
  * 配合 node:test 编程式 run() 保证最重文件在 t=0 即占满并发槽，彻底消除尾部空闲核干等。
  */
 const HEAVY_PRIORITY = new Map<string, number>([
-    ['deployment-central.test.mjs', 100],
-    ['deployment-central-recovery.test.mjs', 100],
-    ['deployment.test.mjs', 98],
-    ['contract-approval-merge.test.mjs', 96],
-    ['contract-approval-merge-guards.test.mjs', 96],
-    ['phase2b-svn-shadow-git.test.mjs', 94],
-    ['plugin-central-package.test.mjs', 92],
-    ['plugin-central-package-downloadable.test.mjs', 92],
-    ['plugin-central-connection.test.mjs', 90],
-    ['plugin-central-connection-switch.test.mjs', 90],
-    ['spec-workflow-closure.test.mjs', 88],
-    ['spec-workflow-closure-audit.test.mjs', 88],
-    ['spec-v1-gaps.test.mjs', 85],
-    ['phase3-audit-tools.test.mjs', 84],
-    ['contract-accept-fix-session.test.mjs', 82],
-    ['audit-stage-session.test.mjs', 78],
-    ['phase2a-git-merge-mode-c.test.mjs', 75],
-    ['harness-review-boundaries.test.mjs', 72],
-    ['central-scheduled-audit-integrity.test.mjs', 70],
-    ['central-operations.test.mjs', 68],
-    ['central-svn.test.mjs', 66],
-    ['review-fixes-svn.test.mjs', 65],
-    ['issue-workflow.test.mjs', 64],
-    ['package-install.test.mjs', 62],
+    ['spec-v1-gaps-mode-c.test.mjs', 114],
+    ['spec-v1-gaps.test.mjs', 112],
+    ['p1-svn-approval-recovery.test.mjs', 110],
+    ['p1-svn-approval.test.mjs', 109],
+    ['phase2b-svn-shadow-git.test.mjs', 108],
+    ['phase3-audit-tools.test.mjs', 106],
+    ['deployment.test.mjs', 105],
+    ['deployment-central-recovery.test.mjs', 104],
+    ['deployment-central-public.test.mjs', 103],
+    ['deployment-central.test.mjs', 102],
+    ['plugin-central-connection-switch.test.mjs', 100],
+    ['phase2a-git-merge-mode-c.test.mjs', 99],
+    ['contract-approve-guard.test.mjs', 98],
+    ['spec-workflow-closure-audit.test.mjs', 96],
+    ['spec-workflow-closure.test.mjs', 95],
+    ['plugin-central-package.test.mjs', 94],
+    ['plugin-central-package-downloadable.test.mjs', 93],
+    ['harness-review-boundaries.test.mjs', 92],
+    ['central-scheduled-audit-node.test.mjs', 90],
+    ['central-operations.test.mjs', 89],
+    ['p2-host-audit-modeb.test.mjs', 88],
+    ['audit-pipeline-hardening.test.mjs', 86],
+    ['review-fixes-svn.test.mjs', 85],
+    ['p1-safety-recovery.test.mjs', 84],
+    ['contract-approval-merge.test.mjs', 83],
+    ['contract-approval-merge-guards.test.mjs', 82],
+    ['phase4-central-ui.test.mjs', 80],
+    ['contract-accept-fix-session.test.mjs', 76],
+    ['central-audit-schedule.test.mjs', 74],
+    ['plugin-central-connection.test.mjs', 72],
+    ['p2-vcs-approval.test.mjs', 70],
+    ['audit-modes-and-batch-patch.test.mjs', 69],
+    ['audit-stage-session.test.mjs', 68],
+    ['p1-central-selftest.test.mjs', 67],
+    ['central-audit-self-test.test.mjs', 66],
+    ['central-scheduled-audit-integrity.test.mjs', 65],
+    ['central-svn.test.mjs', 63],
+    ['issue-workflow.test.mjs', 62],
+    ['package-install.test.mjs', 61],
     ['spec-v1-batch2-regression.test.mjs', 60],
+    ['central-commands.test.mjs', 59],
     ['audit-unified-flow.test.mjs', 58],
-    ['central-audit-schedule.test.mjs', 56],
-    ['plugin-central-server.test.mjs', 54],
-    ['plugin-central-ui.test.mjs', 52],
-    ['plugin-central-workspaces.test.mjs', 50],
+    ['plugin-central-server.test.mjs', 56],
+    ['plugin-central-workspaces.test.mjs', 54],
+    ['phase1-core-safety.test.mjs', 52],
 ]);
 
 function defaultConcurrency(fileCount: number): number {
@@ -106,11 +239,65 @@ function defaultConcurrency(fileCount: number): number {
     return Math.min(cap, Math.max(1, fileCount));
 }
 
+function defaultInnerConcurrency(fileCount: number): number {
+    const envValue = Number.parseInt(process.env.DSH_TEST_INNER_CONCURRENCY ?? '', 10);
+    if (Number.isInteger(envValue) && envValue > 0) return envValue;
+    // 多文件外层并行已占满 Windows 进程/NTFS 吞吐，仅在少量定向文件时启用文件内并发避免过度争抢
+    if (fileCount <= 2) return 3;
+    if (fileCount <= 4) return 2;
+    return 1;
+}
+
+function parseSuiteSpec(raw: string): TestSuite[] {
+    const tokens = raw
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean);
+    if (tokens.length === 0) {
+        throw new Error(
+            '缺少 --suite 参数值，可选：all | fast | unit | git | audit | central | svn | deploy | upgrade（支持逗号组合）',
+        );
+    }
+    const parsed: TestSuite[] = [];
+    for (const token of tokens) {
+        if (!isTestSuite(token)) {
+            throw new Error(
+                `未知测试套件 "${token}"，可选：all | fast | unit | git | audit | central | svn | deploy | upgrade`,
+            );
+        }
+        if (!parsed.includes(token)) parsed.push(token);
+    }
+    return parsed;
+}
+
+function expandSuites(suites: readonly TestSuite[]): Set<PrimaryTestSuite> {
+    const expanded = new Set<PrimaryTestSuite>();
+    const hasPreviousPackages = Boolean(
+        process.env.DSH_PREVIOUS_CENTRAL_PACKAGE?.trim() ||
+            process.env.DSH_PREVIOUS_NODE_PACKAGE?.trim(),
+    );
+    for (const suite of suites) {
+        if (suite === 'all') {
+            for (const primary of ['unit', 'git', 'audit', 'central', 'svn', 'deploy'] as const) {
+                expanded.add(primary);
+            }
+            if (hasPreviousPackages) expanded.add('upgrade');
+        } else if (suite === 'fast') {
+            for (const primary of ['unit', 'git', 'audit', 'central'] as const) {
+                expanded.add(primary);
+            }
+        } else {
+            expanded.add(suite);
+        }
+    }
+    return expanded;
+}
+
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     let concurrency: number | null = null;
     let reporter = 'tap';
     let timeout: number | null = null;
-    let suite = 'all';
+    let suiteRaw = 'all';
     let listOnly = false;
     const targetFiles: string[] = [];
 
@@ -141,12 +328,14 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
             timeout = Number.parseInt(arg.slice('--test-timeout='.length), 10);
         } else if (arg === '--suite') {
             if (!next) {
-                throw new Error('缺少 --suite 参数值，可选：all | fast | deploy');
+                throw new Error(
+                    '缺少 --suite 参数值，可选：all | fast | unit | git | audit | central | svn | deploy | upgrade',
+                );
             }
-            suite = next;
+            suiteRaw = next;
             i += 1;
         } else if (arg.startsWith('--suite=')) {
-            suite = arg.slice('--suite='.length);
+            suiteRaw = arg.slice('--suite='.length);
         } else if (arg === '--list') {
             listOnly = true;
         } else if (!arg.startsWith('-')) {
@@ -154,11 +343,16 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         }
     }
 
-    if (!isTestSuite(suite)) {
-        throw new Error(`未知测试套件 "${suite}"，可选：all | fast | deploy`);
-    }
-
-    return { concurrency, reporter, timeout, suite, listOnly, targetFiles };
+    const suites = parseSuiteSpec(suiteRaw);
+    return {
+        concurrency,
+        reporter,
+        timeout,
+        suite: suites.join(','),
+        suites,
+        listOnly,
+        targetFiles,
+    };
 }
 
 function resolveReporter(name: string) {
@@ -168,23 +362,21 @@ function resolveReporter(name: string) {
     return reporters.tap;
 }
 
-function matchesSuite(file: string, suite: TestSuite): boolean {
-    if (suite === 'fast') return !isDeployTestFile(file);
-    if (suite === 'deploy') return isDeployTestFile(file);
-    return true;
-}
+export function discoverTestFiles(
+    targetFiles: readonly string[],
+    suite: string | readonly TestSuite[] = 'all',
+): string[] {
+    const parsedSuites = typeof suite === 'string' ? parseSuiteSpec(suite) : [...suite];
+    const allowedPrimary = expandSuites(parsedSuites);
 
-export function discoverTestFiles(targetFiles: readonly string[], suite: string = 'all'): string[] {
-    if (!isTestSuite(suite)) {
-        throw new Error(`未知测试套件 "${suite}"，可选：all | fast | deploy`);
-    }
     if (targetFiles.length > 0) {
+        const isExplicitDefaultAll = parsedSuites.length === 1 && parsedSuites[0] === 'all';
         return targetFiles
             .map((file) => path.resolve(ROOT, file))
-            .filter((file) => matchesSuite(file, suite));
+            .filter((file) => isExplicitDefaultAll || allowedPrimary.has(classifyTestFile(file)));
     }
     return readdirSync(TESTS_DIR)
-        .filter((name) => name.endsWith('.test.mjs') && matchesSuite(name, suite))
+        .filter((name) => name.endsWith('.test.mjs') && allowedPrimary.has(classifyTestFile(name)))
         .sort((left, right) => {
             const diff = (HEAVY_PRIORITY.get(right) ?? 0) - (HEAVY_PRIORITY.get(left) ?? 0);
             return diff !== 0 ? diff : left.localeCompare(right);
@@ -192,11 +384,11 @@ export function discoverTestFiles(targetFiles: readonly string[], suite: string 
         .map((name) => path.join(TESTS_DIR, name));
 }
 
-function prebuildDeployArchives(packDir: string): void {
-    const cacheDir = path.join(packDir, '.npm-cache');
-    const stageRoot = path.join(packDir, '.pack-stage');
-    for (const role of ['central', 'plugin'] as const) {
-        const result = spawnSync(
+function runPackAsync(role: 'central' | 'plugin', packDir: string): Promise<void> {
+    const cacheDir = path.join(packDir, `.npm-cache-${role}`);
+    const stageRoot = path.join(packDir, `.pack-stage-${role}`);
+    return new Promise((resolve, reject) => {
+        const child = spawn(
             process.execPath,
             [
                 PACK_SCRIPT,
@@ -210,16 +402,42 @@ function prebuildDeployArchives(packDir: string): void {
             ],
             {
                 cwd: ROOT,
-                encoding: 'utf8',
                 windowsHide: true,
-                timeout: 180000,
+                stdio: ['ignore', 'pipe', 'pipe'],
                 env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '' },
             },
         );
-        if (result.status !== 0) {
-            throw new Error(`预打包 ${role} 失败：\n${result.stdout}\n${result.stderr}`);
-        }
-    }
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (chunk: Buffer) => {
+            stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+            stderr += chunk.toString('utf8');
+        });
+        const timer = setTimeout(() => {
+            child.kill();
+            reject(new Error(`预打包 ${role} 超时：\n${stdout}\n${stderr}`));
+        }, 180_000);
+        child.once('error', (error) => {
+            clearTimeout(timer);
+            reject(error);
+        });
+        child.once('close', (code) => {
+            clearTimeout(timer);
+            if (code === 0) resolve();
+            else
+                reject(
+                    new Error(
+                        `预打包 ${role} 失败（exit ${String(code)}）：\n${stdout}\n${stderr}`,
+                    ),
+                );
+        });
+    });
+}
+
+async function prebuildDeployArchives(packDir: string): Promise<void> {
+    await Promise.all([runPackAsync('central', packDir), runPackAsync('plugin', packDir)]);
 }
 
 async function main(): Promise<void> {
@@ -230,7 +448,7 @@ async function main(): Promise<void> {
         console.error(error instanceof Error ? error.message : String(error));
         process.exit(1);
     }
-    const files = discoverTestFiles(parsed.targetFiles, parsed.suite);
+    const files = discoverTestFiles(parsed.targetFiles, parsed.suites);
     if (files.length === 0) {
         console.error('未发现可执行的测试文件。');
         process.exit(1);
@@ -253,7 +471,11 @@ async function main(): Promise<void> {
     const runRoot = await mkdtemp(path.join(os.tmpdir(), 'dsh-test-run-'));
     const prevRunRoot = process.env.DSH_TEST_RUN_ROOT;
     const prevPackDir = process.env.DSH_TEST_PACK_DIR;
+    const prevInnerConcurrency = process.env.DSH_TEST_INNER_CONCURRENCY;
     process.env.DSH_TEST_RUN_ROOT = runRoot;
+    if (!prevInnerConcurrency) {
+        process.env.DSH_TEST_INNER_CONCURRENCY = String(defaultInnerConcurrency(files.length));
+    }
 
     const controller = new AbortController();
     const onSignal = () => controller.abort();
@@ -262,15 +484,18 @@ async function main(): Promise<void> {
 
     let failed = false;
     let totalTests = 0;
+    const startedAt = Date.now();
+    let prepackMs = 0;
+    const fileDurations = new Map<string, number>();
 
     try {
-        const deployTests = files.filter((file) =>
-            /^deployment(?:-[^\\/]+)?\.test\.mjs$/.test(path.basename(file)),
-        );
+        const deployTests = files.filter((file) => isDeployTestFile(file));
         if (deployTests.length >= 2) {
             const packDir = path.join(runRoot, 'prebuilt-packs');
             await mkdir(packDir, { recursive: true });
-            prebuildDeployArchives(packDir);
+            const prepackStart = Date.now();
+            await prebuildDeployArchives(packDir);
+            prepackMs = Date.now() - prepackStart;
             process.env.DSH_TEST_PACK_DIR = packDir;
         }
 
@@ -285,11 +510,25 @@ async function main(): Promise<void> {
                 : {}),
         });
 
-        stream.on('test:fail', () => {
+        const recordTiming = (event: {
+            file?: string;
+            nesting?: number;
+            details?: { duration_ms?: number };
+        }): void => {
+            if (!event.file || event.nesting !== 0) return;
+            const duration = event.details?.duration_ms;
+            if (typeof duration !== 'number' || !Number.isFinite(duration)) return;
+            const key = path.basename(event.file);
+            fileDurations.set(key, (fileDurations.get(key) ?? 0) + duration);
+        };
+
+        stream.on('test:fail', (event) => {
             failed = true;
+            recordTiming(event);
         });
-        stream.on('test:pass', () => {
+        stream.on('test:pass', (event) => {
             totalTests += 1;
+            recordTiming(event);
         });
 
         const formatted = stream.compose(resolveReporter(parsed.reporter));
@@ -301,6 +540,27 @@ async function main(): Promise<void> {
             stream.once('error', reject);
         });
 
+        const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
+        if (files.length >= 4) {
+            const topSlow = [...fileDurations.entries()]
+                .sort((left, right) => right[1] - left[1])
+                .slice(0, 10);
+            const prepackNote = prepackMs > 0 ? `, prepack=${(prepackMs / 1000).toFixed(1)}s` : '';
+            console.error(
+                `\n[run-tests] suite=${parsed.suite}, files=${String(files.length)}, concurrency=${String(concurrency)}, inner=${process.env.DSH_TEST_INNER_CONCURRENCY ?? '1'}, elapsed=${elapsedSec}s${prepackNote}`,
+            );
+            if (topSlow.length > 0) {
+                console.error(
+                    '[run-tests] slowest files:\n' +
+                        topSlow
+                            .map(
+                                ([name, ms]) => `  - ${name.padEnd(44)} ${(ms / 1000).toFixed(2)}s`,
+                            )
+                            .join('\n'),
+                );
+            }
+        }
+
         if (failed || controller.signal.aborted || totalTests === 0) {
             process.exitCode = 1;
         }
@@ -311,6 +571,8 @@ async function main(): Promise<void> {
         else process.env.DSH_TEST_RUN_ROOT = prevRunRoot;
         if (prevPackDir === undefined) delete process.env.DSH_TEST_PACK_DIR;
         else process.env.DSH_TEST_PACK_DIR = prevPackDir;
+        if (prevInnerConcurrency === undefined) delete process.env.DSH_TEST_INNER_CONCURRENCY;
+        else process.env.DSH_TEST_INNER_CONCURRENCY = prevInnerConcurrency;
         await rm(runRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 }).catch(
             () => undefined,
         );

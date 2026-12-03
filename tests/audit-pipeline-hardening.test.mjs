@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import { validateSnapshot } from '../packages/protocol/dist/index.js';
 import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
 import { registerAuditStageTools } from '../packages/dsh-plugin/dist/host/audit-stage-tools.js';
@@ -24,7 +24,7 @@ import { ConnectionController } from '../packages/dsh-plugin/dist/connection/con
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedNode } from '../packages/dsh-plugin/dist/managed/managed-node.js';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';
-import { createGitFixture, runCommand } from './helpers.mjs';
+import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 import { bindProject, registerNode, setupCentral } from './central-helpers.mjs';
 
 async function createSampleRepo(t) {
@@ -55,266 +55,268 @@ async function createSampleRepo(t) {
     return { root, baseRevision };
 }
 
-test('Batch 1：validateSnapshot 放行全仓审查 auditLease.targetPath="" 且拒绝控制字符', () => {
-    const baseSnapshot = {
-        projectId: 'proj-1',
-        bindingGeneration: 1,
-        projectConfigRevision: 1,
-        vcsSnapshot: 'git:master:abc1234',
-        snapshotSequence: 1,
-        collectedAt: '2026-12-02T00:00:00.000Z',
-        currentBase: 'abc1234',
-        counts: {
-            open: 0,
-            human_takeover: 0,
-            rejected: 0,
-            closed: 0,
-        },
-        queue: [],
-        audits: [],
-        findings: [],
-        errors: [],
-        auditLease: {
-            auditId: '20261202-015057-repo',
-            targetPath: '',
-            trigger: 'manual',
-            baseRevision: 'abc1234',
-            owner: 'alice',
-            createdAt: '2026-12-02T00:00:00.000Z',
-            state: 'active',
-        },
-    };
-    const valid = validateSnapshot(baseSnapshot);
-    assert.equal(valid.auditLease?.targetPath, '');
+describe('audit-pipeline-hardening Batch 1', { concurrency: testConcurrency(3) }, () => {
+    test('Batch 1：validateSnapshot 放行全仓审查 auditLease.targetPath="" 且拒绝控制字符', () => {
+        const baseSnapshot = {
+            projectId: 'proj-1',
+            bindingGeneration: 1,
+            projectConfigRevision: 1,
+            vcsSnapshot: 'git:master:abc1234',
+            snapshotSequence: 1,
+            collectedAt: '2026-12-02T00:00:00.000Z',
+            currentBase: 'abc1234',
+            counts: {
+                open: 0,
+                human_takeover: 0,
+                rejected: 0,
+                closed: 0,
+            },
+            queue: [],
+            audits: [],
+            findings: [],
+            errors: [],
+            auditLease: {
+                auditId: '20261202-015057-repo',
+                targetPath: '',
+                trigger: 'manual',
+                baseRevision: 'abc1234',
+                owner: 'alice',
+                createdAt: '2026-12-02T00:00:00.000Z',
+                state: 'active',
+            },
+        };
+        const valid = validateSnapshot(baseSnapshot);
+        assert.equal(valid.auditLease?.targetPath, '');
 
-    assert.throws(
-        () =>
-            validateSnapshot({
-                ...baseSnapshot,
-                auditLease: { ...baseSnapshot.auditLease, targetPath: 'src\nfoo' },
+        assert.throws(
+            () =>
+                validateSnapshot({
+                    ...baseSnapshot,
+                    auditLease: { ...baseSnapshot.auditLease, targetPath: 'src\nfoo' },
+                }),
+            /auditLease\.targetPath/,
+        );
+    });
+
+    test('Batch 1：中央视图暴露 recoveryCommand 且 recover 支持透传 discardUnpublishedAudit', async (t) => {
+        const { app, headers } = await setupCentral(t);
+        const node = await registerNode(app, 'node-recover', 'ws-recover');
+        const project = await bindProject(app, headers, node, 'recover-audit-proj');
+
+        // 投递一条 audit 指令并上报 recovery_required
+        const created = await app.inject({
+            method: 'POST',
+            url: `/api/v1/projects/${project.projectId}/commands`,
+            headers,
+            payload: {
+                operation: 'audit',
+                payload: { targetPath: '.', note: '' },
+                idempotencyKey: 'audit-recover-1',
+            },
+        });
+        assert.equal(created.statusCode, 202, created.body);
+        const commandId = created.json().command.commandId;
+
+        const polled1 = await app.inject({
+            method: 'POST',
+            url: '/node-api/v1/commands/poll',
+            headers: node.headers,
+            payload: { instanceId: node.instanceId },
+        });
+        assert.equal(polled1.statusCode, 200, polled1.body);
+        assert.equal(polled1.json().commands.length, 1);
+
+        const ackRes = await app.inject({
+            method: 'POST',
+            url: `/node-api/v1/commands/${commandId}/ack`,
+            headers: node.headers,
+            payload: { instanceId: node.instanceId },
+        });
+        assert.equal(ackRes.statusCode, 200, ackRes.body);
+
+        const evRes = await app.inject({
+            method: 'POST',
+            url: '/node-api/v1/events',
+            headers: node.headers,
+            payload: {
+                instanceId: node.instanceId,
+                events: [
+                    {
+                        commandId,
+                        sequence: 1,
+                        type: 'recovery_required',
+                        result: {
+                            outcome: {
+                                status: 'RECOVERY_REQUIRED',
+                                reason: 'SYNC_STATE_UNKNOWN',
+                                detail: '节点重启中断',
+                                auditId: '20261202-000001-repo',
+                            },
+                            delivery: { state: 'not_required' },
+                        },
+                    },
+                ],
+            },
+        });
+        assert.equal(evRes.statusCode, 200, evRes.body);
+
+        // 列表视图应直接携带 recoveryCommand
+        const projectsRes = await app.inject({
+            method: 'GET',
+            url: '/api/v1/projects',
+            headers,
+        });
+        assert.equal(projectsRes.statusCode, 200);
+        const proj = projectsRes.json().projects.find((p) => p.projectId === project.projectId);
+        assert.equal(proj?.recoveryCommand?.commandId, commandId);
+        assert.equal(proj?.recoveryCommand?.operation, 'audit');
+
+        // 请求带 discardUnpublishedAudit 的恢复，并在节点 poll 中原样收到
+        const recRes = await app.inject({
+            method: 'POST',
+            url: `/api/v1/commands/${commandId}/recover`,
+            headers,
+            payload: { confirmStopped: true, discardUnpublishedAudit: true },
+        });
+        assert.equal(recRes.statusCode, 200, recRes.body);
+
+        const polled2 = await app.inject({
+            method: 'POST',
+            url: '/node-api/v1/commands/poll',
+            headers: node.headers,
+            payload: { instanceId: node.instanceId },
+        });
+        assert.equal(polled2.statusCode, 200, polled2.body);
+        assert.deepEqual(polled2.json().recoveries, [commandId]);
+        assert.deepEqual(polled2.json().recoveryOptions?.[commandId], {
+            discardUnpublishedAudit: true,
+        });
+    });
+
+    test('Batch 1：ManagedOperations.recover 仅在 discardUnpublishedAudit=true 时清理本轮未发布目录并释放租约', async (t) => {
+        const { root, baseRevision } = await createSampleRepo(t);
+        const dataDir = await mkdtemp(path.join(os.tmpdir(), 'dcr-recover-audit-'));
+        const journal = new ManagedJournal(path.join(dataDir, 'journal.sqlite'));
+
+        const branch = runCommand('git', ['branch', '--show-current'], root).stdout.trim();
+        const ops = new ManagedOperations({
+            dataDir,
+            journal,
+            workspaces: [
+                {
+                    workspaceId: 'ws-1',
+                    label: 'ws-1',
+                    root,
+                    vcsType: 'git',
+                    target: branch,
+                    settings: { runner: 'manual' },
+                },
+            ],
+        });
+        t.after(async () => {
+            await ops.stop();
+            journal.close();
+            await rm(dataDir, { recursive: true, force: true });
+        });
+
+        const auditId = '20261202-015057-repo';
+        // 构造未发布审查目录与持久租约（releasable，位于 ManagedOperations 使用的 ws-1-runtime.json）
+        const auditDir = path.join(root, '.ai-review', 'audits', auditId);
+        await mkdir(path.join(auditDir, 'evidence'), { recursive: true });
+        await writeFile(path.join(auditDir, 'evidence', 'repro.txt'), 'proof\n', 'utf8');
+        await mkdir(path.join(root, '.ai-review', '.tmp'), { recursive: true });
+        await writeFile(path.join(root, '.ai-review', '.tmp', 'scratch.txt'), 'tmp\n', 'utf8');
+
+        const leaseFile = path.join(dataDir, 'ws-1-runtime.json');
+        await writeFile(
+            leaseFile,
+            JSON.stringify({
+                leases: [
+                    {
+                        auditId,
+                        root,
+                        targetPath: '',
+                        trigger: 'manual',
+                        baseRevision,
+                        owner: 'alice',
+                        createdAt: new Date().toISOString(),
+                        candidateIdsBefore: [],
+                        state: 'releasable',
+                        commandId: 'cmd-audit-1',
+                    },
+                ],
             }),
-        /auditLease\.targetPath/,
-    );
-});
+            'utf8',
+        );
+        await ops.init();
 
-test('Batch 1：中央视图暴露 recoveryCommand 且 recover 支持透传 discardUnpublishedAudit', async (t) => {
-    const { app, headers } = await setupCentral(t);
-    const node = await registerNode(app, 'node-recover', 'ws-recover');
-    const project = await bindProject(app, headers, node, 'recover-audit-proj');
-
-    // 投递一条 audit 指令并上报 recovery_required
-    const created = await app.inject({
-        method: 'POST',
-        url: `/api/v1/projects/${project.projectId}/commands`,
-        headers,
-        payload: {
+        const projectRecord = {
+            projectId: 'proj-1',
+            name: 'ws-1',
+            nodeId: 'node-1',
+            workspaceId: 'ws-1',
+            bindingGeneration: 1,
+            projectConfigRevision: 1,
+            vcsType: 'git',
+            target: branch,
+            enabled: true,
+        };
+        const managedCommand = {
+            commandId: 'cmd-audit-1',
+            requestHash: 'a'.repeat(64),
+            projectId: 'proj-1',
+            nodeId: 'node-1',
+            bindingGeneration: 1,
+            projectConfigRevision: 1,
+            actor: { userId: 'u1', reviewIdentity: 'alice' },
             operation: 'audit',
             payload: { targetPath: '.', note: '' },
-            idempotencyKey: 'audit-recover-1',
-        },
-    });
-    assert.equal(created.statusCode, 202, created.body);
-    const commandId = created.json().command.commandId;
-
-    const polled1 = await app.inject({
-        method: 'POST',
-        url: '/node-api/v1/commands/poll',
-        headers: node.headers,
-        payload: { instanceId: node.instanceId },
-    });
-    assert.equal(polled1.statusCode, 200, polled1.body);
-    assert.equal(polled1.json().commands.length, 1);
-
-    const ackRes = await app.inject({
-        method: 'POST',
-        url: `/node-api/v1/commands/${commandId}/ack`,
-        headers: node.headers,
-        payload: { instanceId: node.instanceId },
-    });
-    assert.equal(ackRes.statusCode, 200, ackRes.body);
-
-    const evRes = await app.inject({
-        method: 'POST',
-        url: '/node-api/v1/events',
-        headers: node.headers,
-        payload: {
-            instanceId: node.instanceId,
-            events: [
-                {
-                    commandId,
-                    sequence: 1,
-                    type: 'recovery_required',
-                    result: {
-                        outcome: {
-                            status: 'RECOVERY_REQUIRED',
-                            reason: 'SYNC_STATE_UNKNOWN',
-                            detail: '节点重启中断',
-                            auditId: '20261202-000001-repo',
-                        },
-                        delivery: { state: 'not_required' },
-                    },
-                },
-            ],
-        },
-    });
-    assert.equal(evRes.statusCode, 200, evRes.body);
-
-    // 列表视图应直接携带 recoveryCommand
-    const projectsRes = await app.inject({
-        method: 'GET',
-        url: '/api/v1/projects',
-        headers,
-    });
-    assert.equal(projectsRes.statusCode, 200);
-    const proj = projectsRes.json().projects.find((p) => p.projectId === project.projectId);
-    assert.equal(proj?.recoveryCommand?.commandId, commandId);
-    assert.equal(proj?.recoveryCommand?.operation, 'audit');
-
-    // 请求带 discardUnpublishedAudit 的恢复，并在节点 poll 中原样收到
-    const recRes = await app.inject({
-        method: 'POST',
-        url: `/api/v1/commands/${commandId}/recover`,
-        headers,
-        payload: { confirmStopped: true, discardUnpublishedAudit: true },
-    });
-    assert.equal(recRes.statusCode, 200, recRes.body);
-
-    const polled2 = await app.inject({
-        method: 'POST',
-        url: '/node-api/v1/commands/poll',
-        headers: node.headers,
-        payload: { instanceId: node.instanceId },
-    });
-    assert.equal(polled2.statusCode, 200, polled2.body);
-    assert.deepEqual(polled2.json().recoveries, [commandId]);
-    assert.deepEqual(polled2.json().recoveryOptions?.[commandId], {
-        discardUnpublishedAudit: true,
-    });
-});
-
-test('Batch 1：ManagedOperations.recover 仅在 discardUnpublishedAudit=true 时清理本轮未发布目录并释放租约', async (t) => {
-    const { root, baseRevision } = await createSampleRepo(t);
-    const dataDir = await mkdtemp(path.join(os.tmpdir(), 'dcr-recover-audit-'));
-    const journal = new ManagedJournal(path.join(dataDir, 'journal.sqlite'));
-
-    const branch = runCommand('git', ['branch', '--show-current'], root).stdout.trim();
-    const ops = new ManagedOperations({
-        dataDir,
-        journal,
-        workspaces: [
-            {
-                workspaceId: 'ws-1',
-                label: 'ws-1',
-                root,
-                vcsType: 'git',
-                target: branch,
-                settings: { runner: 'manual' },
+            createdAt: new Date().toISOString(),
+        };
+        const previousResult = {
+            outcome: {
+                status: 'RECOVERY_REQUIRED',
+                reason: 'SYNC_STATE_UNKNOWN',
+                detail: '节点重启中断',
+                auditId,
             },
-        ],
-    });
-    t.after(async () => {
-        await ops.stop();
-        journal.close();
-        await rm(dataDir, { recursive: true, force: true });
-    });
-
-    const auditId = '20261202-015057-repo';
-    // 构造未发布审查目录与持久租约（releasable，位于 ManagedOperations 使用的 ws-1-runtime.json）
-    const auditDir = path.join(root, '.ai-review', 'audits', auditId);
-    await mkdir(path.join(auditDir, 'evidence'), { recursive: true });
-    await writeFile(path.join(auditDir, 'evidence', 'repro.txt'), 'proof\n', 'utf8');
-    await mkdir(path.join(root, '.ai-review', '.tmp'), { recursive: true });
-    await writeFile(path.join(root, '.ai-review', '.tmp', 'scratch.txt'), 'tmp\n', 'utf8');
-
-    const leaseFile = path.join(dataDir, 'ws-1-runtime.json');
-    await writeFile(
-        leaseFile,
-        JSON.stringify({
-            leases: [
-                {
-                    auditId,
-                    root,
-                    targetPath: '',
-                    trigger: 'manual',
-                    baseRevision,
-                    owner: 'alice',
-                    createdAt: new Date().toISOString(),
-                    candidateIdsBefore: [],
-                    state: 'releasable',
-                    commandId: 'cmd-audit-1',
-                },
-            ],
-        }),
-        'utf8',
-    );
-    await ops.init();
-
-    const projectRecord = {
-        projectId: 'proj-1',
-        name: 'ws-1',
-        nodeId: 'node-1',
-        workspaceId: 'ws-1',
-        bindingGeneration: 1,
-        projectConfigRevision: 1,
-        vcsType: 'git',
-        target: branch,
-        enabled: true,
-    };
-    const managedCommand = {
-        commandId: 'cmd-audit-1',
-        requestHash: 'a'.repeat(64),
-        projectId: 'proj-1',
-        nodeId: 'node-1',
-        bindingGeneration: 1,
-        projectConfigRevision: 1,
-        actor: { userId: 'u1', reviewIdentity: 'alice' },
-        operation: 'audit',
-        payload: { targetPath: '.', note: '' },
-        createdAt: new Date().toISOString(),
-    };
-    const previousResult = {
-        outcome: {
-            status: 'RECOVERY_REQUIRED',
-            reason: 'SYNC_STATE_UNKNOWN',
-            detail: '节点重启中断',
+            delivery: { state: 'not_required' },
+        };
+        journal.accept(managedCommand);
+        journal.markExecuting('cmd-audit-1');
+        journal.checkpoint('cmd-audit-1', {
+            workspaceId: 'ws-1',
+            kind: 'session',
             auditId,
-        },
-        delivery: { state: 'not_required' },
-    };
-    journal.accept(managedCommand);
-    journal.markExecuting('cmd-audit-1');
-    journal.checkpoint('cmd-audit-1', {
-        workspaceId: 'ws-1',
-        kind: 'session',
-        auditId,
-        baseRevision,
-        targetPath: '',
-    });
-    journal.emit('cmd-audit-1', 'recovery_required', ['节点重启中断'], previousResult);
+            baseRevision,
+            targetPath: '',
+        });
+        journal.emit('cmd-audit-1', 'recovery_required', ['节点重启中断'], previousResult);
 
-    // 1. 不传 discardUnpublishedAudit 时应给出可操作引导而不擅自删除
-    const noDiscard = await ops.recover(managedCommand, previousResult, projectRecord);
-    assert.equal(noDiscard.outcome.status, 'RECOVERY_REQUIRED');
-    assert.match(noDiscard.outcome.detail ?? '', /同时清理本轮未交付审查目录/);
-    assert.equal(existsSync(auditDir), true);
+        // 1. 不传 discardUnpublishedAudit 时应给出可操作引导而不擅自删除
+        const noDiscard = await ops.recover(managedCommand, previousResult, projectRecord);
+        assert.equal(noDiscard.outcome.status, 'RECOVERY_REQUIRED');
+        assert.match(noDiscard.outcome.detail ?? '', /同时清理本轮未交付审查目录/);
+        assert.equal(existsSync(auditDir), true);
 
-    // 2. 存在其他无关 .ai-review/ 改动时，即使 discardUnpublishedAudit=true 也必须拒绝自动清理
-    const otherFile = path.join(root, '.ai-review', 'unrelated.txt');
-    await writeFile(otherFile, 'keep\n', 'utf8');
-    const blockedByOther = await ops.recover(managedCommand, previousResult, projectRecord, {
-        discardUnpublishedAudit: true,
-    });
-    assert.equal(blockedByOther.outcome.status, 'RECOVERY_REQUIRED');
-    assert.equal(existsSync(auditDir), true);
-    await rm(otherFile, { force: true });
+        // 2. 存在其他无关 .ai-review/ 改动时，即使 discardUnpublishedAudit=true 也必须拒绝自动清理
+        const otherFile = path.join(root, '.ai-review', 'unrelated.txt');
+        await writeFile(otherFile, 'keep\n', 'utf8');
+        const blockedByOther = await ops.recover(managedCommand, previousResult, projectRecord, {
+            discardUnpublishedAudit: true,
+        });
+        assert.equal(blockedByOther.outcome.status, 'RECOVERY_REQUIRED');
+        assert.equal(existsSync(auditDir), true);
+        await rm(otherFile, { force: true });
 
-    // 3. 仅剩本轮未发布目录时，discardUnpublishedAudit=true 安全清理并释放租约
-    const recovered = await ops.recover(managedCommand, previousResult, projectRecord, {
-        discardUnpublishedAudit: true,
+        // 3. 仅剩本轮未发布目录时，discardUnpublishedAudit=true 安全清理并释放租约
+        const recovered = await ops.recover(managedCommand, previousResult, projectRecord, {
+            discardUnpublishedAudit: true,
+        });
+        assert.equal(recovered.outcome.status, 'ABORTED', JSON.stringify(recovered));
+        assert.equal(existsSync(auditDir), false);
+        assert.equal(existsSync(path.join(root, '.ai-review', '.tmp')), false);
     });
-    assert.equal(recovered.outcome.status, 'ABORTED', JSON.stringify(recovered));
-    assert.equal(existsSync(auditDir), false);
-    assert.equal(existsSync(path.join(root, '.ai-review', '.tmp')), false);
 });
 
 test('Batch 2：stageFallbackPolicy（on_failure / direct / never）、尾部错误提取、桌面子会话降级与会话级熔断', async (t) => {
@@ -487,1031 +489,1036 @@ test('Batch 2：stageFallbackPolicy（on_failure / direct / never）、尾部错
     assert.deepEqual(runnerCalls, ['codex', 'dsh-subagent']);
 });
 
-test('Batch 2：桌面可见审查会话 handleAuditSession 将阶段关键日志实时写入跟踪 Job', async (t) => {
-    const { root } = await createSampleRepo(t);
-    const stateDir = await mkdtemp(path.join(os.tmpdir(), 'dcr-session-log-'));
-    t.after(() => rm(stateDir, { recursive: true, force: true }));
+describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4) }, () => {
+    test('Batch 2：桌面可见审查会话 handleAuditSession 将阶段关键日志实时写入跟踪 Job', async (t) => {
+        const { root } = await createSampleRepo(t);
+        const stateDir = await mkdtemp(path.join(os.tmpdir(), 'dcr-session-log-'));
+        t.after(() => rm(stateDir, { recursive: true, force: true }));
 
-    let settings = {
-        ...DEFAULT_SETTINGS,
-        repoRoot: root,
-        owner: 'alice',
-        vcsType: 'git',
-        stageExecutors: [],
-    };
-    const api = new ReviewApi({
-        settings,
-        saveSettings: async (next) => {
-            settings = next;
-            return next;
-        },
-        statePath: path.join(stateDir, 'runtime-state.json'),
-        leaseFile: path.join(stateDir, 'leases.json'),
-        recoveryFile: path.join(stateDir, 'recovery.json'),
-        createAuditSession: async ({ onCreated }) => {
-            await onCreated?.('sess-log-1');
-            return { sessionId: 'sess-log-1' };
-        },
-        auditStageExecutor: async () => ({
-            ok: true,
-            executorUsed: 'dsh-subagent',
-            output: { leads: [], coverage: ['logged'], limits: [] },
-        }),
-    });
-    await api.init();
-    t.after(() => api.closeAudit());
-
-    const startRes = await api.invoke({
-        method: 'POST',
-        path: '/audit/session',
-        body: { targetPath: '.', note: '' },
-    });
-    assert.equal(startRes.status, 202, JSON.stringify(startRes.body));
-    const { jobId, sessionId } = startRes.body;
-
-    await api.runAuditStage(
-        sessionId,
-        'scan',
-        'dsh-subagent',
-        { taskScope: ['.'] },
-        new AbortController().signal,
-    );
-
-    const jobRes = await api.invoke({
-        method: 'GET',
-        path: `/jobs/${jobId}`,
-    });
-    assert.equal(jobRes.status, 200);
-    const log = jobRes.body.log ?? jobRes.body.job?.log ?? [];
-    assert.ok(log.some((line) => line.includes('[stage] 已启动可见审查会话 sess-log-1')));
-    assert.ok(log.some((line) => line.includes('[stage] 完成 scan-1')));
-});
-
-test('Batch 3 & 4：对象入参、expectationIndexes 强校验、双轨 evidence/artifacts、小批量 verify、死线收缩与重启持久态收尾', async (t) => {
-    const { root, baseRevision } = await createSampleRepo(t);
-    const stateDir = await mkdtemp(path.join(os.tmpdir(), 'dcr-state-persist-'));
-    t.after(() => rm(stateDir, { recursive: true, force: true }));
-    const auditId = '20261202-110001-dual';
-    const stateFile = path.join(stateDir, `audit-state-${auditId}.json`);
-
-    // 预置归档取证产物
-    const artifactRel = `.ai-review/audits/${auditId}/evidence/verify-proof.txt`;
-    await mkdir(path.dirname(path.join(root, artifactRel)), { recursive: true });
-    await writeFile(path.join(root, artifactRel), 'repro output ok\n', 'utf8');
-
-    const session = new AuditStageSession({
-        auditId,
-        root,
-        scope: '.',
-        baseRevision,
-        trigger: 'manual',
-        owner: 'alice',
-        note: '必须检查端口解析边界',
-        deadlineAt: new Date(Date.now() + 60 * 60_000).toISOString(),
-        vcs: new GitAdapter(root),
-        store: new ReviewStore(root),
-        stageExecutors: [],
-        stateFilePath: stateFile,
-        executor: async (req) => {
-            if (req.stage === 'scan') {
-                return {
-                    ok: true,
-                    executorUsed: 'dsh-subagent',
-                    output: {
-                        leads: [
-                            {
-                                leadId: 'lead-port',
-                                entry: 'parsePort',
-                                path: 'src/app.js',
-                                line: 2,
-                                precondition: 'raw 为非数字',
-                                expected: '返回错误',
-                                impact: '返回 NaN 污染 URL',
-                                priorityHint: 'P1',
-                            },
-                            {
-                                leadId: 'lead-url',
-                                entry: 'buildUrl',
-                                path: 'src/app.js',
-                                line: 5,
-                                precondition: 'host 包含空白',
-                                expected: '校验 host',
-                                impact: '构造非法 URL',
-                                priorityHint: 'P2',
-                            },
-                        ],
-                        coverage: ['src/app.js'],
-                        limits: [],
-                    },
-                };
-            }
-            return {
+        let settings = {
+            ...DEFAULT_SETTINGS,
+            repoRoot: root,
+            owner: 'alice',
+            vcsType: 'git',
+            stageExecutors: [],
+        };
+        const api = new ReviewApi({
+            settings,
+            saveSettings: async (next) => {
+                settings = next;
+                return next;
+            },
+            statePath: path.join(stateDir, 'runtime-state.json'),
+            leaseFile: path.join(stateDir, 'leases.json'),
+            recoveryFile: path.join(stateDir, 'recovery.json'),
+            createAuditSession: async ({ onCreated }) => {
+                await onCreated?.('sess-log-1');
+                return { sessionId: 'sess-log-1' };
+            },
+            auditStageExecutor: async () => ({
                 ok: true,
                 executorUsed: 'dsh-subagent',
-                output: {
-                    results: [
-                        {
-                            subjectId: 'lead-port',
-                            verdict: 'confirmed',
-                            reason: 'parsePort 未校验 NaN',
-                            evidence: [
+                output: { leads: [], coverage: ['logged'], limits: [] },
+            }),
+        });
+        await api.init();
+        t.after(() => api.closeAudit());
+
+        const startRes = await api.invoke({
+            method: 'POST',
+            path: '/audit/session',
+            body: { targetPath: '.', note: '' },
+        });
+        assert.equal(startRes.status, 202, JSON.stringify(startRes.body));
+        const { jobId, sessionId } = startRes.body;
+
+        await api.runAuditStage(
+            sessionId,
+            'scan',
+            'dsh-subagent',
+            { taskScope: ['.'] },
+            new AbortController().signal,
+        );
+
+        const jobRes = await api.invoke({
+            method: 'GET',
+            path: `/jobs/${jobId}`,
+        });
+        assert.equal(jobRes.status, 200);
+        const log = jobRes.body.log ?? jobRes.body.job?.log ?? [];
+        assert.ok(log.some((line) => line.includes('[stage] 已启动可见审查会话 sess-log-1')));
+        assert.ok(log.some((line) => line.includes('[stage] 完成 scan-1')));
+    });
+
+    test('Batch 3 & 4：对象入参、expectationIndexes 强校验、双轨 evidence/artifacts、小批量 verify、死线收缩与重启持久态收尾', async (t) => {
+        const { root, baseRevision } = await createSampleRepo(t);
+        const stateDir = await mkdtemp(path.join(os.tmpdir(), 'dcr-state-persist-'));
+        t.after(() => rm(stateDir, { recursive: true, force: true }));
+        const auditId = '20261202-110001-dual';
+        const stateFile = path.join(stateDir, `audit-state-${auditId}.json`);
+
+        // 预置归档取证产物
+        const artifactRel = `.ai-review/audits/${auditId}/evidence/verify-proof.txt`;
+        await mkdir(path.dirname(path.join(root, artifactRel)), { recursive: true });
+        await writeFile(path.join(root, artifactRel), 'repro output ok\n', 'utf8');
+
+        const session = new AuditStageSession({
+            auditId,
+            root,
+            scope: '.',
+            baseRevision,
+            trigger: 'manual',
+            owner: 'alice',
+            note: '必须检查端口解析边界',
+            deadlineAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+            vcs: new GitAdapter(root),
+            store: new ReviewStore(root),
+            stageExecutors: [],
+            stateFilePath: stateFile,
+            executor: async (req) => {
+                if (req.stage === 'scan') {
+                    return {
+                        ok: true,
+                        executorUsed: 'dsh-subagent',
+                        output: {
+                            leads: [
                                 {
+                                    leadId: 'lead-port',
+                                    entry: 'parsePort',
                                     path: 'src/app.js',
                                     line: 2,
-                                    excerpt: 'return Number(raw);',
-                                    reason: '直接强制转换未判 NaN',
+                                    precondition: 'raw 为非数字',
+                                    expected: '返回错误',
+                                    impact: '返回 NaN 污染 URL',
+                                    priorityHint: 'P1',
                                 },
                                 {
-                                    path: artifactRel,
-                                    line: 1,
-                                    excerpt: 'repro output ok',
-                                    reason: '误放进 evidence 的归档路径应被拒绝',
-                                },
-                            ],
-                            artifacts: [
-                                { path: artifactRel, summary: '端口 NaN 复现输出' },
-                                {
-                                    path: `.ai-review/audits/${auditId}/evidence/missing.txt`,
-                                    summary: '不存在文件',
-                                },
-                            ],
-                        },
-                        {
-                            subjectId: 'lead-url',
-                            verdict: 'refuted',
-                            reason: '调用方已保证 host 合法',
-                            evidence: [
-                                {
+                                    leadId: 'lead-url',
+                                    entry: 'buildUrl',
                                     path: 'src/app.js',
                                     line: 5,
-                                    excerpt: 'return `http://${host}:${port}`;',
-                                    reason: '仅拼接已校验入参',
+                                    precondition: 'host 包含空白',
+                                    expected: '校验 host',
+                                    impact: '构造非法 URL',
+                                    priorityHint: 'P2',
                                 },
                             ],
-                            artifacts: [],
+                            coverage: ['src/app.js'],
+                            limits: [],
                         },
-                    ],
-                },
-            };
-        },
-    });
-
-    // 1. 注册工具测试：支持对象入参，不强制 JSON.stringify
-    const tools = new Map();
-    registerAuditStageTools(
-        {
-            register: (def) => {
-                tools.set(def.name, def);
-                return () => {};
+                    };
+                }
+                return {
+                    ok: true,
+                    executorUsed: 'dsh-subagent',
+                    output: {
+                        results: [
+                            {
+                                subjectId: 'lead-port',
+                                verdict: 'confirmed',
+                                reason: 'parsePort 未校验 NaN',
+                                evidence: [
+                                    {
+                                        path: 'src/app.js',
+                                        line: 2,
+                                        excerpt: 'return Number(raw);',
+                                        reason: '直接强制转换未判 NaN',
+                                    },
+                                    {
+                                        path: artifactRel,
+                                        line: 1,
+                                        excerpt: 'repro output ok',
+                                        reason: '误放进 evidence 的归档路径应被拒绝',
+                                    },
+                                ],
+                                artifacts: [
+                                    { path: artifactRel, summary: '端口 NaN 复现输出' },
+                                    {
+                                        path: `.ai-review/audits/${auditId}/evidence/missing.txt`,
+                                        summary: '不存在文件',
+                                    },
+                                ],
+                            },
+                            {
+                                subjectId: 'lead-url',
+                                verdict: 'refuted',
+                                reason: '调用方已保证 host 合法',
+                                evidence: [
+                                    {
+                                        path: 'src/app.js',
+                                        line: 5,
+                                        excerpt: 'return `http://${host}:${port}`;',
+                                        reason: '仅拼接已校验入参',
+                                    },
+                                ],
+                                artifacts: [],
+                            },
+                        ],
+                    },
+                };
             },
-        },
-        {
-            runAuditStage: (_sid, stage, runner, task, sig) =>
-                session.runStage(stage, runner, task, sig),
-            publishAuditStages: (_sid, pub, sig) => session.publish(pub, sig),
-            queryAuditHistory: () => session.queryHistory(),
-        },
-    );
-    const runTool = tools.get('runAuditStage');
-    const scanToolRaw = await runTool.execute(
-        {
-            stage: 'scan',
-            runner: 'dsh-subagent',
-            task: { taskScope: ['src/'], scenarios: ['边界检查'] },
-        },
-        { agent: { session: { id: 'sess-1' } }, signal: new AbortController().signal },
-    );
-    const scanToolRes = JSON.parse(scanToolRaw.json);
-    assert.equal(scanToolRes.ok, true);
-    assert.equal(scanToolRes.taskId, 'scan-1');
-    assert.equal(scanToolRes.leads.length, 2);
-    assert.equal(scanToolRes.leads[0].priorityHint, 'P1');
-    assert.equal(existsSync(stateFile), true);
-
-    // 2. expectationIndexes 传字符串直接抛错且不消耗 taskSeq
-    await assert.rejects(
-        () =>
-            session.runStage(
-                'verify',
-                'dsh-subagent',
-                { subjectId: 'lead-port', expectationIndexes: ['端口必须合法'] },
-                new AbortController().signal,
-            ),
-        /必须是非负整数下标/,
-    );
-
-    // 3. 小批量 verify：seq 应仍为 verify-2（未因参数报错空耗），且双轨校验生效
-    const batchRes = await session.runStage(
-        'verify',
-        'dsh-subagent',
-        {
-            items: [
-                { subjectId: 'lead-port', scenario: 'invalid_port', expectationIndexes: [0] },
-                { subjectId: 'lead-url', scenario: 'invalid_host', expectationIndexes: [] },
-            ],
-        },
-        new AbortController().signal,
-    );
-    assert.equal(batchRes.ok, true);
-    assert.equal(batchRes.taskId, 'verify-2');
-    assert.equal(batchRes.batch, true);
-    assert.equal(batchRes.independenceDegraded, true);
-    assert.equal(batchRes.results[0].verdict, 'confirmed');
-    assert.equal(batchRes.results[0].evidence.length, 1);
-    assert.equal(batchRes.results[0].evidenceErrors.length, 1);
-    assert.equal(batchRes.results[0].artifacts.length, 1);
-    assert.equal(batchRes.results[0].artifacts[0].path, artifactRel);
-    assert.equal(batchRes.results[0].artifactErrors.length, 1);
-    assert.equal(batchRes.results[1].verdict, 'refuted');
-
-    // 4. 模拟进程重启：新建 ReviewApi 与持久化租约（releasable，无 stageSeal），调 /audit/finalize 自动基于持久态收缩发布
-    const runtimeStateFile = path.join(stateDir, 'runtime-state.json');
-    await writeFile(
-        runtimeStateFile,
-        JSON.stringify({
-            leases: [
-                {
-                    auditId,
-                    root,
-                    targetPath: '',
-                    trigger: 'manual',
-                    baseRevision,
-                    owner: 'alice',
-                    createdAt: new Date().toISOString(),
-                    candidateIdsBefore: [],
-                    state: 'releasable',
-                },
-            ],
-        }),
-        'utf8',
-    );
-    let apiSettings = { ...DEFAULT_SETTINGS, repoRoot: root, owner: 'alice', vcsType: 'git' };
-    const api = new ReviewApi({
-        settings: apiSettings,
-        saveSettings: async (next) => {
-            apiSettings = next;
-            return next;
-        },
-        statePath: runtimeStateFile,
-    });
-    await api.init();
-    t.after(() => api.closeAudit());
-
-    const finRes = await api.invoke({
-        method: 'POST',
-        path: '/audit/finalize',
-        body: { auditId },
-    });
-    assert.equal(finRes.status, 202, JSON.stringify(finRes.body));
-    let job = finRes.body.job;
-    const deadline = Date.now() + 30_000;
-    while (job.status === 'running' && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 30));
-        const poll = await api.invoke({
-            method: 'GET',
-            path: `/jobs/${finRes.body.jobId}`,
         });
-        job = poll.body.job ?? poll.body;
-    }
-    assert.equal(job.status, 'succeeded', JSON.stringify(job));
-    assert.equal(job.result.status, 'COMMITTED', JSON.stringify(job.result));
-    assert.equal(job.result.issues.length, 1);
-    // 发布后已清理临时持久化阶段状态
-    assert.equal(existsSync(stateFile), false);
 
-    // 归档产物说明应写入最终 review.md
-    const issueId = job.result.issues[0];
-    const reviewMd = await readFile(path.join(root, '.ai-review', issueId, 'review.md'), 'utf8');
-    assert.match(reviewMd, /verify-proof\.txt/);
-});
-
-test('Batch 4：死线收缩阻断剩余不足 8 分钟时开启新 patch 子阶段', async (t) => {
-    const { root, baseRevision } = await createSampleRepo(t);
-    const session = new AuditStageSession({
-        auditId: '20261202-120001-cutoff',
-        root,
-        scope: '.',
-        baseRevision,
-        trigger: 'manual',
-        owner: 'alice',
-        note: '',
-        // 仅剩 3 分钟
-        deadlineAt: new Date(Date.now() + 3 * 60_000).toISOString(),
-        vcs: new GitAdapter(root),
-        store: new ReviewStore(root),
-        stageExecutors: [],
-        executor: async (req) => {
-            if (req.stage === 'scan') {
-                return {
-                    ok: true,
-                    executorUsed: 'dsh-subagent',
-                    output: {
-                        leads: [
-                            {
-                                leadId: 'lead-1',
-                                entry: 'parsePort',
-                                path: 'src/app.js',
-                                line: 2,
-                                precondition: 'raw 非法',
-                                expected: '报错',
-                                impact: 'NaN',
-                            },
-                        ],
-                        coverage: ['src/app.js'],
-                        limits: [],
-                    },
-                };
-            }
-            return {
-                ok: true,
-                executorUsed: 'dsh-subagent',
-                output: {
-                    verdict: 'confirmed',
-                    reason: 'parsePort 返回 NaN',
-                    evidence: [
-                        {
-                            path: 'src/app.js',
-                            line: 2,
-                            excerpt: 'return Number(raw);',
-                            reason: '无校验',
-                        },
-                    ],
-                },
-            };
-        },
-    });
-
-    const scanRes = await session.runStage(
-        'scan',
-        'dsh-subagent',
-        { taskScope: ['.'] },
-        new AbortController().signal,
-    );
-    assert.equal(scanRes.clock.shouldWrapUp, true);
-
-    await session.runStage(
-        'verify',
-        'dsh-subagent',
-        { subjectId: 'lead-1' },
-        new AbortController().signal,
-    );
-    const patchRes = await session.runStage(
-        'patch',
-        'dsh-subagent',
-        { subjectId: 'lead-1', allowedPaths: ['src/app.js'], gateCommands: ['node -v'] },
-        new AbortController().signal,
-    );
-    assert.equal(patchRes.ok, false);
-    assert.equal(patchRes.reason, 'timeout');
-    assert.match(patchRes.diagnostic, /死线收缩/);
-});
-
-test('冒烟与核查补齐：Codex 严格 Schema 转换、桌面宿主懒探测、audit-finalize 解除待恢复审查、syncError 与未核验兜底', async (t) => {
-    // 1. toCodexStrictSchema 递归补齐 additionalProperties:false 且所有可选键进入 required 并可空
-    const strict = toCodexStrictSchema({
-        type: 'object',
-        properties: {
-            leads: {
-                type: 'array',
-                items: {
-                    type: 'object',
-                    properties: {
-                        leadId: { type: 'string' },
-                        priorityHint: { type: 'string', enum: ['P0', 'P1'] },
-                    },
-                    required: ['leadId'],
+        // 1. 注册工具测试：支持对象入参，不强制 JSON.stringify
+        const tools = new Map();
+        registerAuditStageTools(
+            {
+                register: (def) => {
+                    tools.set(def.name, def);
+                    return () => {};
                 },
             },
-            artifacts: {
-                type: 'array',
-                items: {
-                    type: 'object',
-                    properties: { path: { type: 'string' } },
-                    required: ['path'],
-                },
+            {
+                runAuditStage: (_sid, stage, runner, task, sig) =>
+                    session.runStage(stage, runner, task, sig),
+                publishAuditStages: (_sid, pub, sig) => session.publish(pub, sig),
+                queryAuditHistory: () => session.queryHistory(),
             },
-        },
-        required: ['leads'],
-    });
-    assert.equal(strict.additionalProperties, false);
-    assert.deepEqual(strict.required, ['leads', 'artifacts']);
-    assert.ok(Array.isArray(strict.properties.artifacts.anyOf));
-    const itemSchema = strict.properties.leads.items;
-    assert.equal(itemSchema.additionalProperties, false);
-    assert.deepEqual(itemSchema.required, ['leadId', 'priorityHint']);
-    assert.ok(Array.isArray(itemSchema.properties.priorityHint.anyOf));
+        );
+        const runTool = tools.get('runAuditStage');
+        const scanToolRaw = await runTool.execute(
+            {
+                stage: 'scan',
+                runner: 'dsh-subagent',
+                task: { taskScope: ['src/'], scenarios: ['边界检查'] },
+            },
+            { agent: { session: { id: 'sess-1' } }, signal: new AbortController().signal },
+        );
+        const scanToolRes = JSON.parse(scanToolRaw.json);
+        assert.equal(scanToolRes.ok, true);
+        assert.equal(scanToolRes.taskId, 'scan-1');
+        assert.equal(scanToolRes.leads.length, 2);
+        assert.equal(scanToolRes.leads[0].priorityHint, 'P1');
+        assert.equal(existsSync(stateFile), true);
 
-    // 2. validateSnapshot 拒绝 auditLease.targetPath 路径穿越
-    assert.throws(
-        () =>
-            validateSnapshot({
-                projectId: 'proj-1',
-                bindingGeneration: 1,
-                projectConfigRevision: 1,
-                vcsSnapshot: 'git:master:abc1234',
-                snapshotSequence: 1,
-                collectedAt: '2026-12-02T00:00:00.000Z',
-                currentBase: 'abc1234',
-                counts: {
-                    open: 0,
-                    human_takeover: 0,
-                    rejected: 0,
-                    closed: 0,
-                },
-                queue: [],
-                audits: [],
-                findings: [],
-                errors: [],
-                auditLease: {
-                    auditId: '20261202-015057-repo',
-                    targetPath: '../outside',
-                    trigger: 'manual',
-                    baseRevision: 'abc1234',
-                    owner: 'alice',
-                    createdAt: '2026-12-02T00:00:00.000Z',
-                    state: 'active',
-                },
+        // 2. expectationIndexes 传字符串直接抛错且不消耗 taskSeq
+        await assert.rejects(
+            () =>
+                session.runStage(
+                    'verify',
+                    'dsh-subagent',
+                    { subjectId: 'lead-port', expectationIndexes: ['端口必须合法'] },
+                    new AbortController().signal,
+                ),
+            /必须是非负整数下标/,
+        );
+
+        // 3. 小批量 verify：seq 应仍为 verify-2（未因参数报错空耗），且双轨校验生效
+        const batchRes = await session.runStage(
+            'verify',
+            'dsh-subagent',
+            {
+                items: [
+                    { subjectId: 'lead-port', scenario: 'invalid_port', expectationIndexes: [0] },
+                    { subjectId: 'lead-url', scenario: 'invalid_host', expectationIndexes: [] },
+                ],
+            },
+            new AbortController().signal,
+        );
+        assert.equal(batchRes.ok, true);
+        assert.equal(batchRes.taskId, 'verify-2');
+        assert.equal(batchRes.batch, true);
+        assert.equal(batchRes.independenceDegraded, true);
+        assert.equal(batchRes.results[0].verdict, 'confirmed');
+        assert.equal(batchRes.results[0].evidence.length, 1);
+        assert.equal(batchRes.results[0].evidenceErrors.length, 1);
+        assert.equal(batchRes.results[0].artifacts.length, 1);
+        assert.equal(batchRes.results[0].artifacts[0].path, artifactRel);
+        assert.equal(batchRes.results[0].artifactErrors.length, 1);
+        assert.equal(batchRes.results[1].verdict, 'refuted');
+
+        // 4. 模拟进程重启：新建 ReviewApi 与持久化租约（releasable，无 stageSeal），调 /audit/finalize 自动基于持久态收缩发布
+        const runtimeStateFile = path.join(stateDir, 'runtime-state.json');
+        await writeFile(
+            runtimeStateFile,
+            JSON.stringify({
+                leases: [
+                    {
+                        auditId,
+                        root,
+                        targetPath: '',
+                        trigger: 'manual',
+                        baseRevision,
+                        owner: 'alice',
+                        createdAt: new Date().toISOString(),
+                        candidateIdsBefore: [],
+                        state: 'releasable',
+                    },
+                ],
             }),
-        /auditLease\.targetPath/,
-    );
+            'utf8',
+        );
+        let apiSettings = { ...DEFAULT_SETTINGS, repoRoot: root, owner: 'alice', vcsType: 'git' };
+        const api = new ReviewApi({
+            settings: apiSettings,
+            saveSettings: async (next) => {
+                apiSettings = next;
+                return next;
+            },
+            statePath: runtimeStateFile,
+        });
+        await api.init();
+        t.after(() => api.closeAudit());
 
-    // 3. hasHostSubagent 懒探测 + queryHistory 返回 clock + publish 自动追加未核验线索 + artifacts:null 兼容
-    const { root, baseRevision } = await createSampleRepo(t);
-    let hostReady = false;
-    const session = new AuditStageSession({
-        auditId: '20261202-150001-lazy',
-        root,
-        scope: '.',
-        baseRevision,
-        trigger: 'manual',
-        owner: 'alice',
-        note: '',
-        deadlineAt: new Date(Date.now() + 60 * 60_000).toISOString(),
-        vcs: new GitAdapter(root),
-        store: new ReviewStore(root),
-        stageExecutors: [],
-        dshCommand: 'nonexistent-dsh-bin-xyz',
-        hasHostSubagent: () => hostReady,
-        hostSubagent: async () => ({
-            ok: true,
-            executorUsed: 'dsh-subagent',
-            output: { leads: [], coverage: ['ok'], limits: [] },
-        }),
-        executor: async (req) => {
-            if (req.stage === 'scan') {
-                assert.equal(typeof req.hostSubagent, 'function');
+        const finRes = await api.invoke({
+            method: 'POST',
+            path: '/audit/finalize',
+            body: { auditId },
+        });
+        assert.equal(finRes.status, 202, JSON.stringify(finRes.body));
+        let job = finRes.body.job;
+        const deadline = Date.now() + 30_000;
+        while (job.status === 'running' && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 30));
+            const poll = await api.invoke({
+                method: 'GET',
+                path: `/jobs/${finRes.body.jobId}`,
+            });
+            job = poll.body.job ?? poll.body;
+        }
+        assert.equal(job.status, 'succeeded', JSON.stringify(job));
+        assert.equal(job.result.status, 'COMMITTED', JSON.stringify(job.result));
+        assert.equal(job.result.issues.length, 1);
+        // 发布后已清理临时持久化阶段状态
+        assert.equal(existsSync(stateFile), false);
+
+        // 归档产物说明应写入最终 review.md
+        const issueId = job.result.issues[0];
+        const reviewMd = await readFile(
+            path.join(root, '.ai-review', issueId, 'review.md'),
+            'utf8',
+        );
+        assert.match(reviewMd, /verify-proof\.txt/);
+    });
+
+    test('Batch 4：死线收缩阻断剩余不足 8 分钟时开启新 patch 子阶段', async (t) => {
+        const { root, baseRevision } = await createSampleRepo(t);
+        const session = new AuditStageSession({
+            auditId: '20261202-120001-cutoff',
+            root,
+            scope: '.',
+            baseRevision,
+            trigger: 'manual',
+            owner: 'alice',
+            note: '',
+            // 仅剩 3 分钟
+            deadlineAt: new Date(Date.now() + 3 * 60_000).toISOString(),
+            vcs: new GitAdapter(root),
+            store: new ReviewStore(root),
+            stageExecutors: [],
+            executor: async (req) => {
+                if (req.stage === 'scan') {
+                    return {
+                        ok: true,
+                        executorUsed: 'dsh-subagent',
+                        output: {
+                            leads: [
+                                {
+                                    leadId: 'lead-1',
+                                    entry: 'parsePort',
+                                    path: 'src/app.js',
+                                    line: 2,
+                                    precondition: 'raw 非法',
+                                    expected: '报错',
+                                    impact: 'NaN',
+                                },
+                            ],
+                            coverage: ['src/app.js'],
+                            limits: [],
+                        },
+                    };
+                }
                 return {
                     ok: true,
                     executorUsed: 'dsh-subagent',
                     output: {
-                        leads: [
+                        verdict: 'confirmed',
+                        reason: 'parsePort 返回 NaN',
+                        evidence: [
                             {
-                                leadId: 'l-verified',
-                                entry: 'parsePort',
                                 path: 'src/app.js',
                                 line: 2,
-                                precondition: 'raw 非数字',
-                                expected: '报错',
-                                impact: 'NaN',
-                            },
-                            {
-                                leadId: 'l-unverified',
-                                entry: 'buildUrl',
-                                path: 'src/app.js',
-                                line: 5,
-                                precondition: 'host 非法',
-                                expected: '校验',
-                                impact: '非法 URL',
+                                excerpt: 'return Number(raw);',
+                                reason: '无校验',
                             },
                         ],
-                        coverage: ['src/app.js'],
-                        limits: [],
                     },
                 };
-            }
-            return {
+            },
+        });
+
+        const scanRes = await session.runStage(
+            'scan',
+            'dsh-subagent',
+            { taskScope: ['.'] },
+            new AbortController().signal,
+        );
+        assert.equal(scanRes.clock.shouldWrapUp, true);
+
+        await session.runStage(
+            'verify',
+            'dsh-subagent',
+            { subjectId: 'lead-1' },
+            new AbortController().signal,
+        );
+        const patchRes = await session.runStage(
+            'patch',
+            'dsh-subagent',
+            { subjectId: 'lead-1', allowedPaths: ['src/app.js'], gateCommands: ['node -v'] },
+            new AbortController().signal,
+        );
+        assert.equal(patchRes.ok, false);
+        assert.equal(patchRes.reason, 'timeout');
+        assert.match(patchRes.diagnostic, /死线收缩/);
+    });
+
+    test('冒烟与核查补齐：Codex 严格 Schema 转换、桌面宿主懒探测、audit-finalize 解除待恢复审查、syncError 与未核验兜底', async (t) => {
+        // 1. toCodexStrictSchema 递归补齐 additionalProperties:false 且所有可选键进入 required 并可空
+        const strict = toCodexStrictSchema({
+            type: 'object',
+            properties: {
+                leads: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            leadId: { type: 'string' },
+                            priorityHint: { type: 'string', enum: ['P0', 'P1'] },
+                        },
+                        required: ['leadId'],
+                    },
+                },
+                artifacts: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        properties: { path: { type: 'string' } },
+                        required: ['path'],
+                    },
+                },
+            },
+            required: ['leads'],
+        });
+        assert.equal(strict.additionalProperties, false);
+        assert.deepEqual(strict.required, ['leads', 'artifacts']);
+        assert.ok(Array.isArray(strict.properties.artifacts.anyOf));
+        const itemSchema = strict.properties.leads.items;
+        assert.equal(itemSchema.additionalProperties, false);
+        assert.deepEqual(itemSchema.required, ['leadId', 'priorityHint']);
+        assert.ok(Array.isArray(itemSchema.properties.priorityHint.anyOf));
+
+        // 2. validateSnapshot 拒绝 auditLease.targetPath 路径穿越
+        assert.throws(
+            () =>
+                validateSnapshot({
+                    projectId: 'proj-1',
+                    bindingGeneration: 1,
+                    projectConfigRevision: 1,
+                    vcsSnapshot: 'git:master:abc1234',
+                    snapshotSequence: 1,
+                    collectedAt: '2026-12-02T00:00:00.000Z',
+                    currentBase: 'abc1234',
+                    counts: {
+                        open: 0,
+                        human_takeover: 0,
+                        rejected: 0,
+                        closed: 0,
+                    },
+                    queue: [],
+                    audits: [],
+                    findings: [],
+                    errors: [],
+                    auditLease: {
+                        auditId: '20261202-015057-repo',
+                        targetPath: '../outside',
+                        trigger: 'manual',
+                        baseRevision: 'abc1234',
+                        owner: 'alice',
+                        createdAt: '2026-12-02T00:00:00.000Z',
+                        state: 'active',
+                    },
+                }),
+            /auditLease\.targetPath/,
+        );
+
+        // 3. hasHostSubagent 懒探测 + queryHistory 返回 clock + publish 自动追加未核验线索 + artifacts:null 兼容
+        const { root, baseRevision } = await createSampleRepo(t);
+        let hostReady = false;
+        const session = new AuditStageSession({
+            auditId: '20261202-150001-lazy',
+            root,
+            scope: '.',
+            baseRevision,
+            trigger: 'manual',
+            owner: 'alice',
+            note: '',
+            deadlineAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+            vcs: new GitAdapter(root),
+            store: new ReviewStore(root),
+            stageExecutors: [],
+            dshCommand: 'nonexistent-dsh-bin-xyz',
+            hasHostSubagent: () => hostReady,
+            hostSubagent: async () => ({
                 ok: true,
                 executorUsed: 'dsh-subagent',
-                output: {
-                    verdict: 'confirmed',
-                    reason: 'parsePort 未判 NaN',
-                    evidence: [
-                        {
-                            path: 'src/app.js',
-                            line: 2,
-                            excerpt: 'return Number(raw);',
-                            reason: '无校验',
+                output: { leads: [], coverage: ['ok'], limits: [] },
+            }),
+            executor: async (req) => {
+                if (req.stage === 'scan') {
+                    assert.equal(typeof req.hostSubagent, 'function');
+                    return {
+                        ok: true,
+                        executorUsed: 'dsh-subagent',
+                        output: {
+                            leads: [
+                                {
+                                    leadId: 'l-verified',
+                                    entry: 'parsePort',
+                                    path: 'src/app.js',
+                                    line: 2,
+                                    precondition: 'raw 非数字',
+                                    expected: '报错',
+                                    impact: 'NaN',
+                                },
+                                {
+                                    leadId: 'l-unverified',
+                                    entry: 'buildUrl',
+                                    path: 'src/app.js',
+                                    line: 5,
+                                    precondition: 'host 非法',
+                                    expected: '校验',
+                                    impact: '非法 URL',
+                                },
+                            ],
+                            coverage: ['src/app.js'],
+                            limits: [],
                         },
-                    ],
-                    artifacts: null,
-                },
-            };
-        },
-    });
-    const promptBefore = await session.buildOrchestratorPrompt('session');
-    assert.match(promptBefore, /"stageFallbackPolicy": "on_failure"/);
-    assert.doesNotMatch(promptBefore, /"availableRunners": \[\s*"dsh-subagent"\s*\]/);
-    hostReady = true;
-    const promptAfter = await session.buildOrchestratorPrompt('session');
-    assert.match(promptAfter, /"availableRunners": \[\s*"dsh-subagent"\s*\]/);
-
-    const hist = await session.queryHistory();
-    assert.equal(typeof hist.clock?.remainingMinutes, 'number');
-
-    await session.runStage(
-        'scan',
-        'dsh-subagent',
-        { taskScope: ['.'] },
-        new AbortController().signal,
-    );
-    const ver = await session.runStage(
-        'verify',
-        'dsh-subagent',
-        { subjectId: 'l-verified' },
-        new AbortController().signal,
-    );
-    assert.equal(ver.verdict, 'confirmed');
-    assert.deepEqual(ver.artifacts, []);
-    assert.deepEqual(ver.artifactErrors, []);
-
-    const pub = await session.publish(
-        {
-            findings: [
-                {
-                    subjectId: 'l-verified',
-                    findingId: 'port-nan-check',
-                    kind: 'confirm',
-                    priority: 'P2',
-                    title: 'src: parsePort 缺少 NaN 校验',
-                    repairPlan: '增加 Number.isFinite 校验',
-                },
-            ],
-            coverage: ['已覆盖 src/app.js'],
-            requirements: [],
-            history: [],
-        },
-        new AbortController().signal,
-    );
-    assert.equal(pub.ok, true);
-    const auditMd = await readFile(path.join(root, pub.reportPath), 'utf8');
-    assert.match(auditMd, /未完成独立复核的悬置线索.*l-unverified/);
-
-    // 4. 中央侧：存在 recovery_required audit 指令时放行 audit-finalize，落地提交后自动收束原中断 audit，并支持非阻塞 syncError 展示
-    const { app, headers } = await setupCentral(t);
-    const node = await registerNode(app, 'node-fin', 'ws-fin');
-    const project = await bindProject(app, headers, node, 'finalize-recovery-proj');
-
-    // 先上报非阻塞 snapshotErrors
-    const pollErr = await app.inject({
-        method: 'POST',
-        url: '/node-api/v1/commands/poll',
-        headers: node.headers,
-        payload: {
-            instanceId: node.instanceId,
-            snapshotErrors: [{ projectId: project.projectId, message: '测试快照报错诊断' }],
-        },
-    });
-    assert.equal(pollErr.statusCode, 200);
-    const projView = await app.inject({
-        method: 'GET',
-        url: `/api/v1/projects/${project.projectId}`,
-        headers,
-    });
-    assert.equal(projView.json().syncError, '测试快照报错诊断');
-
-    // 制造一条 recovery_required 的 audit 指令
-    const cAudit = await app.inject({
-        method: 'POST',
-        url: `/api/v1/projects/${project.projectId}/commands`,
-        headers,
-        payload: {
-            operation: 'audit',
-            payload: { targetPath: '.', note: '' },
-            idempotencyKey: 'aud-1',
-        },
-    });
-    assert.equal(cAudit.statusCode, 202);
-    const auditCmdId = cAudit.json().command.commandId;
-    await app.inject({
-        method: 'POST',
-        url: '/node-api/v1/commands/poll',
-        headers: node.headers,
-        payload: { instanceId: node.instanceId },
-    });
-    await app.inject({
-        method: 'POST',
-        url: `/node-api/v1/commands/${auditCmdId}/ack`,
-        headers: node.headers,
-        payload: { instanceId: node.instanceId },
-    });
-    await app.inject({
-        method: 'POST',
-        url: '/node-api/v1/events',
-        headers: node.headers,
-        payload: {
-            instanceId: node.instanceId,
-            events: [
-                {
-                    commandId: auditCmdId,
-                    sequence: 1,
-                    type: 'recovery_required',
-                    result: {
-                        outcome: {
-                            status: 'RECOVERY_REQUIRED',
-                            reason: 'SYNC_STATE_UNKNOWN',
-                            auditId: '20261202-150002-repo',
-                        },
-                        delivery: { state: 'not_required' },
-                    },
-                },
-            ],
-        },
-    });
-
-    // 普通写操作仍被 409 阻塞，但 audit-finalize 应被放行
-    const blockedSync = await app.inject({
-        method: 'POST',
-        url: `/api/v1/projects/${project.projectId}/commands`,
-        headers,
-        payload: { operation: 'sync', payload: {}, idempotencyKey: 'sync-blocked' },
-    });
-    assert.equal(blockedSync.statusCode, 409);
-
-    const cFin = await app.inject({
-        method: 'POST',
-        url: `/api/v1/projects/${project.projectId}/commands`,
-        headers,
-        payload: {
-            operation: 'audit-finalize',
-            payload: { auditId: '20261202-150002-repo' },
-            idempotencyKey: 'fin-1',
-        },
-    });
-    assert.equal(cFin.statusCode, 202, cFin.body);
-    const finCmdId = cFin.json().command.commandId;
-    await app.inject({
-        method: 'POST',
-        url: '/node-api/v1/commands/poll',
-        headers: node.headers,
-        payload: { instanceId: node.instanceId },
-    });
-    await app.inject({
-        method: 'POST',
-        url: `/node-api/v1/commands/${finCmdId}/ack`,
-        headers: node.headers,
-        payload: { instanceId: node.instanceId },
-    });
-    await app.inject({
-        method: 'POST',
-        url: '/node-api/v1/events',
-        headers: node.headers,
-        payload: {
-            instanceId: node.instanceId,
-            events: [
-                {
-                    commandId: finCmdId,
-                    sequence: 1,
-                    type: 'result',
-                    result: {
-                        outcome: {
-                            status: 'COMMITTED',
-                            commitRevision: 'abc1234',
-                            auditId: '20261202-150002-repo',
-                        },
-                        delivery: { state: 'delivered', commitRevision: 'abc1234' },
-                    },
-                },
-            ],
-        },
-    });
-
-    // 原 recovery_required 的 audit 指令应已自动收束为 completed，项目恢复无阻塞
-    const oldAuditRes = await app.inject({
-        method: 'GET',
-        url: `/api/v1/commands/${auditCmdId}`,
-        headers,
-    });
-    assert.equal(oldAuditRes.statusCode, 200, oldAuditRes.body);
-    assert.equal(oldAuditRes.json().command.state, 'completed');
-});
-
-test('自检样本与 dsh-subagent 状态：末行使用硬编码敏感令牌，运行期核验失败标记为 degraded 而非 unavailable', async () => {
-    let observedTailLine = '';
-    let observedVerifyPrompt = '';
-    const res = await runAuditSelfTest({
-        stageExecutors: [],
-        dshCommand: 'nonexistent-dsh-bin-xyz',
-        hasHostSubagent: () => true,
-        signal: new AbortController().signal,
-        log() {},
-        executor: async ({ stage, cwd, prompt }) => {
-            const lines = (await readFile(path.join(cwd, 'large-sample.txt'), 'utf8'))
-                .trimEnd()
-                .split('\n');
-            observedTailLine = lines[lines.length - 1] ?? '';
-            if (stage === 'scan') {
+                    };
+                }
                 return {
                     ok: true,
                     executorUsed: 'dsh-subagent',
                     output: {
-                        leads: [
+                        verdict: 'confirmed',
+                        reason: 'parsePort 未判 NaN',
+                        evidence: [
                             {
-                                leadId: 'selftest-tail',
-                                entry: 'large-sample.txt',
+                                path: 'src/app.js',
+                                line: 2,
+                                excerpt: 'return Number(raw);',
+                                reason: '无校验',
+                            },
+                        ],
+                        artifacts: null,
+                    },
+                };
+            },
+        });
+        const promptBefore = await session.buildOrchestratorPrompt('session');
+        assert.match(promptBefore, /"stageFallbackPolicy": "on_failure"/);
+        assert.doesNotMatch(promptBefore, /"availableRunners": \[\s*"dsh-subagent"\s*\]/);
+        hostReady = true;
+        const promptAfter = await session.buildOrchestratorPrompt('session');
+        assert.match(promptAfter, /"availableRunners": \[\s*"dsh-subagent"\s*\]/);
+
+        const hist = await session.queryHistory();
+        assert.equal(typeof hist.clock?.remainingMinutes, 'number');
+
+        await session.runStage(
+            'scan',
+            'dsh-subagent',
+            { taskScope: ['.'] },
+            new AbortController().signal,
+        );
+        const ver = await session.runStage(
+            'verify',
+            'dsh-subagent',
+            { subjectId: 'l-verified' },
+            new AbortController().signal,
+        );
+        assert.equal(ver.verdict, 'confirmed');
+        assert.deepEqual(ver.artifacts, []);
+        assert.deepEqual(ver.artifactErrors, []);
+
+        const pub = await session.publish(
+            {
+                findings: [
+                    {
+                        subjectId: 'l-verified',
+                        findingId: 'port-nan-check',
+                        kind: 'confirm',
+                        priority: 'P2',
+                        title: 'src: parsePort 缺少 NaN 校验',
+                        repairPlan: '增加 Number.isFinite 校验',
+                    },
+                ],
+                coverage: ['已覆盖 src/app.js'],
+                requirements: [],
+                history: [],
+            },
+            new AbortController().signal,
+        );
+        assert.equal(pub.ok, true);
+        const auditMd = await readFile(path.join(root, pub.reportPath), 'utf8');
+        assert.match(auditMd, /未完成独立复核的悬置线索.*l-unverified/);
+
+        // 4. 中央侧：存在 recovery_required audit 指令时放行 audit-finalize，落地提交后自动收束原中断 audit，并支持非阻塞 syncError 展示
+        const { app, headers } = await setupCentral(t);
+        const node = await registerNode(app, 'node-fin', 'ws-fin');
+        const project = await bindProject(app, headers, node, 'finalize-recovery-proj');
+
+        // 先上报非阻塞 snapshotErrors
+        const pollErr = await app.inject({
+            method: 'POST',
+            url: '/node-api/v1/commands/poll',
+            headers: node.headers,
+            payload: {
+                instanceId: node.instanceId,
+                snapshotErrors: [{ projectId: project.projectId, message: '测试快照报错诊断' }],
+            },
+        });
+        assert.equal(pollErr.statusCode, 200);
+        const projView = await app.inject({
+            method: 'GET',
+            url: `/api/v1/projects/${project.projectId}`,
+            headers,
+        });
+        assert.equal(projView.json().syncError, '测试快照报错诊断');
+
+        // 制造一条 recovery_required 的 audit 指令
+        const cAudit = await app.inject({
+            method: 'POST',
+            url: `/api/v1/projects/${project.projectId}/commands`,
+            headers,
+            payload: {
+                operation: 'audit',
+                payload: { targetPath: '.', note: '' },
+                idempotencyKey: 'aud-1',
+            },
+        });
+        assert.equal(cAudit.statusCode, 202);
+        const auditCmdId = cAudit.json().command.commandId;
+        await app.inject({
+            method: 'POST',
+            url: '/node-api/v1/commands/poll',
+            headers: node.headers,
+            payload: { instanceId: node.instanceId },
+        });
+        await app.inject({
+            method: 'POST',
+            url: `/node-api/v1/commands/${auditCmdId}/ack`,
+            headers: node.headers,
+            payload: { instanceId: node.instanceId },
+        });
+        await app.inject({
+            method: 'POST',
+            url: '/node-api/v1/events',
+            headers: node.headers,
+            payload: {
+                instanceId: node.instanceId,
+                events: [
+                    {
+                        commandId: auditCmdId,
+                        sequence: 1,
+                        type: 'recovery_required',
+                        result: {
+                            outcome: {
+                                status: 'RECOVERY_REQUIRED',
+                                reason: 'SYNC_STATE_UNKNOWN',
+                                auditId: '20261202-150002-repo',
+                            },
+                            delivery: { state: 'not_required' },
+                        },
+                    },
+                ],
+            },
+        });
+
+        // 普通写操作仍被 409 阻塞，但 audit-finalize 应被放行
+        const blockedSync = await app.inject({
+            method: 'POST',
+            url: `/api/v1/projects/${project.projectId}/commands`,
+            headers,
+            payload: { operation: 'sync', payload: {}, idempotencyKey: 'sync-blocked' },
+        });
+        assert.equal(blockedSync.statusCode, 409);
+
+        const cFin = await app.inject({
+            method: 'POST',
+            url: `/api/v1/projects/${project.projectId}/commands`,
+            headers,
+            payload: {
+                operation: 'audit-finalize',
+                payload: { auditId: '20261202-150002-repo' },
+                idempotencyKey: 'fin-1',
+            },
+        });
+        assert.equal(cFin.statusCode, 202, cFin.body);
+        const finCmdId = cFin.json().command.commandId;
+        await app.inject({
+            method: 'POST',
+            url: '/node-api/v1/commands/poll',
+            headers: node.headers,
+            payload: { instanceId: node.instanceId },
+        });
+        await app.inject({
+            method: 'POST',
+            url: `/node-api/v1/commands/${finCmdId}/ack`,
+            headers: node.headers,
+            payload: { instanceId: node.instanceId },
+        });
+        await app.inject({
+            method: 'POST',
+            url: '/node-api/v1/events',
+            headers: node.headers,
+            payload: {
+                instanceId: node.instanceId,
+                events: [
+                    {
+                        commandId: finCmdId,
+                        sequence: 1,
+                        type: 'result',
+                        result: {
+                            outcome: {
+                                status: 'COMMITTED',
+                                commitRevision: 'abc1234',
+                                auditId: '20261202-150002-repo',
+                            },
+                            delivery: { state: 'delivered', commitRevision: 'abc1234' },
+                        },
+                    },
+                ],
+            },
+        });
+
+        // 原 recovery_required 的 audit 指令应已自动收束为 completed，项目恢复无阻塞
+        const oldAuditRes = await app.inject({
+            method: 'GET',
+            url: `/api/v1/commands/${auditCmdId}`,
+            headers,
+        });
+        assert.equal(oldAuditRes.statusCode, 200, oldAuditRes.body);
+        assert.equal(oldAuditRes.json().command.state, 'completed');
+    });
+
+    test('自检样本与 dsh-subagent 状态：末行使用硬编码敏感令牌，运行期核验失败标记为 degraded 而非 unavailable', async () => {
+        let observedTailLine = '';
+        let observedVerifyPrompt = '';
+        const res = await runAuditSelfTest({
+            stageExecutors: [],
+            dshCommand: 'nonexistent-dsh-bin-xyz',
+            hasHostSubagent: () => true,
+            signal: new AbortController().signal,
+            log() {},
+            executor: async ({ stage, cwd, prompt }) => {
+                const lines = (await readFile(path.join(cwd, 'large-sample.txt'), 'utf8'))
+                    .trimEnd()
+                    .split('\n');
+                observedTailLine = lines[lines.length - 1] ?? '';
+                if (stage === 'scan') {
+                    return {
+                        ok: true,
+                        executorUsed: 'dsh-subagent',
+                        output: {
+                            leads: [
+                                {
+                                    leadId: 'selftest-tail',
+                                    entry: 'large-sample.txt',
+                                    path: 'large-sample.txt',
+                                    line: lines.length,
+                                    precondition: 'tail',
+                                    expected: observedTailLine,
+                                    impact: observedTailLine,
+                                },
+                            ],
+                            coverage: ['large-sample.txt'],
+                            limits: [],
+                        },
+                    };
+                }
+                observedVerifyPrompt = prompt;
+                return {
+                    ok: true,
+                    executorUsed: 'dsh-subagent',
+                    output: {
+                        verdict: 'rejected',
+                        reason: '模拟模型否定',
+                        evidence: [
+                            {
                                 path: 'large-sample.txt',
                                 line: lines.length,
-                                precondition: 'tail',
-                                expected: observedTailLine,
-                                impact: observedTailLine,
+                                excerpt: observedTailLine,
+                                reason: '末行',
                             },
                         ],
-                        coverage: ['large-sample.txt'],
-                        limits: [],
                     },
                 };
-            }
-            observedVerifyPrompt = prompt;
-            return {
-                ok: true,
-                executorUsed: 'dsh-subagent',
-                output: {
-                    verdict: 'rejected',
-                    reason: '模拟模型否定',
-                    evidence: [
-                        {
-                            path: 'large-sample.txt',
-                            line: lines.length,
-                            excerpt: observedTailLine,
-                            reason: '末行',
-                        },
-                    ],
-                },
-            };
-        },
+            },
+        });
+        assert.match(observedTailLine, /HARDCODED_SELF_TEST_SECRET = "SELFTEST-TAIL-[a-f0-9]+"/);
+        assert.match(observedVerifyPrompt, /verdict=\\"confirmed\\"/);
+        assert.equal(res.status, 'ABORTED');
+        const subagent = res.executors.find((e) => e.name === 'dsh-subagent');
+        assert.equal(subagent?.status, 'degraded');
+        assert.equal(subagent?.tested, true);
+        assert.equal(subagent?.passed, false);
     });
-    assert.match(observedTailLine, /HARDCODED_SELF_TEST_SECRET = "SELFTEST-TAIL-[a-f0-9]+"/);
-    assert.match(observedVerifyPrompt, /verdict=\\"confirmed\\"/);
-    assert.equal(res.status, 'ABORTED');
-    const subagent = res.executors.find((e) => e.name === 'dsh-subagent');
-    assert.equal(subagent?.status, 'degraded');
-    assert.equal(subagent?.tested, true);
-    assert.equal(subagent?.passed, false);
-});
 
-test('ManagedNode：长审查期间保活只读快照（写操作仍暂停快照），且高频日志自动批量合并上报', async (t) => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'dcr-node-batch-'));
-    const journal = new ManagedJournal(path.join(dir, 'journal.sqlite'));
+    test('ManagedNode：长审查期间保活只读快照（写操作仍暂停快照），且高频日志自动批量合并上报', async (t) => {
+        const dir = await mkdtemp(path.join(os.tmpdir(), 'dcr-node-batch-'));
+        const journal = new ManagedJournal(path.join(dir, 'journal.sqlite'));
 
-    let nowMs = Date.parse('2026-12-02T08:00:00.000Z');
-    let snapshotCount = 0;
-    const emittedEvents = [];
-    let releaseAudit;
-    const auditHold = new Promise((resolve) => {
-        releaseAudit = resolve;
-    });
-    let releaseApprove;
-    const approveHold = new Promise((resolve) => {
-        releaseApprove = resolve;
-    });
-    let pollStep = 0;
+        let nowMs = Date.parse('2026-12-02T08:00:00.000Z');
+        let snapshotCount = 0;
+        const emittedEvents = [];
+        let releaseAudit;
+        const auditHold = new Promise((resolve) => {
+            releaseAudit = resolve;
+        });
+        let releaseApprove;
+        const approveHold = new Promise((resolve) => {
+            releaseApprove = resolve;
+        });
+        let pollStep = 0;
 
-    const project = {
-        projectId: 'proj-live',
-        nodeId: 'node-live',
-        workspaceId: 'ws-live',
-        name: 'demo',
-        vcsType: 'git',
-        target: 'main',
-        enabled: true,
-        bindingGeneration: 1,
-        projectConfigRevision: 1,
-    };
-
-    const node = new ManagedNode({
-        config: {
-            centerUrl: 'http://127.0.0.1:49999',
+        const project = {
+            projectId: 'proj-live',
             nodeId: 'node-live',
-            instanceId: 'inst-live',
-            token: 'tok-live',
-            workspaces: [
-                {
-                    workspaceId: 'ws-live',
-                    label: 'demo',
-                    vcsType: 'git',
-                    target: 'main',
-                    auditSelfTest: true,
-                },
-            ],
-        },
-        journal,
-        clock: () => new Date(nowMs),
-        snapshot: async () => {
-            snapshotCount += 1;
-            return {
-                vcsSnapshot: 'git:main:abc',
-                currentBase: 'abc',
-                counts: {},
-                queue: [],
-                findings: [],
-                audits: [],
-                errors: [],
-            };
-        },
-        read: async () => ({
-            queryId: 'q',
-            vcsSnapshot: 'git:main:abc',
-            status: 'ready',
-            data: {},
-        }),
-        execute: async (command, _signal, progress) => {
-            if (command.operation === 'audit') {
-                for (let i = 0; i < 250; i += 1) {
-                    progress(`line-${i}`);
-                }
-                await auditHold;
+            workspaceId: 'ws-live',
+            name: 'demo',
+            vcsType: 'git',
+            target: 'main',
+            enabled: true,
+            bindingGeneration: 1,
+            projectConfigRevision: 1,
+        };
+
+        const node = new ManagedNode({
+            config: {
+                centerUrl: 'http://127.0.0.1:49999',
+                nodeId: 'node-live',
+                instanceId: 'inst-live',
+                token: 'tok-live',
+                workspaces: [
+                    {
+                        workspaceId: 'ws-live',
+                        label: 'demo',
+                        vcsType: 'git',
+                        target: 'main',
+                        auditSelfTest: true,
+                    },
+                ],
+            },
+            journal,
+            clock: () => new Date(nowMs),
+            snapshot: async () => {
+                snapshotCount += 1;
                 return {
-                    outcome: { status: 'COMMITTED', commitRevision: 'abc' },
-                    delivery: { state: 'not_required' },
+                    vcsSnapshot: 'git:main:abc',
+                    currentBase: 'abc',
+                    counts: {},
+                    queue: [],
+                    findings: [],
+                    audits: [],
+                    errors: [],
                 };
-            }
-            await approveHold;
-            return {
-                outcome: { status: 'COMMITTED', commitRevision: 'def' },
-                delivery: { state: 'delivered', commitRevision: 'def' },
-            };
-        },
-        fetch: async (url, init) => {
-            const pathname = new URL(url).pathname;
-            const body = init?.body ? JSON.parse(String(init.body)) : {};
-            if (pathname === '/node-api/v1/register') {
-                return new Response(JSON.stringify({ ok: true }), { status: 200 });
-            }
-            if (pathname === '/node-api/v1/commands/poll') {
-                pollStep += 1;
-                const commands =
-                    pollStep === 1
-                        ? [
-                              {
-                                  commandId: 'cmd-audit-1',
-                                  requestHash: 'a'.repeat(64),
-                                  projectId: project.projectId,
-                                  nodeId: project.nodeId,
-                                  bindingGeneration: 1,
-                                  projectConfigRevision: 1,
-                                  actor: { userId: 'u1', reviewIdentity: 'alice' },
-                                  operation: 'audit',
-                                  payload: { targetPath: '.' },
-                                  createdAt: new Date(nowMs).toISOString(),
-                              },
-                          ]
-                        : pollStep === 4
-                          ? [
-                                {
-                                    commandId: 'cmd-approve-1',
-                                    requestHash: 'b'.repeat(64),
-                                    projectId: project.projectId,
-                                    nodeId: project.nodeId,
-                                    bindingGeneration: 1,
-                                    projectConfigRevision: 1,
-                                    actor: { userId: 'u1', reviewIdentity: 'alice' },
-                                    operation: 'sync',
-                                    payload: {},
-                                    createdAt: new Date(nowMs).toISOString(),
-                                },
-                            ]
-                          : [];
-                return new Response(
-                    JSON.stringify({
-                        commands,
-                        cancellations: [],
-                        recoveries: [],
-                        queries: [],
-                        projects: [project],
-                    }),
-                    { status: 200 },
-                );
-            }
-            if (pathname.endsWith('/ack')) {
-                return new Response(JSON.stringify({ command: { state: 'accepted' } }), {
-                    status: 200,
-                });
-            }
-            if (pathname === '/node-api/v1/snapshots') {
-                return new Response(JSON.stringify({ ok: true }), { status: 200 });
-            }
-            if (pathname === '/node-api/v1/events') {
-                const acks = {};
-                for (const ev of body.events ?? []) {
-                    emittedEvents.push(ev);
-                    acks[ev.commandId] = Math.max(acks[ev.commandId] ?? 0, ev.sequence);
+            },
+            read: async () => ({
+                queryId: 'q',
+                vcsSnapshot: 'git:main:abc',
+                status: 'ready',
+                data: {},
+            }),
+            execute: async (command, _signal, progress) => {
+                if (command.operation === 'audit') {
+                    for (let i = 0; i < 250; i += 1) {
+                        progress(`line-${i}`);
+                    }
+                    await auditHold;
+                    return {
+                        outcome: { status: 'COMMITTED', commitRevision: 'abc' },
+                        delivery: { state: 'not_required' },
+                    };
                 }
-                return new Response(JSON.stringify({ acks }), { status: 200 });
-            }
-            return new Response(JSON.stringify({ ok: true }), { status: 200 });
-        },
-    });
-    t.after(async () => {
-        await node.stop(false);
-        journal.close();
-        await rm(dir, { recursive: true, force: true });
-    });
-
-    // Tick 1: 启动 audit（期间推进时钟 16s 后 Tick 2 应保活只读快照）
-    await node.tick();
-    nowMs += 16_000;
-    await node.tick();
-    await new Promise((r) => setTimeout(r, 40));
-    assert.equal(snapshotCount, 1, '长审查运行 15s 后应主动保活只读快照');
-
-    // 结束 audit 并检查 250 行日志是否按 <= 100 行批次合并（应远少于 250 条事件，且完整有序）
-    releaseAudit();
-    await node.drain();
-    await node.tick();
-    const auditLogEvents = emittedEvents.filter(
-        (ev) => ev.commandId === 'cmd-audit-1' && Array.isArray(ev.logs) && ev.logs.length > 0,
-    );
-    const allLogs = auditLogEvents.flatMap((ev) => ev.logs);
-    assert.equal(allLogs.length, 250);
-    assert.equal(allLogs[0], 'line-0');
-    assert.equal(allLogs[249], 'line-249');
-    assert.ok(
-        auditLogEvents.length <= 4,
-        `250 行高频日志应合并为少量批次事件，实际为 ${auditLogEvents.length} 条`,
-    );
-
-    // Tick 4: 启动 approve（写操作期间即使时钟推进 20s 也不应采集快照）
-    const countBeforeApprove = snapshotCount;
-    await node.tick();
-    nowMs += 20_000;
-    await node.tick();
-    await new Promise((r) => setTimeout(r, 40));
-    assert.equal(snapshotCount, countBeforeApprove, '写操作 approve 执行期间应继续跳过快照');
-    releaseApprove();
-    await node.drain();
-});
-
-test('ConnectionController /client-error 受控校验并记录前端崩溃诊断日志', async (t) => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'dcr-client-err-'));
-    t.after(() => rm(dir, { recursive: true, force: true }));
-    const controller = new ConnectionController({
-        directory: dir,
-        candidates: async () => [],
-    });
-    t.after(() => controller.stop());
-
-    const invoke = async (method, urlPath, headers = {}, body = '') => {
-        const req = {
-            method,
-            url: urlPath,
-            headers,
-            async *[Symbol.asyncIterator]() {
-                if (body) yield Buffer.from(body, 'utf8');
+                await approveHold;
+                return {
+                    outcome: { status: 'COMMITTED', commitRevision: 'def' },
+                    delivery: { state: 'delivered', commitRevision: 'def' },
+                };
             },
+            fetch: async (url, init) => {
+                const pathname = new URL(url).pathname;
+                const body = init?.body ? JSON.parse(String(init.body)) : {};
+                if (pathname === '/node-api/v1/register') {
+                    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+                }
+                if (pathname === '/node-api/v1/commands/poll') {
+                    pollStep += 1;
+                    const commands =
+                        pollStep === 1
+                            ? [
+                                  {
+                                      commandId: 'cmd-audit-1',
+                                      requestHash: 'a'.repeat(64),
+                                      projectId: project.projectId,
+                                      nodeId: project.nodeId,
+                                      bindingGeneration: 1,
+                                      projectConfigRevision: 1,
+                                      actor: { userId: 'u1', reviewIdentity: 'alice' },
+                                      operation: 'audit',
+                                      payload: { targetPath: '.' },
+                                      createdAt: new Date(nowMs).toISOString(),
+                                  },
+                              ]
+                            : pollStep === 4
+                              ? [
+                                    {
+                                        commandId: 'cmd-approve-1',
+                                        requestHash: 'b'.repeat(64),
+                                        projectId: project.projectId,
+                                        nodeId: project.nodeId,
+                                        bindingGeneration: 1,
+                                        projectConfigRevision: 1,
+                                        actor: { userId: 'u1', reviewIdentity: 'alice' },
+                                        operation: 'sync',
+                                        payload: {},
+                                        createdAt: new Date(nowMs).toISOString(),
+                                    },
+                                ]
+                              : [];
+                    return new Response(
+                        JSON.stringify({
+                            commands,
+                            cancellations: [],
+                            recoveries: [],
+                            queries: [],
+                            projects: [project],
+                        }),
+                        { status: 200 },
+                    );
+                }
+                if (pathname.endsWith('/ack')) {
+                    return new Response(JSON.stringify({ command: { state: 'accepted' } }), {
+                        status: 200,
+                    });
+                }
+                if (pathname === '/node-api/v1/snapshots') {
+                    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+                }
+                if (pathname === '/node-api/v1/events') {
+                    const acks = {};
+                    for (const ev of body.events ?? []) {
+                        emittedEvents.push(ev);
+                        acks[ev.commandId] = Math.max(acks[ev.commandId] ?? 0, ev.sequence);
+                    }
+                    return new Response(JSON.stringify({ acks }), { status: 200 });
+                }
+                return new Response(JSON.stringify({ ok: true }), { status: 200 });
+            },
+        });
+        t.after(async () => {
+            await node.stop(false);
+            journal.close();
+            await rm(dir, { recursive: true, force: true });
+        });
+
+        // Tick 1: 启动 audit（期间推进时钟 16s 后 Tick 2 应保活只读快照）
+        await node.tick();
+        nowMs += 16_000;
+        await node.tick();
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(snapshotCount, 1, '长审查运行 15s 后应主动保活只读快照');
+
+        // 结束 audit 并检查 250 行日志是否按 <= 100 行批次合并（应远少于 250 条事件，且完整有序）
+        releaseAudit();
+        await node.drain();
+        await node.tick();
+        const auditLogEvents = emittedEvents.filter(
+            (ev) => ev.commandId === 'cmd-audit-1' && Array.isArray(ev.logs) && ev.logs.length > 0,
+        );
+        const allLogs = auditLogEvents.flatMap((ev) => ev.logs);
+        assert.equal(allLogs.length, 250);
+        assert.equal(allLogs[0], 'line-0');
+        assert.equal(allLogs[249], 'line-249');
+        assert.ok(
+            auditLogEvents.length <= 4,
+            `250 行高频日志应合并为少量批次事件，实际为 ${auditLogEvents.length} 条`,
+        );
+
+        // Tick 4: 启动 approve（写操作期间即使时钟推进 20s 也不应采集快照）
+        const countBeforeApprove = snapshotCount;
+        await node.tick();
+        nowMs += 20_000;
+        await node.tick();
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(snapshotCount, countBeforeApprove, '写操作 approve 执行期间应继续跳过快照');
+        releaseApprove();
+        await node.drain();
+    });
+
+    test('ConnectionController /client-error 受控校验并记录前端崩溃诊断日志', async (t) => {
+        const dir = await mkdtemp(path.join(os.tmpdir(), 'dcr-client-err-'));
+        t.after(() => rm(dir, { recursive: true, force: true }));
+        const controller = new ConnectionController({
+            directory: dir,
+            candidates: async () => [],
+        });
+        t.after(() => controller.stop());
+
+        const invoke = async (method, urlPath, headers = {}, body = '') => {
+            const req = {
+                method,
+                url: urlPath,
+                headers,
+                async *[Symbol.asyncIterator]() {
+                    if (body) yield Buffer.from(body, 'utf8');
+                },
+            };
+            let statusCode = 200;
+            let payload = '';
+            const res = {
+                headersSent: false,
+                setHeader() {},
+                writeHead(code) {
+                    statusCode = code;
+                    this.headersSent = true;
+                },
+                end(chunk = '') {
+                    payload += String(chunk);
+                    this.headersSent = true;
+                },
+            };
+            await controller.handle(req, res);
+            return { statusCode, body: payload ? JSON.parse(payload) : null };
         };
-        let statusCode = 200;
-        let payload = '';
-        const res = {
-            headersSent: false,
-            setHeader() {},
-            writeHead(code) {
-                statusCode = code;
-                this.headersSent = true;
-            },
-            end(chunk = '') {
-                payload += String(chunk);
-                this.headersSent = true;
-            },
-        };
-        await controller.handle(req, res);
-        return { statusCode, body: payload ? JSON.parse(payload) : null };
-    };
 
-    const status = await controller.status();
-    const rejected = await invoke(
-        'POST',
-        '/dsh-code-review/connection/client-error',
-        {},
-        JSON.stringify({ source: 'central-web', message: 'boom' }),
-    );
-    assert.equal(rejected.statusCode, 403);
+        const status = await controller.status();
+        const rejected = await invoke(
+            'POST',
+            '/dsh-code-review/connection/client-error',
+            {},
+            JSON.stringify({ source: 'central-web', message: 'boom' }),
+        );
+        assert.equal(rejected.statusCode, 403);
 
-    const accepted = await invoke(
-        'POST',
-        '/dsh-code-review/connection/client-error',
-        { 'x-dsh-review-control': status.controlToken },
-        JSON.stringify({
-            source: 'central-web',
-            message: 'TypeError: demo crash',
-            route: '/tasks?projectId=p1',
-            stack: 'Error: demo crash\n at Tasks',
-        }),
-    );
-    assert.equal(accepted.statusCode, 200);
-    const updated = await controller.status();
-    assert.ok(
-        updated.logs.some((line) =>
-            line.includes('前端渲染异常（central-web）：TypeError: demo crash'),
-        ),
-        `诊断日志应记录前端渲染异常：${JSON.stringify(updated.logs)}`,
-    );
+        const accepted = await invoke(
+            'POST',
+            '/dsh-code-review/connection/client-error',
+            { 'x-dsh-review-control': status.controlToken },
+            JSON.stringify({
+                source: 'central-web',
+                message: 'TypeError: demo crash',
+                route: '/tasks?projectId=p1',
+                stack: 'Error: demo crash\n at Tasks',
+            }),
+        );
+        assert.equal(accepted.statusCode, 200);
+        const updated = await controller.status();
+        assert.ok(
+            updated.logs.some((line) =>
+                line.includes('前端渲染异常（central-web）：TypeError: demo crash'),
+            ),
+            `诊断日志应记录前端渲染异常：${JSON.stringify(updated.logs)}`,
+        );
+    });
 });

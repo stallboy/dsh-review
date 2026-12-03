@@ -43,7 +43,7 @@
 ## 4. 验证节奏、提交与发布规范
 
 - **分级验证与全量测试授权门禁**：
-  - **日常局部改动、单任务合入与子代理验证**：仅运行 `npm run typecheck`、受影响包 `build` 与定向测试（`node scripts/run-tests.ts tests/<target>.test.mjs`）或 `npm run test:fast`（排除打包/安装/部署 E2E）；**禁止子代理擅自启动全量测试**，多批次改动须先合并回主分支后再按需验证。
+  - **日常局部改动、单任务合入与子代理验证**：仅运行 `npm run typecheck`、受影响包 `build` 与定向测试（`node scripts/run-tests.ts tests/<target>.test.mjs`）、分层套件（`npm run test:unit` / `test:git` / `test:audit` / `test:central` / `test:svn` / `test:deploy`）或 `npm run test:fast`（排除 `svn` / `deploy` / `upgrade`）；**禁止子代理擅自启动全量测试**，多批次改动须先合并回主分支后再按需验证。
   - **全量测试（`node scripts/run-tests.ts`）必须经用户明确授意**：**未经用户明确指示，严禁自行启动全量测试**；确需全量回归（如改动跨包公共协议、打包/部署/启动脚本、核心状态机或 VCS 事务、批次收口或推送前）时，应先汇报定向验证结果并请示用户，获明确授权后再执行；同一精确 SHA 已有可复现验证记录的直接复用，无代码变更或疑点时不机械重跑。
 - **提交信息**：使用中文，格式 `type(scope): 摘要`（如 `refactor(audit): 收口阶段调度边界`）；正文写清 **改了什么 / 为什么 / 如何验证**，涉及契约时标注 `AC-*` / `G<n>` / `I<n>`。
 - **推送与发布授权**：默认只 `commit` 不 `push`；推送以及任何发版动作（修改版本号、创建/推送版本标签、发布 GitHub Release、上传产物）均须经用户明确授权。

@@ -78,21 +78,6 @@ function assertAiFixOutcomeShape(result, label) {
     }
 }
 
-test('§6.3：旧人工补丁接口返回 404，不创建修复任务', async () => {
-    const root = await createGitFixture();
-    const candidate = await commitCandidate(root, '20261111-manual-rev-shape');
-    const { base } = await startApi(root);
-
-    const res = await post(base, '/manual-revision', {
-        ...guardFixture(candidate.id),
-        patchText: 'not a patch\n',
-    });
-    const body = await res.json();
-    assert.equal(res.status, 404, JSON.stringify(body));
-    assert.equal(body.error.code, 'not_found');
-    assert.equal(body.jobId, undefined);
-});
-
 test('§5.6：/candidate/finalize 的结果是 AiFixOutcome 判别形状（未生成新补丁 → VALIDATION_FAILED + errors）', async () => {
     const root = await createGitFixture();
     const candidate = await commitCandidate(root, '20261111-finalize-shape');

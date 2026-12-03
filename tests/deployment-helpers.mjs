@@ -31,8 +31,43 @@ export function run(file, args, options = {}) {
         cwd: root,
         encoding: 'utf8',
         timeout: 360000,
+        windowsHide: true,
         ...options,
         env: { ...process.env, DSH_REVIEW_PASSWORD: password, ...options.env },
+    });
+}
+
+export function runAsync(file, args, options = {}) {
+    return new Promise((resolve) => {
+        const child = spawn(process.execPath, [file, ...args], {
+            cwd: root,
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            ...options,
+            env: { ...process.env, DSH_REVIEW_PASSWORD: password, ...options.env },
+        });
+        let stdout = '';
+        let stderr = '';
+        let error;
+        child.stdout.on('data', (chunk) => {
+            stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', (chunk) => {
+            stderr += chunk.toString('utf8');
+        });
+        const timeoutMs = options.timeout ?? 360000;
+        const timer = setTimeout(() => {
+            error = new Error(`命令执行超时（${timeoutMs}ms）：${file}`);
+            child.kill();
+        }, timeoutMs);
+        child.once('error', (err) => {
+            clearTimeout(timer);
+            resolve({ status: null, signal: null, stdout, stderr, error: err });
+        });
+        child.once('close', (status, signal) => {
+            clearTimeout(timer);
+            resolve({ status, signal, stdout, stderr, error });
+        });
     });
 }
 
@@ -99,7 +134,7 @@ export async function deployCentral(t, extra = []) {
     const target = path.join(directory, '部署 & space');
     const archive = (await packages()).central;
     successful(
-        run(deploy, [
+        await runAsync(deploy, [
             '--role',
             'central',
             '--target',

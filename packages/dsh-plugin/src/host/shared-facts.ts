@@ -83,6 +83,9 @@ export interface SharedCandidateSource extends CandidateSource, AuditSnapshotSou
 }
 
 export class GitHeadCandidateSource implements SharedCandidateSource {
+    private reviewTreePromise: Promise<string[]> | undefined;
+    private readonly blobCache = new Map<string, Promise<Buffer | null>>();
+
     private constructor(
         private readonly root: string,
         private readonly snapshot: string,
@@ -99,19 +102,37 @@ export class GitHeadCandidateSource implements SharedCandidateSource {
         return this.snapshot;
     }
 
+    private reviewTreeFiles(): Promise<string[]> {
+        if (!this.reviewTreePromise) {
+            this.reviewTreePromise = (async () => {
+                const result = await git(this.root, [
+                    'ls-tree',
+                    '-r',
+                    '--name-only',
+                    this.snapshot,
+                    '--',
+                    '.ai-review',
+                ]);
+                if (result.code !== 0) {
+                    throw new Error(`无法读取 .ai-review 树：${result.stderr.trim()}`);
+                }
+                return result.stdout
+                    .split(/\r?\n/)
+                    .map((line) => line.trim())
+                    .filter(Boolean);
+            })().catch((error) => {
+                this.reviewTreePromise = undefined;
+                throw error;
+            });
+        }
+        return this.reviewTreePromise;
+    }
+
     async listCandidateDirs(): Promise<string[]> {
-        const result = await git(this.root, [
-            'ls-tree',
-            '-r',
-            '--name-only',
-            this.snapshot,
-            '--',
-            '.ai-review',
-        ]);
-        if (result.code !== 0) throw new Error(`无法读取 .ai-review 树：${result.stderr.trim()}`);
+        const files = await this.reviewTreeFiles();
         const dirs = new Set<string>();
-        for (const line of result.stdout.split(/\r?\n/)) {
-            const match = /^\.ai-review\/(\d{4}-\d{2})\/([^/]+)\/review\.md$/.exec(line.trim());
+        for (const line of files) {
+            const match = /^\.ai-review\/(\d{4}-\d{2})\/([^/]+)\/review\.md$/.exec(line);
             if (match && match[1] && match[2]) dirs.add(`${match[1]}/${match[2]}`);
         }
         return [...dirs];
@@ -119,22 +140,15 @@ export class GitHeadCandidateSource implements SharedCandidateSource {
 
     async listTopLevelReviewEntries(): Promise<string[]> {
         const names = new Set<string>();
-        const result = await git(this.root, [
-            'ls-tree',
-            '--name-only',
-            this.snapshot,
-            '--',
-            '.ai-review/',
-        ]);
-        if (result.code === 0) {
-            for (const line of result.stdout.split(/\r?\n/)) {
-                const trimmed = line.trim();
-                if (trimmed.startsWith('.ai-review/')) {
-                    const name = trimmed.slice('.ai-review/'.length).replace(/\/$/, '');
-                    if (name && !name.includes('/')) names.add(name);
+        try {
+            const files = await this.reviewTreeFiles();
+            for (const line of files) {
+                if (line.startsWith('.ai-review/')) {
+                    const name = line.slice('.ai-review/'.length).split('/')[0];
+                    if (name) names.add(name);
                 }
             }
-        }
+        } catch {}
         try {
             for (const entry of await readdir(path.join(this.root, '.ai-review'))) {
                 names.add(entry);
@@ -144,20 +158,15 @@ export class GitHeadCandidateSource implements SharedCandidateSource {
     }
 
     async listDirEntries(month: string, slug: string): Promise<string[] | null> {
-        const result = await git(this.root, [
-            'ls-tree',
-            '--name-only',
-            this.snapshot,
-            '--',
-            `.ai-review/${month}/${slug}/`,
-        ]);
-        if (result.code !== 0) return null;
+        const files = await this.reviewTreeFiles();
         const prefix = `.ai-review/${month}/${slug}/`;
-        return result.stdout
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .filter((line) => line.startsWith(prefix) && line.length > prefix.length)
-            .map((line) => line.slice(prefix.length));
+        const entries = new Set<string>();
+        for (const line of files) {
+            if (!line.startsWith(prefix) || line.length <= prefix.length) continue;
+            const child = line.slice(prefix.length).split('/')[0];
+            if (child) entries.add(child);
+        }
+        return entries.size > 0 ? [...entries] : [];
     }
 
     async readReviewText(month: string, slug: string): Promise<string | null> {
@@ -165,7 +174,7 @@ export class GitHeadCandidateSource implements SharedCandidateSource {
     }
 
     async readPatchBytes(month: string, slug: string, patchName: string): Promise<Buffer | null> {
-        return gitShowBytes(this.root, `${this.snapshot}:.ai-review/${month}/${slug}/${patchName}`);
+        return this.showBytes(`.ai-review/${month}/${slug}/${patchName}`);
     }
 
     async readPatchText(month: string, slug: string, patchName: string): Promise<string | null> {
@@ -209,21 +218,15 @@ export class GitHeadCandidateSource implements SharedCandidateSource {
     }
 
     async listAuditDirs(): Promise<string[]> {
-        const result = await git(this.root, [
-            'ls-tree',
-            '--name-only',
-            this.snapshot,
-            '--',
-            '.ai-review/audits/',
-        ]);
-        if (result.code !== 0) throw new Error(`无法读取共享审查档案：${result.stderr.trim()}`);
+        const files = await this.reviewTreeFiles();
         const prefix = '.ai-review/audits/';
-        return result.stdout
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .filter((line) => line.startsWith(prefix) && line.length > prefix.length)
-            .map((line) => line.slice(prefix.length).replace(/\/$/, ''))
-            .filter((name) => name.length > 0 && !name.includes('/'));
+        const dirs = new Set<string>();
+        for (const line of files) {
+            if (!line.startsWith(prefix) || line.length <= prefix.length) continue;
+            const name = line.slice(prefix.length).split('/')[0];
+            if (name) dirs.add(name);
+        }
+        return [...dirs];
     }
 
     async readAuditText(dirName: string): Promise<string | null> {
@@ -234,8 +237,19 @@ export class GitHeadCandidateSource implements SharedCandidateSource {
         return this.show('.ai-review/reviewers.yml');
     }
 
+    private showBytes(relPath: string): Promise<Buffer | null> {
+        const cached = this.blobCache.get(relPath);
+        if (cached) return cached;
+        const promise = gitShowBytes(this.root, `${this.snapshot}:${relPath}`).catch((error) => {
+            this.blobCache.delete(relPath);
+            throw error;
+        });
+        this.blobCache.set(relPath, promise);
+        return promise;
+    }
+
     private async show(relPath: string): Promise<string | null> {
-        const bytes = await gitShowBytes(this.root, `${this.snapshot}:${relPath}`);
+        const bytes = await this.showBytes(relPath);
         return bytes === null ? null : bytes.toString('utf8');
     }
 }
@@ -244,6 +258,7 @@ export class SvnBaseCandidateSource implements SharedCandidateSource {
     private snapshot:
         | Promise<{ revision: string; url: string; files: Set<string> } | null>
         | undefined;
+    private readonly bytesCache = new Map<string, Promise<Buffer | null>>();
 
     constructor(private readonly root: string) {}
 
@@ -336,7 +351,18 @@ export class SvnBaseCandidateSource implements SharedCandidateSource {
         return this.readSharedFile('.ai-review/reviewers.yml');
     }
 
-    private async readSharedBytes(relPath: string): Promise<Buffer | null> {
+    private readSharedBytes(relPath: string): Promise<Buffer | null> {
+        const cached = this.bytesCache.get(relPath);
+        if (cached) return cached;
+        const promise = this.loadSharedBytes(relPath).catch((error) => {
+            this.bytesCache.delete(relPath);
+            throw error;
+        });
+        this.bytesCache.set(relPath, promise);
+        return promise;
+    }
+
+    private async loadSharedBytes(relPath: string): Promise<Buffer | null> {
         const snapshot = await this.sharedSnapshot();
         if (!snapshot?.files.has(relPath.replace(/^\.ai-review\//, ''))) return null;
         const dir = relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : '.';
