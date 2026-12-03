@@ -5,6 +5,7 @@ import {
     APPROVAL_STAGE_STATUS_LABELS,
     CANDIDATE_HEALTH_LABELS,
     COMMENT_STATUS_LABELS,
+    extractFailedGateResults,
     healthLabel,
     ISSUE_RESOLUTION_LABELS,
     ISSUE_VERIFICATION_LABELS,
@@ -14,6 +15,7 @@ import {
     resolutionLabel,
     REVIEW_STATUS_LABELS,
     reviewStatusLabel,
+    summarizeGateFailureOutput,
     verificationLabel,
 } from '@dsh-review/protocol';
 import { request, type ProjectView, type Session } from '../api.js';
@@ -173,6 +175,39 @@ export function Panel({
             </div>
             {children}
         </section>
+    );
+}
+
+export function FailedGatesSummary({ outcome }: { outcome: unknown }) {
+    const failed = extractFailedGateResults(outcome);
+    if (failed.length === 0) return null;
+    const withOutput = failed.filter((item) => item.outputTail);
+    return (
+        <div style={{ width: '100%' }}>
+            {failed.map((item, idx) => {
+                const brief = summarizeGateFailureOutput(item.outputTail);
+                const statusText = item.timedOut
+                    ? '超时'
+                    : item.exitCode !== null
+                      ? `exit ${String(item.exitCode)}`
+                      : '失败';
+                return (
+                    <div key={`${item.command}-${String(idx)}`} style={{ marginTop: 4 }}>
+                        <code>{item.command}</code>（{statusText}）{brief ? `：${brief}` : ''}
+                    </div>
+                );
+            })}
+            {withOutput.length > 0 && (
+                <details style={{ marginTop: 6 }}>
+                    <summary>查看门禁输出</summary>
+                    <pre className={s.logs}>
+                        {withOutput
+                            .map((item) => `$ ${item.command}\n${item.outputTail ?? ''}`)
+                            .join('\n\n')}
+                    </pre>
+                </details>
+            )}
+        </div>
     );
 }
 

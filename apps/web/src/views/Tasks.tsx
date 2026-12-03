@@ -8,7 +8,15 @@ import {
 } from '@dsh-review/protocol';
 import { command, request, type CommandRecord } from '../api.js';
 import s from '../App.module.css';
-import { Badge, Empty, ErrorBox, Heading, Panel, time } from '../components/Common.js';
+import {
+    Badge,
+    Empty,
+    ErrorBox,
+    FailedGatesSummary,
+    Heading,
+    Panel,
+    time,
+} from '../components/Common.js';
 
 interface TaskLogsResponse {
     log: string[];
@@ -278,6 +286,7 @@ export function Tasks() {
                                         '',
                                 )}
                             </p>
+                            <FailedGatesSummary outcome={selected.result?.outcome} />
                             {typeof selected.result?.outcome.sessionId === 'string' && (
                                 <div className={s.mono}>
                                     DSH 审查会话 {selected.result.outcome.sessionId}

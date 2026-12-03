@@ -40,6 +40,7 @@ import {
 } from './audit-stage-runner.js';
 import { debugLog } from './debug-log.js';
 import { AUDIT_TYPES, ISSUE_KINDS, REVIEW_PRIORITIES } from './frontmatter.js';
+import { lintGateCommandsStatic } from './gate-command-lint.js';
 import { FINDING_ID_PATTERN, OPTION_ID_PATTERN } from './invariants.js';
 import { bannedOptionPatches, retiredOptionIds } from './issue-review.js';
 import {
@@ -634,8 +635,7 @@ export class AuditStageSession {
             ).slice(0, 120);
             const existingIssue = history.allCandidates.find(
                 (item) =>
-                    !item.parseError &&
-                    item.meta.findingId === (findingId ?? record.subjectId),
+                    !item.parseError && item.meta.findingId === (findingId ?? record.subjectId),
             );
             if (!existingIssue && reviewers?.valid) {
                 const candidateTargets = [
@@ -661,7 +661,9 @@ export class AuditStageSession {
                     reviewers.rejectionMemoryDays,
                 );
                 if (dup) {
-                    skippedDuplicates.push(`${record.subjectId}（命中负向记忆 ${dup.candidateId}）`);
+                    skippedDuplicates.push(
+                        `${record.subjectId}（命中负向记忆 ${dup.candidateId}）`,
+                    );
                     continue;
                 }
             }
@@ -2246,6 +2248,16 @@ export class AuditStageSession {
         const gateCommands = asStrArray(rawTask['gateCommands'], `${fieldPrefix}.gateCommands`);
         if (gateCommands.length === 0) {
             throw new Error(`${fieldPrefix}.gateCommands 必须至少包含一条非空门禁命令`);
+        }
+        const gateLintIssues = await lintGateCommandsStatic(
+            this.options.root,
+            gateCommands,
+            allowedPaths,
+        );
+        if (gateLintIssues.length > 0) {
+            throw new Error(
+                `${fieldPrefix}.gateCommands 静态预检未通过（请核对仓库根目录及子包真实构建/测试脚本后重试）：${gateLintIssues.map((i) => i.message).join('；')}`,
+            );
         }
         const acceptance = asStrArray(rawTask['acceptance'] ?? [], `${fieldPrefix}.acceptance`);
         const requestedFindingId =

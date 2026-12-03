@@ -4,6 +4,7 @@
  */
 
 import { readFile } from 'node:fs/promises';
+import { summarizeGateFailureOutput } from '@dsh-review/protocol';
 import { auditFiles } from './audit-files.js';
 import { commitWithThreeBranchRecovery } from './commit-recovery.js';
 import { nextUpdatedAt } from './issue-review.js';
@@ -48,10 +49,12 @@ export async function landRepairFailureCommit(params: {
     const { candidate, option, patchEntry } = snapshot;
 
     const failedSummary = gateResults
-        .map(
-            (r) =>
-                `${r.command} -> exit ${String(r.exitCode)} (${String(r.durationMs)}ms)${r.passed ? ' PASS' : ' FAIL'}`,
-        )
+        .map((r) => {
+            const base = `${r.command} -> exit ${String(r.exitCode)} (${String(r.durationMs)}ms)${r.passed ? ' PASS' : ' FAIL'}`;
+            if (r.passed) return base;
+            const brief = summarizeGateFailureOutput(r.outputTail);
+            return brief ? `${base}（${brief}）` : base;
+        })
         .join('；');
     const failedAttempt: RepairAttempt = {
         id: candidate.meta.repairAttempts.length + 1,

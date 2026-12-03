@@ -1526,4 +1526,134 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
             `诊断日志应记录前端渲染异常：${JSON.stringify(updated.logs)}`,
         );
     });
+
+    test('patch 阶段派发前置静态校验拦截缺失 workspace 脚本且不调用子代理，修正后正常进入子代理', async (t) => {
+        const { root } = await createSampleRepo(t);
+        await mkdir(path.join(root, 'packages/domain'), { recursive: true });
+        await writeFile(
+            path.join(root, 'package.json'),
+            JSON.stringify({
+                name: 'demo-mono',
+                private: true,
+                workspaces: ['packages/*'],
+                scripts: { test: 'node -v', typecheck: 'node -v' },
+            }),
+            'utf8',
+        );
+        await writeFile(
+            path.join(root, 'packages/domain/package.json'),
+            JSON.stringify({
+                name: 'demo-domain',
+                scripts: { build: 'node -v' },
+            }),
+            'utf8',
+        );
+        runCommand('git', ['add', '-A'], root);
+        runCommand('git', ['commit', '-m', 'add monorepo manifests'], root);
+        const baseRevision = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
+
+        let patchCalls = 0;
+        const session = new AuditStageSession({
+            auditId: '20261203-110000-gate-lint',
+            root,
+            scope: '.',
+            baseRevision,
+            trigger: 'manual',
+            owner: 'alice',
+            note: '',
+            deadlineAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+            vcs: new GitAdapter(root),
+            store: new ReviewStore(root),
+            stageExecutors: [],
+            executor: async (req) => {
+                if (req.stage === 'scan') {
+                    return {
+                        ok: true,
+                        executorUsed: 'dsh-subagent',
+                        output: {
+                            leads: [
+                                {
+                                    leadId: 'lead-1',
+                                    entry: 'parsePort',
+                                    path: 'src/app.js',
+                                    line: 2,
+                                    precondition: 'raw 非法',
+                                    expected: '报错',
+                                    impact: 'NaN',
+                                },
+                            ],
+                            coverage: ['src/app.js'],
+                            limits: [],
+                        },
+                    };
+                }
+                if (req.stage === 'verify') {
+                    return {
+                        ok: true,
+                        executorUsed: 'dsh-subagent',
+                        output: {
+                            verdict: 'confirmed',
+                            reason: 'parsePort 返回 NaN',
+                            evidence: [
+                                {
+                                    path: 'src/app.js',
+                                    line: 2,
+                                    excerpt: 'return Number(raw);',
+                                    reason: '无校验',
+                                },
+                            ],
+                        },
+                    };
+                }
+                patchCalls++;
+                return {
+                    ok: false,
+                    executorUsed: 'dsh-subagent',
+                    error: 'stop after reaching executor',
+                };
+            },
+        });
+
+        await session.runStage(
+            'scan',
+            'dsh-subagent',
+            { taskScope: ['.'] },
+            new AbortController().signal,
+        );
+        await session.runStage(
+            'verify',
+            'dsh-subagent',
+            { subjectId: 'lead-1' },
+            new AbortController().signal,
+        );
+
+        await assert.rejects(
+            () =>
+                session.runStage(
+                    'patch',
+                    'dsh-subagent',
+                    {
+                        subjectId: 'lead-1',
+                        allowedPaths: ['src/app.js'],
+                        gateCommands: ['npm test -w packages/domain'],
+                    },
+                    new AbortController().signal,
+                ),
+            /静态预检未通过.*packages\/domain\/package\.json.*未定义脚本 "test"/,
+        );
+        assert.equal(patchCalls, 0, '无效门禁命令应在调用 patch 子代理前拦截');
+
+        const retried = await session.runStage(
+            'patch',
+            'dsh-subagent',
+            {
+                subjectId: 'lead-1',
+                allowedPaths: ['src/app.js'],
+                gateCommands: ['npm test'],
+            },
+            new AbortController().signal,
+        );
+        assert.equal(patchCalls, 1, '修正为根目录真实脚本后应正常进入 patch 子代理');
+        assert.equal(retried.ok, false);
+    });
 });
