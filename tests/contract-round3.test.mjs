@@ -6,8 +6,8 @@ import path from 'node:path';
 import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
-import { parseReviewersYaml } from '../packages/dsh-plugin/dist/host/reviewers.js';
-import { queryAuditHistoryEnvelope } from '../packages/dsh-plugin/dist/host/audit-history.js';
+import { parseReviewersYaml } from '../packages/dsh-plugin/dist/host/domain/reviewers.js';
+import { queryAuditHistoryEnvelope } from '../packages/dsh-plugin/dist/host/domain/audit-history.js';
 import { createGitFixture, runCommand, createIsolatedStatePath } from './helpers.mjs';
 import { writeCandidate } from './fixtures/contract.mjs';
 

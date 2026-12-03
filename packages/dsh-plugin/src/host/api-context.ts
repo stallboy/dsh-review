@@ -13,19 +13,19 @@ import {
     type ReviewFilter,
     type ReviewStatus,
     type VcsType,
-} from './types.js';
-import { parseIsoTimestamp } from './frontmatter.js';
+} from './domain/types.js';
+import { parseIsoTimestamp } from './store/frontmatter.js';
 import type { JobManager } from './runtime/jobs.js';
 import type { AuditLifecycle, AuditLeaseRecord } from './audit-lifecycle.js';
 import type { DesktopAuditSessionCoordinator } from './desktop-audit-coordinator.js';
-import { canonicalRepoKey, sameRepoRoot, type RepoRecoveryStore } from './recovery-store.js';
-import type { ReviewStore } from './store.js';
-import type { SharedCandidateSource } from './shared-facts.js';
+import { canonicalRepoKey, sameRepoRoot, type RepoRecoveryStore } from './store/recovery-store.js';
+import type { ReviewStore } from './store/index.js';
+import type { SharedCandidateSource } from './store/shared-facts.js';
 import {
     GitEmptySharedCandidateSource,
     GitHeadCandidateSource,
     SvnBaseCandidateSource,
-} from './shared-facts.js';
+} from './store/shared-facts.js';
 import type { VcsAdapter } from './vcs/index.js';
 import type { RunAgentResult } from './runtime/runner.js';
 
@@ -112,7 +112,7 @@ export interface ApiDeps {
     ) => Promise<import('./audit-stage-runner.js').StageRunOutcome>;
     /** 运行时懒探测宿主是否已挂载内建子会话能力（避免插件启动早期因 Cordis 注入顺序误判）。 */
     hasAuditHostSubagent?: () => boolean;
-    auditStageGates?: typeof import('./validator.js').runGateChecks;
+    auditStageGates?: typeof import('./domain/validator.js').runGateChecks;
     runModeC?: (input: {
         prompt: string;
         cwd: string;

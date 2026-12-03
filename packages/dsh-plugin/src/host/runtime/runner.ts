@@ -13,7 +13,7 @@ import type {
     ReviewCandidate,
     ReviewComment,
     VcsType,
-} from '../types.js';
+} from '../domain/types.js';
 import { runProcess, tailLines } from './shell.js';
 
 export interface RunAgentInput {

@@ -11,16 +11,21 @@ import {
     buildCommitSubject,
     composeCommitMessage,
     type CommitMessageDetail,
-} from './commit-message.js';
-import { isRepoRelativePath, validateHumanDecisionsCoverage } from './invariants.js';
+} from './domain/commit-message.js';
+import { isRepoRelativePath, validateHumanDecisionsCoverage } from './domain/invariants.js';
 export { validateHumanDecisionsCoverage };
-import { isPatchBanned, isPaused, requireExplicitSelection, sha256Hex } from './issue-review.js';
-import { isAiReviewPath, parsePatch } from './patch.js';
-import type { RepoRecoveryStore } from './recovery-store.js';
+import {
+    isPatchBanned,
+    isPaused,
+    requireExplicitSelection,
+    sha256Hex,
+} from './domain/issue-review.js';
+import { isAiReviewPath, parsePatch } from './domain/patch.js';
+import type { RepoRecoveryStore } from './store/recovery-store.js';
 import type { RunAgentResult } from './runtime/runner.js';
-import type { SharedCandidateSource } from './shared-facts.js';
-import type { ReviewStore } from './store.js';
-import type { runGateChecks } from './validator.js';
+import type { SharedCandidateSource } from './store/shared-facts.js';
+import type { ReviewStore } from './store/index.js';
+import type { runGateChecks } from './domain/validator.js';
 import { collectCommitEntries, type VcsAdapter } from './vcs/index.js';
 import type {
     ApprovalOutcome,
@@ -32,7 +37,7 @@ import type {
     RepairOption,
     ReviewCandidate,
     WaivedDecision,
-} from './types.js';
+} from './domain/types.js';
 
 export interface ApproveInput {
     id: string;

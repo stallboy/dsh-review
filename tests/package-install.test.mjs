@@ -49,7 +49,7 @@ describe('独立包离线安装验证', { concurrency: testConcurrency(2) }, () 
         const packageRoot = path.dirname(require.resolve('dsh-code-review/package.json'));
         const { previewAuditPrompt } = await import('./node_modules/dsh-code-review/dist/host/auditor.js');
         const { loadProposalSystemPrompt, loadModeCSystemPrompt } = await import('./node_modules/dsh-code-review/dist/host/runtime/runner.js');
-        const { ReviewStore } = await import('./node_modules/dsh-code-review/dist/host/store.js');
+        const { ReviewStore } = await import('./node_modules/dsh-code-review/dist/host/store/index.js');
         const { createVcs } = await import('./node_modules/dsh-code-review/dist/host/vcs/index.js');
         assert.ok((await loadProposalSystemPrompt()).length > 100);
         assert.ok((await loadModeCSystemPrompt()).length > 100);

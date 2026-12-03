@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { validateReviewData } from './review-data-validation.js';
+import { validateReviewData } from './domain/review-data-validation.js';
 
 const help = '用法：dsh-review-validate <review.md 或 audit.md 的路径> [...]';
 

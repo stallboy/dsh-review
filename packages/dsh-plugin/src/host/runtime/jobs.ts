@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { ApprovalStage, ApprovalStageEntry, JobRecord } from '../types.js';
+import type { ApprovalStage, ApprovalStageEntry, JobRecord } from '../domain/types.js';
 
 export type JobType = JobRecord['type'];
 

@@ -10,14 +10,14 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { isAiReviewPath } from '@dsh-review/protocol';
-import { buildHunkFallbackDiff } from '../patch.js';
+import { buildHunkFallbackDiff } from '../domain/patch.js';
 import { runProcess, tailLines } from '../runtime/shell.js';
 import type {
     ApplyPatchResult,
     ApprovalCommitLookup,
     AuthorStats,
     InterRevisionDiff,
-} from '../types.js';
+} from '../domain/types.js';
 import { deriveGitApprovalCommit } from './commit-derive.js';
 import { atomicGitCommit } from './git-commit.js';
 import { detectPatchStrip } from './git-temp-patch.js';

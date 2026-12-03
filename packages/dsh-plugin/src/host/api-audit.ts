@@ -21,8 +21,8 @@ import {
     type ApiResponse,
     type Runtime,
 } from './api-context.js';
-import { AuditArchive } from './audit-archive.js';
-import type { AuditHistoryQueryParams } from './audit-history.js';
+import { AuditArchive } from './store/audit-archive.js';
+import type { AuditHistoryQueryParams } from './domain/audit-history.js';
 import { AUDIT_TIMEOUT_MS, type AuditLeaseRecord } from './audit-lifecycle.js';
 import type { AuditStage } from './audit-prompts.js';
 import { readSvnAuditUrl } from './audit-stage-artifacts.js';
@@ -34,18 +34,18 @@ import {
     runHeadlessPhasedAudit,
 } from './auditor.js';
 import { debugLog } from './runtime/debug-log.js';
-import { finalizeIssueAudit } from './issue-finalize.js';
-import { sameRepoRoot } from './recovery-store.js';
-import { loadReviewers } from './reviewers.js';
+import { finalizeIssueAudit } from './domain/issue-finalize.js';
+import { sameRepoRoot } from './store/recovery-store.js';
+import { loadReviewers } from './domain/reviewers.js';
 import {
     assertScheduledCheckout,
     matchesAuditTarget,
     scheduledReviewDataClean,
     syncScheduledAudit,
 } from './vcs/scheduled-vcs.js';
-import type { SharedCandidateSource } from './shared-facts.js';
+import type { SharedCandidateSource } from './store/shared-facts.js';
 import { ensureSvnShadowBaseline } from './vcs/index.js';
-import { ApiError } from './types.js';
+import { ApiError } from './domain/types.js';
 
 export function runAuditStageForSession(
     host: ApiHost,

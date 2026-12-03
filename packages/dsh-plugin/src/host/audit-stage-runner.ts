@@ -13,7 +13,7 @@ import { debugLog } from './runtime/debug-log.js';
 import { DshEventStreamParser, parseJsonPayload } from './dsh-stream.js';
 import { splitCommandLine } from './runtime/runner.js';
 import { commandExists, runProcess } from './runtime/shell.js';
-import type { StageFallbackPolicy } from './types.js';
+import type { StageFallbackPolicy } from './domain/types.js';
 
 export type AuditExecutor = 'codex' | 'claude' | 'claude-code' | 'dsh-subagent';
 

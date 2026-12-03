@@ -18,7 +18,7 @@ import {
     DEFAULT_SETTINGS,
     normalizeNodeExecutionSettings,
 } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { ConnectionController } from '../packages/dsh-plugin/dist/connection/controller.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';

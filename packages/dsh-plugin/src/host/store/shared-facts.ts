@@ -1,22 +1,112 @@
-import { readFile, readdir } from 'node:fs/promises';
+/**
+ * 共享事实只读数据源层（AC-READ-01）：
+ * - 收口 `CandidateSource` 与 `FilesystemCandidateSource`（打破 `shared-facts ↔ store` 环）；
+ * - 复用 `vcs/types.ts` 标准 `git()`/`svn()` 与 `vcs/svn-xml.ts` 结构化 XML 解析；
+ * - 为 `SvnBaseCandidateSource` 增加目录级状态缓存与失败清缓存，消除 `canReadLocalShared` 重复子进程风暴；
+ * - 统一空目录 `listDirEntries` 返回语义（无条目返回 `null`）。
+ */
+
+import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { FilesystemCandidateSource, type CandidateSource } from './store.js';
-import { runProcess, runProcessBuffer, type ProcessResult } from './runtime/shell.js';
-import { decodeXmlEntities } from './vcs/types.js';
+import { runProcessBuffer } from '../runtime/shell.js';
+import {
+    decodeXmlEntities,
+    isSvnNotFoundStderr,
+    joinSvnUrl,
+    parseSvnInfoXml,
+    parseSvnStatusXml,
+} from '../vcs/svn-xml.js';
+import { git, svn, VCS_TIMEOUT_MS } from '../vcs/types.js';
+
+const MAX_BYTES = 8 * 1024 * 1024;
+const MONTH_DIR_PATTERN = /^\d{4}-(?:0[1-9]|1[0-2])$/;
+
+export interface CandidateSource {
+    listCandidateDirs(): Promise<string[]>;
+    listDirEntries(month: string, slug: string): Promise<string[] | null>;
+    readReviewText(month: string, slug: string): Promise<string | null>;
+    readPatchText(month: string, slug: string, patchName: string): Promise<string | null>;
+    readPatchBytes(month: string, slug: string, patchName: string): Promise<Buffer | null>;
+    hasLocalChanges?(month: string, slug: string): Promise<boolean>;
+    localChangedCandidateIds?(): Promise<Set<string> | null>;
+    listLocalOnlyDirs?(): Promise<string[]>;
+    listTopLevelReviewEntries?(): Promise<string[]>;
+}
+
+export class FilesystemCandidateSource implements CandidateSource {
+    constructor(private readonly repoRoot: string) {}
+
+    async listCandidateDirs(): Promise<string[]> {
+        const aiRoot = path.join(this.repoRoot, '.ai-review');
+        let months: string[];
+        try {
+            const entries = await readdir(aiRoot, { withFileTypes: true });
+            months = entries
+                .filter((e) => e.isDirectory() && MONTH_DIR_PATTERN.test(e.name))
+                .map((e) => e.name);
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+            throw error;
+        }
+        const ids: string[] = [];
+        for (const month of months.sort()) {
+            const monthPath = path.join(aiRoot, month);
+            const entries = await readdir(monthPath, { withFileTypes: true }).catch(() => []);
+            for (const entry of entries) {
+                if (!entry.isDirectory()) continue;
+                ids.push(`${month}/${entry.name}`);
+            }
+        }
+        return ids;
+    }
+
+    async listTopLevelReviewEntries(): Promise<string[]> {
+        try {
+            return (await readdir(path.join(this.repoRoot, '.ai-review'))).sort();
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+            throw error;
+        }
+    }
+
+    async listDirEntries(month: string, slug: string): Promise<string[] | null> {
+        try {
+            return await readdir(path.join(this.repoRoot, '.ai-review', month, slug));
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+            throw error;
+        }
+    }
+
+    async readReviewText(month: string, slug: string): Promise<string | null> {
+        try {
+            return await readFile(
+                path.join(this.repoRoot, '.ai-review', month, slug, 'review.md'),
+                'utf8',
+            );
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+            throw error;
+        }
+    }
+
+    async readPatchBytes(month: string, slug: string, patchName: string): Promise<Buffer | null> {
+        try {
+            return await readFile(path.join(this.repoRoot, '.ai-review', month, slug, patchName));
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+            throw error;
+        }
+    }
+
+    async readPatchText(month: string, slug: string, patchName: string): Promise<string | null> {
+        const bytes = await this.readPatchBytes(month, slug, patchName);
+        return bytes === null ? null : bytes.toString('utf8');
+    }
+}
 
 function listWorktreeCandidateDirs(root: string): Promise<string[]> {
     return new FilesystemCandidateSource(root).listCandidateDirs();
-}
-
-const VCS_TIMEOUT_MS = 180_000;
-const MAX_BYTES = 8 * 1024 * 1024;
-
-async function git(root: string, args: string[]): Promise<ProcessResult> {
-    return runProcess(
-        'git',
-        ['--no-optional-locks', '-c', 'core.quotepath=false', '-c', 'color.ui=false', ...args],
-        { cwd: root, timeoutMs: VCS_TIMEOUT_MS, maxBytes: MAX_BYTES, killTreeOnExit: true },
-    );
 }
 
 /** 读取二进制精确字节（不做 UTF-8 解码，确保补丁 sha256 与原始字节一致）。 */
@@ -27,8 +117,9 @@ async function gitShowBytes(root: string, spec: string): Promise<Buffer | null> 
         maxBytes: MAX_BYTES,
         killTreeOnExit: true,
     });
-    if (result.processTreeStopped === false)
+    if (result.processTreeStopped === false) {
         throw new Error(`读取共享字节进程树未确认停止：${spec}`);
+    }
     if (result.timedOut) throw new Error(`读取共享字节超时：${spec}`);
     if (result.overflowed) throw new Error(`共享文件超出大小上限：${spec}`);
     if (result.error) throw new Error(result.error);
@@ -38,15 +129,6 @@ async function gitShowBytes(root: string, spec: string): Promise<Buffer | null> 
         return null;
     }
     throw new Error(`无法读取共享文件 ${spec}：${diagnostic}`);
-}
-
-async function svn(root: string, args: string[]): Promise<ProcessResult> {
-    return runProcess('svn', ['--non-interactive', ...args], {
-        cwd: root,
-        timeoutMs: VCS_TIMEOUT_MS,
-        maxBytes: MAX_BYTES,
-        killTreeOnExit: true,
-    });
 }
 
 async function svnCatBytes(root: string, revision: string, url: string): Promise<Buffer | null> {
@@ -60,14 +142,15 @@ async function svnCatBytes(root: string, revision: string, url: string): Promise
             killTreeOnExit: true,
         },
     );
-    if (result.processTreeStopped === false)
+    if (result.processTreeStopped === false) {
         throw new Error(`读取 SVN 共享字节进程树未确认停止：${url}`);
+    }
     if (result.timedOut) throw new Error(`读取 SVN 共享字节超时：${url}`);
     if (result.overflowed) throw new Error(`SVN 共享文件超出大小上限：${url}`);
     if (result.error) throw new Error(result.error);
     if (result.code === 0) return result.stdout;
     const diagnostic = result.stderr.trim();
-    if (/E160013|W160013|E200009|E155010/i.test(diagnostic)) return null;
+    if (isSvnNotFoundStderr(diagnostic)) return null;
     throw new Error(`无法读取 SVN 共享文件 ${url}：${diagnostic}`);
 }
 
@@ -97,7 +180,6 @@ function getImmutableGitSnapshotCache(
     const key = `${root}\0${snapshot}`;
     const existing = immutableGitSnapshotCache.get(key);
     if (existing) {
-        // 刷新 LRU 顺序
         immutableGitSnapshotCache.delete(key);
         immutableGitSnapshotCache.set(key, existing);
         return existing;
@@ -163,7 +245,7 @@ export class GitHeadCandidateSource implements SharedCandidateSource {
         const dirs = new Set<string>();
         for (const line of files) {
             const match = /^\.ai-review\/(\d{4}-\d{2})\/([^/]+)\/review\.md$/.exec(line);
-            if (match && match[1] && match[2]) dirs.add(`${match[1]}/${match[2]}`);
+            if (match?.[1] && match[2]) dirs.add(`${match[1]}/${match[2]}`);
         }
         return [...dirs];
     }
@@ -178,12 +260,16 @@ export class GitHeadCandidateSource implements SharedCandidateSource {
                     if (name) names.add(name);
                 }
             }
-        } catch {}
+        } catch {
+            // 仓库尚未提交 .ai-review 树时仅收集工作区顶层条目
+        }
         try {
             for (const entry of await readdir(path.join(this.root, '.ai-review'))) {
                 names.add(entry);
             }
-        } catch {}
+        } catch {
+            // 磁盘尚无 .ai-review 目录时忽略
+        }
         return [...names].sort();
     }
 
@@ -196,7 +282,7 @@ export class GitHeadCandidateSource implements SharedCandidateSource {
             const child = line.slice(prefix.length).split('/')[0];
             if (child) entries.add(child);
         }
-        return entries.size > 0 ? [...entries] : [];
+        return entries.size > 0 ? [...entries] : null;
     }
 
     async readReviewText(month: string, slug: string): Promise<string | null> {
@@ -238,7 +324,7 @@ export class GitHeadCandidateSource implements SharedCandidateSource {
             if (record.length === 0) continue;
             const pathText = record.length > 3 && record[2] === ' ' ? record.slice(3) : record;
             const match = /^\.ai-review\/(\d{4}-\d{2})\/([^/]+)(?:\/|$)/.exec(pathText);
-            if (match) ids.add(`${match[1]}/${match[2]}`);
+            if (match?.[1] && match[2]) ids.add(`${match[1]}/${match[2]}`);
         }
         return ids;
     }
@@ -284,7 +370,7 @@ export class GitHeadCandidateSource implements SharedCandidateSource {
     }
 }
 
-/** Git 尚未产生有效 HEAD（如 unborn HEAD 或 rev-parse 不可用）时的空共享源：严禁把未提交磁盘文件当成共享事实（SPEC §5.1 / AC-READ-01）。 */
+/** Git 尚未产生有效 HEAD（如 unborn HEAD）时的空共享源：严禁把未提交磁盘文件当成共享事实（AC-READ-01）。 */
 export class GitEmptySharedCandidateSource implements SharedCandidateSource {
     constructor(private readonly root: string) {}
 
@@ -350,6 +436,7 @@ export class SvnBaseCandidateSource implements SharedCandidateSource {
         | Promise<{ revision: string; url: string; files: Set<string> } | null>
         | undefined;
     private readonly bytesCache = new Map<string, Promise<Buffer | null>>();
+    private readonly localSharedDirCache = new Map<string, Promise<boolean>>();
 
     constructor(private readonly root: string) {}
 
@@ -377,7 +464,9 @@ export class SvnBaseCandidateSource implements SharedCandidateSource {
             for (const entry of await readdir(path.join(this.root, '.ai-review'))) {
                 names.add(entry);
             }
-        } catch {}
+        } catch {
+            // 磁盘尚无 .ai-review 目录时忽略
+        }
         return [...names].sort();
     }
 
@@ -408,17 +497,16 @@ export class SvnBaseCandidateSource implements SharedCandidateSource {
     async hasLocalChanges(month: string, slug: string): Promise<boolean> {
         const result = await svn(this.root, ['status', '--xml', `.ai-review/${month}/${slug}`]);
         if (result.code !== 0) throw new Error(`无法证明候选本地状态：${result.stderr.trim()}`);
-        return /<entry\b/.test(result.stdout);
+        return parseSvnStatusXml(result.stdout).length > 0;
     }
 
     async localChangedCandidateIds(): Promise<Set<string> | null> {
         const result = await svn(this.root, ['status', '--xml', '--', '.ai-review']);
         if (result.code !== 0) return null;
         const ids = new Set<string>();
-        for (const entry of result.stdout.matchAll(/<entry\s+path="([^"]+)"/g)) {
-            const entryPath = (entry[1] ?? '').replaceAll('\\', '/');
-            const match = /(?:^|\/)\.ai-review\/(\d{4}-\d{2})\/([^/]+)(?:\/|$)/.exec(entryPath);
-            if (match) ids.add(`${match[1]}/${match[2]}`);
+        for (const entry of parseSvnStatusXml(result.stdout)) {
+            const match = /(?:^|\/)\.ai-review\/(\d{4}-\d{2})\/([^/]+)(?:\/|$)/.exec(entry.path);
+            if (match?.[1] && match[2]) ids.add(`${match[1]}/${match[2]}`);
         }
         return ids;
     }
@@ -460,13 +548,11 @@ export class SvnBaseCandidateSource implements SharedCandidateSource {
         if (await this.canReadLocalShared(dir, snapshot.revision)) {
             try {
                 return await readFile(path.join(this.root, relPath));
-            } catch {}
+            } catch {
+                // 磁盘并发消失时自动回退至 svn cat
+            }
         }
-        const url = `${snapshot.url}/${relPath
-            .replace(/^\.ai-review\//, '')
-            .split('/')
-            .map(encodeURIComponent)
-            .join('/')}`;
+        const url = joinSvnUrl(snapshot.url, relPath.replace(/^\.ai-review\//, ''));
         return svnCatBytes(this.root, snapshot.revision, url);
     }
 
@@ -475,15 +561,23 @@ export class SvnBaseCandidateSource implements SharedCandidateSource {
         return bytes === null ? null : bytes.toString('utf8');
     }
 
-    private async canReadLocalShared(dir: string, revision: string): Promise<boolean> {
-        const status = await svn(this.root, ['status', '--xml', '--', dir]);
-        if (status.code !== 0 || /<entry\b/.test(status.stdout)) return false;
-        const info = await svn(this.root, ['info', '--xml', '-R', '--', dir]);
-        if (info.code !== 0) return false;
-        const revisions = [...info.stdout.matchAll(/<entry\b([^>]*)>/g)].map(
-            (match) => /\brevision="(\d+)"/.exec(match[1] ?? '')?.[1],
-        );
-        return revisions.length > 0 && revisions.every((value) => value === revision);
+    private canReadLocalShared(dir: string, revision: string): Promise<boolean> {
+        const key = `${dir}\0${revision}`;
+        const cached = this.localSharedDirCache.get(key);
+        if (cached) return cached;
+        const probe = (async () => {
+            const status = await svn(this.root, ['status', '--xml', '--', dir]);
+            if (status.code !== 0 || parseSvnStatusXml(status.stdout).length > 0) return false;
+            const info = await svn(this.root, ['info', '--xml', '-R', '--', dir]);
+            if (info.code !== 0) return false;
+            const entries = parseSvnInfoXml(info.stdout);
+            return entries.length > 0 && entries.every((entry) => entry.revision === revision);
+        })().catch(() => {
+            this.localSharedDirCache.delete(key);
+            return false;
+        });
+        this.localSharedDirCache.set(key, probe);
+        return probe;
     }
 
     private sharedSnapshot(): Promise<{
@@ -492,7 +586,10 @@ export class SvnBaseCandidateSource implements SharedCandidateSource {
         files: Set<string>;
     } | null> {
         if (!this.snapshot) {
-            this.snapshot = this.captureSnapshot();
+            this.snapshot = this.captureSnapshot().catch((error) => {
+                this.snapshot = undefined;
+                throw error;
+            });
         }
         return this.snapshot;
     }
@@ -512,27 +609,22 @@ export class SvnBaseCandidateSource implements SharedCandidateSource {
                 '--',
                 '.',
             ]);
-            const versioned = [...parent.stdout.matchAll(/<entry\b([^>]*)>/g)].some((match) => {
-                const entryPath = /\bpath="([^"]+)"/.exec(match[1] ?? '')?.[1] ?? '';
-                return path.resolve(this.root, entryPath) === path.join(this.root, '.ai-review');
-            });
+            const versioned = parseSvnInfoXml(parent.stdout).some(
+                (entry) =>
+                    path.resolve(this.root, entry.path) === path.join(this.root, '.ai-review'),
+            );
             if (parent.code === 0 && !versioned) return null;
             throw new Error(`无法读取 .ai-review 版本信息：${info.stderr.trim()}`);
         }
         let latest = 0;
         let url = '';
-        for (const match of info.stdout.matchAll(/<entry\b([^>]*)>([\s\S]*?)<\/entry>/g)) {
-            const revision = Number(/\brevision="(\d+)"/.exec(match[1] ?? '')?.[1] ?? 0);
-            if (
-                !Number.isSafeInteger(revision) ||
-                revision <= 0 ||
-                /<schedule>add<\/schedule>/.test(match[2] ?? '')
-            )
+        for (const entry of parseSvnInfoXml(info.stdout)) {
+            const revision = Number(entry.revision || 0);
+            if (!Number.isSafeInteger(revision) || revision <= 0 || entry.schedule === 'add') {
                 continue;
+            }
             latest = Math.max(latest, revision);
-            const entryPath = /\bpath="([^"]+)"/.exec(match[1] ?? '')?.[1]?.replaceAll('\\', '/');
-            if (entryPath === '.ai-review')
-                url = decodeXmlEntities(/<url>([^<]+)<\/url>/.exec(match[2] ?? '')?.[1] ?? '');
+            if (entry.path === '.ai-review' && entry.url) url = entry.url;
         }
         if (!latest || !url) return null;
         const revision = String(latest);

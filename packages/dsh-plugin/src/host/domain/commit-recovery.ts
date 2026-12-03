@@ -4,8 +4,12 @@
  * 结果不明或还原不完整时落盘持久化 RECOVERY_REQUIRED 阻塞后续写入。
  */
 
-import type { RecoveryCommitProbe, RecoveryKind, RepoRecoveryStore } from './recovery-store.js';
-import type { CommitInput, CommitResult, VcsAdapter } from './vcs/types.js';
+import type {
+    RecoveryCommitProbe,
+    RecoveryKind,
+    RepoRecoveryStore,
+} from '../store/recovery-store.js';
+import type { CommitInput, CommitResult, VcsAdapter } from '../vcs/types.js';
 
 export type ThreeBranchCommitOutcome =
     | { status: 'committed'; commitRevision: string; recoveredFromProbe?: boolean }

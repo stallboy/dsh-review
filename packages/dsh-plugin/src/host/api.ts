@@ -58,13 +58,13 @@ import {
     runModeBJob,
 } from './api-writers.js';
 import { runAuditSelfTest, type AuditSelfTestOutcome } from './audit-self-test.js';
-import type { AuditHistoryQueryParams } from './audit-history.js';
+import type { AuditHistoryQueryParams } from './domain/audit-history.js';
 import { AuditLifecycle, type AuditLeaseRecord, type LeaseStore } from './audit-lifecycle.js';
 import type { AuditStage } from './audit-prompts.js';
 import type { AuditExecutor } from './audit-stage-runner.js';
 import { DesktopAuditSessionCoordinator } from './desktop-audit-coordinator.js';
 import { JobManager } from './runtime/jobs.js';
-import { canonicalRepoKey, RepoRecoveryStore, sameRepoRoot } from './recovery-store.js';
+import { canonicalRepoKey, RepoRecoveryStore, sameRepoRoot } from './store/recovery-store.js';
 import { matchRoute } from './routes.js';
 import {
     atomicWriteJson,
@@ -72,7 +72,7 @@ import {
     inspectVcsDirectory,
     validateSettings,
 } from './runtime/settings.js';
-import { ReviewStore } from './store.js';
+import { ReviewStore } from './store/index.js';
 import {
     ApiError,
     type AppSettings,
@@ -80,7 +80,7 @@ import {
     type IssueSelection,
     type JobRecord,
     type VcsType,
-} from './types.js';
+} from './domain/types.js';
 import { createVcs } from './vcs/index.js';
 
 export {

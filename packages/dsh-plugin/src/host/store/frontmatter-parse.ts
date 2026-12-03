@@ -1,37 +1,45 @@
-/** review.md 解析与序列化层（唯一契约 schema_version: 1，严格键序且往返保留未知键）。 */
+/**
+ * review.md Frontmatter 与正文解析层（schema_version: 1）：
+ * - 复用 @dsh-review/protocol 权威状态/枚举常量；
+ * - 严格解析并保留未知扩展键（I14）；
+ * - `parseBodySections` 按 CommonMark 规范追踪围栏定界符字符与最小长度（避免 ```` 与 ~~~ 误闭合）。
+ */
 
-import type {
-    ApprovalInfo,
-    AuditType,
-    CommentAnchor,
-    CommentSide,
-    CommentStatus,
-    GateCheckResult,
-    HumanDecision,
-    HumanJudgmentItem,
-    IssueDecision,
-    IssueDecisionAction,
-    IssueEvidence,
-    IssueKind,
-    IssueObservation,
-    IssueResolution,
-    IssueVerification,
-    PatchEntry,
-    PauseInfo,
-    RejectionInfo,
-    RepairApplyMode,
-    RepairAttempt,
-    RepairAttemptResult,
-    RepairOption,
-    ReviewComment,
-    ReviewFrontmatter,
-    ReviewPriority,
-    ReviewSections,
-    ReviewStatus,
-    SvnApprovalSource,
-    WaivedDecision,
-} from './types.js';
-import { dump, readMarkdownFrontmatter } from './yaml.js';
+import {
+    ISSUE_RESOLUTIONS,
+    ISSUE_VERIFICATIONS,
+    REVIEW_STATUSES,
+    type ApprovalInfo,
+    type AuditType,
+    type CommentAnchor,
+    type CommentSide,
+    type CommentStatus,
+    type GateCheckResult,
+    type HumanDecision,
+    type HumanJudgmentItem,
+    type IssueDecision,
+    type IssueDecisionAction,
+    type IssueEvidence,
+    type IssueKind,
+    type IssueObservation,
+    type IssueResolution,
+    type IssueVerification,
+    type PatchEntry,
+    type PauseInfo,
+    type RejectionInfo,
+    type RepairApplyMode,
+    type RepairAttempt,
+    type RepairAttemptResult,
+    type RepairOption,
+    type ReviewComment,
+    type ReviewFrontmatter,
+    type ReviewPriority,
+    type ReviewSections,
+    type ReviewStatus,
+    type SvnApprovalSource,
+    type WaivedDecision,
+} from '@dsh-review/protocol';
+import { readMarkdownFrontmatter } from './yaml.js';
 
 export const AUDIT_TYPES: readonly AuditType[] = [
     'bugfix',
@@ -47,14 +55,9 @@ export const AUDIT_TYPES: readonly AuditType[] = [
 
 export const ISSUE_KINDS: readonly IssueKind[] = ['repair', 'confirm'];
 export const REVIEW_PRIORITIES: readonly ReviewPriority[] = ['P0', 'P1', 'P2', 'P3'];
-export const REVIEW_STATUS_LIST: readonly ReviewStatus[] = [
-    'open',
-    'human_takeover',
-    'rejected',
-    'closed',
-];
-export const ISSUE_VERIFICATION_LIST: readonly IssueVerification[] = ['in_progress', 'awaiting'];
-export const ISSUE_RESOLUTION_LIST: readonly IssueResolution[] = ['approved', 'external_verified'];
+export const REVIEW_STATUS_LIST: readonly ReviewStatus[] = REVIEW_STATUSES;
+export const ISSUE_VERIFICATION_LIST: readonly IssueVerification[] = ISSUE_VERIFICATIONS;
+export const ISSUE_RESOLUTION_LIST: readonly IssueResolution[] = ISSUE_RESOLUTIONS;
 export const COMMENT_STATUSES: readonly CommentStatus[] = ['unresolved', 'partial', 'resolved'];
 export const DECISION_ACTIONS: readonly IssueDecisionAction[] = [
     'accept_as_is',
@@ -111,7 +114,7 @@ const KNOWN_TOP_KEYS = new Set<string>(TOP_LEVEL_KEY_ORDER);
 export const ISO_TIMESTAMP_PATTERN =
     /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 
-/** 严格校验含时区 ISO-8601 时间戳（含公历闰年/月末校验，拒绝 2026-02-31 与非法时区偏移），成功返回规范 UTC ISO 字符串。 */
+/** 严格校验含时区 ISO-8601 时间戳（含公历闰年/月末校验），成功返回规范 UTC ISO 字符串。 */
 export function parseIsoTimestamp(raw: string): string | null {
     const trimmed = raw.trim();
     const match = ISO_TIMESTAMP_PATTERN.exec(trimmed);
@@ -140,6 +143,29 @@ export function parseIsoTimestamp(raw: string): string | null {
     const ms = Date.parse(trimmed);
     if (!Number.isFinite(ms)) return null;
     return new Date(ms).toISOString();
+}
+
+/** 严格校验 YYYY-MM-DD 规范 UTC 日期字符串。 */
+export function parseUtcDate(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return null;
+    const parsed = new Date(`${trimmed}T00:00:00.000Z`);
+    if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== trimmed) {
+        return null;
+    }
+    return trimmed;
+}
+
+export function normalizeReviewTags(raw: readonly string[]): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const tag of raw) {
+        const normalized = tag.trim().toLowerCase();
+        if (!normalized || seen.has(normalized)) continue;
+        seen.add(normalized);
+        out.push(normalized);
+    }
+    return out;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -174,8 +200,9 @@ function asNullableString(value: unknown, field: string): string | null {
 }
 
 function asTimestamp(value: unknown, field: string): string {
-    if (typeof value !== 'string')
+    if (typeof value !== 'string') {
         throw new Error(`字段 ${field} 必须是含时区的 ISO-8601 时间戳字符串`);
+    }
     const normalized = parseIsoTimestamp(value);
     if (!normalized) {
         throw new Error(`字段 ${field} 不是合法的含时区 ISO-8601 时间戳：${value.trim()}`);
@@ -191,37 +218,21 @@ function asOptionalTimestamp(value: unknown, field: string): string | undefined 
 function asOptionalUtcDate(value: unknown, field: string): string | undefined {
     if (value === undefined) return undefined;
     if (typeof value !== 'string') throw new Error(`字段 ${field} 必须是 YYYY-MM-DD 字符串`);
-    const trimmed = value.trim();
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed))
-        throw new Error(`字段 ${field} 必须是 YYYY-MM-DD 格式`);
-    const parsed = new Date(`${trimmed}T00:00:00.000Z`);
-    if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== trimmed) {
-        throw new Error(`字段 ${field} 不是有效日期：${trimmed}`);
-    }
-    return trimmed;
+    const normalized = parseUtcDate(value);
+    if (!normalized) throw new Error(`字段 ${field} 不是有效日期：${value.trim()}`);
+    return normalized;
 }
 
 function asNumber(value: unknown, field: string): number {
-    if (typeof value !== 'number' || !Number.isFinite(value))
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
         throw new Error(`字段 ${field} 必须是有限数字`);
+    }
     return value;
 }
 
 function asStringArray(value: unknown, field: string): string[] {
     if (!Array.isArray(value)) throw new Error(`字段 ${field} 必须是数组`);
     return value.map((item, index) => asString(item, `${field}[${String(index)}]`));
-}
-
-function normalizeTags(raw: string[]): string[] {
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const tag of raw) {
-        const normalized = tag.trim().toLowerCase();
-        if (!normalized || seen.has(normalized)) continue;
-        seen.add(normalized);
-        out.push(normalized);
-    }
-    return out;
 }
 
 function parseSvnApprovalSource(value: unknown, field: string): SvnApprovalSource | undefined {
@@ -239,8 +250,9 @@ function parsePatchEntry(value: unknown, index: number): PatchEntry {
     const field = `patches[${String(index)}]`;
     if (!isPlainRecord(value)) throw new Error(`字段 ${field} 必须是对象`);
     const author = asString(value['author'], `${field}.author`);
-    if (author !== 'ai' && author !== 'human')
+    if (author !== 'ai' && author !== 'human') {
         throw new Error(`字段 ${field}.author 必须是 ai 或 human`);
+    }
     const svnApprovalSource = parseSvnApprovalSource(
         value['svn_approval_source'],
         `${field}.svn_approval_source`,
@@ -373,12 +385,14 @@ function parseRepairAttempt(value: unknown, index: number): RepairAttempt {
     const field = `repair_attempts[${String(index)}]`;
     if (!isPlainRecord(value)) throw new Error(`字段 ${field} 必须是对象`);
     const applyMode = asString(value['apply_mode'], `${field}.apply_mode`) as RepairApplyMode;
-    if (!APPLY_MODES.includes(applyMode))
+    if (!APPLY_MODES.includes(applyMode)) {
         throw new Error(`字段 ${field}.apply_mode 非法：${applyMode}`);
+    }
     const result = asString(value['result'], `${field}.result`) as RepairAttemptResult;
     if (!REPAIR_RESULTS.includes(result)) throw new Error(`字段 ${field}.result 非法：${result}`);
-    if (typeof value['restored'] !== 'boolean')
+    if (typeof value['restored'] !== 'boolean') {
         throw new Error(`字段 ${field}.restored 必须是布尔值`);
+    }
     const extra = pickExtra(
         value,
         new Set([
@@ -699,7 +713,7 @@ export function parseReviewMarkdown(text: string): {
         createdAt: asTimestamp(doc['created_at'], 'created_at'),
         updatedAt: asTimestamp(doc['updated_at'], 'updated_at'),
         owner: asString(doc['owner'], 'owner'),
-        tags: normalizeTags(asStringArray(doc['tags'], 'tags')),
+        tags: normalizeReviewTags(asStringArray(doc['tags'], 'tags')),
         ticket: asNullableString(doc['ticket'], 'ticket'),
         status,
         pause,
@@ -729,201 +743,6 @@ export function parseReviewMarkdown(text: string): {
     return { meta, body, sections, humanJudgment, humanJudgmentDeclared, declaredSections };
 }
 
-function serializeApproval(approval: ApprovalInfo): Record<string, unknown> {
-    return {
-        approved_by: approval.approvedBy,
-        approved_at: approval.approvedAt,
-        record_revision: approval.recordRevision,
-        option_id: approval.optionId,
-        patch_id: approval.patchId,
-        patch_sha256: approval.patchSha256,
-        repair_attempt_id: approval.repairAttemptId,
-        base_revision: approval.baseRevision,
-        gate_checks: approval.gateChecks,
-        gate_results: approval.gateResults.map((result) => ({
-            command: result.command,
-            exit_code: result.exitCode,
-            duration_ms: result.durationMs,
-            ...(result.extra ?? {}),
-        })),
-        confirmed_decisions: approval.confirmedDecisions,
-        waived_decisions: approval.waivedDecisions.map((waived) => ({
-            id: waived.id,
-            reason: waived.reason,
-            ...(waived.extra ?? {}),
-        })),
-        ...(approval.extra ?? {}),
-    };
-}
-
-export function serializeReviewMarkdown(meta: ReviewFrontmatter, body: string): string {
-    const ordered: Record<string, unknown> = {
-        schema_version: 1,
-        finding_id: meta.findingId,
-        title: meta.title,
-        module: meta.module,
-        audit_type: meta.auditType,
-        issue_kind: meta.issueKind,
-        depends_on: meta.dependsOn,
-        priority: meta.priority,
-        base_revision: meta.baseRevision,
-        created_at: meta.createdAt,
-        updated_at: meta.updatedAt,
-        owner: meta.owner,
-        tags: normalizeTags(meta.tags),
-        ticket: meta.ticket,
-        status: meta.status,
-        pause:
-            meta.pause === null
-                ? null
-                : {
-                      actor: meta.pause.actor,
-                      at: meta.pause.at,
-                      reason: meta.pause.reason,
-                      ...(meta.pause.reviewAfter !== undefined
-                          ? { review_after: meta.pause.reviewAfter }
-                          : {}),
-                      ...(meta.pause.reviewWhen !== undefined
-                          ? { review_when: meta.pause.reviewWhen }
-                          : {}),
-                      ...(meta.pause.extra ?? {}),
-                  },
-        verification: meta.verification,
-        resolution: meta.resolution,
-        target_files: meta.targetFiles,
-        record_revision: meta.recordRevision,
-        patches: meta.patches.map((entry) => ({
-            id: entry.id,
-            patch: entry.patch,
-            option_id: entry.optionId,
-            base_revision: entry.baseRevision,
-            author: entry.author,
-            sha256: entry.sha256,
-            ...(entry.svnApprovalSource
-                ? {
-                      svn_approval_source: {
-                          uuid: entry.svnApprovalSource.uuid,
-                          relative_url: entry.svnApprovalSource.relativeUrl,
-                          ...(entry.svnApprovalSource.extra ?? {}),
-                      },
-                  }
-                : {}),
-            ...(entry.extra ?? {}),
-        })),
-        options: meta.options.map((option) => ({
-            id: option.id,
-            title: option.title,
-            tradeoff: option.tradeoff,
-            confidence: option.confidence,
-            current_patch: option.currentPatch,
-            gate_checks: option.gateChecks,
-            ...(option.extra ?? {}),
-        })),
-        observations: meta.observations.map((obs) => ({
-            audit_id: obs.auditId,
-            base_revision: obs.baseRevision,
-            at: obs.at,
-            verdict: obs.verdict,
-            reason: obs.reason,
-            evidence: obs.evidence.map((ev) => ({
-                path: ev.path,
-                line: ev.line,
-                excerpt: ev.excerpt,
-                reason: ev.reason,
-                ...(ev.extra ?? {}),
-            })),
-            ...(obs.extra ?? {}),
-        })),
-        decisions: meta.decisions.map((decision) => ({
-            action: decision.action,
-            actor: decision.actor,
-            at: decision.at,
-            reason: decision.reason,
-            ...(decision.reviewAfter !== undefined ? { review_after: decision.reviewAfter } : {}),
-            ...(decision.reviewWhen !== undefined ? { review_when: decision.reviewWhen } : {}),
-            ...(decision.category !== undefined ? { category: decision.category } : {}),
-            ...(decision.relatedSymbols !== undefined
-                ? { related_symbols: decision.relatedSymbols }
-                : {}),
-            ...(decision.extra ?? {}),
-        })),
-        repair_attempts: meta.repairAttempts.map((attempt) => ({
-            id: attempt.id,
-            option_id: attempt.optionId,
-            patch_id: attempt.patchId,
-            base_revision: attempt.baseRevision,
-            actor: attempt.actor,
-            at: attempt.at,
-            apply_mode: attempt.applyMode,
-            result: attempt.result,
-            restored: attempt.restored,
-            evidence: attempt.evidence,
-            ...(attempt.extra ?? {}),
-        })),
-        comments: meta.comments.map((comment) => ({
-            id: comment.id,
-            revision: comment.revision,
-            ...(comment.optionId !== undefined ? { option_id: comment.optionId } : {}),
-            ...(comment.patchId !== undefined ? { patch_id: comment.patchId } : {}),
-            file: comment.file,
-            line: comment.line,
-            ...(comment.side !== undefined ? { side: comment.side } : {}),
-            author: comment.author,
-            content: comment.content,
-            status: comment.status,
-            ...(comment.createdAt !== undefined ? { created_at: comment.createdAt } : {}),
-            ...(comment.anchor
-                ? {
-                      anchor: {
-                          snippet: comment.anchor.snippet,
-                          ...(comment.anchor.before !== undefined
-                              ? { before: comment.anchor.before }
-                              : {}),
-                          ...(comment.anchor.after !== undefined
-                              ? { after: comment.anchor.after }
-                              : {}),
-                          ...(comment.anchor.extra ?? {}),
-                      },
-                  }
-                : {}),
-            ...(comment.extra ?? {}),
-        })),
-        human_decisions: meta.humanDecisions.map((item) => ({
-            id: item.id,
-            question: item.question,
-            ...(item.note !== undefined ? { note: item.note } : {}),
-            ...(item.extra ?? {}),
-        })),
-        approval: meta.approval === null ? null : serializeApproval(meta.approval),
-        approval_history: meta.approvalHistory.map(serializeApproval),
-        rejection:
-            meta.rejection === null
-                ? null
-                : {
-                      rejected_by: meta.rejection.rejectedBy,
-                      rejected_at: meta.rejection.rejectedAt,
-                      reason: meta.rejection.reason,
-                      ...(meta.rejection.category !== undefined
-                          ? { category: meta.rejection.category }
-                          : {}),
-                      ...(meta.rejection.relatedSymbols !== undefined
-                          ? { related_symbols: meta.rejection.relatedSymbols }
-                          : {}),
-                      ...(meta.rejection.extra ?? {}),
-                  },
-        commit_message: meta.commitMessage,
-        ...(meta.extra ?? {}),
-    };
-
-    const yamlText = dump(ordered, {
-        lineWidth: -1,
-        noRefs: true,
-        sortKeys: false,
-    });
-    const normalizedBody = body.replace(/\r\n/g, '\n').replace(/^\n+/, '').replace(/\s*$/, '');
-    return `---\n${yamlText}---\n\n${normalizedBody}\n`;
-}
-
 export function parseBodySections(body: string): {
     sections: ReviewSections;
     humanJudgmentDeclared: boolean;
@@ -940,7 +759,8 @@ export function parseBodySections(body: string): {
     const declaredSections = new Set<keyof ReviewSections>();
     let humanJudgmentDeclared = false;
     let current: keyof ReviewSections | null = null;
-    let inFence = false;
+    // CommonMark 围栏状态机：严格匹配起止定界符字符与最小长度，且闭合围栏不得带 info string。
+    let activeFence: { char: '`' | '~'; length: number } | null = null;
     const buffers: Record<keyof ReviewSections, string[]> = {
         problem: [],
         rootCause: [],
@@ -951,12 +771,29 @@ export function parseBodySections(body: string): {
     };
 
     for (const line of body.replace(/\r\n/g, '\n').split('\n')) {
-        if (/^\s*(```|~~~)/.test(line)) {
-            inFence = !inFence;
-            if (current) buffers[current].push(line);
-            continue;
+        const fenceMatch = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
+        if (fenceMatch) {
+            const seq = fenceMatch[1] ?? '';
+            const rest = fenceMatch[2] ?? '';
+            const ch = seq[0] === '~' ? '~' : '`';
+            if (activeFence === null) {
+                // 反引号围栏的 info string 不能再包含反引号
+                if (ch === '~' || !rest.includes('`')) {
+                    activeFence = { char: ch, length: seq.length };
+                    if (current) buffers[current].push(line);
+                    continue;
+                }
+            } else if (
+                ch === activeFence.char &&
+                seq.length >= activeFence.length &&
+                rest.trim().length === 0
+            ) {
+                activeFence = null;
+                if (current) buffers[current].push(line);
+                continue;
+            }
         }
-        if (!inFence) {
+        if (activeFence === null) {
             const heading = /^#\s+(.+?)\s*$/.exec(line);
             if (heading) {
                 const title = (heading[1] ?? '').trim();

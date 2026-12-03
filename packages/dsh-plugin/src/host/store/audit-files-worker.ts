@@ -1,3 +1,10 @@
+/**
+ * 受控文件操作独立子进程工作器（I12）：
+ * - 全部写/删/目录创建分支强制 `assertAiReviewPath` 校验；
+ * - 新增 `readBatch` 批量安全读取；
+ * - 统一 `safeUnlinkVerifiedFile` 消除重复隔离重命名回滚块，保护临时文件清理异常并守卫 `removeEmptyParent`。
+ */
+
 import { createHash, randomUUID } from 'node:crypto';
 import {
     closeSync,
@@ -18,8 +25,8 @@ import {
     type BigIntStats,
 } from 'node:fs';
 import path from 'node:path';
+import type { ExpectedCommitEntry } from '../vcs/types.js';
 import type { AuditFilesRequest, AuditFilesResult, StageWrittenFile } from './audit-files.js';
-import type { ExpectedCommitEntry } from './vcs/index.js';
 
 const rootIdentity = statSync('.', { bigint: true });
 
@@ -50,8 +57,9 @@ function parts(file: string): string[] {
         components.some(
             (part) => !part || part === '.' || part === '..' || /[\\:\r\n\0]/.test(part),
         )
-    )
+    ) {
         redirected(file);
+    }
     return components;
 }
 
@@ -72,12 +80,12 @@ function enter(
     createOnly = false,
     createdDirs?: string[],
 ): string {
-    // 子进程的实际工作目录让叶子操作使用已核验的目录，而不是重新解析祖先链。
     process.chdir(root);
     assertDirectory(root);
     const currentRoot = statSync('.', { bigint: true });
-    if (currentRoot.dev !== rootIdentity.dev || currentRoot.ino !== rootIdentity.ino)
+    if (currentRoot.dev !== rootIdentity.dev || currentRoot.ino !== rootIdentity.ino) {
         redirected(root);
+    }
     let directory = root;
     let relPath = '';
     for (const [index, part] of components.entries()) {
@@ -88,8 +96,9 @@ function enter(
                 createdDirs?.push(relPath);
             } catch (error) {
                 if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-                if (createOnly && index === components.length - 1)
+                if (createOnly && index === components.length - 1) {
                     throw new Error(`审查目录已存在：${part}`);
+                }
             }
         }
         const expected = lstatSync(part, { bigint: true });
@@ -115,8 +124,9 @@ function readLeaf(file: string, directory: string): Buffer | null {
             opened.dev !== info.dev ||
             opened.ino !== info.ino ||
             opened.nlink !== 1n
-        )
+        ) {
             redirected(file);
+        }
         const bytes = readFileSync(fd);
         assertDirectory(directory);
         return bytes;
@@ -173,7 +183,9 @@ function writeLeaf(
             if (!closed) {
                 try {
                     closeSync(fd);
-                } catch {}
+                } catch {
+                    // 忽略关闭失败以保留原始错误
+                }
             }
             if (created) {
                 const leftover = inspect(file);
@@ -186,7 +198,9 @@ function writeLeaf(
                 ) {
                     try {
                         unlinkSync(file);
-                    } catch {}
+                    } catch {
+                        // 忽略残留清理失败以保留原始错误
+                    }
                 }
             }
             throw error;
@@ -197,7 +211,7 @@ function writeLeaf(
     const temp = `.audit-${randomUUID()}.tmp`;
     const fd = openSync(temp, 'wx');
     try {
-        let created: import('node:fs').BigIntStats;
+        let created: BigIntStats;
         try {
             writeFileSync(fd, content);
             created = fstatSync(fd, { bigint: true });
@@ -213,11 +227,16 @@ function writeLeaf(
             written.dev !== created.dev ||
             written.ino !== created.ino ||
             written.nlink !== 1n
-        )
+        ) {
             redirected(file);
+        }
         assertDirectory(directory);
     } catch (error) {
-        if (inspect(temp)) unlinkSync(temp);
+        try {
+            if (inspect(temp)) unlinkSync(temp);
+        } catch {
+            // 保护原始错误不被临时文件清理异常吞没
+        }
         throw error;
     }
 }
@@ -229,6 +248,33 @@ function blobHash(bytes: Buffer): string {
         .digest('hex');
 }
 
+/** 隔离重命名 → 核验内容哈希 → 删除；若核验失败则尝试硬链接恢复原文件名。 */
+function safeUnlinkVerifiedFile(
+    leaf: string,
+    directory: string,
+    expectedHash: string,
+    mismatchMessage: string,
+): void {
+    const isolated = `.audit-recovery-${randomUUID()}.tmp`;
+    renameSync(leaf, isolated);
+    try {
+        const bytes = readLeaf(isolated, directory);
+        if (!bytes || blobHash(bytes) !== expectedHash) {
+            throw new Error(mismatchMessage);
+        }
+    } catch (verifyError) {
+        try {
+            linkSync(isolated, leaf);
+            unlinkSync(isolated);
+        } catch {
+            throw new Error(`本轮产物无法安全复原，已保存在 ${path.join(directory, isolated)}`);
+        }
+        throw verifyError;
+    }
+    unlinkSync(isolated);
+    assertDirectory(directory);
+}
+
 function snapshot(
     root: string,
     paths: string[],
@@ -238,7 +284,8 @@ function snapshot(
     const visit = (file: string): void => {
         try {
             const components = parts(file);
-            const leaf = components.pop()!;
+            const leaf = components.pop();
+            if (!leaf) redirected(file);
             const directory = enter(root, components);
             const info = inspect(leaf);
             if (info?.isDirectory() && !info.isSymbolicLink()) {
@@ -256,7 +303,7 @@ function snapshot(
             entries.set(file, {
                 path: file,
                 blobHash: blobHash(bytes),
-                mode: (info!.mode & 0o111n) !== 0n ? '100755' : '100644',
+                mode: info && (info.mode & 0o111n) !== 0n ? '100755' : '100644',
             });
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -276,7 +323,8 @@ function rollbackStageFiles(
     for (const item of [...writtenFiles].reverse()) {
         try {
             const components = assertAiReviewPath(item.path);
-            const leaf = components.pop()!;
+            const leaf = components.pop();
+            if (!leaf) redirected(item.path);
             const directory = enter(root, components);
             if (item.previousText !== undefined) {
                 const current = readLeaf(leaf, directory);
@@ -289,26 +337,12 @@ function rollbackStageFiles(
                 if (!info || !info.isFile() || info.isSymbolicLink() || info.nlink !== 1n) {
                     throw new Error(`清理前新建产物异常：${item.path}`);
                 }
-                const isolated = `.audit-recovery-${randomUUID()}.tmp`;
-                renameSync(leaf, isolated);
-                try {
-                    const bytes = readLeaf(isolated, directory);
-                    if (!bytes || blobHash(bytes) !== item.expectedHash) {
-                        throw new Error(`清理前新建产物已变化：${item.path}`);
-                    }
-                } catch (verifyError) {
-                    try {
-                        linkSync(isolated, leaf);
-                        unlinkSync(isolated);
-                    } catch {
-                        throw new Error(
-                            `本轮产物无法安全复原，已保存在 ${path.join(directory, isolated)}`,
-                        );
-                    }
-                    throw verifyError;
-                }
-                unlinkSync(isolated);
-                assertDirectory(directory);
+                safeUnlinkVerifiedFile(
+                    leaf,
+                    directory,
+                    item.expectedHash,
+                    `清理前新建产物已变化：${item.path}`,
+                );
             }
         } catch (error) {
             failures.push(error instanceof Error ? error.message : String(error));
@@ -317,10 +351,11 @@ function rollbackStageFiles(
     for (const dirRel of [...createdDirs].reverse()) {
         try {
             const components = assertAiReviewPath(dirRel);
-            const leaf = components.pop()!;
+            const leaf = components.pop();
+            if (!leaf) continue;
             enter(root, components);
             const info = inspect(leaf);
-            if (info && info.isDirectory() && !info.isSymbolicLink()) rmdirSync(leaf);
+            if (info?.isDirectory() && !info.isSymbolicLink()) rmdirSync(leaf);
         } catch (error) {
             const code = (error as NodeJS.ErrnoException).code;
             if (code !== 'ENOENT' && code !== 'ENOTEMPTY' && code !== 'EEXIST') {
@@ -328,9 +363,7 @@ function rollbackStageFiles(
             }
         }
     }
-    try {
-        process.chdir(root);
-    } catch {}
+    releaseWorkingDirectory(root);
     return failures;
 }
 
@@ -344,7 +377,8 @@ function publishStage(
     try {
         for (const file of payload.files) {
             const components = assertAiReviewPath(file.path);
-            const leaf = components.pop()!;
+            const leaf = components.pop();
+            if (!leaf) redirected(file.path);
             const directory = enter(root, components, true, false, createdDirs);
             const contentBytes = Buffer.from(file.content, 'utf8');
             const expectedHash = blobHash(contentBytes);
@@ -389,7 +423,8 @@ function publishStage(
 
         for (const evidenceDir of payload.evidenceDirs) {
             const components = assertAiReviewPath(evidenceDir);
-            const leaf = components.pop()!;
+            const leaf = components.pop();
+            if (!leaf) redirected(evidenceDir);
             try {
                 enter(root, components);
             } catch (error) {
@@ -405,14 +440,14 @@ function publishStage(
 
         for (const patchPath of payload.existingPatches) {
             const components = assertAiReviewPath(patchPath);
-            const leaf = components.pop()!;
+            const leaf = components.pop();
+            if (!leaf) redirected(patchPath);
             const directory = enter(root, components);
             const bytes = readLeaf(leaf, directory);
             if (bytes === null) throw new Error(`历史补丁文件缺失：${patchPath}`);
             manifest[patchPath] = blobHash(bytes);
         }
 
-        // 在封存返回前执行与收尾阶段同口径的目录完整性核验；若存在清单外文件立即原子回滚，防止半成品落盘进入恢复态。
         assertStage(root, manifest);
         process.chdir(root);
         return { manifest, writtenFiles, createdDirs };
@@ -501,7 +536,8 @@ function assertStage(root: string, manifest: Record<string, string>): AuditFiles
     }
     for (const [relative, expectedHash] of Object.entries(manifest)) {
         const components = assertAiReviewPath(relative);
-        const leaf = components.pop()!;
+        const leaf = components.pop();
+        if (!leaf) redirected(relative);
         const directory = enter(root, components);
         const bytes = readLeaf(leaf, directory);
         if (bytes === null || blobHash(bytes) !== expectedHash) {
@@ -512,17 +548,42 @@ function assertStage(root: string, manifest: Record<string, string>): AuditFiles
     return {};
 }
 
+function readBatch(root: string, filePaths: string[]): AuditFilesResult {
+    const files: Record<string, Buffer | null> = {};
+    for (const rel of filePaths) {
+        try {
+            const components = parts(rel);
+            const leaf = components.pop();
+            if (!leaf) redirected(rel);
+            const directory = enter(root, components);
+            files[rel] = readLeaf(leaf, directory);
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+                files[rel] = null;
+            } else {
+                throw error;
+            }
+        }
+    }
+    return { files };
+}
+
 function run(request: AuditFilesRequest & { root: string }): AuditFilesResult {
     const { root, paths } = request;
     if (request.op === 'snapshot') return snapshot(root, paths);
+    if (request.op === 'readBatch') return readBatch(root, paths);
     if (request.op === 'mkdir') {
-        const components = assertAiReviewPath(paths[0]!);
+        const target = paths[0];
+        if (!target) throw new Error('缺少目录路径');
+        const components = assertAiReviewPath(target);
         const directory = enter(root, components, true, false);
         process.chdir(root);
         return { directory };
     }
     if (request.op === 'cleanAuditRoot') {
-        return cleanAuditRoot(root, paths[0]!);
+        const target = paths[0];
+        if (!target) throw new Error('缺少审查目录路径');
+        return cleanAuditRoot(root, target);
     }
     if (request.op === 'publishStage') {
         if (!request.stagePublish) throw new Error('缺少阶段发布参数');
@@ -545,45 +606,40 @@ function run(request: AuditFilesRequest & { root: string }): AuditFilesResult {
         return assertStage(root, request.stageAssert.manifest);
     }
     if (request.op === 'remove') {
+        for (const p of paths) assertAiReviewPath(p);
         const before = snapshot(root, paths);
-        if (JSON.stringify(before.entries) !== JSON.stringify(request.entries))
+        if (JSON.stringify(before.entries) !== JSON.stringify(request.entries)) {
             throw new Error('本轮产物已变化');
+        }
         for (const entry of before.entries) {
-            const components = parts(entry.path);
-            const leaf = components.pop()!;
+            const components = assertAiReviewPath(entry.path);
+            const leaf = components.pop();
+            if (!leaf) redirected(entry.path);
             const directory = enter(root, components);
-            const isolated = `.audit-recovery-${randomUUID()}.tmp`;
-            renameSync(leaf, isolated);
-            try {
-                const bytes = readLeaf(isolated, directory);
-                if (!bytes || blobHash(bytes) !== entry.blobHash)
-                    throw new Error(`本轮产物已变化：${entry.path}`);
-            } catch (error) {
-                try {
-                    linkSync(isolated, leaf);
-                    unlinkSync(isolated);
-                } catch {
-                    throw new Error(
-                        `本轮产物无法安全复原，已保存在 ${path.join(directory, isolated)}`,
-                    );
-                }
-                throw error;
-            }
-            unlinkSync(isolated);
-            assertDirectory(directory);
-            if (request.removeEmptyParent) {
-                const parent = components.pop()!;
-                enter(root, components);
-                try {
-                    rmdirSync(parent);
-                } catch (error) {
-                    if ((error as NodeJS.ErrnoException).code !== 'ENOTEMPTY') throw error;
+            safeUnlinkVerifiedFile(
+                leaf,
+                directory,
+                entry.blobHash,
+                `本轮产物已变化：${entry.path}`,
+            );
+            // 仅当存在嵌套子目录（长度 > 1，绝不尝试删除 `.ai-review` 根）时尝试清理空父目录。
+            if (request.removeEmptyParent && components.length > 1) {
+                const parent = components.pop();
+                if (parent) {
+                    enter(root, components);
+                    try {
+                        rmdirSync(parent);
+                    } catch (error) {
+                        if ((error as NodeJS.ErrnoException).code !== 'ENOTEMPTY') throw error;
+                    }
                 }
             }
         }
         return {};
     }
-    const components = parts(paths[0]!);
+    const target = paths[0];
+    if (!target) throw new Error('缺少目标文件路径');
+    const components = request.op === 'write' ? assertAiReviewPath(target) : parts(target);
     try {
         if (request.op === 'list') {
             const folder = enter(root, components);
@@ -593,7 +649,8 @@ function run(request: AuditFilesRequest & { root: string }): AuditFilesResult {
             assertDirectory(folder);
             return { names };
         }
-        const leaf = components.pop()!;
+        const leaf = components.pop();
+        if (!leaf) redirected(target);
         const directory = enter(root, components, request.op === 'write', request.createOnly);
         if (request.op === 'read') return { bytes: readLeaf(leaf, directory) };
         if (
@@ -605,8 +662,9 @@ function run(request: AuditFilesRequest & { root: string }): AuditFilesResult {
         writeLeaf(leaf, directory, request.text ?? '', request.createExclusive === true);
         return {};
     } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || request.op === 'write')
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || request.op === 'write') {
             throw error;
+        }
         return request.op === 'list' ? { names: [] } : { bytes: null };
     }
 }
@@ -614,7 +672,9 @@ function run(request: AuditFilesRequest & { root: string }): AuditFilesResult {
 function releaseWorkingDirectory(root: string): void {
     try {
         process.chdir(root);
-    } catch {}
+    } catch {
+        // 退出前尽力归还工作目录句柄（Windows 下避免锁定目录）
+    }
 }
 
 process.once('message', (request: AuditFilesRequest & { root: string }) => {

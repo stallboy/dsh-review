@@ -7,12 +7,12 @@
  */
 
 import { emptyReviewCounts } from '@dsh-review/protocol';
-import { scopeOverlaps } from './audit-archive.js';
+import { scopeOverlaps } from '../store/audit-archive.js';
 import { buildFindingView } from './issue-review.js';
 import { entryFromCandidate, normalizeCategory, withinWindow } from './memory.js';
 import { DEFAULT_REJECTION_MEMORY_DAYS } from './reviewers.js';
-import type { SharedCandidateSource } from './shared-facts.js';
-import type { ReviewStore } from './store.js';
+import type { SharedCandidateSource } from '../store/shared-facts.js';
+import type { ReviewStore } from '../store/index.js';
 import {
     ISSUE_VERIFICATIONS,
     REVIEW_STATUSES,

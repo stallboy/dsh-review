@@ -1,15 +1,27 @@
-/** 问题记录数据不变量校验器（对应 SPEC §10.1 I1–I16，严格单一格式 schema_version: 1）。 */
+/**
+ * 问题记录数据不变量校验器（对应 SPEC §10.1 I1–I16，严格单一格式 schema_version: 1）：
+ * - 统一收口 `validateCommentEntry()`（由不变量校验与 `store/candidate-writer.ts` 共用）；
+ * - 复用 `domain/issue-review.ts` 的 `computeRetiredOptionIds` 单一真源；
+ * - 消除 `commit_message` 首行校验重复分支。
+ */
 
-import { isAiReviewPath, isRepoRelativePath, parsePatch } from './patch.js';
+import { isAiReviewPath, isRepoRelativePath } from '@dsh-review/protocol';
 import {
     AUDIT_TYPES,
     ISSUE_KINDS,
     parseIsoTimestamp,
     REVIEW_PRIORITIES,
     REVIEW_STATUS_LIST,
-} from './frontmatter.js';
-import { formatPatchFilename, sha256Hex } from './issue-review.js';
-import type { ApprovalInfo, ReviewFrontmatter, WaivedDecision } from './types.js';
+} from '../store/frontmatter-parse.js';
+import { computeRetiredOptionIds, formatPatchFilename, sha256Hex } from './issue-review.js';
+import { parsePatch } from './patch.js';
+import type {
+    ApprovalInfo,
+    PatchEntry,
+    ReviewComment,
+    ReviewFrontmatter,
+    WaivedDecision,
+} from './types.js';
 
 export const MONTH_PATTERN = /^\d{4}-(?:0[1-9]|1[0-2])$/;
 /** I1：问题目录 slug 仅允许小写 ASCII 字母、数字与 . _ -，避免跨平台大小写碰撞。 */
@@ -54,8 +66,9 @@ export function validateHumanDecisionsCoverage(
         }
         if (waived.has(item.id)) return `waivedDecisions 包含重复判断项：${item.id}`;
         if (!declared.has(item.id)) return `waivedDecisions 包含未知判断项：${item.id}`;
-        if (confirmed.has(item.id))
+        if (confirmed.has(item.id)) {
             return `判断项 ${item.id} 同时出现在 confirmedDecisions 与 waivedDecisions`;
+        }
         if (!item.reason.trim()) return `判断项 ${item.id} 的放弃理由（reason）不能为空`;
         waived.add(item.id);
     }
@@ -88,6 +101,67 @@ export function validateSafeBusinessPath(file: string, field: string, errors: st
         return false;
     }
     return true;
+}
+
+/** I11：统一单条评论校验（同时服务不变量读检验与 `candidate-writer.ts` 写前校验）。 */
+export function validateCommentEntry(
+    comment: ReviewComment,
+    recordRevision: number,
+    patchById: ReadonlyMap<number, PatchEntry>,
+    field: string,
+    errors: string[],
+): void {
+    if (
+        !Number.isInteger(comment.revision) ||
+        comment.revision < 1 ||
+        comment.revision > recordRevision
+    ) {
+        errors.push(`${field}.revision 必须在 1..${String(recordRevision)} 之间`);
+    }
+    if (!comment.author.trim()) errors.push(`${field}.author 不能为空`);
+    if (!comment.content.trim()) errors.push(`${field}.content 不能为空`);
+    if (comment.createdAt !== undefined) {
+        parseTime(comment.createdAt, `${field}.created_at`, errors);
+    }
+
+    const isGeneral = comment.file === '' && comment.line === 0;
+    if (isGeneral) {
+        if (
+            comment.side !== undefined ||
+            comment.anchor !== undefined ||
+            comment.optionId !== undefined ||
+            comment.patchId !== undefined
+        ) {
+            errors.push(`${field} 为总体评论时不得包含 side / anchor / option_id / patch_id`);
+        }
+        return;
+    }
+
+    validateSafeBusinessPath(comment.file, `${field}.file`, errors);
+    if (!Number.isInteger(comment.line) || comment.line < 1) {
+        errors.push(`${field} 行内评论 line 必须是正整数`);
+    }
+    if (comment.side !== 'LEFT' && comment.side !== 'RIGHT') {
+        errors.push(`${field} 行内评论必须提供合法 side（LEFT/RIGHT）`);
+    }
+    if (!comment.optionId || !OPTION_ID_PATTERN.test(comment.optionId)) {
+        errors.push(`${field} 行内评论必须提供合法 option_id`);
+    }
+    if (
+        typeof comment.patchId !== 'number' ||
+        !Number.isInteger(comment.patchId) ||
+        comment.patchId < 1
+    ) {
+        errors.push(`${field} 行内评论必须提供正整数 patch_id`);
+    } else {
+        const patch = patchById.get(comment.patchId);
+        if (!patch || patch.optionId !== comment.optionId) {
+            errors.push(`${field} 行内评论的 (option_id, patch_id) 未指向归属一致的真实补丁`);
+        }
+    }
+    if (comment.anchor !== undefined && !comment.anchor.snippet.trim()) {
+        errors.push(`${field}.anchor.snippet 不能为空`);
+    }
 }
 
 function validateApprovalSnapshot(
@@ -186,7 +260,7 @@ function validateApprovalSnapshot(
             errors.push(`当前 approval.option_id（${approval.optionId}）不在当前 options[] 中`);
         } else {
             if (selectedOption.currentPatch !== approval.patchId) {
-                errors.push(`当前 approval.patch_id 必须等于所选方案的 current_patch`);
+                errors.push('当前 approval.patch_id 必须等于所选方案的 current_patch');
             }
             if (
                 selectedOption.gateChecks.length !== approval.gateChecks.length ||
@@ -196,7 +270,6 @@ function validateApprovalSnapshot(
             }
         }
 
-        // I10：精确覆盖当前 human_decisions（复用单一校验函数）。
         const coverageError = validateHumanDecisionsCoverage(
             meta,
             approval.confirmedDecisions,
@@ -206,7 +279,6 @@ function validateApprovalSnapshot(
             errors.push(`${field}：${coverageError}`);
         }
     } else {
-        // 历史批准只校验自身结构内部无重、无交集且 waive 理由非空，不强求匹配当前 options[] 或当前 human_decisions。
         const confirmedSet = new Set<string>();
         for (const id of approval.confirmedDecisions) {
             if (confirmedSet.has(id)) errors.push(`${field}.confirmed_decisions 包含重复项：${id}`);
@@ -214,12 +286,15 @@ function validateApprovalSnapshot(
         }
         const waivedSet = new Set<string>();
         for (const waived of approval.waivedDecisions) {
-            if (waivedSet.has(waived.id))
+            if (waivedSet.has(waived.id)) {
                 errors.push(`${field}.waived_decisions 包含重复项：${waived.id}`);
-            if (confirmedSet.has(waived.id))
+            }
+            if (confirmedSet.has(waived.id)) {
                 errors.push(`${field} 中判断项 ${waived.id} 同时出现在 confirmed 与 waived`);
-            if (!waived.reason.trim())
+            }
+            if (!waived.reason.trim()) {
                 errors.push(`${field}.waived_decisions[${waived.id}] 理由不能为空`);
+            }
             waivedSet.add(waived.id);
         }
     }
@@ -239,12 +314,15 @@ function validateIdentityAndFields(
     errors: string[],
 ): Set<string> {
     if (!MONTH_PATTERN.test(month)) errors.push(`目录月份格式非法：${month}`);
-    if (!SLUG_PATTERN.test(slug))
+    if (!SLUG_PATTERN.test(slug)) {
         errors.push(`问题目录 slug 必须为小写 ASCII（^[a-z0-9][a-z0-9._-]*$）：${slug}`);
-    if (meta.schemaVersion !== 1)
+    }
+    if (meta.schemaVersion !== 1) {
         errors.push(`schema_version 必须为 1，当前为 ${String(meta.schemaVersion)}`);
-    if (!FINDING_ID_PATTERN.test(meta.findingId))
+    }
+    if (!FINDING_ID_PATTERN.test(meta.findingId)) {
         errors.push(`finding_id 格式非法：${meta.findingId}`);
+    }
 
     if (!meta.module.trim() || !/^[a-z0-9][a-z0-9._-]*$/.test(meta.module)) {
         errors.push(`module 必须是非空小写模块标志：${meta.module}`);
@@ -272,7 +350,6 @@ function validateIdentityAndFields(
     if (!meta.baseRevision.trim()) errors.push('base_revision 不能为空');
     if (!meta.owner.trim()) errors.push('owner 不能为空');
 
-    // I7: depends_on
     if (meta.issueKind === 'repair') {
         if (meta.dependsOn !== null) {
             errors.push('issue_kind 为 repair 时 depends_on 必须为 null');
@@ -285,14 +362,12 @@ function validateIdentityAndFields(
         }
     }
 
-    // I13: timestamps
     const createdMs = parseTime(meta.createdAt, 'created_at', errors);
     const updatedMs = parseTime(meta.updatedAt, 'updated_at', errors);
     if (createdMs !== null && updatedMs !== null && updatedMs < createdMs) {
         errors.push('updated_at 不能早于 created_at');
     }
 
-    // I5: target_files
     const targetFileSet = new Set<string>();
     if (meta.targetFiles.length === 0) {
         errors.push('target_files 不能为空');
@@ -304,7 +379,6 @@ function validateIdentityAndFields(
         }
     }
 
-    // I3: record_revision
     if (!Number.isInteger(meta.recordRevision) || meta.recordRevision < 1) {
         errors.push('record_revision 必须是正整数');
     }
@@ -316,11 +390,11 @@ function validatePatchesAndRetired(
     meta: ReviewFrontmatter,
     errors: string[],
 ): {
-    patchById: Map<number, (typeof meta.patches)[number]>;
+    patchById: Map<number, PatchEntry>;
     historicApprovedOptionIds: Set<string>;
     historicApprovedPatchIds: Set<number>;
 } {
-    const patchById = new Map<number, (typeof meta.patches)[number]>();
+    const patchById = new Map<number, PatchEntry>();
     meta.patches.forEach((patch, idx) => {
         const expectedId = idx + 1;
         if (patch.id !== expectedId) {
@@ -346,45 +420,14 @@ function validatePatchesAndRetired(
         patchById.set(patch.id, patch);
     });
 
-    // 收集历史批准周期明确退役的 option_id（含历史周期未合入的备选方案；同基线重开新增的新方案不会误判，I6）。
-    const historicApprovedOptionIds = new Set(meta.approvalHistory.map((h) => h.optionId));
+    const historicApprovedOptionIds = computeRetiredOptionIds(meta, { historicCycleOnly: true });
     const historicApprovedPatchIds = new Set(meta.approvalHistory.map((h) => h.patchId));
-    const maxHistoricPatchId = meta.approvalHistory.reduce((max, h) => Math.max(max, h.patchId), 0);
-    const maxHistoricAttemptId = meta.approvalHistory.reduce(
-        (max, h) => Math.max(max, h.repairAttemptId),
-        0,
-    );
-    const maxHistoricRevision = meta.approvalHistory.reduce(
-        (max, h) => Math.max(max, h.recordRevision),
-        0,
-    );
-    const historicBaseRevisions = new Set(meta.approvalHistory.map((h) => h.baseRevision));
-    if (meta.approvalHistory.length > 0) {
-        for (const patch of meta.patches) {
-            if (
-                patch.id <= maxHistoricPatchId ||
-                (historicBaseRevisions.has(patch.baseRevision) &&
-                    patch.baseRevision !== meta.baseRevision)
-            ) {
-                historicApprovedOptionIds.add(patch.optionId);
-            }
-        }
-        for (const attempt of meta.repairAttempts) {
-            if (attempt.id <= maxHistoricAttemptId) historicApprovedOptionIds.add(attempt.optionId);
-        }
-        for (const comment of meta.comments) {
-            if (comment.optionId && comment.revision <= maxHistoricRevision) {
-                historicApprovedOptionIds.add(comment.optionId);
-            }
-        }
-    }
-
     return { patchById, historicApprovedOptionIds, historicApprovedPatchIds };
 }
 
 function validateOptions(
     meta: ReviewFrontmatter,
-    patchById: Map<number, (typeof meta.patches)[number]>,
+    patchById: Map<number, PatchEntry>,
     historicApprovedOptionIds: Set<string>,
     historicApprovedPatchIds: Set<number>,
     errors: string[],
@@ -449,7 +492,6 @@ function validateObservationsAndDecisions(
     targetFileSet: Set<string>,
     errors: string[],
 ): void {
-    // I5：处于 rejected 冻结区间内追加的观察，即使后续人工 resume_review 恢复审核，仍持续豁免 target_files 覆盖校验。
     const frozenIntervals: Array<{ startMs: number; endMs: number }> = [];
     let activeFreezeStart: number | null = null;
     for (const decision of meta.decisions) {
@@ -477,8 +519,9 @@ function validateObservationsAndDecisions(
 
     meta.observations.forEach((obs, idx) => {
         if (!obs.auditId.trim()) errors.push(`observations[${String(idx)}].audit_id 不能为空`);
-        if (!obs.baseRevision.trim())
+        if (!obs.baseRevision.trim()) {
             errors.push(`observations[${String(idx)}].base_revision 不能为空`);
+        }
         const obsMs = parseTime(obs.at, `observations[${String(idx)}].at`, errors);
         if (!obs.reason.trim()) errors.push(`observations[${String(idx)}].reason 不能为空`);
         if (
@@ -505,14 +548,16 @@ function validateObservationsAndDecisions(
                     `observations[${String(idx)}].evidence[${String(evIdx)}].line 必须是正整数`,
                 );
             }
-            if (!ev.excerpt.trim())
+            if (!ev.excerpt.trim()) {
                 errors.push(
                     `observations[${String(idx)}].evidence[${String(evIdx)}].excerpt 不能为空`,
                 );
-            if (!ev.reason.trim())
+            }
+            if (!ev.reason.trim()) {
                 errors.push(
                     `observations[${String(idx)}].evidence[${String(evIdx)}].reason 不能为空`,
                 );
+            }
         });
     });
 
@@ -533,18 +578,22 @@ function validateObservationsAndDecisions(
             lastLifecycleAction = decision.action;
         }
         if (decision.action !== 'defer') {
-            if (decision.reviewAfter !== undefined)
+            if (decision.reviewAfter !== undefined) {
                 errors.push(`${field}.review_after 仅允许用于 defer`);
-            if (decision.reviewWhen !== undefined)
+            }
+            if (decision.reviewWhen !== undefined) {
                 errors.push(`${field}.review_when 仅允许用于 defer`);
+            }
         } else if (decision.reviewWhen !== undefined && !decision.reviewWhen.trim()) {
             errors.push(`${field}.review_when 若提供则不能为空`);
         }
         if (decision.action !== 'accept_as_is') {
-            if (decision.category !== undefined)
+            if (decision.category !== undefined) {
                 errors.push(`${field}.category 仅允许用于 accept_as_is`);
-            if (decision.relatedSymbols !== undefined)
+            }
+            if (decision.relatedSymbols !== undefined) {
                 errors.push(`${field}.related_symbols 仅允许用于 accept_as_is`);
+            }
         } else if (decision.relatedSymbols !== undefined) {
             validateRelatedSymbols(decision.relatedSymbols, `${field}.related_symbols`, errors);
         }
@@ -553,10 +602,9 @@ function validateObservationsAndDecisions(
 
 function validateAttemptsHumanDecisionsAndComments(
     meta: ReviewFrontmatter,
-    patchById: Map<number, (typeof meta.patches)[number]>,
+    patchById: Map<number, PatchEntry>,
     errors: string[],
 ): void {
-    // I3: repair_attempts[]
     meta.repairAttempts.forEach((attempt, idx) => {
         const expectedId = idx + 1;
         if (attempt.id !== expectedId) {
@@ -571,18 +619,19 @@ function validateAttemptsHumanDecisionsAndComments(
         if (!patch || patch.optionId !== attempt.optionId) {
             errors.push(`repair_attempts[${String(idx)}] 指向的补丁不存在或与 option_id 不匹配`);
         }
-        if (!attempt.baseRevision.trim())
+        if (!attempt.baseRevision.trim()) {
             errors.push(`repair_attempts[${String(idx)}].base_revision 不能为空`);
+        }
         if (!attempt.actor.trim()) errors.push(`repair_attempts[${String(idx)}].actor 不能为空`);
         parseTime(attempt.at, `repair_attempts[${String(idx)}].at`, errors);
         if (attempt.result === 'applied' && attempt.restored !== false) {
             errors.push(`repair_attempts[${String(idx)}] result=applied 时 restored 必须为 false`);
         }
-        if (!attempt.evidence.trim())
+        if (!attempt.evidence.trim()) {
             errors.push(`repair_attempts[${String(idx)}].evidence 不能为空`);
+        }
     });
 
-    // I10: human_decisions[]
     const decisionIds = new Set<string>();
     meta.humanDecisions.forEach((item, idx) => {
         if (!item.id.trim()) errors.push(`human_decisions[${String(idx)}].id 不能为空`);
@@ -591,77 +640,44 @@ function validateAttemptsHumanDecisionsAndComments(
         if (!item.question.trim()) errors.push(`human_decisions[${String(idx)}].question 不能为空`);
     });
 
-    // I11: comments[]
     const commentIds = new Set<string>();
     meta.comments.forEach((comment, idx) => {
         const field = `comments[${String(idx)}]`;
         if (!comment.id.trim()) errors.push(`${field}.id 不能为空`);
         else if (commentIds.has(comment.id)) errors.push(`comments 存在重复 id：${comment.id}`);
         commentIds.add(comment.id);
-        if (
-            !Number.isInteger(comment.revision) ||
-            comment.revision < 1 ||
-            comment.revision > meta.recordRevision
-        ) {
-            errors.push(`${field}.revision 必须在 1..${String(meta.recordRevision)} 之间`);
-        }
-        if (!comment.author.trim()) errors.push(`${field}.author 不能为空`);
-        if (!comment.content.trim()) errors.push(`${field}.content 不能为空`);
-        if (comment.createdAt !== undefined)
-            parseTime(comment.createdAt, `${field}.created_at`, errors);
-
-        const isGeneral = comment.file === '' && comment.line === 0;
-        if (isGeneral) {
-            if (
-                comment.side !== undefined ||
-                comment.anchor !== undefined ||
-                comment.optionId !== undefined ||
-                comment.patchId !== undefined
-            ) {
-                errors.push(`${field} 为总体评论时不得包含 side / anchor / option_id / patch_id`);
-            }
-        } else {
-            validateSafeBusinessPath(comment.file, `${field}.file`, errors);
-            if (!Number.isInteger(comment.line) || comment.line < 1)
-                errors.push(`${field} 行内评论 line 必须是正整数`);
-            if (comment.side !== 'LEFT' && comment.side !== 'RIGHT')
-                errors.push(`${field} 行内评论必须提供合法 side（LEFT/RIGHT）`);
-            if (!comment.optionId || !OPTION_ID_PATTERN.test(comment.optionId)) {
-                errors.push(`${field} 行内评论必须提供合法 option_id`);
-            }
-            if (
-                typeof comment.patchId !== 'number' ||
-                !Number.isInteger(comment.patchId) ||
-                comment.patchId < 1
-            ) {
-                errors.push(`${field} 行内评论必须提供正整数 patch_id`);
-            } else {
-                const patch = patchById.get(comment.patchId);
-                if (!patch || patch.optionId !== comment.optionId) {
-                    errors.push(
-                        `${field} 行内评论的 (option_id, patch_id) 未指向归属一致的真实补丁`,
-                    );
-                }
-            }
-            if (comment.anchor !== undefined && !comment.anchor.snippet.trim()) {
-                errors.push(`${field}.anchor.snippet 不能为空`);
-            }
-        }
+        validateCommentEntry(comment, meta.recordRevision, patchById, field, errors);
     });
+}
+
+function validateCommitMessage(meta: ReviewFrontmatter, errors: string[]): void {
+    if (meta.options.length > 0 && (meta.commitMessage === null || !meta.commitMessage.trim())) {
+        errors.push('存在有效修复方案时 commit_message 必须为非空字符串');
+        return;
+    }
+    if (meta.commitMessage === null) return;
+    if (!meta.commitMessage.trim()) {
+        errors.push('commit_message 非 null 时不能为空白字符串');
+        return;
+    }
+    const firstLine = meta.commitMessage.replace(/\r\n/g, '\n').split('\n')[0]?.trim() ?? '';
+    if (firstLine !== meta.title.trim()) {
+        errors.push(`commit_message 首行必须与 title 完全一致（期望 "${meta.title.trim()}"）`);
+    }
 }
 
 function validateApprovalRejectionAndCommitMessage(
     meta: ReviewFrontmatter,
     errors: string[],
 ): void {
-    // I8 & I9 & I20: 4 业务主状态与专属顶层子字段严格双向互斥及账本同步校验
     const latestLifecycle = [...meta.decisions]
         .reverse()
         .find((d) => d.action !== 'add_repair_hint');
 
     if (meta.status === 'open') {
-        if (meta.verification !== null)
+        if (meta.verification !== null) {
             errors.push('I8: status 为 open 时 verification 必须为 null');
+        }
         if (meta.resolution !== null) errors.push('I8: status 为 open 时 resolution 必须为 null');
         if (meta.approval !== null) errors.push('I8: status 为 open 时 approval 必须为 null');
         if (meta.rejection !== null) errors.push('I8: status 为 open 时 rejection 必须为 null');
@@ -805,32 +821,7 @@ function validateApprovalRejectionAndCommitMessage(
         }
     }
 
-    // I9: commit_message
-    if (meta.options.length > 0) {
-        if (meta.commitMessage === null || !meta.commitMessage.trim()) {
-            errors.push('存在有效修复方案时 commit_message 必须为非空字符串');
-        } else {
-            const firstLine =
-                meta.commitMessage.replace(/\r\n/g, '\n').split('\n')[0]?.trim() ?? '';
-            if (firstLine !== meta.title.trim()) {
-                errors.push(
-                    `commit_message 首行必须与 title 完全一致（期望 "${meta.title.trim()}"）`,
-                );
-            }
-        }
-    } else if (meta.commitMessage !== null) {
-        if (!meta.commitMessage.trim()) {
-            errors.push('commit_message 非 null 时不能为空白字符串');
-        } else {
-            const firstLine =
-                meta.commitMessage.replace(/\r\n/g, '\n').split('\n')[0]?.trim() ?? '';
-            if (firstLine !== meta.title.trim()) {
-                errors.push(
-                    `commit_message 首行必须与 title 完全一致（期望 "${meta.title.trim()}"）`,
-                );
-            }
-        }
-    }
+    validateCommitMessage(meta, errors);
 }
 
 /** 仅依据 review.md 与目录身份执行的快速不变量校验（I1–I16）。 */

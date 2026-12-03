@@ -10,7 +10,7 @@ import {
     normalizePartialNodeExecutionSettings,
     validateNodeExecutionSettings,
 } from '../host/runtime/settings.js';
-import type { NodeExecutionSettings } from '../host/types.js';
+import type { NodeExecutionSettings } from '../host/domain/types.js';
 import {
     startManagedNode,
     type ManagedHandle,

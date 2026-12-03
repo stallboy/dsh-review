@@ -16,7 +16,7 @@ import type {
     AuthorStats,
     InterRevisionDiff,
     VcsType,
-} from '../types.js';
+} from '../domain/types.js';
 import { decodeXmlEntities } from './svn-xml.js';
 
 export { decodeXmlEntities };

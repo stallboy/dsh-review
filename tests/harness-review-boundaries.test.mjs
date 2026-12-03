@@ -18,7 +18,7 @@ import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages
 import {
     auditFiles,
     AuditFilesRollbackError,
-} from '../packages/dsh-plugin/dist/host/audit-files.js';
+} from '../packages/dsh-plugin/dist/host/store/audit-files.js';
 import {
     assertStageArtifacts,
     cleanAuditRootFiles,
@@ -32,8 +32,8 @@ import {
     git,
     svn,
 } from '../packages/dsh-plugin/dist/host/vcs/index.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
+import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
 import {
     commandExists,
     runProcess,

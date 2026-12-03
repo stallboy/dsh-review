@@ -3,7 +3,7 @@ import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { inspectVcsDirectory } from '../host/runtime/settings.js';
 import { runProcess } from '../host/runtime/shell.js';
-import type { NodeExecutionSettings } from '../host/types.js';
+import type { NodeExecutionSettings } from '../host/domain/types.js';
 
 export const AMBIGUOUS_VCS_ERROR =
     '工作副本目录同时存在 .svn 与 .git，请在设置/节点配置中显式指定 vcsType 为 "svn" 或 "git"';

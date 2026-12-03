@@ -1,5 +1,5 @@
 import type { ReviewApi } from './api.js';
-import { parseAuditHistoryQueryParams } from './audit-history.js';
+import { parseAuditHistoryQueryParams } from './domain/audit-history.js';
 import { AUDIT_TIMEOUT_MS } from './audit-lifecycle.js';
 import type { AuditStage } from './audit-prompts.js';
 import type { AuditExecutor } from './audit-stage-runner.js';

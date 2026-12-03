@@ -1,6 +1,6 @@
 import path from 'node:path';
-import { auditInvariantErrors, parseAuditMarkdown } from './audit-archive.js';
-import { parseReviewMarkdown } from './frontmatter.js';
+import { auditInvariantErrors, parseAuditMarkdown } from '../store/audit-archive.js';
+import { parseReviewMarkdown } from '../store/frontmatter.js';
 import { quickReviewInvariants } from './invariants.js';
 import type { ReviewSections } from './types.js';
 

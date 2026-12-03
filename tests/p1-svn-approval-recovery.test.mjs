@@ -7,11 +7,11 @@ import { pathToFileURL } from 'node:url';
 import test, { describe } from 'node:test';
 import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
 import { readSvnApprovalBinding } from '../packages/dsh-plugin/dist/host/approval-merge-snapshots.js';
-import { parsePatch } from '../packages/dsh-plugin/dist/host/patch.js';
-import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/recovery-store.js';
+import { parsePatch } from '../packages/dsh-plugin/dist/host/domain/patch.js';
+import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/store/recovery-store.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
-import { SvnBaseCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
+import { SvnBaseCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import {
     ensureSvnShadowBaseline,
     mergeSvnPatchWithShadowGit,

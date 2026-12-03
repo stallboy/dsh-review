@@ -1,32 +1,19 @@
+/**
+ * `.ai-review/reviewers.yml` 解析器：
+ * 复用 `@dsh-review/protocol` 的 `ShadowGitConfig` 与默认配置真源。
+ */
+
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { readYamlDocument } from './yaml.js';
+import {
+    DEFAULT_SHADOW_GIT_CONFIG,
+    defaultShadowGitConfig,
+    type ShadowGitConfig,
+} from '@dsh-review/protocol';
+import { readYamlDocument } from '../store/yaml.js';
 
-export interface ShadowGitConfig {
-    includePaths: string[];
-    excludePaths: string[];
-    maxFileBytes: number;
-    maxTotalFiles: number;
-    maxTotalBytes: number;
-}
-
-export const DEFAULT_SHADOW_GIT_CONFIG: Readonly<ShadowGitConfig> = {
-    includePaths: [],
-    excludePaths: [],
-    maxFileBytes: 5 * 1024 * 1024,
-    maxTotalFiles: 50_000,
-    maxTotalBytes: 512 * 1024 * 1024,
-};
-
-export function defaultShadowGitConfig(): ShadowGitConfig {
-    return {
-        includePaths: [],
-        excludePaths: [],
-        maxFileBytes: DEFAULT_SHADOW_GIT_CONFIG.maxFileBytes,
-        maxTotalFiles: DEFAULT_SHADOW_GIT_CONFIG.maxTotalFiles,
-        maxTotalBytes: DEFAULT_SHADOW_GIT_CONFIG.maxTotalBytes,
-    };
-}
+export { DEFAULT_SHADOW_GIT_CONFIG, defaultShadowGitConfig };
+export type { ShadowGitConfig };
 
 export interface ReviewersConfig {
     staleDays: number;

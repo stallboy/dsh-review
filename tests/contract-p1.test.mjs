@@ -5,13 +5,13 @@ import {
     TOP_LEVEL_KEY_ORDER,
     parseReviewMarkdown,
     serializeReviewMarkdown,
-} from '../packages/dsh-plugin/dist/host/frontmatter.js';
+} from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
 import {
     DEFAULT_REJECTION_MEMORY_DAYS,
     DEFAULT_STALE_DAYS,
     loadReviewers,
     reviewersPath,
-} from '../packages/dsh-plugin/dist/host/reviewers.js';
+} from '../packages/dsh-plugin/dist/host/domain/reviewers.js';
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';

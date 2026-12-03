@@ -10,8 +10,8 @@ import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/setti
 import {
     parseReviewMarkdown,
     serializeReviewMarkdown,
-} from '../packages/dsh-plugin/dist/host/frontmatter.js';
-import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invariants.js';
+} from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
+import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/domain/invariants.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';

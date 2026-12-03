@@ -6,8 +6,8 @@ import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
-import { SvnBaseCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
+import { SvnBaseCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import {
     classifySvnApprovalPatch,
     SvnAdapter,

@@ -5,8 +5,8 @@ import path from 'node:path';
 import {
     quickReviewInvariants,
     fullReviewInvariants,
-} from '../packages/dsh-plugin/dist/host/invariants.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
+} from '../packages/dsh-plugin/dist/host/domain/invariants.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { createGitFixture } from './helpers.mjs';
 import { patchFixture, reviewFixture, sha256Hex, writeCandidate } from './fixtures/contract.mjs';
 

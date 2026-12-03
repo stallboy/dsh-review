@@ -10,14 +10,17 @@ import {
     readSvnApprovalBinding,
     stampSvnApprovalSource,
 } from '../packages/dsh-plugin/dist/host/approval-merge-snapshots.js';
-import { loadReviewers, parseReviewersYaml } from '../packages/dsh-plugin/dist/host/reviewers.js';
+import {
+    loadReviewers,
+    parseReviewersYaml,
+} from '../packages/dsh-plugin/dist/host/domain/reviewers.js';
 import {
     DEFAULT_SETTINGS,
     inspectVcsDirectory,
     validateSettings,
 } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
-import { SvnBaseCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
+import { SvnBaseCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import {
     buildShadowExcludeContent,
     checkShadowWhitelist,

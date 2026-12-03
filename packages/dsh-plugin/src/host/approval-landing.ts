@@ -5,9 +5,9 @@
 
 import { readFile } from 'node:fs/promises';
 import { summarizeGateFailureOutput } from '@dsh-review/protocol';
-import { auditFiles } from './audit-files.js';
-import { commitWithThreeBranchRecovery } from './commit-recovery.js';
-import { nextUpdatedAt } from './issue-review.js';
+import { auditFiles } from './store/audit-files.js';
+import { commitWithThreeBranchRecovery } from './domain/commit-recovery.js';
+import { nextUpdatedAt } from './domain/issue-review.js';
 import { gitBlobHash, type ExpectedCommitEntry } from './vcs/index.js';
 import type {
     ApprovalInfo,
@@ -15,7 +15,7 @@ import type {
     GateCheckResult,
     RepairApplyMode,
     RepairAttempt,
-} from './types.js';
+} from './domain/types.js';
 import {
     assembleFinalCommitMessage,
     verifyWorkspaceCleanState,

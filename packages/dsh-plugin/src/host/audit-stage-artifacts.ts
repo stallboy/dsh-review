@@ -1,10 +1,10 @@
 import type { VcsAdapter } from './vcs/index.js';
 import path from 'node:path';
-import { auditFiles, AuditFilesRollbackError, type StagePublishFile } from './audit-files.js';
-import { isRepoRelativePath, MONTH_PATTERN, SLUG_PATTERN } from './invariants.js';
-import { parseReviewMarkdown } from './frontmatter.js';
+import { auditFiles, AuditFilesRollbackError, type StagePublishFile } from './store/audit-files.js';
+import { isRepoRelativePath, MONTH_PATTERN, SLUG_PATTERN } from './domain/invariants.js';
+import { parseReviewMarkdown } from './store/frontmatter.js';
 import { runProcess } from './runtime/shell.js';
-import type { AuditType } from './types.js';
+import type { AuditType } from './domain/types.js';
 import { AuditStopUnknown } from './audit-stage-runner.js';
 
 export interface StageCandidate {

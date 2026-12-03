@@ -5,8 +5,8 @@
  * - SVN 在循环外缓存 rootUrl，全面迁移至结构化 `parseSvnLogXml` / `joinSvnUrl` / `isSvnNotFoundStderr`。
  */
 
-import { parseReviewMarkdown } from '../frontmatter.js';
-import type { ApprovalCommitLookup, ApprovalInfo } from '../types.js';
+import { parseReviewMarkdown } from '../store/frontmatter.js';
+import type { ApprovalCommitLookup, ApprovalInfo } from '../domain/types.js';
 import { isSvnNotFoundStderr, joinSvnUrl, parseSvnLogXml, svnPeg } from './svn-xml.js';
 import {
     approvalIdentityKey,

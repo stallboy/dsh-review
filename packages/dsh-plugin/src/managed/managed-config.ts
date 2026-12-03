@@ -10,7 +10,7 @@ import {
     normalizeNodeExecutionSettings,
     normalizePartialNodeExecutionSettings,
 } from '../host/runtime/settings.js';
-import type { NodeExecutionSettings } from '../host/types.js';
+import type { NodeExecutionSettings } from '../host/domain/types.js';
 
 export type ManagedAuditSessions = Pick<
     ApiDeps,

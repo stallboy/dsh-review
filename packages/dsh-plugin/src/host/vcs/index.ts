@@ -4,7 +4,7 @@
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import type { VcsType } from '../types.js';
+import type { VcsType } from '../domain/types.js';
 import { GitAdapter } from './git.js';
 import { SvnAdapter } from './svn.js';
 import type { VcsAdapter } from './types.js';

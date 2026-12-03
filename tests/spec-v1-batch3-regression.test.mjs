@@ -10,9 +10,9 @@ import {
 } from '../packages/dsh-plugin/dist/host/audit-lifecycle.js';
 import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
 import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/dsh-stream.js';
-import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/history-guard.js';
+import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/domain/history-guard.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { reviewFixture, writeCandidate } from './fixtures/contract.mjs';
 import { createGitFixture, runCommand } from './helpers.mjs';

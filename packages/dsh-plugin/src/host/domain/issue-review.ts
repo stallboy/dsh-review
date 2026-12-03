@@ -1,18 +1,22 @@
-/** 问题生命周期领域逻辑：4 业务主状态与互斥子状态转移、补丁永久封禁、人工处置与视图投影。 */
+/**
+ * 问题生命周期领域逻辑：4 业务主状态与互斥子状态转移、补丁永久封禁、退役方案单一真源、人工处置与视图投影。
+ */
 
 import { createHash } from 'node:crypto';
-import type {
-    IssueDecision,
-    IssueFindingView,
-    IssueSelection,
-    PatchEntry,
-    PauseInfo,
-    RepairOption,
-    ReviewCandidate,
-    ReviewFrontmatter,
-    ReviewStatus,
+import { parseUtcDate } from '../store/frontmatter-parse.js';
+import {
+    ApiError,
+    type ApprovalInfo,
+    type IssueDecision,
+    type IssueFindingView,
+    type IssueSelection,
+    type PatchEntry,
+    type PauseInfo,
+    type RepairOption,
+    type ReviewCandidate,
+    type ReviewFrontmatter,
+    type ReviewStatus,
 } from './types.js';
-import { ApiError } from './types.js';
 
 export type IssueDecisionRequest =
     | { action: 'accept_as_is'; reason: string; category?: string }
@@ -73,17 +77,79 @@ export function allOptionsBanned(meta: ReviewFrontmatter): boolean {
     return meta.options.length > 0 && !hasUnbannedOption(meta);
 }
 
-/** 所有曾经使用过、且当前已不在 options[] 中的 option_id（含历史批准方案）均视为退役，不得复用。 */
-export function retiredOptionIds(meta: ReviewFrontmatter): Set<string> {
-    const active = new Set(meta.options.map((o) => o.id));
+export interface ComputeRetiredOptions {
+    /** 仅收集历史批准周期（`approval_history[]` 及其之前补丁/尝试/评论）退役的 option_id（用于静态不变量校验）。 */
+    historicCycleOnly?: boolean;
+    /** 正在重开已关闭问题时，额外将当前周期的 `options[]` 与 `patches[]` 也视为退役。 */
+    reopeningClosed?: boolean;
+    /** 若有即将追加进 `approval_history[]` 的批准快照，一并纳入。 */
+    extraApprovalHistory?: readonly ApprovalInfo[];
+}
+
+/**
+ * I6 单一真源：统一计算已退役不得复用的 `option_id` 集合，供不变量校验、历史守卫与跨轮发布共同使用。
+ */
+export function computeRetiredOptionIds(
+    meta: ReviewFrontmatter,
+    opts: ComputeRetiredOptions = {},
+): Set<string> {
     const retired = new Set<string>();
+    const history = opts.extraApprovalHistory
+        ? [...meta.approvalHistory, ...opts.extraApprovalHistory]
+        : meta.approvalHistory;
+
+    if (opts.historicCycleOnly) {
+        for (const h of history) retired.add(h.optionId);
+        if (history.length > 0) {
+            const maxHistoricPatchId = history.reduce((max, h) => Math.max(max, h.patchId), 0);
+            const maxHistoricAttemptId = history.reduce(
+                (max, h) => Math.max(max, h.repairAttemptId),
+                0,
+            );
+            const maxHistoricRevision = history.reduce(
+                (max, h) => Math.max(max, h.recordRevision),
+                0,
+            );
+            const historicBaseRevisions = new Set(history.map((h) => h.baseRevision));
+            for (const patch of meta.patches) {
+                if (
+                    patch.id <= maxHistoricPatchId ||
+                    (historicBaseRevisions.has(patch.baseRevision) &&
+                        patch.baseRevision !== meta.baseRevision)
+                ) {
+                    retired.add(patch.optionId);
+                }
+            }
+            for (const attempt of meta.repairAttempts) {
+                if (attempt.id <= maxHistoricAttemptId) retired.add(attempt.optionId);
+            }
+            for (const comment of meta.comments) {
+                if (comment.optionId && comment.revision <= maxHistoricRevision) {
+                    retired.add(comment.optionId);
+                }
+            }
+        }
+        return retired;
+    }
+
+    const active = opts.reopeningClosed
+        ? new Set<string>()
+        : new Set(meta.options.map((o) => o.id));
     for (const patch of meta.patches) {
         if (!active.has(patch.optionId)) retired.add(patch.optionId);
     }
-    for (const historic of meta.approvalHistory) {
+    for (const historic of history) {
         if (!active.has(historic.optionId)) retired.add(historic.optionId);
     }
+    if (opts.reopeningClosed) {
+        for (const opt of meta.options) retired.add(opt.id);
+    }
     return retired;
+}
+
+/** 兼容命名：默认计算所有已不在当前 `options[]` 中的历史退役 option_id。 */
+export function retiredOptionIds(meta: ReviewFrontmatter): Set<string> {
+    return computeRetiredOptionIds(meta);
 }
 
 /** SPEC §4.1：判断问题当前是否处于人工 defer 暂停态（直接读取顶层 pause，绝不随系统时钟静默解除）。 */
@@ -172,19 +238,16 @@ export function parseDecisionRequest(body: Record<string, unknown>): IssueDecisi
             const reason = nonEmpty(body['reason'], 'reason');
             let reviewAfter: string | undefined;
             if (body['reviewAfter'] !== undefined && body['reviewAfter'] !== '') {
-                reviewAfter = nonEmpty(body['reviewAfter'], 'reviewAfter');
-                const parsed = new Date(`${reviewAfter}T00:00:00.000Z`);
-                if (
-                    !/^\d{4}-\d{2}-\d{2}$/.test(reviewAfter) ||
-                    !Number.isFinite(parsed.getTime()) ||
-                    parsed.toISOString().slice(0, 10) !== reviewAfter
-                ) {
+                const rawDate = nonEmpty(body['reviewAfter'], 'reviewAfter');
+                const parsedDate = parseUtcDate(rawDate);
+                if (!parsedDate) {
                     throw new ApiError(
                         422,
                         'bad_request',
                         'reviewAfter 必须是有效的 UTC 日期（YYYY-MM-DD）',
                     );
                 }
+                reviewAfter = parsedDate;
             }
             let reviewWhen: string | undefined;
             if (body['reviewWhen'] !== undefined && body['reviewWhen'] !== '') {
@@ -216,8 +279,7 @@ export function parseDecisionRequest(body: Record<string, unknown>): IssueDecisi
 }
 
 /**
- * AC-STATE-01 / I8 / I16 / I20：严格按 SPEC §4.1–§4.2 状态转移矩阵应用人工处置，
- * 严格区分 (human_takeover, in_progress) 与 (human_takeover, awaiting)，就地返回新 ReviewFrontmatter。
+ * AC-STATE-01 / I8 / I16 / I20：严格按 SPEC §4.1–§4.2 状态转移矩阵应用人工处置。
  */
 export function applyIssueDecision(
     meta: ReviewFrontmatter,

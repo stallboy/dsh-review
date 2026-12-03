@@ -8,8 +8,8 @@ import {
     summarizeGateFailureOutput,
 } from '../packages/protocol/dist/index.js';
 import { renderAuditTemplate } from '../packages/dsh-plugin/dist/host/audit-prompts.js';
-import { lintGateCommandsStatic } from '../packages/dsh-plugin/dist/host/gate-command-lint.js';
-import { runGateChecks } from '../packages/dsh-plugin/dist/host/validator.js';
+import { lintGateCommandsStatic } from '../packages/dsh-plugin/dist/host/domain/gate-command-lint.js';
+import { runGateChecks } from '../packages/dsh-plugin/dist/host/domain/validator.js';
 
 async function createMonorepoFixture(t) {
     const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-gate-lint-'));

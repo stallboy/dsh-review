@@ -18,9 +18,9 @@ import {
 } from './api-context.js';
 import { assertOwner } from './api-sync-writers.js';
 import { runApprovalTransaction, validateHumanDecisionsCoverage } from './approval.js';
-import { normalizeCommitDetail } from './commit-message.js';
-import { isPatchBanned, isPaused, requireExplicitSelection } from './issue-review.js';
-import { ApiError, type WaivedDecision } from './types.js';
+import { normalizeCommitDetail } from './domain/commit-message.js';
+import { isPatchBanned, isPaused, requireExplicitSelection } from './domain/issue-review.js';
+import { ApiError, type WaivedDecision } from './domain/types.js';
 
 /** POST /approve — 统一 {id, ...guard, optionId, patchId, confirmedDecisions?, waivedDecisions?, acknowledgeUnresolvedComments?, commitMessage?, commitDetail?}。 */
 export async function handleApprove(

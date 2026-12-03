@@ -9,7 +9,7 @@ import { createReadStream, existsSync } from 'node:fs';
 import { lstat, readdir, readFile, readlink, rm, rmdir } from 'node:fs/promises';
 import path from 'node:path';
 import { isAiReviewPath } from '@dsh-review/protocol';
-import { buildHunkFallbackDiff, parsePatch } from '../patch.js';
+import { buildHunkFallbackDiff, parsePatch } from '../domain/patch.js';
 import { runProcess, runProcessBuffer, tailLines, type ProcessResult } from '../runtime/shell.js';
 import type {
     ApplyPatchResult,
@@ -17,7 +17,7 @@ import type {
     AuthorStatBucket,
     AuthorStats,
     InterRevisionDiff,
-} from '../types.js';
+} from '../domain/types.js';
 import { deriveSvnApprovalCommit } from './commit-derive.js';
 import {
     checkSvnPatchViaShadowGit,

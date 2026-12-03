@@ -16,12 +16,12 @@ import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/dsh-strea
 import {
     parseReviewMarkdown,
     serializeReviewMarkdown,
-} from '../packages/dsh-plugin/dist/host/frontmatter.js';
-import { buildIssuePublication } from '../packages/dsh-plugin/dist/host/issue-publication.js';
-import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/recovery-store.js';
+} from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
+import { buildIssuePublication } from '../packages/dsh-plugin/dist/host/domain/issue-publication.js';
+import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/store/recovery-store.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
-import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
+import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { GitAdapter, gitBlobHash } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
 import { commitCandidate, guardFixture, patchFixture, sha256Hex } from './fixtures/contract.mjs';

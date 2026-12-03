@@ -7,7 +7,7 @@ import test from 'node:test';
 import {
     AuditArchive,
     parseAuditMarkdown,
-} from '../packages/dsh-plugin/dist/host/audit-archive.js';
+} from '../packages/dsh-plugin/dist/host/store/audit-archive.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedNode } from '../packages/dsh-plugin/dist/managed/managed-node.js';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';

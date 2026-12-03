@@ -4,9 +4,9 @@
  */
 
 import type { Runtime } from '../api-context.js';
-import type { RepoRecoveryStore } from '../recovery-store.js';
+import type { RepoRecoveryStore } from '../store/recovery-store.js';
 import { runProcess } from '../runtime/shell.js';
-import { ApiError } from '../types.js';
+import { ApiError } from '../domain/types.js';
 import { parseSvnStatusXml } from './svn-xml.js';
 import { git, parseGitConfigListZ, parseGitPorcelainZ, svn } from './types.js';
 

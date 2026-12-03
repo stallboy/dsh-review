@@ -3,7 +3,7 @@ import {
     GitHeadCandidateSource,
     SvnBaseCandidateSource,
     type SharedCandidateSource,
-} from '../host/shared-facts.js';
+} from '../host/store/shared-facts.js';
 import { runProcess, runProcessBuffer } from '../host/runtime/shell.js';
 
 export class SvnRevisionSource extends SvnBaseCandidateSource {

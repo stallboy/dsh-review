@@ -1,26 +1,19 @@
 /**
- * Host 补丁工具层：复用 @dsh-review/protocol 统一安全解析内核，补充路径校验、符号提取、锚点定位与跨基线降级对比。
+ * Host 补丁工具层：
+ * 复用 `@dsh-review/protocol` 统一路径原语与安全解析内核，补充符号提取、锚点定位与跨基线降级对比。
  */
 
 import {
     diffHeaderPaths,
+    isAiReviewPath,
+    isRepoRelativePath,
     parseHunkHeader,
     parsePatchMetadata,
     unquoteGitPath,
 } from '@dsh-review/protocol';
 import type { InterRevisionDiff, PatchStats } from './types.js';
 
-export function isRepoRelativePath(value: string): boolean {
-    if (!value || value.includes('\\') || value.startsWith('/') || value.endsWith('/'))
-        return false;
-    if (/[\r\n\0]/.test(value)) return false;
-    if (/^[A-Za-z]:/.test(value)) return false;
-    const segments = value.split('/');
-    for (const segment of segments) {
-        if (segment.length === 0 || segment === '.' || segment === '..') return false;
-    }
-    return true;
-}
+export { isAiReviewPath, isRepoRelativePath };
 
 export interface ParsedPatch {
     stats: PatchStats;
@@ -54,15 +47,6 @@ export function extractPatchSymbols(patchTexts: readonly string[]): string[] {
         }
     }
     return symbols;
-}
-
-const FORBIDDEN_SEGMENTS = new Set(['.ai-review', '.tmp', 'node_modules', '.git', '.svn']);
-
-/** 任意层级大小写不敏感拦截 .ai-review / .tmp / node_modules / .git / .svn（防嵌套逃逸）。 */
-export function isAiReviewPath(filePath: string): boolean {
-    const normalized = filePath.replaceAll('\\', '/');
-    const segments = normalized.split('/').map((segment) => segment.toLowerCase());
-    return segments.some((segment) => FORBIDDEN_SEGMENTS.has(segment));
 }
 
 /** 只使用补丁实际覆盖的行，无法提取锚点时调用方仍可保存原评论坐标。 */
@@ -131,8 +115,9 @@ export function anchorFromPatch(
             if (raw.startsWith('\\')) continue;
             let consumed = false;
             if (raw.startsWith(' ') || (raw === '' && oldRemaining > 0 && newRemaining > 0)) {
-                if (inTarget)
+                if (inTarget) {
                     rows.push({ oldNo, newNo, text: raw.startsWith(' ') ? raw.slice(1) : '' });
+                }
                 oldNo += 1;
                 newNo += 1;
                 if (oldRemaining > 0) oldRemaining -= 1;

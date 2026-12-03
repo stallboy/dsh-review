@@ -175,7 +175,7 @@ test('§5.7：业务代码确有变化时 /rebase 正常进入 Mode B（不是 B
 
 test('§5.5/§5.6：ai_fix 的 ABORTED reason 与审批原因表相互独立（类型边界）', async () => {
     const types = await readFile(
-        new URL('../packages/dsh-plugin/src/host/types.ts', import.meta.url),
+        new URL('../packages/dsh-plugin/src/host/domain/types.ts', import.meta.url),
         'utf8',
     );
     const approvalBlock = /export type ApprovalAbortReason =([\s\S]*?);/.exec(types)?.[1] ?? '';

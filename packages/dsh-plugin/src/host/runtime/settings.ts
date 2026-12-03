@@ -4,7 +4,7 @@ import { mkdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { NodeExecutionSettings, StageFallbackPolicy } from '@dsh-review/protocol';
-import type { AppSettings, RunnerType, VcsType } from '../types.js';
+import type { AppSettings, RunnerType, VcsType } from '../domain/types.js';
 
 const RENAME_RETRY_DELAYS_MS = [15, 35, 70, 120, 200] as const;
 

@@ -1,4 +1,4 @@
-import { isRepoRelativePath } from './invariants.js';
+import { isRepoRelativePath } from './domain/invariants.js';
 import { runProcessBuffer } from './runtime/shell.js';
 import type { PatchEntry } from '@dsh-review/protocol';
 import type { VcsAdapter } from './vcs/index.js';

@@ -9,14 +9,14 @@ import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/setti
 import {
     parseReviewMarkdown,
     serializeReviewMarkdown,
-} from '../packages/dsh-plugin/dist/host/frontmatter.js';
+} from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
 import { AuditLifecycle } from '../packages/dsh-plugin/dist/host/audit-lifecycle.js';
 import { SvnAdapter, createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { previewAuditPrompt } from '../packages/dsh-plugin/dist/host/auditor.js';
-import { finalizeIssueAudit } from '../packages/dsh-plugin/dist/host/issue-finalize.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/history-guard.js';
+import { finalizeIssueAudit } from '../packages/dsh-plugin/dist/host/domain/issue-finalize.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
+import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
+import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/domain/history-guard.js';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 import {
     commitCandidate,

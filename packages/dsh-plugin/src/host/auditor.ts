@@ -6,22 +6,22 @@
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { AuditMode } from '@dsh-review/protocol';
-import { AuditArchive, type AuditTrigger } from './audit-archive.js';
-import { parseAuditHistoryQueryParams } from './audit-history.js';
+import { AuditArchive, type AuditTrigger } from './store/audit-archive.js';
+import { parseAuditHistoryQueryParams } from './domain/audit-history.js';
 import { AUDIT_TIMEOUT_MS, type AuditLeaseRecord } from './audit-lifecycle.js';
 import { openAuditStageChannel } from './audit-stage-channel.js';
 import { AuditStageSession } from './audit-stages.js';
 import type { AuditStage } from './audit-prompts.js';
 import type { AuditExecutor, ExecuteAuditStage, StageRunRequest } from './audit-stage-runner.js';
 import type { StageSeal } from './audit-stage-artifacts.js';
-import { finalizeIssueAudit } from './issue-finalize.js';
-import type { RepoRecoveryStore } from './recovery-store.js';
-import { loadReviewers } from './reviewers.js';
+import { finalizeIssueAudit } from './domain/issue-finalize.js';
+import type { RepoRecoveryStore } from './store/recovery-store.js';
+import { loadReviewers } from './domain/reviewers.js';
 import { runAgent } from './runtime/runner.js';
-import type { SharedCandidateSource } from './shared-facts.js';
-import type { ReviewStore } from './store.js';
+import type { SharedCandidateSource } from './store/shared-facts.js';
+import type { ReviewStore } from './store/index.js';
 import type { VcsAdapter } from './vcs/index.js';
-import { ApiError, type AppSettings, type AuditOutcome } from './types.js';
+import { ApiError, type AppSettings, type AuditOutcome } from './domain/types.js';
 
 export function normalizeAuditTarget(
     repoRoot: string,

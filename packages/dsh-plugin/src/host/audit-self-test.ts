@@ -22,13 +22,13 @@ import {
 } from './audit-stage-runner.js';
 import { AuditStageSession } from './audit-stages.js';
 import { openProductionAuditStageChannel, type ProductionAuditStageChannel } from './auditor.js';
-import { parseReviewMarkdown } from './frontmatter.js';
-import { validateReviewData } from './review-data-validation.js';
+import { parseReviewMarkdown } from './store/frontmatter.js';
+import { validateReviewData } from './domain/review-data-validation.js';
 import { runAgent, splitCommandLine } from './runtime/runner.js';
 import { DEFAULT_SETTINGS } from './runtime/settings.js';
 import { commandExists, runProcess } from './runtime/shell.js';
-import { ReviewStore } from './store.js';
-import type { AppSettings, IssueEvidence } from './types.js';
+import { ReviewStore } from './store/index.js';
+import type { AppSettings, IssueEvidence } from './domain/types.js';
 import { createVcs } from './vcs/index.js';
 
 export const SELF_TEST_TIMEOUT_MS = 5 * 60_000;

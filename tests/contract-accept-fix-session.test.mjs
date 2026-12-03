@@ -12,7 +12,7 @@ import {
     buildCommitSubject,
     composeCommitMessage,
     normalizeCommitDetail,
-} from '../packages/dsh-plugin/dist/host/commit-message.js';
+} from '../packages/dsh-plugin/dist/host/domain/commit-message.js';
 import { buildModeBPrompt } from '../packages/dsh-plugin/dist/host/runtime/runner.js';
 import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';

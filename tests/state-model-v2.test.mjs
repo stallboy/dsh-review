@@ -10,13 +10,13 @@ import {
     validateSnapshot,
 } from '../packages/protocol/dist/index.js';
 import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
-import { queryAuditHistoryEnvelope } from '../packages/dsh-plugin/dist/host/audit-history.js';
+import { queryAuditHistoryEnvelope } from '../packages/dsh-plugin/dist/host/domain/audit-history.js';
 import {
     parseReviewMarkdown,
     serializeReviewMarkdown,
-} from '../packages/dsh-plugin/dist/host/frontmatter.js';
-import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/history-guard.js';
-import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invariants.js';
+} from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
+import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/domain/history-guard.js';
+import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/domain/invariants.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { commitCandidate, reviewFixture, sha256Hex, patchFixture } from './fixtures/contract.mjs';
 import { createGitFixture, createIsolatedStatePath, runCommand } from './helpers.mjs';

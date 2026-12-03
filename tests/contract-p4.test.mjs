@@ -10,8 +10,8 @@ import {
     normalizeTitleForFingerprint,
     findDuplicateRejection,
     entryFromCandidate,
-} from '../packages/dsh-plugin/dist/host/memory.js';
-import { queryAuditHistoryEnvelope } from '../packages/dsh-plugin/dist/host/audit-history.js';
+} from '../packages/dsh-plugin/dist/host/domain/memory.js';
+import { queryAuditHistoryEnvelope } from '../packages/dsh-plugin/dist/host/domain/audit-history.js';
 import {
     createGitFixture,
     fakeAuditAgentPath,

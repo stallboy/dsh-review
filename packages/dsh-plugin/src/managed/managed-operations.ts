@@ -22,7 +22,7 @@ import type { ProgressEmitter } from './managed-node.js';
 import { ReviewApi } from '../host/api.js';
 import { withSharedView } from '../host/api-context.js';
 import type { ManagedAuditSessions } from './managed-config.js';
-import { AuditArchive } from '../host/audit-archive.js';
+import { AuditArchive } from '../host/store/audit-archive.js';
 import { ManagedDelivery, decorateManagedVcs } from './managed-delivery.js';
 import type { ManagedJournal } from './managed-journal.js';
 import { managedSource } from './managed-source.js';
@@ -30,9 +30,9 @@ import { DEFAULT_SETTINGS, inspectVcsDirectory } from '../host/runtime/settings.
 import { validateExternalShadowGitPath } from '../host/vcs/index.js';
 import { scheduledReviewDataStatus } from '../host/vcs/scheduled-vcs.js';
 import { readSvnAuditUrl } from '../host/audit-stage-artifacts.js';
-import { sameRepoRoot } from '../host/recovery-store.js';
+import { sameRepoRoot } from '../host/store/recovery-store.js';
 import { runProcess } from '../host/runtime/shell.js';
-import type { AppSettings } from '../host/types.js';
+import type { AppSettings } from '../host/domain/types.js';
 
 export interface ManagedWorkspace {
     workspaceId: string;

@@ -1,13 +1,24 @@
 /**
- * 审查统一收尾事务（SPEC §5.6 / I15 / I18）：
- * 核验执行停止 → 强制还原非 .ai-review/ 与清理 .tmp/ → 校验归档证据、review.md (schema_version: 1)、
- * 补丁 sha256 与只读应用预检（绝不应用待审补丁或跑修复门禁）→ 写入唯一插件核验块 → 原子提交并释放租约。
+ * 审查统一收尾事务（I15 / I18）：
+ * 拆分原 605 行 `finalizeIssueAudit` 为 4 个高内聚阶段：
+ * 1. `runFinalizePreflightGuards`（恢复守卫、业务工作区还原与基线/封存核验）；
+ * 2. `loadOrSynthesizeAuditDraft`（读取或生成 `audit.md` 与 `reviewers.yml` 校验）；
+ * 3. `validateAuditCandidates`（单遍校验问题记录、不变量、补丁与归档证据）；
+ * 4. `commitFinalizedAudit`（写入核验块、采集快照并走三分支恢复原子提交）。
  */
 
 import { lstat, readdir } from 'node:fs/promises';
 import path from 'node:path';
+import { isAiReviewPath, isRepoRelativePath } from '@dsh-review/protocol';
+import { stampSvnApprovalSource } from '../approval-merge-snapshots.js';
+import {
+    assertStageArtifacts,
+    compatibleAuditBase,
+    type StageSeal,
+} from '../audit-stage-artifacts.js';
 import {
     AuditArchive,
+    auditIdTimestampUtc,
     auditInvariantErrors,
     parseAuditMarkdown,
     scopeCovers,
@@ -15,30 +26,24 @@ import {
     upsertAuditVerificationBlock,
     type AuditFrontmatter,
     type AuditTrigger,
-} from './audit-archive.js';
-import { auditFiles } from './audit-files.js';
-import {
-    assertStageArtifacts,
-    compatibleAuditBase,
-    type StageSeal,
-} from './audit-stage-artifacts.js';
-import { stampSvnApprovalSource } from './approval-merge-snapshots.js';
+} from '../store/audit-archive.js';
+import { auditFiles } from '../store/audit-files.js';
+import type { ReviewStore } from '../store/index.js';
+import type { RepoRecoveryStore } from '../store/recovery-store.js';
+import type { SharedCandidateSource } from '../store/shared-facts.js';
+import { gitBlobHash, type VcsAdapter } from '../vcs/index.js';
 import { commitWithThreeBranchRecovery } from './commit-recovery.js';
 import { assertAppendOnlyHistory } from './history-guard.js';
-import { isRepoRelativePath } from './invariants.js';
 import { sha256Hex } from './issue-review.js';
 import { findDuplicateRejection } from './memory.js';
-import { isAiReviewPath, parsePatch } from './patch.js';
-import type { RepoRecoveryStore } from './recovery-store.js';
-import { DEFAULT_REJECTION_MEMORY_DAYS, loadReviewers } from './reviewers.js';
+import { parsePatch } from './patch.js';
 import { validateReviewData } from './review-data-validation.js';
-import type { SharedCandidateSource } from './shared-facts.js';
-import type { ReviewStore } from './store.js';
-import { gitBlobHash, type VcsAdapter } from './vcs/index.js';
+import { DEFAULT_REJECTION_MEMORY_DAYS, loadReviewers, type ReviewersConfig } from './reviewers.js';
 import type {
     AuditCandidateResult,
     AuditOutcome,
     PatchStats,
+    ReviewCandidate,
     ReviewDataFileValidation,
 } from './types.js';
 
@@ -83,6 +88,22 @@ export interface IssueFinalizeResult {
     message: string;
 }
 
+interface FinalizeContext {
+    deps: IssueFinalizeDeps;
+    input: IssueFinalizeInput;
+    now: Date;
+    reportPath: string;
+    scope: string;
+    warnings: string[];
+    dataValidation: ReviewDataFileValidation[];
+    recovery: (
+        reason: AuditOutcome['reason'],
+        detail: string,
+        persist?: boolean,
+    ) => Promise<IssueFinalizeResult>;
+    aborted: (message: string) => IssueFinalizeResult;
+}
+
 async function collectEvidencePaths(
     repoRoot: string,
     relDir: string,
@@ -119,60 +140,14 @@ async function collectEvidencePaths(
     return files.sort();
 }
 
-export async function finalizeIssueAudit(
-    deps: IssueFinalizeDeps,
-    input: IssueFinalizeInput,
-): Promise<IssueFinalizeResult> {
+async function runFinalizePreflightGuards(
+    ctx: FinalizeContext,
+): Promise<IssueFinalizeResult | null> {
+    const { deps, input, warnings } = ctx;
     const { store, vcs } = deps;
-    const log = deps.log ?? (() => undefined);
-    const now = input.now ?? new Date();
-    const warnings = [...(input.extraWarnings ?? [])];
-    const dataValidation: ReviewDataFileValidation[] = [];
-    const reportPath = `.ai-review/audits/${input.auditId}/audit.md`;
-    const scope = input.targetPath || '.';
 
-    const recovery = async (
-        reason: AuditOutcome['reason'],
-        detail: string,
-        persist = true,
-    ): Promise<IssueFinalizeResult> => {
-        if (persist && deps.recoveryStore) {
-            await deps.recoveryStore.markRecoveryRequired(store.repoRoot, {
-                kind: 'audit',
-                reason: reason ?? 'SYNC_STATE_UNKNOWN',
-                detail,
-            });
-        }
-        return {
-            status: 'RECOVERY_REQUIRED',
-            reason,
-            detail,
-            commitRevision: null,
-            reportPath,
-            body: '',
-            issues: [],
-            created: [],
-            dataValidation,
-            warnings,
-            message: `审查收尾进入恢复态：${detail}`,
-        };
-    };
+    if (deps.signal?.aborted) return ctx.aborted('审查收尾已取消');
 
-    const aborted = (message: string): IssueFinalizeResult => ({
-        status: 'ABORTED',
-        commitRevision: null,
-        reportPath,
-        body: '',
-        issues: [],
-        created: [],
-        dataValidation,
-        warnings: [...warnings, message],
-        message,
-    });
-
-    if (deps.signal?.aborted) return aborted('审查收尾已取消');
-
-    // AC-RECOVERY-01：在还原业务工作区之前复查持久化恢复阻塞，严禁破坏待排查现场。
     if (deps.recoveryStore) {
         try {
             deps.recoveryStore.assertNotBlocked(store.repoRoot);
@@ -184,7 +159,7 @@ export async function finalizeIssueAudit(
                 blocker?.reason === 'RESTORE_INCOMPLETE'
                     ? blocker.reason
                     : 'SYNC_STATE_UNKNOWN';
-            return recovery(
+            return ctx.recovery(
                 reason,
                 blocker?.detail ?? '仓库处于待恢复态，禁止在收尾前还原业务工作区',
                 false,
@@ -192,7 +167,6 @@ export async function finalizeIssueAudit(
         }
     }
 
-    // I18：强制还原非 .ai-review/ 改动并清空 .tmp/，然后确认业务工作区彻底干净。
     await vcs.revertBusinessWorkspace().catch((error: unknown) => {
         warnings.push(
             `还原业务工作区提示：${error instanceof Error ? error.message : String(error)}`,
@@ -200,37 +174,50 @@ export async function finalizeIssueAudit(
     });
     const clean = await vcs.ensureCleanWorkspace().catch(() => null);
     if (!clean?.clean) {
-        return recovery(
+        return ctx.recovery(
             'RESTORE_INCOMPLETE',
             `收尾前业务工作区未完全还原干净：${clean?.dirtyPaths.join(', ') ?? '状态不可读'}`,
         );
     }
 
-    // 确认基线未漂移
     const baseSafe =
         (deps.scheduledBaseMatches ? await deps.scheduledBaseMatches().catch(() => false) : true) &&
         (await compatibleAuditBase(vcs, input.baseRevision, input.svnUrl).catch(() => false));
     if (!baseSafe) {
-        return recovery(
+        return ctx.recovery(
             'SYNC_STATE_UNKNOWN',
             '审查收尾前起始业务基线或绑定分支发生变化，现场保留待核验',
         );
     }
 
-    // 读取审查档案草稿（若已由 publishAuditStages 封存，先校验封存清单）
     if (input.stageSeal && input.publishedIssueIds) {
         try {
             await assertStageArtifacts(store.repoRoot, input.stageSeal, input.publishedIssueIds);
         } catch (error) {
-            return recovery(
+            return ctx.recovery(
                 'SYNC_STATE_UNKNOWN',
                 `阶段封存产物核验失败：${error instanceof Error ? error.message : String(error)}`,
             );
         }
     }
+    return null;
+}
 
-    const archive = new AuditArchive(store.repoRoot);
-    // I12：在读写正式档案前校验路径，拒绝符号链接或目录重定向。
+async function loadOrSynthesizeAuditDraft(
+    ctx: FinalizeContext,
+    archive: AuditArchive,
+): Promise<
+    | {
+          ok: true;
+          auditMeta: AuditFrontmatter;
+          auditBody: string;
+          reviewersConfig: ReviewersConfig | null;
+      }
+    | { ok: false; result: IssueFinalizeResult }
+> {
+    const { deps, input, now, reportPath, scope, warnings, dataValidation } = ctx;
+    const { store } = deps;
+
     let rawAudit: string | null = null;
     try {
         const readRes = await auditFiles(store.repoRoot, { op: 'read', paths: [reportPath] });
@@ -238,8 +225,9 @@ export async function finalizeIssueAudit(
     } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         dataValidation.push({ path: reportPath, errors: [detail] });
-        return recovery('SYNC_STATE_UNKNOWN', detail);
+        return { ok: false, result: await ctx.recovery('SYNC_STATE_UNKNOWN', detail) };
     }
+
     const reviewersConfig = await loadReviewers(store.repoRoot, deps.candidateSource).catch(
         () => null,
     );
@@ -247,92 +235,92 @@ export async function finalizeIssueAudit(
         const errors = reviewersConfig.errors;
         dataValidation.push({ path: '.ai-review/reviewers.yml', errors });
         return {
-            status: 'VALIDATION_FAILED',
-            commitRevision: null,
-            reportPath,
-            body: '',
-            issues: [],
-            created: [],
-            dataValidation,
-            warnings,
-            message: `共享 reviewers.yml 校验未通过：${errors.join('；')}`,
+            ok: false,
+            result: {
+                status: 'VALIDATION_FAILED',
+                commitRevision: null,
+                reportPath,
+                body: '',
+                issues: [],
+                created: [],
+                dataValidation,
+                warnings,
+                message: `共享 reviewers.yml 校验未通过：${errors.join('；')}`,
+            },
         };
     }
-    let auditMeta: AuditFrontmatter;
-    let auditBody: string;
 
     if (rawAudit !== null) {
         try {
             const parsed = parseAuditMarkdown(rawAudit);
-            auditMeta = parsed.meta;
-            auditBody = parsed.body;
+            return {
+                ok: true,
+                auditMeta: parsed.meta,
+                auditBody: parsed.body,
+                reviewersConfig,
+            };
         } catch (error) {
             const detail = error instanceof Error ? error.message : String(error);
             dataValidation.push({ path: reportPath, errors: [detail] });
-            return aborted(`audit.md 格式校验失败：${detail}`);
+            return { ok: false, result: ctx.aborted(`audit.md 格式校验失败：${detail}`) };
         }
-    } else {
-        const existingAudits = await archive.list(deps.candidateSource);
-        const previous =
-            existingAudits.find((a) => !a.parseError && a.auditId !== input.auditId)?.auditId ??
-            null;
-        const diskIds = await store.listCandidateIds();
-        const discoveredIssues =
-            input.publishedIssueIds ?? diskIds.filter((id) => !input.beforeIds.has(id));
-        if (input.runError && discoveredIssues.length === 0) {
-            return aborted(`审查执行异常且未生成任何产物：${input.runError}`);
-        }
-        auditMeta = {
-            schemaVersion: 1,
-            auditId: input.auditId,
-            createdAt:
-                (await import('./audit-archive.js')).auditIdTimestampUtc(input.auditId) ??
-                now.toISOString(),
-            baseRevision: input.baseRevision,
-            scope,
-            trigger: input.trigger,
-            previousAudit: previous,
-            issues: discoveredIssues,
+    }
+
+    const existingAudits = await archive.list(deps.candidateSource);
+    const previous =
+        existingAudits.find((a) => !a.parseError && a.auditId !== input.auditId)?.auditId ?? null;
+    const diskIds = await store.listCandidateIds();
+    const discoveredIssues =
+        input.publishedIssueIds ?? diskIds.filter((id) => !input.beforeIds.has(id));
+    if (input.runError && discoveredIssues.length === 0) {
+        return {
+            ok: false,
+            result: ctx.aborted(`审查执行异常且未生成任何产物：${input.runError}`),
         };
-        auditBody = [
-            '# 仓库审查报告',
-            '',
-            '## 审查目标与范围',
-            `- 目标目录：\`${scope}\``,
-            `- 起始基线：\`${input.baseRevision}\``,
-            '',
-            '## 优先级总览',
-            ...(discoveredIssues.length === 0
-                ? ['- 无']
-                : discoveredIssues.map((id) => `- \`${id}\``)),
-            '',
-            '## 覆盖说明与未覆盖风险',
-            input.runError
-                ? `- 执行器异常结束：${input.runError}`
-                : '- AI 未写入审查报告，已由插件生成回退索引。',
-        ].join('\n');
-        warnings.push('AI 未写入 audit.md，已由插件生成回退索引');
     }
+    const auditMeta: AuditFrontmatter = {
+        schemaVersion: 1,
+        auditId: input.auditId,
+        createdAt: auditIdTimestampUtc(input.auditId) ?? now.toISOString(),
+        baseRevision: input.baseRevision,
+        scope,
+        trigger: input.trigger,
+        previousAudit: previous,
+        issues: discoveredIssues,
+    };
+    const auditBody = [
+        '# 仓库审查报告',
+        '',
+        '## 审查目标与范围',
+        `- 目标目录：\`${scope}\``,
+        `- 起始基线：\`${input.baseRevision}\``,
+        '',
+        '## 优先级总览',
+        ...(discoveredIssues.length === 0 ? ['- 无'] : discoveredIssues.map((id) => `- \`${id}\``)),
+        '',
+        '## 覆盖说明与未覆盖风险',
+        input.runError
+            ? `- 执行器异常结束：${input.runError}`
+            : '- AI 未写入审查报告，已由插件生成回退索引。',
+    ].join('\n');
+    warnings.push('AI 未写入 audit.md，已由插件生成回退索引');
+    return { ok: true, auditMeta, auditBody, reviewersConfig };
+}
 
-    const issueIds = [...new Set(input.publishedIssueIds ?? auditMeta.issues)];
-    const created: AuditCandidateResult[] = [];
-    const validIssueIds: string[] = [];
-    const validCommitPaths = new Set<string>([reportPath]);
+async function validateAuditCandidates(
+    ctx: FinalizeContext,
+    issueIds: readonly string[],
+    reviewersConfig: ReviewersConfig | null,
+    validCommitPaths: Set<string>,
+): Promise<
+    | { ok: true; created: AuditCandidateResult[]; validIssueIds: string[] }
+    | { ok: false; result: IssueFinalizeResult }
+> {
+    const { deps, input, scope, dataValidation } = ctx;
+    const { store, vcs } = deps;
 
-    // 校验本轮 audit 级归档证据
-    const evidenceErrors: string[] = [];
-    for (const evFile of await collectEvidencePaths(
-        store.repoRoot,
-        `.ai-review/audits/${input.auditId}/evidence`,
-        evidenceErrors,
-    )) {
-        validCommitPaths.add(evFile);
-    }
-
-    if (deps.signal?.aborted) return aborted('审查收尾已取消');
-
-    // 预加载共享历史快照（直接从 candidateSource 读取，不得因当前轮本地改写而跳过既有共享问题！）
-    const allSharedById = new Map<string, Awaited<ReturnType<ReviewStore['loadCandidate']>>>();
+    // 预加载共享历史快照（直接从 candidateSource 读取，避免因本轮改写跳过既有共享问题）。
+    const allSharedById = new Map<string, ReviewCandidate | null>();
     const sharedFindingToId = new Map<string, string>();
     if (deps.candidateSource) {
         const sharedIds = await store.listCandidateIds(deps.candidateSource);
@@ -351,11 +339,13 @@ export async function finalizeIssueAudit(
             }
         }
     }
-    const batchFindingToId = new Map<string, string>();
 
-    // 逐问题核验：schema_version: 1 不变量、全仓 finding_id 唯一、跨轮只追加防篡改、范围覆盖、补丁 sha256 与只读应用预检
+    const batchFindingToId = new Map<string, string>();
+    const created: AuditCandidateResult[] = [];
+    const validIssueIds: string[] = [];
+
     for (const id of issueIds) {
-        if (deps.signal?.aborted) return aborted('审查收尾已取消');
+        if (deps.signal?.aborted) return { ok: false, result: ctx.aborted('审查收尾已取消') };
         const relReview = `.ai-review/${id}/review.md`;
         const result: AuditCandidateResult = {
             id,
@@ -376,7 +366,9 @@ export async function finalizeIssueAudit(
 
             const detail = await store.get(id, input.baseRevision);
             if (detail.candidate.parseError) {
-                result.errors.push(detail.candidate.parseError);
+                if (!result.errors.includes(detail.candidate.parseError)) {
+                    result.errors.push(detail.candidate.parseError);
+                }
             } else {
                 const meta = detail.candidate.meta;
                 result.findingId = meta.findingId;
@@ -405,7 +397,6 @@ export async function finalizeIssueAudit(
                 }
 
                 const priorAny = input.beforeIds.has(id) ? allSharedById.get(id) : undefined;
-                // SPEC §3.5 / I15：audit.md.issues 范围校验仅核验本轮观察的证据路径落在 scope 内（避免跨目录既有问题被历史观察误拦）。
                 const roundObservations = meta.observations.filter(
                     (o) => o.auditId === input.auditId,
                 );
@@ -421,7 +412,7 @@ export async function finalizeIssueAudit(
                 if (roundEvidencePaths.length > 0 && !scopeCovers(scope, roundEvidencePaths)) {
                     result.errors.push(`问题 ${id} 本轮观察证据路径超出审查范围 ${scope}`);
                 }
-                // I15：无 stageSeal 的手动收尾路径，强制要求无前置依赖的 confirm/repair 问题具备本轮有效基线代码证据，并在固定基线上补齐行号与原文核验。
+
                 if (!input.stageSeal) {
                     const requiresBaselineEvidence =
                         meta.issueKind === 'repair' ||
@@ -432,7 +423,7 @@ export async function finalizeIssueAudit(
                             Boolean(priorAny && !priorAny.parseError) &&
                             observationsForRound.length > 0 &&
                             observationsForRound.every((o) => o.verdict === 'unverified') &&
-                            meta.status === priorAny!.meta.status;
+                            meta.status === priorAny?.meta.status;
                         const hasConfirmedEvidence = observationsForRound.some(
                             (o) => o.verdict === 'confirmed' && o.evidence.length > 0,
                         );
@@ -477,9 +468,9 @@ export async function finalizeIssueAudit(
                         }
                     }
                 }
+
                 if (input.beforeIds.has(id)) {
                     if (priorAny?.parseError) {
-                        // SPEC §5.1：broken 问题仅允许 Owner 人工修复，禁止 AI 审查自动覆写
                         result.errors.push(
                             `问题 ${id} 在共享快照中处于 broken 状态，禁止 AI 审查自动覆写`,
                         );
@@ -493,7 +484,6 @@ export async function finalizeIssueAudit(
                     if (expectedOwner && meta.owner !== expectedOwner) {
                         result.errors.push(`owner 应为 ${expectedOwner}（当前为 ${meta.owner}）`);
                     }
-                    // SPEC §4.6：非封存兜底收尾路径同样对新发现前置执行负向记忆查重（含纯文字 confirm 问题）。
                     if (!input.stageSeal) {
                         const dup = findDuplicateRejection(
                             detail.candidate,
@@ -509,9 +499,7 @@ export async function finalizeIssueAudit(
                         }
                     }
                 }
-                result.errors.push(...(await store.validateFullCandidate(detail.candidate)));
 
-                // I4 & I12：新待审/本轮变更补丁先经 auditFiles 受控句柄校验防符号链接逃逸，再执行 sha256 与只读预检。
                 if (meta.status !== 'closed') {
                     const priorMeta = priorAny && !priorAny.parseError ? priorAny.meta : null;
                     for (const option of meta.options) {
@@ -566,14 +554,14 @@ export async function finalizeIssueAudit(
                                     patchEntry,
                                     parsed.paths,
                                 );
-                                if (stamped)
+                                if (stamped) {
                                     await store.write(detail.candidate, { touchUpdatedAt: false });
+                                }
                             }
                         }
                     }
                 }
 
-                // 先校验归档 evidence/（含符号链接拒绝），确认零错误后才将问题纳入共享提交清单（I12）
                 const issueEv = await collectEvidencePaths(
                     store.repoRoot,
                     `.ai-review/${id}/evidence`,
@@ -595,32 +583,23 @@ export async function finalizeIssueAudit(
         created.push(result);
     }
 
-    if (evidenceErrors.length > 0) {
-        dataValidation.push({
-            path: `.ai-review/audits/${input.auditId}/evidence`,
-            errors: evidenceErrors,
-        });
-        return aborted(
-            `审查级归档证据校验失败（禁止符号链接或非法文件）：${evidenceErrors.join('；')}`,
-        );
-    }
+    return { ok: true, created, validIssueIds };
+}
 
-    // 当本轮存在候选问题且全部未通过校验时，拒绝推进共享提交并保留现场供修正
-    if (created.length > 0 && validIssueIds.length === 0) {
-        return {
-            status: 'VALIDATION_FAILED',
-            commitRevision: null,
-            reportPath,
-            body: auditBody,
-            issues: [],
-            created,
-            dataValidation,
-            warnings,
-            message: `本轮全部 ${String(created.length)} 个问题均未通过校验，未执行共享提交`,
-        };
-    }
+async function commitFinalizedAudit(params: {
+    ctx: FinalizeContext;
+    archive: AuditArchive;
+    auditMeta: AuditFrontmatter;
+    auditBody: string;
+    created: AuditCandidateResult[];
+    validIssueIds: string[];
+    validCommitPaths: Set<string>;
+}): Promise<IssueFinalizeResult> {
+    const { ctx, archive, auditMeta, auditBody, created, validIssueIds, validCommitPaths } = params;
+    const { deps, input, now, reportPath, scope, warnings, dataValidation } = ctx;
+    const { store, vcs } = deps;
+    const log = deps.log ?? (() => undefined);
 
-    // 生成唯一插件核验块并写回 audit.md
     const verificationBlock = [
         '## 插件核验',
         `- 核验时间：${now.toISOString()}`,
@@ -638,10 +617,10 @@ export async function finalizeIssueAudit(
     const auditErrors = auditInvariantErrors(finalAuditMeta, input.auditId, finalBody);
     if (auditErrors.length > 0) {
         dataValidation.push({ path: reportPath, errors: auditErrors });
-        return aborted(`正式 audit.md 不变量校验失败：${auditErrors.join('；')}`);
+        return ctx.aborted(`正式 audit.md 不变量校验失败：${auditErrors.join('；')}`);
     }
 
-    if (deps.signal?.aborted) return aborted('审查收尾已取消');
+    if (deps.signal?.aborted) return ctx.aborted('审查收尾已取消');
 
     await archive.writeAudit(finalAuditMeta, finalBody);
     const finalAuditText = serializeAuditMarkdown(finalAuditMeta, finalBody);
@@ -652,10 +631,8 @@ export async function finalizeIssueAudit(
         op: 'snapshot',
         paths: commitPathList,
     }).catch(() => null);
-    if (!snapshot?.entries) {
-        return aborted('无法安全采集审查收尾提交快照');
-    }
-    if (deps.signal?.aborted) return aborted('审查收尾已取消');
+    if (!snapshot?.entries) return ctx.aborted('无法安全采集审查收尾提交快照');
+    if (deps.signal?.aborted) return ctx.aborted('审查收尾已取消');
 
     await deps.recoveryStore?.beginWriteWindow(store.repoRoot, {
         kind: 'audit',
@@ -719,8 +696,124 @@ export async function finalizeIssueAudit(
             commitOutcome.reason === 'COMMIT_OUTCOME_UNKNOWN'
                 ? 'COMMIT_OUTCOME_UNKNOWN'
                 : 'SYNC_STATE_UNKNOWN';
-        return recovery(auditReason, commitOutcome.detail, false);
+        return ctx.recovery(auditReason, commitOutcome.detail, false);
     }
 
-    return aborted(`审查收尾提交失败（未产生共享提交）：${commitOutcome.errorOutput}`);
+    return ctx.aborted(`审查收尾提交失败（未产生共享提交）：${commitOutcome.errorOutput}`);
+}
+
+export async function finalizeIssueAudit(
+    deps: IssueFinalizeDeps,
+    input: IssueFinalizeInput,
+): Promise<IssueFinalizeResult> {
+    const now = input.now ?? new Date();
+    const warnings = [...(input.extraWarnings ?? [])];
+    const dataValidation: ReviewDataFileValidation[] = [];
+    const reportPath = `.ai-review/audits/${input.auditId}/audit.md`;
+    const scope = input.targetPath || '.';
+
+    const ctx: FinalizeContext = {
+        deps,
+        input,
+        now,
+        reportPath,
+        scope,
+        warnings,
+        dataValidation,
+        recovery: async (reason, detail, persist = true) => {
+            if (persist && deps.recoveryStore) {
+                await deps.recoveryStore.markRecoveryRequired(deps.store.repoRoot, {
+                    kind: 'audit',
+                    reason: reason ?? 'SYNC_STATE_UNKNOWN',
+                    detail,
+                });
+            }
+            return {
+                status: 'RECOVERY_REQUIRED',
+                reason,
+                detail,
+                commitRevision: null,
+                reportPath,
+                body: '',
+                issues: [],
+                created: [],
+                dataValidation,
+                warnings,
+                message: `审查收尾进入恢复态：${detail}`,
+            };
+        },
+        aborted: (message) => ({
+            status: 'ABORTED',
+            commitRevision: null,
+            reportPath,
+            body: '',
+            issues: [],
+            created: [],
+            dataValidation,
+            warnings: [...warnings, message],
+            message,
+        }),
+    };
+
+    const guardFailure = await runFinalizePreflightGuards(ctx);
+    if (guardFailure) return guardFailure;
+
+    const archive = new AuditArchive(deps.store.repoRoot);
+    const draft = await loadOrSynthesizeAuditDraft(ctx, archive);
+    if (!draft.ok) return draft.result;
+
+    const issueIds = [...new Set(input.publishedIssueIds ?? draft.auditMeta.issues)];
+    const validCommitPaths = new Set<string>([reportPath]);
+
+    const evidenceErrors: string[] = [];
+    for (const evFile of await collectEvidencePaths(
+        deps.store.repoRoot,
+        `.ai-review/audits/${input.auditId}/evidence`,
+        evidenceErrors,
+    )) {
+        validCommitPaths.add(evFile);
+    }
+    if (deps.signal?.aborted) return ctx.aborted('审查收尾已取消');
+
+    const validated = await validateAuditCandidates(
+        ctx,
+        issueIds,
+        draft.reviewersConfig,
+        validCommitPaths,
+    );
+    if (!validated.ok) return validated.result;
+
+    if (evidenceErrors.length > 0) {
+        dataValidation.push({
+            path: `.ai-review/audits/${input.auditId}/evidence`,
+            errors: evidenceErrors,
+        });
+        return ctx.aborted(
+            `审查级归档证据校验失败（禁止符号链接或非法文件）：${evidenceErrors.join('；')}`,
+        );
+    }
+
+    if (validated.created.length > 0 && validated.validIssueIds.length === 0) {
+        return {
+            status: 'VALIDATION_FAILED',
+            commitRevision: null,
+            reportPath,
+            body: draft.auditBody,
+            issues: [],
+            created: validated.created,
+            dataValidation,
+            warnings,
+            message: `本轮全部 ${String(validated.created.length)} 个问题均未通过校验，未执行共享提交`,
+        };
+    }
+
+    return commitFinalizedAudit({
+        ctx,
+        archive,
+        auditMeta: draft.auditMeta,
+        auditBody: draft.auditBody,
+        created: validated.created,
+        validIssueIds: validated.validIssueIds,
+        validCommitPaths,
+    });
 }

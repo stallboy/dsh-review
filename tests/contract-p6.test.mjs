@@ -11,7 +11,7 @@ import {
     parseAuditMarkdown,
     scopeCovers,
     serializeAuditMarkdown,
-} from '../packages/dsh-plugin/dist/host/audit-archive.js';
+} from '../packages/dsh-plugin/dist/host/store/audit-archive.js';
 import { createGitFixture, runCommand, createIsolatedStatePath } from './helpers.mjs';
 import { patchFixture, sha256Hex, writeCandidate } from './fixtures/contract.mjs';
 

@@ -1,10 +1,9 @@
 /**
- * 问题历史只追加防篡改守卫（SPEC §3.3 / §4.1 / §5.6 / I4 / I14 / I16）：
- * 同时守护 Mode B 提案修订收尾与仓库审查跨轮合并收尾，防止 Agent 删改既有身份、
- * 历史补丁账本、失败修复尝试（防绕过永久封禁）、人类评论原文、人工决定、历史批准与未知扩展键。
+ * 问题历史只追加防篡改守卫（I4 / I14 / I16）：
+ * 同时守护 Mode B 提案修订收尾与仓库审查跨轮合并收尾，复用 `computeRetiredOptionIds` 单一真源。
  */
 
-import { retiredOptionIds } from './issue-review.js';
+import { computeRetiredOptionIds } from './issue-review.js';
 import type { ReviewFrontmatter } from './types.js';
 
 function stableSerialize(value: unknown): string {
@@ -58,7 +57,6 @@ export function assertAppendOnlyHistory(
         );
     }
 
-    // 顶层未知扩展键（I14）必须完整保留
     if (oldMeta.extra && Object.keys(oldMeta.extra).length > 0) {
         for (const [key, val] of Object.entries(oldMeta.extra)) {
             if (!newMeta.extra || !sameValue(newMeta.extra[key], val)) {
@@ -67,7 +65,6 @@ export function assertAppendOnlyHistory(
         }
     }
 
-    // 嵌套未知扩展键（I14）：既有 human_decisions 的 extra 不可在更新时被静默丢弃
     for (const oldDecision of oldMeta.humanDecisions) {
         if (!oldDecision.extra || Object.keys(oldDecision.extra).length === 0) continue;
         const nextDecision = newMeta.humanDecisions.find((item) => item.id === oldDecision.id);
@@ -79,18 +76,16 @@ export function assertAppendOnlyHistory(
         }
     }
 
-    // patches[] 不可变追加账本
     if (newMeta.patches.length < oldMeta.patches.length) {
         errors.push('历史补丁账本 patches[] 不得删减');
     } else {
         for (let i = 0; i < oldMeta.patches.length; i += 1) {
             if (!sameValue(oldMeta.patches[i], newMeta.patches[i])) {
-                errors.push(`历史补丁 #${String(oldMeta.patches[i]!.id)} 被修改或篡改`);
+                errors.push(`历史补丁 #${String(oldMeta.patches[i]?.id)} 被修改或篡改`);
             }
         }
     }
 
-    // repair_attempts[] 只追加，严禁删除或篡改（防绕过 I16 失败补丁永久封禁！）
     if (newMeta.repairAttempts.length < oldMeta.repairAttempts.length) {
         errors.push('历史修复尝试 repair_attempts[] 不得删减');
     } else {
@@ -101,7 +96,6 @@ export function assertAppendOnlyHistory(
         }
     }
 
-    // observations[] 只追加
     if (newMeta.observations.length < oldMeta.observations.length) {
         errors.push('历史审查观察 observations[] 不得删减');
     } else {
@@ -112,7 +106,6 @@ export function assertAppendOnlyHistory(
         }
     }
 
-    // decisions[] 只追加
     if (newMeta.decisions.length < oldMeta.decisions.length) {
         errors.push('历史人工处置 decisions[] 不得删减');
     } else {
@@ -123,8 +116,6 @@ export function assertAppendOnlyHistory(
         }
     }
 
-    // I14 / I11：comments[] 不可删减也不可由 AI 新增伪造人类评论；原文/作者/定位/锚点/扩展键不可改；
-    // audit 模式禁止改任何评论状态；mode_b 仅允许更新总体评论与目标方案行内评论的 status。
     if (newMeta.comments.length < oldMeta.comments.length) {
         errors.push('历史人类评论 comments[] 不得删减');
     } else if (newMeta.comments.length > oldMeta.comments.length) {
@@ -157,7 +148,6 @@ export function assertAppendOnlyHistory(
         }
     }
 
-    // approval_history[] 只追加
     if (newMeta.approvalHistory.length < oldMeta.approvalHistory.length) {
         errors.push('历史批准记录 approval_history[] 不得删减');
     } else {
@@ -175,12 +165,8 @@ export function assertAppendOnlyHistory(
         if (!sameValue(newMeta.pause, oldMeta.pause)) {
             errors.push('Mode B 严禁篡改或解除人工暂停（pause）');
         }
-        if (newMeta.verification !== null) {
-            errors.push('Mode B 不得设置 verification');
-        }
-        if (newMeta.resolution !== null) {
-            errors.push('Mode B 不得设置 resolution');
-        }
+        if (newMeta.verification !== null) errors.push('Mode B 不得设置 verification');
+        if (newMeta.resolution !== null) errors.push('Mode B 不得设置 resolution');
         if (newMeta.approval !== null || newMeta.rejection !== null) {
             errors.push('Mode B 不得写入 approval 或 rejection');
         }
@@ -196,8 +182,6 @@ export function assertAppendOnlyHistory(
         if (newMeta.decisions.length !== oldMeta.decisions.length) {
             errors.push('Mode B 不得新增 decisions[]');
         }
-
-        // I11 / I6：Mode B 仅允许修订目标方案，禁止增删方案或复活历史旧方案，非目标方案必须完全原样保留。
         if (newMeta.options.length !== oldMeta.options.length) {
             errors.push(
                 `Mode B 不得增删方案 options[]（原 ${String(oldMeta.options.length)} 项，现 ${String(newMeta.options.length)} 项）`,
@@ -216,11 +200,9 @@ export function assertAppendOnlyHistory(
                 errors.push(`非目标方案 ${oldOpt.id} 被意外修改或移除`);
             }
         }
-
-        // 新追加补丁必须绑定目标基线
         if (options.targetBase && newMeta.patches.length === oldMeta.patches.length + 1) {
-            const addedPatch = newMeta.patches[newMeta.patches.length - 1]!;
-            if (addedPatch.baseRevision !== options.targetBase) {
+            const addedPatch = newMeta.patches[newMeta.patches.length - 1];
+            if (addedPatch && addedPatch.baseRevision !== options.targetBase) {
                 errors.push(
                     `新补丁 ${addedPatch.patch} 的 base_revision（${addedPatch.baseRevision}）必须等于目标基线 ${options.targetBase}`,
                 );
@@ -229,19 +211,14 @@ export function assertAppendOnlyHistory(
     }
 
     if (options.mode === 'audit') {
-        // I6：写入/重开/发布时对照历史 patches[] 与 approval_history[] 拦截退役 option_id 复用。
-        const isReopeningClosed = oldMeta.status === 'closed';
-        const retired = new Set<string>([
-            ...retiredOptionIds(oldMeta),
-            ...(isReopeningClosed ? oldMeta.options.map((o) => o.id) : []),
-            ...(isReopeningClosed ? oldMeta.patches.map((p) => p.optionId) : []),
-        ]);
+        const retired = computeRetiredOptionIds(oldMeta, {
+            reopeningClosed: oldMeta.status === 'closed',
+        });
         for (const opt of newMeta.options) {
             if (retired.has(opt.id)) {
                 errors.push(`方案 option_id（${opt.id}）已在历史周期退役，不得复用`);
             }
         }
-        // I16：既有暂停中的 open 问题审查更新严禁静默解除 pause。
         if (oldMeta.status === 'open' && oldMeta.pause !== null) {
             if (newMeta.status !== 'open' || !sameValue(newMeta.pause, oldMeta.pause)) {
                 errors.push(
@@ -249,7 +226,6 @@ export function assertAppendOnlyHistory(
                 );
             }
         }
-        // SPEC §4.1：既有 rejected 问题追加新证据观察时，必须保持 status=rejected、原 rejection 与负向记忆指纹字段及既有方案/补丁冻结。
         if (oldMeta.status === 'rejected') {
             if (newMeta.status !== 'rejected' || !sameValue(newMeta.rejection, oldMeta.rejection)) {
                 errors.push(

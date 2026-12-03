@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { readFile, writeFile, mkdtemp, rm, mkdir, access } from 'node:fs/promises';
 import path from 'node:path';
 import { build } from 'esbuild';
-import { parseSections } from '../../packages/dsh-plugin/dist/host/frontmatter.js';
+import { parseSections } from '../../packages/dsh-plugin/dist/host/store/frontmatter.js';
 
 const root = process.cwd();
 const browser =

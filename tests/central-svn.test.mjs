@@ -9,7 +9,7 @@ import { reviewFixture, patchFixture } from './fixtures/contract.mjs';
 import { ManagedDelivery } from '../packages/dsh-plugin/dist/managed/managed-delivery.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';
-import { parseAuditMarkdown } from '../packages/dsh-plugin/dist/host/audit-archive.js';
+import { parseAuditMarkdown } from '../packages/dsh-plugin/dist/host/store/audit-archive.js';
 import { managedSource } from '../packages/dsh-plugin/dist/managed/managed-source.js';
 
 test('托管 SVN 问题记录与档案从同一远端版本读取', async (t) => {

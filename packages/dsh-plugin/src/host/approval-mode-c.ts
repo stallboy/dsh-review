@@ -9,11 +9,11 @@ import { lstat, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { hasConflictMarkers } from './approval-merge.js';
 import { stampSvnApprovalSource } from './approval-merge-snapshots.js';
-import { auditFiles } from './audit-files.js';
-import { commitWithThreeBranchRecovery } from './commit-recovery.js';
-import { isRepoRelativePath } from './invariants.js';
-import { nextUpdatedAt, sha256Hex } from './issue-review.js';
-import { isAiReviewPath, parsePatch } from './patch.js';
+import { auditFiles } from './store/audit-files.js';
+import { commitWithThreeBranchRecovery } from './domain/commit-recovery.js';
+import { isRepoRelativePath } from './domain/invariants.js';
+import { nextUpdatedAt, sha256Hex } from './domain/issue-review.js';
+import { isAiReviewPath, parsePatch } from './domain/patch.js';
 import {
     buildModeCPrompt,
     loadModeCSystemPrompt,
@@ -22,7 +22,7 @@ import {
     wrapAgentPrompt,
 } from './runtime/runner.js';
 import { gitBlobHash } from './vcs/index.js';
-import type { ApprovalOutcome, PatchEntry, ReviewFrontmatter } from './types.js';
+import type { ApprovalOutcome, PatchEntry, ReviewFrontmatter } from './domain/types.js';
 import {
     digestAiReviewDir,
     hasSymlinkEscape,

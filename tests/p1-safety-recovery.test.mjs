@@ -9,13 +9,13 @@ import { AuditLifecycle } from '../packages/dsh-plugin/dist/host/audit-lifecycle
 import {
     parseReviewMarkdown,
     serializeReviewMarkdown,
-} from '../packages/dsh-plugin/dist/host/frontmatter.js';
-import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/history-guard.js';
-import { finalizeIssueAudit } from '../packages/dsh-plugin/dist/host/issue-finalize.js';
-import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/recovery-store.js';
+} from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
+import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/domain/history-guard.js';
+import { finalizeIssueAudit } from '../packages/dsh-plugin/dist/host/domain/issue-finalize.js';
+import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/store/recovery-store.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
-import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
+import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 import {

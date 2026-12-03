@@ -18,12 +18,12 @@ import {
     type ApiResponse,
     type Runtime,
 } from './api-context.js';
-import { auditFiles } from './audit-files.js';
-import { commitWithThreeBranchRecovery } from './commit-recovery.js';
-import { buildFindingView, parseDecisionRequest } from './issue-review.js';
-import { anchorFromPatch } from './patch.js';
-import type { SharedCandidateSource } from './shared-facts.js';
-import type { AddCommentInput } from './store.js';
+import { auditFiles } from './store/audit-files.js';
+import { commitWithThreeBranchRecovery } from './domain/commit-recovery.js';
+import { buildFindingView, parseDecisionRequest } from './domain/issue-review.js';
+import { anchorFromPatch } from './domain/patch.js';
+import type { SharedCandidateSource } from './store/shared-facts.js';
+import type { AddCommentInput } from './store/index.js';
 import { gitBlobHash } from './vcs/index.js';
 import {
     ApiError,
@@ -31,7 +31,7 @@ import {
     type CommentSide,
     type CommentStatus,
     type ReviewCandidate,
-} from './types.js';
+} from './domain/types.js';
 
 export function assertOwner(metaOwner: string, actor: string, actionLabel: string): void {
     if (metaOwner !== actor) {

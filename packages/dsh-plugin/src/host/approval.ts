@@ -20,9 +20,9 @@ import {
     type ApprovalDeps,
     type ApproveInput,
 } from './approval-preconditions.js';
-import { isRepoRelativePath } from './invariants.js';
-import { isAiReviewPath } from './patch.js';
-import { defaultShadowGitConfig, loadReviewers, type ShadowGitConfig } from './reviewers.js';
+import { isRepoRelativePath } from './domain/invariants.js';
+import { isAiReviewPath } from './domain/patch.js';
+import { defaultShadowGitConfig, loadReviewers, type ShadowGitConfig } from './domain/reviewers.js';
 import {
     checkShadowWhitelist,
     ensureSvnShadowBaseline,
@@ -30,7 +30,7 @@ import {
     resolveShadowGitDir,
     type ShadowGitHandle,
 } from './vcs/index.js';
-import { runGateChecks } from './validator.js';
+import { runGateChecks } from './domain/validator.js';
 import { collectCommitEntries } from './vcs/index.js';
 import type {
     ApprovalOutcome,
@@ -38,7 +38,7 @@ import type {
     ApprovalStage,
     ApprovalStageEntry,
     RepairApplyMode,
-} from './types.js';
+} from './domain/types.js';
 
 export const MAX_COMMIT_RETRIES = 2;
 

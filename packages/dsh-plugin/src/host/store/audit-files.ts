@@ -1,7 +1,13 @@
+/**
+ * 受控隔离文件读写代理（I12）：
+ * - 通过同目录独立子进程 `audit-files-worker.js` 逐级 `chdir` + `lstat`/`fstat` dev/ino 校验防符号链接与目录重定向；
+ * - 新增 `readBatch` 减少批量读取时的子进程 spawn 开销。
+ */
+
 import { spawn } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import type { ExpectedCommitEntry } from './vcs/index.js';
+import type { ExpectedCommitEntry } from '../vcs/types.js';
 
 export interface StagePublishFile {
     path: string;
@@ -27,6 +33,7 @@ export class AuditFilesRollbackError extends Error {
 export interface AuditFilesRequest {
     op:
         | 'read'
+        | 'readBatch'
         | 'list'
         | 'write'
         | 'snapshot'
@@ -60,6 +67,7 @@ export interface AuditFilesRequest {
 
 export interface AuditFilesResult {
     bytes?: Buffer | null;
+    files?: Record<string, Buffer | null>;
     names?: string[];
     entries?: ExpectedCommitEntry[];
     missing?: string[];
@@ -114,13 +122,15 @@ export async function auditFiles(
             (message: { result?: AuditFilesResult; error?: string; rollbackFailed?: boolean }) => {
                 if (timedOut) return;
                 if (message.result) settleResolve(message.result);
-                else if (message.rollbackFailed)
+                else if (message.rollbackFailed) {
                     settleReject(
                         new AuditFilesRollbackError(
                             message.error ?? '评审产物发布失败且无法确认清理',
                         ),
                     );
-                else settleReject(new Error(message.error ?? '评审文件操作未返回结果'));
+                } else {
+                    settleReject(new Error(message.error ?? '评审文件操作未返回结果'));
+                }
             },
         );
         child.once('error', (error) => {

@@ -9,15 +9,15 @@
 import { lstat, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { normalizeAuditMode, type AuditMode } from '@dsh-review/protocol';
-import { auditFiles } from './audit-files.js';
-import { AuditArchive, scopeCovers, type AuditTrigger } from './audit-archive.js';
+import { auditFiles } from './store/audit-files.js';
+import { AuditArchive, scopeCovers, type AuditTrigger } from './store/audit-archive.js';
 import {
     loadAuditHistory,
     parseAuditHistoryQueryParams,
     queryAuditHistoryEnvelope,
     type AuditHistoryQueryParams,
     type AuditHistorySnapshot,
-} from './audit-history.js';
+} from './domain/audit-history.js';
 import { renderAuditTemplate, type AuditStage } from './audit-prompts.js';
 import {
     cleanAuditRootFiles,
@@ -39,10 +39,10 @@ import {
     type StageRunRequest,
 } from './audit-stage-runner.js';
 import { debugLog } from './runtime/debug-log.js';
-import { AUDIT_TYPES, ISSUE_KINDS, REVIEW_PRIORITIES } from './frontmatter.js';
-import { lintGateCommandsStatic } from './gate-command-lint.js';
-import { FINDING_ID_PATTERN, OPTION_ID_PATTERN } from './invariants.js';
-import { bannedOptionPatches, retiredOptionIds } from './issue-review.js';
+import { AUDIT_TYPES, ISSUE_KINDS, REVIEW_PRIORITIES } from './store/frontmatter.js';
+import { lintGateCommandsStatic } from './domain/gate-command-lint.js';
+import { FINDING_ID_PATTERN, OPTION_ID_PATTERN } from './domain/invariants.js';
+import { bannedOptionPatches, retiredOptionIds } from './domain/issue-review.js';
 import {
     buildIssuePublication,
     ensureModuleTitlePrefix,
@@ -50,13 +50,13 @@ import {
     type PublishedFindingInput,
     type PublishedPatchProposal,
     type ReviewedExternalFindingInput,
-} from './issue-publication.js';
-import { findDuplicateRejection } from './memory.js';
-import { isAiReviewPath, parsePatch } from './patch.js';
-import { loadReviewers, type ReviewersConfig } from './reviewers.js';
+} from './domain/issue-publication.js';
+import { findDuplicateRejection } from './domain/memory.js';
+import { isAiReviewPath, parsePatch } from './domain/patch.js';
+import { loadReviewers, type ReviewersConfig } from './domain/reviewers.js';
 import { atomicWriteJson } from './runtime/settings.js';
-import type { SharedCandidateSource } from './shared-facts.js';
-import type { ReviewStore } from './store.js';
+import type { SharedCandidateSource } from './store/shared-facts.js';
+import type { ReviewStore } from './store/index.js';
 import type { VcsAdapter } from './vcs/index.js';
 import type {
     AuditType,
@@ -65,7 +65,7 @@ import type {
     IssueKind,
     ReviewPriority,
     StageFallbackPolicy,
-} from './types.js';
+} from './domain/types.js';
 
 interface LeadRecord {
     leadId: string;

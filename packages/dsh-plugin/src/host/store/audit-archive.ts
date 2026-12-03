@@ -2,10 +2,10 @@
 
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { isAiReviewPath, isRepoRelativePath } from '@dsh-review/protocol';
+import { MONTH_PATTERN, parseTime, SLUG_PATTERN } from '../domain/invariants.js';
 import { auditFiles } from './audit-files.js';
-import { parseIsoTimestamp } from './frontmatter.js';
-import { isRepoRelativePath, MONTH_PATTERN, parseTime, SLUG_PATTERN } from './invariants.js';
-import { isAiReviewPath } from './patch.js';
+import { parseIsoTimestamp } from './frontmatter-parse.js';
 import { dump, readMarkdownFrontmatter } from './yaml.js';
 
 export type AuditTrigger = 'manual' | 'scheduled';
@@ -123,8 +123,9 @@ export function parseAuditMarkdown(text: string): { meta: AuditFrontmatter; body
         );
     }
     const auditId = doc['audit_id'];
-    if (typeof auditId !== 'string' || !auditId.trim())
+    if (typeof auditId !== 'string' || !auditId.trim()) {
         throw new Error('audit_id 必须是非空字符串');
+    }
     const rawCreated = doc['created_at'];
     if (typeof rawCreated !== 'string') {
         throw new Error('created_at 必须是非空含时区 ISO-8601 字符串');
@@ -134,13 +135,15 @@ export function parseAuditMarkdown(text: string): { meta: AuditFrontmatter; body
         throw new Error('created_at 不是合法的含时区 ISO-8601 时间戳');
     }
     const baseRevision = doc['base_revision'];
-    if (typeof baseRevision !== 'string' || !baseRevision.trim())
+    if (typeof baseRevision !== 'string' || !baseRevision.trim()) {
         throw new Error('base_revision 必须是非空字符串');
+    }
     const scope = doc['scope'];
     if (typeof scope !== 'string' || !scope.trim()) throw new Error('scope 必须是非空字符串');
     const trigger = doc['trigger'];
-    if (trigger !== 'manual' && trigger !== 'scheduled')
+    if (trigger !== 'manual' && trigger !== 'scheduled') {
         throw new Error(`trigger 非法：${String(trigger)}`);
+    }
     const previousAudit = doc['previous_audit'];
     if (previousAudit !== null && typeof previousAudit !== 'string') {
         throw new Error('previous_audit 必须是字符串或 null');
@@ -193,10 +196,11 @@ export function auditInvariantErrors(
     body?: string,
 ): string[] {
     const errors: string[] = [];
-    if (meta.schemaVersion !== 1) errors.push(`audit.md 仅支持 schema_version: 1`);
+    if (meta.schemaVersion !== 1) errors.push('audit.md 仅支持 schema_version: 1');
     if (!AUDIT_ID_PATTERN.test(dirName)) errors.push(`审查档案目录名格式非法：${dirName}`);
-    if (meta.auditId !== dirName)
+    if (meta.auditId !== dirName) {
         errors.push(`audit_id（${meta.auditId}）与目录名（${dirName}）不一致`);
+    }
 
     const createdMs = parseTime(meta.createdAt, 'created_at', errors);
     const idUtc = auditIdTimestampUtc(meta.auditId);
@@ -370,6 +374,8 @@ export class AuditArchive {
     }
 
     async get(auditId: string, source?: AuditSource): Promise<AuditRecord | null> {
+        // 防路径穿越：拒绝任何不符合 AUDIT_ID_PATTERN 的目录参数。
+        if (!AUDIT_ID_PATTERN.test(auditId)) return null;
         const text = source
             ? await source.readAuditText(auditId)
             : await readFile(this.auditFilePath(auditId), 'utf8').catch(

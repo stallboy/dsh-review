@@ -19,11 +19,15 @@ import {
 } from './api-context.js';
 import { assertOwner } from './api-sync-writers.js';
 import { stampSvnApprovalSource } from './approval-merge-snapshots.js';
-import { auditFiles } from './audit-files.js';
-import { commitWithThreeBranchRecovery } from './commit-recovery.js';
-import { assertAppendOnlyHistory } from './history-guard.js';
-import { COMMENTABLE_STATUSES, requireExplicitSelection, sha256Hex } from './issue-review.js';
-import { isAiReviewPath, parsePatch } from './patch.js';
+import { auditFiles } from './store/audit-files.js';
+import { commitWithThreeBranchRecovery } from './domain/commit-recovery.js';
+import { assertAppendOnlyHistory } from './domain/history-guard.js';
+import {
+    COMMENTABLE_STATUSES,
+    requireExplicitSelection,
+    sha256Hex,
+} from './domain/issue-review.js';
+import { isAiReviewPath, parsePatch } from './domain/patch.js';
 import {
     buildModeBPrompt,
     loadProposalSystemPrompt,
@@ -38,7 +42,7 @@ import {
     type ConcurrencyGuard,
     type IssueSelection,
     type JobRecord,
-} from './types.js';
+} from './domain/types.js';
 
 export {
     handleComment,

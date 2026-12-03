@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import test, { describe } from 'node:test';
 import { cloneEmptySvnRepo, runCommand, testConcurrency } from './helpers.mjs';
 import { gitBlobHash, SvnAdapter } from '../packages/dsh-plugin/dist/host/vcs/index.js';
-import { SvnBaseCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
+import { SvnBaseCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
 
 async function fixture(t, reviewData = true) {
     const temporaryRoot = path.resolve(os.tmpdir());

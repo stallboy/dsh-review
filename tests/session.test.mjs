@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createDshAuditSession, runDshHostSubagent } from '../packages/dsh-plugin/dist/index.js';
 import { isExternalAuthFailure } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
-import { canonicalRepoKey } from '../packages/dsh-plugin/dist/host/recovery-store.js';
+import { canonicalRepoKey } from '../packages/dsh-plugin/dist/host/store/recovery-store.js';
 
 const CWD = process.cwd();
 

@@ -8,8 +8,8 @@ import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/setti
 import {
     parseReviewMarkdown,
     serializeReviewMarkdown,
-} from '../packages/dsh-plugin/dist/host/frontmatter.js';
-import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invariants.js';
+} from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
+import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/domain/invariants.js';
 import { createGitFixture, runCommand, createIsolatedStatePath } from './helpers.mjs';
 import { patchFixture, reviewFixture, sha256Hex, writeCandidate } from './fixtures/contract.mjs';
 

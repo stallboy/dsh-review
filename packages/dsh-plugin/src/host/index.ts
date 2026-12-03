@@ -14,9 +14,9 @@ import { parseJsonPayload } from './dsh-stream.js';
 import type { ApiDeps } from './api-context.js';
 import { registerAuditStageTools, type AuditToolRegistry } from './audit-stage-tools.js';
 import { debugLog } from './runtime/debug-log.js';
-import { canonicalRepoKey, sameRepoRoot } from './recovery-store.js';
+import { canonicalRepoKey, sameRepoRoot } from './store/recovery-store.js';
 import { dshHome } from './runtime/settings.js';
-import { ApiError } from './types.js';
+import { ApiError } from './domain/types.js';
 import {
     loadManagedNode,
     type ManagedAuditSessions,

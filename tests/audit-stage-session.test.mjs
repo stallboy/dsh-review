@@ -13,10 +13,10 @@ import {
     probeStageExecutors,
 } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
 import { fullPatch, taskData } from './fixtures/proposal-patch.mjs';
-import { parseReviewMarkdown } from '../packages/dsh-plugin/dist/host/frontmatter.js';
+import { parseReviewMarkdown } from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
 import { compatibleAuditBase } from '../packages/dsh-plugin/dist/host/audit-stage-artifacts.js';
 import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs/index.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
 

@@ -1,5 +1,6 @@
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { readYamlDocument } from '../store/yaml.js';
 
 export interface GateCommandLintIssue {
     command: string;
@@ -37,26 +38,59 @@ function isWithinRepo(repoRoot: string, candidateAbs: string): boolean {
     return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
-async function readManifestAt(
-    repoRoot: string,
-    relDirInput: string,
-): Promise<{ exists: boolean; manifest: PackageManifest | null; parseError: boolean }> {
+interface ReadManifestResult {
+    exists: boolean;
+    manifest: PackageManifest | null;
+    parseError: boolean;
+    workspacesDeclared: boolean;
+    workspacePatterns: string[];
+}
+
+function extractWorkspacesFromPackageObj(obj: Record<string, unknown>): {
+    declared: boolean;
+    patterns: string[];
+} {
+    const ws = obj['workspaces'];
+    if (Array.isArray(ws)) {
+        return {
+            declared: true,
+            patterns: ws.filter((item): item is string => typeof item === 'string'),
+        };
+    }
+    if (ws && typeof ws === 'object' && !Array.isArray(ws)) {
+        const pkgs = (ws as Record<string, unknown>)['packages'];
+        if (Array.isArray(pkgs)) {
+            return {
+                declared: true,
+                patterns: pkgs.filter((item): item is string => typeof item === 'string'),
+            };
+        }
+    }
+    return { declared: false, patterns: [] };
+}
+
+async function readManifestAt(repoRoot: string, relDirInput: string): Promise<ReadManifestResult> {
+    const empty: ReadManifestResult = {
+        exists: false,
+        manifest: null,
+        parseError: false,
+        workspacesDeclared: false,
+        workspacePatterns: [],
+    };
     const relDir = toPosixRel(relDirInput);
     const dirAbs = relDir === '.' ? path.resolve(repoRoot) : path.resolve(repoRoot, relDir);
-    if (!isWithinRepo(repoRoot, dirAbs)) {
-        return { exists: false, manifest: null, parseError: false };
-    }
+    if (!isWithinRepo(repoRoot, dirAbs)) return empty;
     const pkgAbs = path.join(dirAbs, 'package.json');
     let raw: string;
     try {
         raw = await readFile(pkgAbs, 'utf8');
     } catch {
-        return { exists: false, manifest: null, parseError: false };
+        return empty;
     }
     try {
         const parsed = JSON.parse(raw) as unknown;
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            return { exists: true, manifest: null, parseError: true };
+            return { ...empty, exists: true, parseError: true };
         }
         const obj = parsed as Record<string, unknown>;
         const name =
@@ -68,43 +102,18 @@ async function readManifestAt(
                 if (typeof v === 'string') scripts.add(k);
             }
         }
+        const ws = extractWorkspacesFromPackageObj(obj);
         const packageJsonPath = relDir === '.' ? 'package.json' : `${relDir}/package.json`;
         return {
             exists: true,
             manifest: { relDir, packageJsonPath, name, scripts },
             parseError: false,
+            workspacesDeclared: ws.declared,
+            workspacePatterns: ws.patterns,
         };
     } catch {
-        return { exists: true, manifest: null, parseError: true };
+        return { ...empty, exists: true, parseError: true };
     }
-}
-
-function extractRootWorkspacePatterns(rawPkgText: string): {
-    declared: boolean;
-    patterns: string[];
-} {
-    try {
-        const parsed = JSON.parse(rawPkgText) as Record<string, unknown>;
-        const ws = parsed['workspaces'];
-        if (Array.isArray(ws)) {
-            return {
-                declared: true,
-                patterns: ws.filter((item): item is string => typeof item === 'string'),
-            };
-        }
-        if (ws && typeof ws === 'object' && !Array.isArray(ws)) {
-            const pkgs = (ws as Record<string, unknown>)['packages'];
-            if (Array.isArray(pkgs)) {
-                return {
-                    declared: true,
-                    patterns: pkgs.filter((item): item is string => typeof item === 'string'),
-                };
-            }
-        }
-    } catch {
-        // 解析失败时交由上层保守处理
-    }
-    return { declared: false, patterns: [] };
 }
 
 async function extractPnpmWorkspacePatterns(repoRoot: string): Promise<string[]> {
@@ -114,22 +123,17 @@ async function extractPnpmWorkspacePatterns(repoRoot: string): Promise<string[]>
     } catch {
         return [];
     }
-    const patterns: string[] = [];
-    let inPackages = false;
-    for (const line of raw.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('#')) continue;
-        if (/^packages\s*:/.test(trimmed)) {
-            inPackages = true;
-            continue;
-        }
-        if (inPackages) {
-            if (/^[A-Za-z0-9_-]+\s*:/.test(trimmed)) break;
-            const match = trimmed.match(/^-\s*['"]?([^'"#]+?)['"]?\s*(?:#.*)?$/);
-            if (match?.[1]) patterns.push(match[1].trim());
-        }
+    try {
+        const doc = readYamlDocument(raw.replace(/^\uFEFF/, ''));
+        if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return [];
+        const pkgs = (doc as Record<string, unknown>)['packages'];
+        if (!Array.isArray(pkgs)) return [];
+        return pkgs
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map((item) => item.trim());
+    } catch {
+        return [];
     }
-    return patterns;
 }
 
 async function expandWorkspacePatterns(
@@ -190,17 +194,11 @@ async function loadWorkspaceIndex(repoRoot: string): Promise<WorkspaceIndex | nu
         };
     }
 
-    let rawRoot = '';
-    try {
-        rawRoot = await readFile(path.join(repoRoot, 'package.json'), 'utf8');
-    } catch {
-        return null;
-    }
-
-    const npmWs = extractRootWorkspacePatterns(rawRoot);
-    const pnpmPatterns = npmWs.declared ? [] : await extractPnpmWorkspacePatterns(repoRoot);
-    const patterns = npmWs.declared ? npmWs.patterns : pnpmPatterns;
-    const declared = npmWs.declared || pnpmPatterns.length > 0;
+    const pnpmPatterns = rootRes.workspacesDeclared
+        ? []
+        : await extractPnpmWorkspacePatterns(repoRoot);
+    const patterns = rootRes.workspacesDeclared ? rootRes.workspacePatterns : pnpmPatterns;
+    const declared = rootRes.workspacesDeclared || pnpmPatterns.length > 0;
 
     if (!declared) {
         return {

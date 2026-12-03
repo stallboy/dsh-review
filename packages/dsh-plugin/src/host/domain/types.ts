@@ -1,48 +1,60 @@
-import type {
-    ApprovalInfo,
-    ApprovalStage,
-    ApprovalStageEntry,
-    ApprovalStageStatus,
-    AuditType,
-    CandidateHealth,
-    CandidateSummary,
-    CommentAnchor,
-    CommentSide,
-    CommentStatus,
-    GateCheckResult,
-    HumanDecision,
-    HumanJudgmentItem,
-    IssueDecision,
-    IssueDecisionAction,
-    IssueEvidence,
-    IssueFindingView,
-    IssueKind,
-    IssueLifecycle,
-    IssueObservation,
-    IssueResolution,
-    IssueSelection,
-    IssueVerification,
-    OptionPatchCheck,
-    OptionSummary,
-    PatchEntry,
-    PatchFileStat,
-    PatchStats,
-    PauseInfo,
-    RejectionInfo,
-    RepairApplyMode,
-    RepairAttempt,
-    RepairAttemptResult,
-    RepairOption,
-    ReviewCandidate,
-    ReviewComment,
-    ReviewFrontmatter,
-    ReviewPriority,
-    ReviewSections,
-    ReviewStatus,
-    SvnApprovalSource,
-    WaivedDecision,
+/**
+ * Host 领域与执行引擎类型定义：
+ * 公共协议 DTO 与节点执行参数均转引 `@dsh-review/protocol`，本地仅保留 Host 内部事务/错误类型。
+ */
+
+import {
+    ISSUE_RESOLUTIONS,
+    ISSUE_VERIFICATIONS,
+    REVIEW_STATUSES,
+    type ApprovalInfo,
+    type ApprovalStage,
+    type ApprovalStageEntry,
+    type ApprovalStageStatus,
+    type AuditType,
+    type CandidateHealth,
+    type CandidateSummary,
+    type CommentAnchor,
+    type CommentSide,
+    type CommentStatus,
+    type GateCheckResult,
+    type HumanDecision,
+    type HumanJudgmentItem,
+    type IssueDecision,
+    type IssueDecisionAction,
+    type IssueEvidence,
+    type IssueFindingView,
+    type IssueKind,
+    type IssueLifecycle,
+    type IssueObservation,
+    type IssueResolution,
+    type IssueSelection,
+    type IssueVerification,
+    type NodeExecutionSettings,
+    type OptionPatchCheck,
+    type OptionSummary,
+    type PatchEntry,
+    type PatchFileStat,
+    type PatchStats,
+    type PauseInfo,
+    type RejectionInfo,
+    type RepairApplyMode,
+    type RepairAttempt,
+    type RepairAttemptResult,
+    type RepairOption,
+    type ReviewCandidate,
+    type ReviewComment,
+    type ReviewFrontmatter,
+    type ReviewPriority,
+    type ReviewSections,
+    type ReviewStatus,
+    type StageFallbackPolicy,
+    type SvnApprovalSource,
+    type WaivedDecision,
 } from '@dsh-review/protocol';
-import { ISSUE_RESOLUTIONS, ISSUE_VERIFICATIONS, REVIEW_STATUSES } from '@dsh-review/protocol';
+
+export type VcsType = 'git' | 'svn';
+export type RunnerType = 'dsh' | 'manual' | 'external';
 
 export { ISSUE_RESOLUTIONS, ISSUE_VERIFICATIONS, REVIEW_STATUSES };
 export type {
@@ -69,6 +81,7 @@ export type {
     IssueResolution,
     IssueSelection,
     IssueVerification,
+    NodeExecutionSettings,
     OptionPatchCheck,
     OptionSummary,
     PatchEntry,
@@ -86,29 +99,10 @@ export type {
     ReviewPriority,
     ReviewSections,
     ReviewStatus,
+    StageFallbackPolicy,
     SvnApprovalSource,
     WaivedDecision,
 };
-
-export type VcsType = 'git' | 'svn';
-export type RunnerType = 'dsh' | 'manual' | 'external';
-export type StageFallbackPolicy = 'on_failure' | 'direct' | 'never';
-
-/** 节点本地维护的执行参数（SPEC §6.4 / AC-SETTINGS-01），严禁由中央下发本机路径或 shell 命令。 */
-export interface NodeExecutionSettings {
-    shadowGitRoot: string;
-    runner: RunnerType;
-    dshCommand: string;
-    externalCommand: string;
-    /** 分阶段审查与自检优先尝试的外部专业执行器清单；降级行为受 stageFallbackPolicy 控制。 */
-    stageExecutors: string[];
-    /** 外部执行器降级策略：on_failure（失败后降级，默认）/ direct（直接用本 Harness 子代理）/ never（禁止自动降级）。 */
-    stageFallbackPolicy?: StageFallbackPolicy;
-    /** 仅控制批准时程序应用受阻是否唤起 Mode C 修复 Agent；门禁失败绝不自动触发 Agent。 */
-    autoFixOnFailure: boolean;
-    gateTimeoutMs: number;
-    syncBeforeApprove: boolean;
-}
 
 /** 单工作副本内部执行引擎配置（由托管节点按工作副本绑定元数据 + 节点执行配置拼装）。 */
 export interface AppSettings extends NodeExecutionSettings {

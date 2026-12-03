@@ -8,7 +8,7 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { isAiReviewPath } from './patch.js';
+import { isAiReviewPath } from './domain/patch.js';
 import { runProcess, tailLines } from './runtime/shell.js';
 import {
     describeProcess,

@@ -15,18 +15,18 @@ import {
     type Runtime,
 } from './api-context.js';
 import { filterFindingViews } from '@dsh-review/protocol';
-import { AuditArchive } from './audit-archive.js';
-import { buildFindingView, isPatchBanned, resolveOptionSelection } from './issue-review.js';
-import { parsePatch } from './patch.js';
-import { loadReviewers } from './reviewers.js';
-import type { SharedCandidateSource } from './shared-facts.js';
-import { emptyStatusCounts } from './store.js';
+import { AuditArchive } from './store/audit-archive.js';
+import { buildFindingView, isPatchBanned, resolveOptionSelection } from './domain/issue-review.js';
+import { parsePatch } from './domain/patch.js';
+import { loadReviewers } from './domain/reviewers.js';
+import type { SharedCandidateSource } from './store/shared-facts.js';
+import { emptyStatusCounts } from './store/index.js';
 import {
     ApiError,
     type ApprovalCommitLookup,
     type OptionPatchCheck,
     type ReviewCandidate,
-} from './types.js';
+} from './domain/types.js';
 
 /**
  * 内存只读缓存（不落盘）：
