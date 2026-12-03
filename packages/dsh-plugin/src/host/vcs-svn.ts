@@ -932,6 +932,7 @@ export class SvnAdapter implements VcsAdapter {
         let preparing = false;
         let beforeStates: ReturnType<typeof svnCommitStates> | undefined;
         let preparationScopes: string[] = [];
+        const syncedExecProps = new Map<string, boolean>();
         const paths = [
             ...new Set(
                 input.paths
@@ -985,6 +986,17 @@ export class SvnAdapter implements VcsAdapter {
                         .map(([target]) => target)
                         .sort((left, right) => left.split('/').length - right.split('/').length);
                     const missing: string[] = [];
+                    for (const [target, hadExec] of syncedExecProps) {
+                        const restored = await svn(
+                            this.root,
+                            hadExec
+                                ? ['propset', 'svn:executable', '*', '--', svnPeg(target)]
+                                : ['propdel', 'svn:executable', '--', svnPeg(target)],
+                        );
+                        if (restored.code !== 0) {
+                            errorOutput += `\n无法恢复 ${target} 的 svn:executable 属性：${describeProcess(restored)}`;
+                        }
+                    }
                     for (const target of [...removals, ...additions]) {
                         const reverted = await svn(this.root, [
                             'revert',
@@ -1097,16 +1109,18 @@ export class SvnAdapter implements VcsAdapter {
             if (added.code !== 0)
                 return failure(`无法准备提交路径 ${target}：${describeProcess(added)}`);
         }
-        // POSIX 环境下同步已跟踪文件的 svn:executable 属性以匹配已核验执行位（SPEC §5.2.1(4)）。
+        // POSIX 环境下按磁盘真实执行位同步已跟踪文件的 svn:executable 属性，绝不用 verifyEntries 预期模式覆写现场（SPEC §5.2.1(4) / AC-APPROVE-01）。
         if (process.platform !== 'win32' && input.verifyEntries) {
             for (const expected of input.verifyEntries) {
                 if (expected.mode !== '100755' && expected.mode !== '100644') continue;
                 const rel = normalizeCommitPath(this.root, expected.path);
-                if (!existsSync(path.join(this.root, rel))) continue;
+                const diskStat = await lstat(path.join(this.root, rel)).catch(() => null);
+                if (!diskStat || diskStat.isSymbolicLink() || !diskStat.isFile()) continue;
+                const diskMode = (diskStat.mode & 0o111) !== 0 ? '100755' : '100644';
                 const propsRes = await svn(this.root, ['proplist', '--', svnPeg(rel)]);
                 if (propsRes.code !== 0) continue;
                 const hasExec = /\bsvn:executable\b/.test(propsRes.stdout);
-                if (expected.mode === '100755' && !hasExec) {
+                if (diskMode === '100755' && !hasExec) {
                     const setRes = await svn(this.root, [
                         'propset',
                         'svn:executable',
@@ -1115,9 +1129,12 @@ export class SvnAdapter implements VcsAdapter {
                         svnPeg(rel),
                     ]);
                     if (setRes.code !== 0) {
-                        return failure(`无法设置 ${rel} 的 svn:executable 属性：${describeProcess(setRes)}`);
+                        return failure(
+                            `无法设置 ${rel} 的 svn:executable 属性：${describeProcess(setRes)}`,
+                        );
                     }
-                } else if (expected.mode === '100644' && hasExec) {
+                    syncedExecProps.set(rel, false);
+                } else if (diskMode === '100644' && hasExec) {
                     const delRes = await svn(this.root, [
                         'propdel',
                         'svn:executable',
@@ -1125,8 +1142,11 @@ export class SvnAdapter implements VcsAdapter {
                         svnPeg(rel),
                     ]);
                     if (delRes.code !== 0) {
-                        return failure(`无法移除 ${rel} 的 svn:executable 属性：${describeProcess(delRes)}`);
+                        return failure(
+                            `无法移除 ${rel} 的 svn:executable 属性：${describeProcess(delRes)}`,
+                        );
                     }
+                    syncedExecProps.set(rel, true);
                 }
             }
         }

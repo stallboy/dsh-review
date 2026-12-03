@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
@@ -23,7 +23,7 @@ function runGit(cwd, args) {
 }
 
 async function createSampleGitRepo() {
-    const dir = await mkdtemp(path.join(tmpdir(), 'dcr-audit-modes-'));
+    const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'dcr-audit-modes-')));
     runGit(dir, ['init']);
     runGit(dir, ['config', 'user.name', 'Test']);
     runGit(dir, ['config', 'user.email', 'test@example.com']);
