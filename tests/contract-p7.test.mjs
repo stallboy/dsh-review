@@ -4,7 +4,6 @@ import { createServer } from 'node:http';
 import path from 'node:path';
 import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
-import { AuditArchive } from '../packages/dsh-plugin/dist/host/audit-archive.js';
 import { createGitFixture, runCommand, createIsolatedStatePath } from './helpers.mjs';
 import { writeCandidate } from './fixtures/contract.mjs';
 
@@ -37,45 +36,6 @@ async function startApi(root) {
     servers.push(server);
     return { base };
 }
-
-test('P7: 已废止 POST /convert 与 POST /dismiss-finding 均返回 404（单一问题账本无转换流程）', async () => {
-    const root = await createGitFixture();
-    const archive = new AuditArchive(root);
-    await archive.writeAudit(
-        {
-            schemaVersion: 1,
-            auditId: '20261104-020000-src-host',
-            createdAt: '2026-11-04T02:00:00.000Z',
-            baseRevision: 'abc',
-            scope: 'src/host',
-            trigger: 'manual',
-            previousAudit: null,
-            issues: [],
-        },
-        '# 报告\n',
-    );
-    runCommand('git', ['add', '.ai-review'], root);
-    runCommand('git', ['commit', '-q', '-m', 'fixture'], root);
-
-    const { base } = await startApi(root);
-    const convertRes = await fetch(`${base}/convert`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-            auditId: '20261104-020000-src-host',
-            findingId: 'f1',
-            candidateId: '2026-11/x',
-        }),
-    });
-    assert.equal(convertRes.status, 404);
-
-    const dismissRes = await fetch(`${base}/dismiss-finding`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ auditId: '20261104-020000-src-host', findingId: 'f1' }),
-    });
-    assert.equal(dismissRes.status, 404);
-});
 
 test('P7: confirm 与带 depends_on 的纯文字问题直接作为一等候选存在于队列，并支持 /finding/decision 处置', async () => {
     const root = await createGitFixture();

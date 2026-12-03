@@ -5,11 +5,12 @@
  */
 
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 export const REPO_ROOT = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
@@ -49,8 +50,22 @@ export async function createPackDir(t, prefix = 'dsh-pack-out-') {
     return dir;
 }
 
-/** 优先复用测试运行器预生成的只读包目录（若存在），否则在调用方隔离目录内按需现打。 */
-export async function resolvePrebuiltArchives(t) {
+let fallbackPackPromise = null;
+let fallbackPackDir = null;
+
+after(async () => {
+    if (fallbackPackDir) {
+        const dir = fallbackPackDir;
+        fallbackPackDir = null;
+        fallbackPackPromise = null;
+        await rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }).catch(
+            () => undefined,
+        );
+    }
+});
+
+/** 优先复用测试运行器预生成的只读包目录（若存在），否则在进程级隔离目录内按需现打一次供本进程复用。 */
+export async function resolvePrebuiltArchives() {
     const prebuiltDir = process.env.DSH_TEST_PACK_DIR?.trim();
     if (prebuiltDir) {
         const central = path.join(prebuiltDir, 'dsh-review-server-0.1.0.tgz');
@@ -59,14 +74,23 @@ export async function resolvePrebuiltArchives(t) {
             return { central, node, outDir: prebuiltDir };
         }
     }
-    const outDir = await createPackDir(t, 'dsh-deploy-pack-');
-    runPackIsolated('central', outDir);
-    runPackIsolated('plugin', outDir);
-    return {
-        central: path.join(outDir, 'dsh-review-server-0.1.0.tgz'),
-        node: path.join(outDir, 'dsh-code-review-0.3.0.tgz'),
-        outDir,
-    };
+    if (!fallbackPackPromise) {
+        fallbackPackPromise = (async () => {
+            const outDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-deploy-pack-'));
+            fallbackPackDir = outDir;
+            runPackIsolated('central', outDir);
+            runPackIsolated('plugin', outDir);
+            return {
+                central: path.join(outDir, 'dsh-review-server-0.1.0.tgz'),
+                node: path.join(outDir, 'dsh-code-review-0.3.0.tgz'),
+                outDir,
+            };
+        })().catch((error) => {
+            fallbackPackPromise = null;
+            throw error;
+        });
+    }
+    return fallbackPackPromise;
 }
 
 export function runNpm(command, cwd) {
@@ -82,6 +106,40 @@ export function runNpm(command, cwd) {
     return result.stdout;
 }
 
+export function runNpmAsync(command, cwd) {
+    return new Promise((resolve, reject) => {
+        const child = spawn(command, {
+            cwd,
+            shell: true,
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '' },
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (chunk) => {
+            stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', (chunk) => {
+            stderr += chunk.toString('utf8');
+        });
+        const timer = setTimeout(() => {
+            child.kill();
+            reject(new Error(`npm 命令超时：${command}\n${stdout}\n${stderr}`));
+        }, 180000);
+        child.once('error', (error) => {
+            clearTimeout(timer);
+            reject(error);
+        });
+        child.once('close', (status) => {
+            clearTimeout(timer);
+            if (status === 0) resolve(stdout);
+            else
+                reject(new Error(`npm 命令失败（exit ${String(status)}）：\n${stdout}\n${stderr}`));
+        });
+    });
+}
+
 export async function installArchiveIsolated(t, archivePath, prefix = 'dsh-pkg-install-') {
     const scratch = os.tmpdir();
     await mkdir(scratch, { recursive: true });
@@ -92,7 +150,7 @@ export async function installArchiveIsolated(t, archivePath, prefix = 'dsh-pkg-i
     });
     await writeFile(path.join(directory, 'package.json'), '{"private":true,"type":"module"}\n');
     await copyFile(archivePath, path.join(directory, 'artifact.tgz'));
-    runNpm(
+    await runNpmAsync(
         'npm install ./artifact.tgz --offline --omit=dev --ignore-scripts --no-audit --no-fund --cache ./cache',
         directory,
     );

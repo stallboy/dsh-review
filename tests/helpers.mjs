@@ -53,6 +53,16 @@ const fixturesDir = path.dirname(fileURLToPath(import.meta.url));
 const fixtureGitName = 'audit-test';
 const fixtureGitEmail = 'audit-test@example.com';
 
+/**
+ * 读取统一测试运行器注入的文件内并发度（未设置时默认 2），
+ * 允许重型测试文件在独立临时目录的前提下并发执行独立用例，避免过度抢占系统 I/O。
+ */
+export function testConcurrency(cap = 4) {
+    const raw = Number.parseInt(process.env.DSH_TEST_INNER_CONCURRENCY ?? '', 10);
+    const resolved = Number.isInteger(raw) && raw > 0 ? raw : 2;
+    return Math.max(1, Math.min(cap, resolved));
+}
+
 export function runCommand(command, args, cwd, input) {
     const result = spawnSync(command, args, {
         cwd,
@@ -77,6 +87,8 @@ export function runCommand(command, args, cwd, input) {
 }
 
 let templateGitPromise = null;
+let templateEmptyGitPromise = null;
+let templateEmptySvnPromise = null;
 
 async function ensureGitFixtureTemplate() {
     if (!templateGitPromise) {
@@ -123,6 +135,66 @@ export async function createGitFixture(t) {
         });
     }
     return root;
+}
+
+async function ensureEmptyGitTemplate() {
+    if (!templateEmptyGitPromise) {
+        templateEmptyGitPromise = (async () => {
+            const template = trackTempDir(
+                await mkdtemp(path.join(os.tmpdir(), 'dsh-git-empty-tpl-')),
+            );
+            runCommand('git', ['init', '-q'], template);
+            runCommand('git', ['config', '--local', 'user.name', fixtureGitName], template);
+            runCommand('git', ['config', '--local', 'user.email', fixtureGitEmail], template);
+            runCommand('git', ['config', '--local', 'core.autocrlf', 'false'], template);
+            runCommand('git', ['config', '--local', 'core.fsmonitor', 'false'], template);
+            return template;
+        })().catch((error) => {
+            templateEmptyGitPromise = null;
+            throw error;
+        });
+    }
+    return templateEmptyGitPromise;
+}
+
+/** 从进程内空 Git 模板快速拷贝并预设基本配置，避免反复触发 `git init` 与多次 `git config`。 */
+export async function createEmptyGitRepo(t, prefix = 'dsh-git-empty-') {
+    const template = await ensureEmptyGitTemplate();
+    const root = trackTempDir(await mkdtemp(path.join(os.tmpdir(), prefix)));
+    await cp(template, root, { recursive: true });
+    if (t && typeof t.after === 'function') {
+        t.after(async () => {
+            trackedTempDirs.delete(root);
+            await rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }).catch(
+                () => undefined,
+            );
+        });
+    }
+    return root;
+}
+
+async function ensureEmptySvnRepoTemplate() {
+    if (!templateEmptySvnPromise) {
+        templateEmptySvnPromise = (async () => {
+            const template = trackTempDir(
+                await mkdtemp(path.join(os.tmpdir(), 'dsh-svn-repo-tpl-')),
+            );
+            const repoDir = path.join(template, 'repo');
+            runCommand('svnadmin', ['create', repoDir], template);
+            return repoDir;
+        })().catch((error) => {
+            templateEmptySvnPromise = null;
+            throw error;
+        });
+    }
+    return templateEmptySvnPromise;
+}
+
+/** 从进程内空 SVN 仓库模板快速拷贝到目标路径，避免每个用例重复运行 `svnadmin create`。 */
+export async function cloneEmptySvnRepo(targetRepoPath) {
+    const templateRepo = await ensureEmptySvnRepoTemplate();
+    await cp(templateRepo, targetRepoPath, { recursive: true });
+    return targetRepoPath;
 }
 
 /** 创建自动回收的独立 runtime-state.json 路径，避免 ReviewApi 回落共享状态文件。 */
