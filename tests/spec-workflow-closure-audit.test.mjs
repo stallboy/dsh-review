@@ -248,22 +248,14 @@ describe('spec-workflow-closure-audit', { concurrency: testConcurrency(4) }, () 
         const candidate = await commitCandidate(root, '20261111-shared-isolation', {
             review: { bodyLines: ['# 需人工判断项', '', '- 无'] },
         });
-        await writeFile(
-            path.join(root, '.ai-review', 'reviewers.yml'),
-            'default_owner: tester\n',
-            'utf8',
-        );
+        await writeFile(path.join(root, '.ai-review', 'reviewers.yml'), 'stale_days: 21\n', 'utf8');
         runCommand('git', ['add', '.ai-review/reviewers.yml'], root);
         runCommand('git', ['commit', '-q', '-m', 'shared reviewers'], root);
-        await writeFile(
-            path.join(root, '.ai-review', 'reviewers.yml'),
-            'default_owner: local-only\n',
-            'utf8',
-        );
+        await writeFile(path.join(root, '.ai-review', 'reviewers.yml'), 'stale_days: 99\n', 'utf8');
         await writeFile(path.join(candidate.dir, '001.patch'), 'LOCAL PATCH POLLUTION\n', 'utf8');
         const { base } = await startApi(root);
         const reviewers = await (await fetch(`${base}/reviewers`)).json();
-        assert.equal(reviewers.config.defaultOwner, 'tester');
+        assert.equal(reviewers.config.staleDays, 21);
         const detail = await (
             await fetch(`${base}/candidate?id=${encodeURIComponent(candidate.id)}`)
         ).json();
@@ -502,6 +494,7 @@ await writeFile(path.join(dir, '001.patch'), 'HISTORY REWRITTEN\\n', 'utf8');
                 baseRevision,
                 targetPath: '',
                 trigger: 'manual',
+                owner: 'tester',
                 runError: null,
             },
         );
@@ -509,16 +502,15 @@ await writeFile(path.join(dir, '001.patch'), 'HISTORY REWRITTEN\\n', 'utf8');
         assert.equal(result.reason, 'COMMIT_OUTCOME_UNKNOWN');
     });
 
-    test('§7.1/§7.6：未提交共享 reviewers.yml 时启动手动审查前置 412 拦截', async () => {
+    test('§7.1/§7.6：损坏的共享 reviewers.yml 启动手动审查前置 412 拦截，本地未提交覆盖不得绕过', async () => {
         const root = await createGitFixture();
-        const { base } = await startApi(root);
-        // 本地写入未提交的 reviewers.yml 不能绕过共享视图校验
         await mkdir(path.join(root, '.ai-review'), { recursive: true });
-        await writeFile(
-            path.join(root, '.ai-review', 'reviewers.yml'),
-            'default_owner: tester\n',
-            'utf8',
-        );
+        await writeFile(path.join(root, '.ai-review', 'reviewers.yml'), 'stale_days: -1\n', 'utf8');
+        runCommand('git', ['add', '.ai-review/reviewers.yml'], root);
+        runCommand('git', ['commit', '-q', '-m', 'broken shared reviewers'], root);
+        const { base } = await startApi(root);
+        // 本地写入未提交的合法 reviewers.yml 不能绕过共享视图校验
+        await writeFile(path.join(root, '.ai-review', 'reviewers.yml'), 'stale_days: 14\n', 'utf8');
         const res = await post(base, '/audit', { targetPath: '', note: '' });
         assert.equal(res.status, 412);
     });
@@ -719,15 +711,13 @@ await writeFile(path.join(dir, '001.patch'), 'HISTORY REWRITTEN\\n', 'utf8');
         assert.ok(api.auditLifecycle.blockingLeaseFor(root), '取消 finalize 后租约仍须保留');
     });
 
-    test('AC-AUDIT-02：手动 finalize 不得用未提交的 reviewers.yml 让候选进入共享历史', async () => {
+    test('AC-AUDIT-02：手动 finalize 拒绝损坏的共享 reviewers.yml，防止异常配置下提交候选', async () => {
         const root = await createGitFixture();
-        const baseRevision = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
         await mkdir(path.join(root, '.ai-review'), { recursive: true });
-        await writeFile(
-            path.join(root, '.ai-review', 'reviewers.yml'),
-            'default_owner: tester\n',
-            'utf8',
-        );
+        await writeFile(path.join(root, '.ai-review', 'reviewers.yml'), 'stale_days: -1\n', 'utf8');
+        runCommand('git', ['add', '.ai-review/reviewers.yml'], root);
+        runCommand('git', ['commit', '-q', '-m', 'broken reviewers'], root);
+        const baseRevision = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
         await commitCandidate(root, '20261111-uncommitted-reviewers', {
             review: {
                 baseRevision: JSON.stringify(baseRevision),
@@ -750,6 +740,7 @@ await writeFile(path.join(dir, '001.patch'), 'HISTORY REWRITTEN\\n', 'utf8');
                 baseRevision,
                 targetPath: '',
                 trigger: 'manual',
+                owner: 'tester',
                 runError: null,
             },
         );

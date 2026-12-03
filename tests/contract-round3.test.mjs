@@ -6,7 +6,7 @@ import path from 'node:path';
 import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
 import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
-import { resolveOwner } from '../packages/dsh-plugin/dist/host/reviewers.js';
+import { parseReviewersYaml } from '../packages/dsh-plugin/dist/host/reviewers.js';
 import { queryAuditHistoryEnvelope } from '../packages/dsh-plugin/dist/host/audit-history.js';
 import { createGitFixture, runCommand, createIsolatedStatePath } from './helpers.mjs';
 import { writeCandidate } from './fixtures/contract.mjs';
@@ -174,29 +174,26 @@ test('AC-SCHEDULE-01：/audit/session 创建可追踪 audit Job；active 租约 
     assert.equal(released.status, 200);
 });
 
-test('AC-ROUTING-01：reviewers 规则 paths+tags 必须 AND 命中才参与', () => {
-    const base = {
-        defaultOwner: 'default',
-        rules: [],
-        staleDays: 14,
-        rejectionMemoryDays: 30,
-        exists: true,
-        valid: true,
-        errors: [],
-    };
-    const config = {
-        ...base,
-        rules: [
-            { owner: 'A', paths: ['src/**'], tags: ['perf'] },
-            { owner: 'B', paths: [], tags: ['net'] },
-        ],
-    };
-    assert.equal(resolveOwner(config, { paths: ['src/math.js'], tags: ['net'] }).owner, 'B');
-    assert.equal(
-        resolveOwner(config, { paths: ['src/math.js'], tags: ['net', 'perf'] }).owner,
-        'A',
+test('AC-ROUTING-01：reviewers.yml 忽略历史 default_owner/rules 并校验周期与 shadow_git', () => {
+    const parsed = parseReviewersYaml(
+        [
+            'default_owner: legacy',
+            'rules:',
+            '  - owner: A',
+            '    paths: ["src/**"]',
+            'stale_days: 21',
+            'rejection_memory_days: 45',
+            '',
+        ].join('\n'),
     );
-    assert.equal(resolveOwner({ ...base, rules: [] }, { paths: ['x'], tags: [] }).owner, 'default');
+    assert.equal(parsed.valid, true, JSON.stringify(parsed.errors));
+    assert.equal(parsed.staleDays, 21);
+    assert.equal(parsed.rejectionMemoryDays, 45);
+    assert.equal('defaultOwner' in parsed, false);
+    assert.equal('rules' in parsed, false);
+
+    const invalid = parseReviewersYaml('stale_days: 0\n');
+    assert.equal(invalid.valid, false);
 });
 
 test('AC-MEMORY-01：queryAuditHistoryEnvelope 包含 targetFiles/auditType，未知分类归 unspecified', () => {

@@ -262,12 +262,6 @@ export function ProjectPage() {
                                     </button>
                                     <button
                                         disabled={!view.writable || run.isPending}
-                                        onClick={() => run.mutate({ operation: 'reviewers-init' })}
-                                    >
-                                        初始化 reviewers.yml
-                                    </button>
-                                    <button
-                                        disabled={!view.writable || run.isPending}
                                         onClick={() => run.mutate({ operation: 'audit-self-test' })}
                                     >
                                         审查流程自检

@@ -151,8 +151,13 @@ describe('central-commands', { concurrency: testConcurrency(4) }, () => {
         );
     });
 
-    test('中央支持 reviewers-init 与 schema_version 1 审查指令且无需旧版能力标志', async (t) => {
+    test('中央拒绝废止的 reviewers-init，提供 GET /api/v1/users 与定时计划自定义 reviewIdentity', async (t) => {
         const { app, headers } = await setupCentral(t);
+        app.database.createUser({
+            username: 'auditor-bot',
+            password: 'password-123456',
+            reviewIdentity: 'auditor',
+        });
         const node = await registerNode(app, 'node-v1', 'workspace-v1', { auditSelfTest: true });
         const project = await bindProject(app, headers, node);
         const url = `/api/v1/projects/${project.projectId}/commands`;
@@ -166,8 +171,54 @@ describe('central-commands', { concurrency: testConcurrency(4) }, () => {
                 payload: { defaultOwner: '审核者甲' },
             },
         });
-        assert.equal(initResp.statusCode, 202, initResp.body);
-        assert.equal(initResp.json().command.operation, 'reviewers-init');
+        assert.equal(initResp.statusCode, 422, initResp.body);
+
+        // GET /api/v1/users 返回已登记评审用户的 reviewIdentity 且不泄露登录名或凭据
+        const usersResp = await app.inject({
+            method: 'GET',
+            url: '/api/v1/users',
+            headers,
+        });
+        assert.equal(usersResp.statusCode, 200, usersResp.body);
+        const usersJson = usersResp.json();
+        assert.deepEqual(usersJson.users, [
+            { reviewIdentity: 'auditor' },
+            { reviewIdentity: '审核者甲' },
+        ]);
+
+        // 定时审查计划支持显式指定已登记 reviewIdentity，未知用户返回 422
+        const badPlan = await app.inject({
+            method: 'POST',
+            url: `/api/v1/projects/${project.projectId}/audit-plans`,
+            headers,
+            payload: {
+                name: '未知归属计划',
+                enabled: true,
+                startTime: '02:00',
+                timeZone: 'UTC',
+                recurrence: { kind: 'daily' },
+                note: '',
+                reviewIdentity: '不存在成员',
+            },
+        });
+        assert.equal(badPlan.statusCode, 422, badPlan.body);
+
+        const goodPlan = await app.inject({
+            method: 'POST',
+            url: `/api/v1/projects/${project.projectId}/audit-plans`,
+            headers,
+            payload: {
+                name: '固定审查者计划',
+                enabled: true,
+                startTime: '02:00',
+                timeZone: 'UTC',
+                recurrence: { kind: 'daily' },
+                note: '',
+                reviewIdentity: 'auditor',
+            },
+        });
+        assert.equal(goodPlan.statusCode, 201, goodPlan.body);
+        assert.equal(goodPlan.json().auditPlan.reviewIdentity, 'auditor');
 
         // SPEC §6.2：GET /api/v1/projects/:projectId/audits 必须返回 { audits, errors }
         const auditsResp = await app.inject({
@@ -943,7 +994,10 @@ describe('central-commands', { concurrency: testConcurrency(4) }, () => {
                         sequence: 1,
                         type: 'recovery_required',
                         result: {
-                            outcome: { status: 'RECOVERY_REQUIRED', reason: 'COMMIT_OUTCOME_UNKNOWN' },
+                            outcome: {
+                                status: 'RECOVERY_REQUIRED',
+                                reason: 'COMMIT_OUTCOME_UNKNOWN',
+                            },
                             delivery: { state: 'unknown' },
                         },
                     },

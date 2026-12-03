@@ -143,7 +143,8 @@ function localCalendar(policy: SchedulePolicy, now: string) {
 }
 
 function planSettings(input: JsonRecord): AuditPlanSettings & { auditMode: AuditMode } {
-    const { name, enabled, startTime, timeZone, recurrence, note, auditMode } = input;
+    const { name, enabled, startTime, timeZone, recurrence, note, auditMode, reviewIdentity } =
+        input;
     if (
         Object.keys(input).some(
             (key) =>
@@ -155,6 +156,7 @@ function planSettings(input: JsonRecord): AuditPlanSettings & { auditMode: Audit
                     'recurrence',
                     'note',
                     'auditMode',
+                    'reviewIdentity',
                 ].includes(key),
         ) ||
         typeof enabled !== 'boolean' ||
@@ -165,6 +167,21 @@ function planSettings(input: JsonRecord): AuditPlanSettings & { auditMode: Audit
     }
     if (auditMode !== undefined && !AUDIT_MODES.includes(auditMode as AuditMode)) {
         throw new CentralError(422, 'bad_request', '审查模式必须是 economy（经济）或 deep（重度）');
+    }
+    let resolvedReviewIdentity: string | undefined;
+    if (reviewIdentity !== undefined) {
+        if (
+            typeof reviewIdentity !== 'string' ||
+            !reviewIdentity.trim() ||
+            reviewIdentity.trim().length > 160
+        ) {
+            throw new CentralError(
+                422,
+                'bad_request',
+                '审查归属身份 reviewIdentity 必须是非空字符串',
+            );
+        }
+        resolvedReviewIdentity = reviewIdentity.trim();
     }
     const resolvedAuditMode: AuditMode =
         auditMode === undefined ? DEFAULT_AUDIT_MODE : (auditMode as AuditMode);
@@ -205,6 +222,7 @@ function planSettings(input: JsonRecord): AuditPlanSettings & { auditMode: Audit
         recurrence: rule,
         note: note.trim(),
         auditMode: resolvedAuditMode,
+        ...(resolvedReviewIdentity !== undefined ? { reviewIdentity: resolvedReviewIdentity } : {}),
     };
 }
 
@@ -362,6 +380,15 @@ export class AuditSchedules {
         const now = db.now();
         const recurrence = JSON.stringify(settings.recurrence);
         const auditMode = normalizeAuditMode(settings.auditMode);
+        const resolvedReviewIdentity =
+            settings.reviewIdentity ?? old?.reviewIdentity ?? user.reviewIdentity;
+        if (!db.hasReviewIdentity(resolvedReviewIdentity)) {
+            throw new CentralError(
+                422,
+                'bad_request',
+                `审查归属身份 ${resolvedReviewIdentity} 不是有效的评审用户`,
+            );
+        }
         const executionChanged =
             !old ||
             old.enabled !== settings.enabled ||
@@ -369,6 +396,7 @@ export class AuditSchedules {
             old.timeZone !== settings.timeZone ||
             old.note !== settings.note ||
             old.auditMode !== auditMode ||
+            old.reviewIdentity !== resolvedReviewIdentity ||
             JSON.stringify(old.recurrence) !== recurrence;
         if (old && !executionChanged && old.name === settings.name)
             return this.planView(project, old, now);
@@ -394,7 +422,7 @@ export class AuditSchedules {
                 settings.note,
                 auditMode,
                 executionChanged ? now : old.effectiveAt,
-                executionChanged ? user.reviewIdentity : old.reviewIdentity,
+                resolvedReviewIdentity,
                 missed,
             );
         if (old && executionChanged) this.withdraw(project.projectId, planId, now);
@@ -596,8 +624,18 @@ export class AuditSchedules {
     }
 
     private planView(project: ProjectRecord, policy: SchedulePolicy, now: string) {
-        const { planId, version, name, enabled, startTime, timeZone, recurrence, note, auditMode } =
-            policy;
+        const {
+            planId,
+            version,
+            name,
+            enabled,
+            startTime,
+            timeZone,
+            recurrence,
+            note,
+            auditMode,
+            reviewIdentity,
+        } = policy;
         const { last, next } =
             enabled && project.enabled ? this.nearby(project.projectId, policy, now) : {};
         const run = last ? this.run(project.projectId, planId, last) : null;
@@ -642,6 +680,7 @@ export class AuditSchedules {
             recurrence,
             note,
             auditMode,
+            reviewIdentity,
             nextRunAt: next?.scheduledAt ?? null,
             lastRun: latest[0] ?? null,
         };

@@ -67,7 +67,6 @@ const routes: Record<Exclude<Operation, 'audit-self-test'>, string> = {
     'comment-status': '/comment-status',
     takeover: '/takeover',
     'finding-decision': '/finding/decision',
-    'reviewers-init': '/reviewers/init',
     rebase: '/rebase',
     'ai-fix': '/ai-fix',
     audit: '/audit',

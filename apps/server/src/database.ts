@@ -261,6 +261,21 @@ export class CentralDatabase {
         this.sql.prepare('DELETE FROM sessions WHERE token_hash=?').run(digest(token));
     }
 
+    listReviewUsers(): Array<{ reviewIdentity: string }> {
+        const rows = this.sql
+            .prepare('SELECT review_identity FROM users ORDER BY review_identity ASC')
+            .all() as Row[];
+        return rows.map((row) => ({ reviewIdentity: rowStr(row, 'review_identity') }));
+    }
+
+    hasReviewIdentity(reviewIdentity: string): boolean {
+        return Boolean(
+            this.sql
+                .prepare('SELECT 1 FROM users WHERE review_identity=? LIMIT 1')
+                .get(reviewIdentity),
+        );
+    }
+
     createNode(name: string): { nodeId: string; token: string } {
         textValue(name, 'name', 160);
         const nodeId = randomUUID(),

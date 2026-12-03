@@ -53,7 +53,6 @@ import {
     handleCommentStatus,
     handleFindingDecision,
     handleRebase,
-    handleReviewersInit,
     handleSync,
     handleTakeover,
     runModeBJob,
@@ -498,8 +497,6 @@ export class ReviewApi implements ApiHost {
                     case 'GET /findings':
                         return handleFindings(this, req, res, url);
 
-                    case 'POST /reviewers/init':
-                        return handleReviewersInit(this, req, res, url);
                     case 'POST /comments':
                         return handleComment(this, req, res, url);
                     case 'POST /comments/batch':

@@ -14,6 +14,7 @@ import {
 import {
     command,
     detail,
+    listReviewUsers,
     request,
     type CommandRecord,
     type FindingView,
@@ -74,6 +75,12 @@ export function CandidatePage() {
             detail<CandidateView>(projectId, 'candidate', { id, ...optionQuery }, signal),
         enabled: Boolean(project.data?.vcsSnapshot),
     });
+    const usersQuery = useQuery({
+        queryKey: ['review-users'],
+        queryFn: listReviewUsers,
+        staleTime: 30_000,
+    });
+    const [assignTarget, setAssignTarget] = useState('');
     const [tab, setTab] = useState('overview');
     const [comment, setComment] = useState('');
     const [anchor, setAnchor] = useState<Anchor | null>(null);
@@ -120,6 +127,12 @@ export function CandidatePage() {
     const value = candidate.data;
     const meta = value?.candidate.meta;
     const owner = meta?.owner === user.reviewIdentity;
+    const assignableUsers = (usersQuery.data?.users ?? [])
+        .map((item) => item.reviewIdentity)
+        .filter((identity) => identity !== meta?.owner);
+    const effectiveAssignTarget = assignableUsers.includes(assignTarget)
+        ? assignTarget
+        : (assignableUsers[0] ?? '');
     // 问题级并发守卫仅绑定 (recordRevision, owner, updatedAt)，与当前预览的方案/补丁解耦，防止双方案切换误触发全页并发冲突锁定。
     const version = meta ? `${meta.recordRevision}/${meta.owner}/${meta.updatedAt}` : '';
     const finding = value?.finding;
@@ -283,6 +296,13 @@ export function CandidatePage() {
             !pageStale,
     );
     const commentable = Boolean(meta && meta.status === 'open');
+    const canSubmitComment = Boolean(
+        project.data?.writable &&
+            !value?.candidate.parseError &&
+            !run.isPending &&
+            !pageStale &&
+            commentable,
+    );
     const canApproveOption = Boolean(
         meta &&
             meta.status === 'open' &&
@@ -447,8 +467,9 @@ export function CandidatePage() {
                                 <>
                                     {meta.options.map((opt) => {
                                         const optBanned = Boolean(
-                                            finding?.options.find((item) => item.optionId === opt.id)
-                                                ?.banned,
+                                            finding?.options.find(
+                                                (item) => item.optionId === opt.id,
+                                            )?.banned,
                                         );
                                         const active = selectedOption?.id === opt.id;
                                         return active ? (
@@ -478,6 +499,41 @@ export function CandidatePage() {
                             )}
                         </div>
                         <div className={s.actions}>
+                            {owner && meta.status !== 'closed' && assignableUsers.length > 0 && (
+                                <>
+                                    <select
+                                        aria-label="派发目标负责人"
+                                        disabled={!writable}
+                                        value={effectiveAssignTarget}
+                                        onChange={(event) => setAssignTarget(event.target.value)}
+                                    >
+                                        {assignableUsers.map((identity) => (
+                                            <option key={identity} value={identity}>
+                                                {identity}
+                                            </option>
+                                        ))}
+                                    </select>
+                                    <button
+                                        type="button"
+                                        disabled={!writable || !effectiveAssignTarget}
+                                        onClick={() => {
+                                            if (
+                                                effectiveAssignTarget &&
+                                                window.confirm(
+                                                    `将负责人从“${meta.owner}”派发给“${effectiveAssignTarget}”？`,
+                                                )
+                                            ) {
+                                                run.mutate({
+                                                    operation: 'takeover',
+                                                    payload: { owner: effectiveAssignTarget },
+                                                });
+                                            }
+                                        }}
+                                    >
+                                        派发负责人
+                                    </button>
+                                </>
+                            )}
                             {!owner && meta.status !== 'closed' && (
                                 <button
                                     disabled={!project.data?.writable || run.isPending || pageStale}
@@ -949,8 +1005,7 @@ export function CandidatePage() {
                                             <button
                                                 className={s.primary}
                                                 disabled={
-                                                    !writable ||
-                                                    !commentable ||
+                                                    !canSubmitComment ||
                                                     !comment.trim() ||
                                                     pageStale ||
                                                     Boolean(
@@ -1182,8 +1237,8 @@ export function CandidatePage() {
                                         当前登录身份：{user.reviewIdentity}
                                         <br />
                                         {owner
-                                            ? '你是此问题负责人。'
-                                            : '接管后可提交意见或执行审核。'}
+                                            ? '你是此问题负责人，可执行审核或派发给其他成员。'
+                                            : '你可以发表意见评论；处理或批准需由负责人操作或先接管问题。'}
                                     </small>
                                 </div>
                             </Panel>

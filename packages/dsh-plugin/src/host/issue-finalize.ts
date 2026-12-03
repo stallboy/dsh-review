@@ -30,7 +30,7 @@ import { sha256Hex } from './issue-review.js';
 import { findDuplicateRejection } from './memory.js';
 import { isAiReviewPath, parsePatch } from './patch.js';
 import type { RepoRecoveryStore } from './recovery-store.js';
-import { loadReviewers, resolveOwner } from './reviewers.js';
+import { DEFAULT_REJECTION_MEMORY_DAYS, loadReviewers } from './reviewers.js';
 import { validateReviewData } from './review-data-validation.js';
 import type { SharedCandidateSource } from './shared-facts.js';
 import type { ReviewStore } from './store.js';
@@ -59,6 +59,7 @@ export interface IssueFinalizeInput {
     baseRevision: string;
     targetPath: string;
     trigger: AuditTrigger;
+    owner: string;
     svnUrl?: string;
     beforeIds: Set<string>;
     publishedIssueIds?: string[];
@@ -242,10 +243,8 @@ export async function finalizeIssueAudit(
     const reviewersConfig = await loadReviewers(store.repoRoot, deps.candidateSource).catch(
         () => null,
     );
-    if (!reviewersConfig || !reviewersConfig.exists || !reviewersConfig.valid) {
-        const errors = reviewersConfig?.errors?.length
-            ? reviewersConfig.errors
-            : ['缺少已提交到共享快照的有效 .ai-review/reviewers.yml，禁止直接提交审查结果'];
+    if (reviewersConfig && reviewersConfig.exists && !reviewersConfig.valid) {
+        const errors = reviewersConfig.errors;
         dataValidation.push({ path: '.ai-review/reviewers.yml', errors });
         return {
             status: 'VALIDATION_FAILED',
@@ -489,11 +488,8 @@ export async function finalizeIssueAudit(
                             ...assertAppendOnlyHistory(priorAny.meta, meta, { mode: 'audit' }),
                         );
                     }
-                } else if (reviewersConfig?.valid) {
-                    const expectedOwner = resolveOwner(reviewersConfig, {
-                        paths: meta.targetFiles,
-                        tags: meta.tags,
-                    }).owner;
+                } else {
+                    const expectedOwner = input.owner.trim();
                     if (expectedOwner && meta.owner !== expectedOwner) {
                         result.errors.push(`owner 应为 ${expectedOwner}（当前为 ${meta.owner}）`);
                     }
@@ -504,7 +500,7 @@ export async function finalizeIssueAudit(
                             [...allSharedById.values()].filter(
                                 (c): c is NonNullable<typeof c> => c !== null,
                             ),
-                            reviewersConfig.rejectionMemoryDays,
+                            reviewersConfig?.rejectionMemoryDays ?? DEFAULT_REJECTION_MEMORY_DAYS,
                         );
                         if (dup) {
                             result.errors.push(

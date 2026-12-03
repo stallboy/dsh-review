@@ -514,6 +514,7 @@ test('ReviewFix/P1-4：finalizeIssueAudit 禁止 AI 审查覆写共享历史中�
             baseRevision,
             targetPath: '',
             trigger: 'manual',
+            owner: 'tester',
             runError: null,
         },
     );

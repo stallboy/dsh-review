@@ -216,10 +216,7 @@ export class Commands {
                     );
                 }
                 const targetOwner = payload.owner.trim();
-                const found = db.sql
-                    .prepare('SELECT 1 FROM users WHERE review_identity=? LIMIT 1')
-                    .get(targetOwner);
-                if (!found) {
+                if (!db.hasReviewIdentity(targetOwner)) {
                     throw new CentralError(
                         422,
                         'bad_request',

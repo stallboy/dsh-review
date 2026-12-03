@@ -248,7 +248,7 @@ describe('issue-workflow', { concurrency: testConcurrency(4) }, () => {
             scope: '.',
             trigger: 'manual',
             previousAudit: null,
-            reviewers: { defaultOwner: 'audit-test', rules: [] },
+            owner: 'audit-test',
             existingByFindingId,
             existingDirIds,
             findings: [
@@ -462,6 +462,7 @@ describe('issue-workflow', { concurrency: testConcurrency(4) }, () => {
                 baseRevision: base,
                 targetPath: '',
                 trigger: 'manual',
+                owner: 'audit-test',
                 beforeIds: new Set([id]),
                 publishedIssueIds: output.auditMeta.issues,
                 stageSeal: seal,

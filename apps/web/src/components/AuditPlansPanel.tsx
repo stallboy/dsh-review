@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useContext, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
     DEFAULT_AUDIT_MODE,
     normalizeAuditMode,
@@ -10,13 +10,14 @@ import {
 } from '@dsh-review/protocol';
 import {
     deleteAuditPlan,
+    listReviewUsers,
     saveAuditPlan,
     setAuditPlanEnabled,
     type AuditPlan,
     type ProjectDetail,
 } from '../api.js';
 import s from '../App.module.css';
-import { Badge, Empty, ErrorBox, Panel, time } from './Common.js';
+import { Badge, Empty, ErrorBox, Panel, time, UserContext } from './Common.js';
 
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 const browserTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -28,14 +29,21 @@ function auditModeLabel(mode?: AuditMode): string {
     return normalizeAuditMode(mode) === 'deep' ? '重度模式' : '经济模式';
 }
 
-function describePlan({ startTime, timeZone, recurrence, auditMode }: AuditPlanSettings): string {
+function describePlan({
+    startTime,
+    timeZone,
+    recurrence,
+    auditMode,
+    reviewIdentity,
+}: AuditPlanSettings): string {
     const when =
         recurrence.kind === 'daily'
             ? '每天'
             : recurrence.kind === 'weekly'
               ? recurrence.weekdays.map((day) => weekdays[day - 1]).join('、') || '请选择星期'
               : `从 ${recurrence.startDate || '起始日期'} 起，每隔 ${recurrence.days || 'N'} 天`;
-    return `${when} ${startTime}（${timeZone}）· ${auditModeLabel(auditMode)}`;
+    const ownerSuffix = reviewIdentity ? ` · 归属 ${reviewIdentity}` : '';
+    return `${when} ${startTime}（${timeZone}）· ${auditModeLabel(auditMode)}${ownerSuffix}`;
 }
 
 function settingsForPlan({
@@ -46,6 +54,7 @@ function settingsForPlan({
     recurrence,
     note,
     auditMode,
+    reviewIdentity,
 }: AuditPlan): AuditPlanSettings {
     return {
         name,
@@ -55,11 +64,24 @@ function settingsForPlan({
         recurrence,
         note,
         auditMode: normalizeAuditMode(auditMode),
+        ...(reviewIdentity ? { reviewIdentity } : {}),
     };
 }
 
 export function AuditPlansPanel({ projectId, plans }: { projectId: string; plans: AuditPlan[] }) {
+    const user = useContext(UserContext);
     const client = useQueryClient();
+    const usersQuery = useQuery({
+        queryKey: ['review-users'],
+        queryFn: listReviewUsers,
+        staleTime: 30_000,
+    });
+    const reviewUsers = [
+        ...new Set([
+            ...(usersQuery.data?.users.map((item) => item.reviewIdentity) ?? []),
+            ...(user.reviewIdentity ? [user.reviewIdentity] : []),
+        ]),
+    ];
     const [editing, setEditing] = useState<{
         plan?: Pick<AuditPlan, 'planId' | 'version'>;
         settings: AuditPlanSettings;
@@ -159,6 +181,9 @@ export function AuditPlansPanel({ projectId, plans }: { projectId: string; plans
                                 recurrence: { kind: 'daily' },
                                 note: '',
                                 auditMode: DEFAULT_AUDIT_MODE,
+                                ...(user.reviewIdentity
+                                    ? { reviewIdentity: user.reviewIdentity }
+                                    : {}),
                             },
                         });
                     }}
@@ -364,6 +389,23 @@ export function AuditPlansPanel({ projectId, plans }: { projectId: string; plans
                                 <option value="deep">重度模式（逐条独立复核与逐条补丁）</option>
                             </select>
                         </label>
+                        {reviewUsers.length > 1 && (
+                            <label>
+                                审查归属身份
+                                <select
+                                    value={draft.reviewIdentity || user.reviewIdentity}
+                                    onChange={(event) =>
+                                        edit({ reviewIdentity: event.target.value })
+                                    }
+                                >
+                                    {reviewUsers.map((identity) => (
+                                        <option key={identity} value={identity}>
+                                            {identity}
+                                        </option>
+                                    ))}
+                                </select>
+                            </label>
+                        )}
                         <label>
                             审查要求
                             <textarea

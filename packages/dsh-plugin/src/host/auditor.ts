@@ -16,7 +16,7 @@ import type { AuditExecutor, ExecuteAuditStage, StageRunRequest } from './audit-
 import type { StageSeal } from './audit-stage-artifacts.js';
 import { finalizeIssueAudit } from './issue-finalize.js';
 import type { RepoRecoveryStore } from './recovery-store.js';
-import { requireValidReviewers } from './reviewers.js';
+import { loadReviewers } from './reviewers.js';
 import { runAgent } from './runner.js';
 import type { SharedCandidateSource } from './shared-facts.js';
 import type { ReviewStore } from './store.js';
@@ -149,7 +149,15 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
     const { store, vcs, settings, lease, log } = deps;
     const root = store.repoRoot;
     const target = await resolveAuditTarget(root, deps.targetPath);
-    await requireValidReviewers(root, deps.candidateSource);
+    const reviewers = await loadReviewers(root, deps.candidateSource);
+    if (reviewers.exists && !reviewers.valid) {
+        throw new ApiError(
+            412,
+            'not_configured',
+            `.ai-review/reviewers.yml 配置无效，无法启动审查：${reviewers.errors.join('；')}`,
+            { reviewersInvalid: true, errors: reviewers.errors },
+        );
+    }
 
     const base = lease.baseRevision;
     const startedAt = Date.now();
@@ -357,6 +365,7 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
                 baseRevision: base,
                 targetPath: target.targetPath,
                 trigger: deps.trigger,
+                owner: deps.owner,
                 ...(lease.svnUrl ? { svnUrl: lease.svnUrl } : {}),
                 beforeIds: new Set(lease.candidateIdsBefore),
                 ...(publishedIssueIds ? { publishedIssueIds } : {}),

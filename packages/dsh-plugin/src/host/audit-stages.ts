@@ -764,7 +764,7 @@ export class AuditStageSession {
     async buildOrchestratorPrompt(
         executionMode: 'session' | 'headless' | 'manual',
     ): Promise<string> {
-        const [reviewers, history] = await Promise.all([this.getReviewers(), this.getHistory()]);
+        const history = await this.getHistory();
         const hostSubagentAvailable = this.options.hasHostSubagent
             ? this.options.hasHostSubagent()
             : Boolean(this.options.hostSubagent);
@@ -795,8 +795,7 @@ export class AuditStageSession {
             availableRunners: probe.availableRunners,
             stageFallbackPolicy: this.options.stageFallbackPolicy ?? 'on_failure',
             ownerRouting: {
-                defaultOwner: reviewers.defaultOwner,
-                ruleCount: reviewers.rules.length,
+                defaultOwner: this.options.owner,
                 automaticCandidates: true,
             },
             // AC-MEMORY-01 / SPEC §4.6：严禁向提示词预注入历史数组，仅提供计数、已知模块与窗口天数，由总调度经 queryAuditHistory 按需查阅。
@@ -1081,7 +1080,8 @@ export class AuditStageSession {
                 stage,
                 taskId: `${stage}-${String(this.taskSeq + 1)}`,
                 reason: 'timeout',
-                diagnostic: '本轮审查总时间预算（3 小时）已耗尽，请立即整理已有成果调用 publishAuditArtifacts 收口发布',
+                diagnostic:
+                    '本轮审查总时间预算（3 小时）已耗尽，请立即整理已有成果调用 publishAuditArtifacts 收口发布',
                 circuitOpenRunners: [...this.failedRunners.keys()],
                 clock: this.buildClock(),
             };
@@ -1920,7 +1920,6 @@ export class AuditStageSession {
             const artifactAbs = await createArtifactDirectory(this.options.root, artifactRel);
             let preserveForStopUnknown = false;
             try {
-                const reviewers = await this.getReviewers();
                 const mergedAllowedPaths = [...new Set(specs.flatMap((s) => s.allowedPaths))];
                 const mergedGateCommands = [...new Set(specs.flatMap((s) => s.gateCommands))];
                 const mergedAcceptance = specs.flatMap((s) =>
@@ -1941,7 +1940,7 @@ export class AuditStageSession {
                     allowedPaths: mergedAllowedPaths,
                     acceptance: mergedAcceptance,
                     gateCommands: mergedGateCommands,
-                    ownerRouting: { defaultOwner: reviewers.defaultOwner },
+                    ownerRouting: { defaultOwner: this.options.owner },
                     candidate: {
                         batch: true,
                         artifactDir: artifactAbs,
@@ -2084,8 +2083,6 @@ export class AuditStageSession {
         const artifactAbs = await createArtifactDirectory(this.options.root, artifactRel);
         let preserveForStopUnknown = false;
         try {
-            const reviewers = await this.getReviewers();
-
             const prompt = await renderAuditTemplate('patch', {
                 auditId: this.options.auditId,
                 baseRevision: this.options.baseRevision,
@@ -2099,7 +2096,7 @@ export class AuditStageSession {
                 allowedPaths: spec.allowedPaths,
                 acceptance: spec.acceptance,
                 gateCommands: spec.gateCommands,
-                ownerRouting: { defaultOwner: reviewers.defaultOwner },
+                ownerRouting: { defaultOwner: this.options.owner },
                 candidate: {
                     artifactDir: artifactAbs,
                     artifactRelDir: artifactRel,
@@ -2857,7 +2854,7 @@ export class AuditStageSession {
             scope: this.options.scope || '.',
             trigger: this.options.trigger,
             previousAudit,
-            reviewers,
+            owner: this.options.owner,
             existingByFindingId: history.byFindingId,
             existingDirIds,
             ...(this.options.source ? { source: this.options.source } : {}),

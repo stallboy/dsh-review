@@ -41,7 +41,6 @@ import {
 } from './types.js';
 
 export {
-    handleReviewersInit,
     handleComment,
     handleCommentsBatch,
     handleCommentStatus,

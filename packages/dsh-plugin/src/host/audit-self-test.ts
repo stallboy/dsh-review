@@ -97,12 +97,6 @@ async function initTempGitRepo(
     const tailLineContent = `export const HARDCODED_SELF_TEST_SECRET = "${tailToken}"; // self-test un-injected tail token`;
     const filler = `${'// padding line for un-injected large file read verification\n'.repeat(LARGE_SAMPLE_PADDING_LINES)}${tailLineContent}\n`;
     await writeFile(path.join(dir, LARGE_SAMPLE_FILE), filler, 'utf8');
-    await mkdir(path.join(dir, '.ai-review'), { recursive: true });
-    await writeFile(
-        path.join(dir, '.ai-review', 'reviewers.yml'),
-        'default_owner: selftest\nrules: []\n',
-        'utf8',
-    );
     await runCheckedGit(['add', '-A'], dir);
     await runCheckedGit(['commit', '-q', '--no-verify', '-m', 'init self-test repo'], dir);
     const baseRevision = (await runCheckedGit(['rev-parse', 'HEAD'], dir)).trim();

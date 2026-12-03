@@ -75,8 +75,7 @@ test('P9: 审查提示词包含 reviewers.yml 路由解析结果', async () => {
     });
     assert.equal(started.status, 202);
     assert.equal(created.length, 1);
-    assert.match(created[0].prompt, /"defaultOwner":\s*"zhangsan"/);
-    assert.match(created[0].prompt, /"ruleCount":\s*1/);
+    assert.match(created[0].prompt, /"defaultOwner":\s*"tester"/);
 });
 
 test('P9: 手动审查会话通过 reviewers 校验并注入路由，且废止的 PUT /settings 返回 404', async () => {

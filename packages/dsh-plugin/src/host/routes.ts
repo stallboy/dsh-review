@@ -100,16 +100,6 @@ export const ROUTES: readonly RouteDefinition[] = [
         requiresRepoLock: false,
     },
 
-    // 工作区初始化
-    {
-        method: 'POST',
-        path: '/reviewers/init',
-        category: 'repo_write',
-        blockedByActiveAudit: true,
-        blockedByRecovery: true,
-        requiresRepoLock: true,
-    },
-
     // 审查编排与租约控制（RECOVERY_REQUIRED 期间阻断全部 /audit*，仅 /recovery/clear 豁免，对齐 AC-RECOVERY-01）
     {
         method: 'POST',

@@ -872,6 +872,7 @@ test('P2-23B：中央 Web 勾选人工判断或展开审批面板期间版本更
             '../api.js': {
                 command: async () => ({}),
                 detail: async () => ({}),
+                listReviewUsers: async () => ({ users: [] }),
                 request: async () => ({}),
             },
             '../App.module.css': { default: {} },
@@ -964,4 +965,157 @@ test('P2-23B：中央 Web 勾选人工判断或展开审批面板期间版本更
     );
     assert.ok(findButton('确认批准并交付'));
     mounted.unmount();
+});
+
+test('AC-ROUTING-01 / G8：中央 Web 支持 Owner 主动派发负责人，非 Owner 可发表意见评论但不可改状态/批准', () => {
+    const dispatched = [];
+    const renderAs = (currentIdentity) => {
+        const { React, mount } = createMiniReact();
+        const UserContext = {
+            _value: { userId: `u-${currentIdentity}`, reviewIdentity: currentIdentity },
+        };
+        const value = makeCandidateDetail({
+            recordRevision: 1,
+            updatedAt: '2026-12-01T01:00:00Z',
+            comments: [
+                {
+                    id: 'c1',
+                    author: 'alice',
+                    createdAt: '2026-12-01T01:00:00Z',
+                    revision: 1,
+                    content: '已有意见',
+                    status: 'unresolved',
+                },
+            ],
+        });
+        const prevWindow = globalThis.window;
+        globalThis.window = { confirm: () => true };
+        const { CandidatePage } = loadWebView('apps/web/src/views/CandidatePage.tsx', {
+            React,
+            modules: {
+                'react-router-dom': {
+                    Link: ({ children }) => children,
+                    useNavigate: () => () => {},
+                    useParams: () => ({ projectId: 'p1', '*': '2026-11/sample-issue' }),
+                    useSearchParams: () => [new URLSearchParams()],
+                },
+                '@tanstack/react-query': {
+                    useQueryClient: () => ({ invalidateQueries: async () => undefined }),
+                    useMutation: ({ mutationFn }) => ({
+                        isPending: false,
+                        mutate: (vars) => {
+                            dispatched.push(vars);
+                            return mutationFn?.(vars);
+                        },
+                    }),
+                    useQuery: ({ queryKey }) => {
+                        if (queryKey[0] === 'project') {
+                            return {
+                                data: {
+                                    project: {
+                                        projectId: 'p1',
+                                        name: 'P1',
+                                        target: 'master',
+                                        vcsType: 'git',
+                                    },
+                                    writable: true,
+                                    vcsSnapshot: 'snap-1',
+                                    freshness: 'synced',
+                                },
+                            };
+                        }
+                        if (queryKey[0] === 'candidate') return { isPending: false, data: value };
+                        if (queryKey[0] === 'review-users') {
+                            return {
+                                data: {
+                                    users: [{ reviewIdentity: 'alice' }, { reviewIdentity: 'bob' }],
+                                },
+                            };
+                        }
+                        return { isPending: false, isFetching: false, data: undefined };
+                    },
+                },
+                'react-markdown': { default: ({ children }) => children },
+                '../api.js': {
+                    command: async () => ({ command: { commandId: 'cmd-1', state: 'completed' } }),
+                    detail: async () => ({}),
+                    listReviewUsers: async () => ({
+                        users: [{ reviewIdentity: 'alice' }, { reviewIdentity: 'bob' }],
+                    }),
+                    request: async () => ({}),
+                },
+                '../App.module.css': { default: {} },
+                '../components/Common.js': {
+                    Badge: () => null,
+                    Empty: ({ children }) => children,
+                    ErrorBox: () => null,
+                    FailedGatesSummary: () => null,
+                    Heading: () => null,
+                    Panel: ({ children }) => children,
+                    candidateUrl: () => '/c',
+                    label: (v) => v,
+                    time: (v) => v,
+                    UserContext,
+                },
+                '../components/FindingCard.js': { FindingCard: () => null },
+                '../Diff.js': { Diff: () => null },
+            },
+        });
+        const mounted = mount(() => React.createElement(CandidatePage, {}));
+        mounted.commit();
+        return {
+            mounted,
+            cleanup: () => {
+                mounted.unmount();
+                globalThis.window = prevWindow;
+            },
+        };
+    };
+
+    // 1) Owner (alice) 视角：可见派发下拉与按钮，点击后以 takeover + owner='bob' 派发
+    const ownerView = renderAs('alice');
+    const ownerNodes = collectNodes(ownerView.mounted.tree());
+    const assignSelect = ownerNodes.find(
+        (n) => n.type === 'select' && n.props?.['aria-label'] === '派发目标负责人',
+    );
+    const assignBtn = ownerNodes.find(
+        (n) => n.type === 'button' && textOf(n).includes('派发负责人'),
+    );
+    assert.ok(assignSelect && assignBtn, 'Owner 在多评审用户场景下必须看到派发负责人控件');
+    assignBtn.props.onClick();
+    assert.equal(dispatched.at(-1)?.operation, 'takeover');
+    assert.equal(dispatched.at(-1)?.payload?.owner, 'bob');
+    ownerView.cleanup();
+
+    // 2) 非 Owner (bob) 视角：不可派发/批准/改评论状态，但切换到意见页签输入评论后可提交意见
+    const nonOwnerView = renderAs('bob');
+    const findNonOwner = () => collectNodes(nonOwnerView.mounted.tree());
+    assert.equal(
+        findNonOwner().some((n) => n.type === 'button' && textOf(n).includes('派发负责人')),
+        false,
+    );
+    assert.equal(
+        findNonOwner().find((n) => n.type === 'button' && textOf(n).includes('批准并应用'))?.props
+            ?.disabled,
+        true,
+    );
+    findNonOwner()
+        .find((n) => n.type === 'button' && textOf(n).includes('意见'))
+        .props.onClick();
+    nonOwnerView.mounted.commit();
+    assert.equal(
+        findNonOwner().some(
+            (n) => n.type === 'select' && n.props?.['aria-label'] === '评论处理状态',
+        ),
+        false,
+        '非 Owner 不得看到评论状态切换控件',
+    );
+    const textarea = findNonOwner().find((n) => n.type === 'textarea');
+    textarea.props.onChange({ target: { value: '建议补充边界测试' } });
+    nonOwnerView.mounted.commit();
+    const submitBtn = findNonOwner().find(
+        (n) => n.type === 'button' && textOf(n).trim() === '提交意见',
+    );
+    assert.equal(submitBtn.props.disabled, false, '非 Owner 输入评论后必须允许提交意见');
+    nonOwnerView.cleanup();
 });

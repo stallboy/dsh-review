@@ -366,6 +366,7 @@ await writeFile(path.join(process.cwd(), 'src', 'math.js'), '// DIRTY_LEFT_BY_MO
                 baseRevision: baseRev,
                 targetPath: '',
                 trigger: 'manual',
+                owner: 'tester',
                 beforeIds: new Set(),
                 runError: null,
             },

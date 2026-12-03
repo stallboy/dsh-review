@@ -91,7 +91,9 @@ describe('central-scheduled-audit-integrity', { concurrency: testConcurrency(4) 
         };
         const smokeMode = mode === 'smoke-gate-dirty' || mode === 'smoke-gate-clean';
         const commandPath =
-            mode === 'trusted-reviewers' || smokeMode ? fakeAuditAgentPath() : runner;
+            mode === 'trusted-reviewers' || mode === 'missing-reviewers' || smokeMode
+                ? fakeAuditAgentPath()
+                : runner;
         const operations = new ManagedOperations({
             dataDir: directory,
             journal,
@@ -115,10 +117,16 @@ describe('central-scheduled-audit-integrity', { concurrency: testConcurrency(4) 
             await rm(directory, { recursive: true, force: true });
         });
         await mkdir(path.join(root, '.ai-review'), { recursive: true });
-        if (mode !== 'missing-reviewers') {
+        if (mode === 'broken-reviewers') {
             await writeFile(
                 path.join(root, '.ai-review/reviewers.yml'),
-                'default_owner: tester\nrules: []\n',
+                'stale_days: -1\n',
+                'utf8',
+            );
+        } else if (mode !== 'missing-reviewers') {
+            await writeFile(
+                path.join(root, '.ai-review/reviewers.yml'),
+                'stale_days: 14\n',
                 'utf8',
             );
         }
@@ -187,11 +195,16 @@ describe('central-scheduled-audit-integrity', { concurrency: testConcurrency(4) 
         };
     }
 
-    test('AC-ROUTING-01：未配置 reviewers.yml 时定时审查前置拒绝（412）不启动 Runner', async (t) => {
-        const { result, remoteHead, base } = await setup(t, 'missing-reviewers');
-        assert.equal(result.outcome.status, 'ABORTED', JSON.stringify(result));
-        assert.equal(result.outcome.httpStatus, 412);
-        assert.equal(remoteHead(), base);
+    test('AC-ROUTING-01：缺失 reviewers.yml 不阻断定时审查并归属计划审查者，损坏的 reviewers.yml 返回 412', async (t) => {
+        const { result, remoteHead, git } = await setup(t, 'missing-reviewers');
+        assert.equal(result.outcome.status, 'COMMITTED', JSON.stringify(result));
+        assert.equal(result.delivery.state, 'delivered');
+        assert.equal(remoteHead(), git('rev-parse', 'HEAD'));
+
+        const broken = await setup(t, 'broken-reviewers');
+        assert.equal(broken.result.outcome.status, 'ABORTED', JSON.stringify(broken.result));
+        assert.equal(broken.result.outcome.httpStatus, 412);
+        assert.equal(broken.remoteHead(), broken.base);
     });
 
     test('定时全仓扫描改写已提交旧档案时不会将篡改档案提交到远端', async (t) => {

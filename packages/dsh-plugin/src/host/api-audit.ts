@@ -1,6 +1,6 @@
 /**
  * 审查编排与租约控制 API（SPEC §5.6 / §6.3 / §9.11）：
- * - 所有启动入口前置核验 reviewers.yml 与有效 default_owner（412 not_configured）；
+ * - 新问题初始 owner 统一归属本次审查的操作者身份（actor.reviewIdentity）；
  * - 手动、会话与定时审查完全共用统一 AuditStageSession + finalizeIssueAudit 流水线；
  * - 所有运行时阶段会话与手动回环通道归属 ReviewApi.auditCoordinator 实例，无模块级全局泄漏；
  * - 持久化租约互斥，超时/取消/零合法问题失败均不盲目释放租约。
@@ -36,7 +36,7 @@ import {
 import { debugLog } from './debug-log.js';
 import { finalizeIssueAudit } from './issue-finalize.js';
 import { sameRepoRoot } from './recovery-store.js';
-import { requireValidReviewers } from './reviewers.js';
+import { loadReviewers } from './reviewers.js';
 import {
     assertScheduledCheckout,
     matchesAuditTarget,
@@ -287,11 +287,27 @@ async function prepareAuditRun(params: {
             host.recoveryStore,
         );
         source = await sharedSourceFor(runtime);
-        await requireValidReviewers(runtime.root, source);
+        const reviewers = await loadReviewers(runtime.root, source);
+        if (reviewers.exists && !reviewers.valid) {
+            throw new ApiError(
+                412,
+                'not_configured',
+                `.ai-review/reviewers.yml 配置无效，无法启动审查：${reviewers.errors.join('；')}`,
+                { reviewersInvalid: true, errors: reviewers.errors },
+            );
+        }
         target = await resolveAuditTarget(runtime.root, rawTarget);
     } else {
         source = await sharedSourceFor(runtime);
-        await requireValidReviewers(runtime.root, source);
+        const reviewers = await loadReviewers(runtime.root, source);
+        if (reviewers.exists && !reviewers.valid) {
+            throw new ApiError(
+                412,
+                'not_configured',
+                `.ai-review/reviewers.yml 配置无效，无法启动审查：${reviewers.errors.join('；')}`,
+                { reviewersInvalid: true, errors: reviewers.errors },
+            );
+        }
         const clean = await runtime.vcs.ensureCleanWorkspace();
         if (!clean.clean)
             throw new ApiError(409, 'conflict', `仓库审查要求业务工作区干净：${clean.message}`);
@@ -300,7 +316,10 @@ async function prepareAuditRun(params: {
         if (!base) throw new ApiError(412, 'not_configured', '当前仓库没有可用的基线提交');
     }
 
-    const owner = await host.ownerFor(runtime.root);
+    const owner = (await host.ownerFor(runtime.root)).trim();
+    if (!owner) {
+        throw new ApiError(412, 'not_configured', '缺少有效的审查者身份，无法启动审查');
+    }
     const now = new Date();
     const archive = new AuditArchive(runtime.root);
     const auditId = await archive.nextAuditId(target.targetPath, now);
@@ -817,6 +836,7 @@ export async function handleAuditSession(
                                 baseRevision: currentLease.baseRevision,
                                 targetPath: currentLease.targetPath,
                                 trigger: currentLease.trigger,
+                                owner: currentLease.owner,
                                 ...(currentLease.svnUrl ? { svnUrl: currentLease.svnUrl } : {}),
                                 beforeIds: new Set(currentLease.candidateIdsBefore),
                                 ...(currentLease.publishedIssueIds
@@ -1016,6 +1036,7 @@ export async function handleAuditFinalize(
                     baseRevision: lease.baseRevision,
                     targetPath: lease.targetPath,
                     trigger: lease.trigger,
+                    owner: lease.owner,
                     ...(lease.svnUrl ? { svnUrl: lease.svnUrl } : {}),
                     beforeIds: new Set(lease.candidateIdsBefore),
                     ...(lease.publishedIssueIds

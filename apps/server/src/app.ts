@@ -200,6 +200,7 @@ async function buildCentralApp(
         return { ok: true };
     });
 
+    app.get('/api/v1/users', async () => ({ users: database.listReviewUsers() }));
     app.get('/api/v1/nodes', async () => ({ nodes: database.listNodes() }));
     app.post('/api/v1/nodes', async (req, reply) =>
         reply.status(201).send(database.createNode(textValue(body(req).name, 'name', 160))),
