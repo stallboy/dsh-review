@@ -1,8 +1,22 @@
 import assert from 'node:assert/strict';
+import { createHash, randomBytes, randomUUID, scryptSync } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+
+const DEFAULT_TEST_PASSWORD = 'a-long-test-password';
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+let cachedDefaultAuth = null;
+
+function getCachedDefaultAuth() {
+    if (!cachedDefaultAuth) {
+        const salt = randomBytes(32).toString('base64url');
+        const hash = scryptSync(DEFAULT_TEST_PASSWORD, salt, 64).toString('hex');
+        cachedDefaultAuth = { salt, hash };
+    }
+    return cachedDefaultAuth;
+}
 
 export async function setupCentral(t, options = {}) {
     const entry = new URL('../apps/server/dist/app.js', import.meta.url);
@@ -20,19 +34,25 @@ export async function setupCentral(t, options = {}) {
         for (const application of applications.reverse()) await application.close();
         await rm(dataDir, { recursive: true, force: true });
     });
-    app.database.createUser({
-        username: 'reviewer',
-        password: 'a-long-test-password',
-        reviewIdentity: '审核者甲',
-    });
-    const login = await app.inject({
-        method: 'POST',
-        url: '/api/v1/auth/login',
-        payload: { username: 'reviewer', password: 'a-long-test-password' },
-    });
-    assert.equal(login.statusCode, 200);
-    const cookie = String(login.headers['set-cookie']).split(';')[0];
-    const headers = { cookie, 'x-csrf-token': login.json().csrfToken };
+    // 进程内缓存一次默认测试密码的 scrypt 哈希并按 app.database.clock() 签发会话，避免上百次 setupCentral 重复算 scrypt
+    const { salt, hash } = getCachedDefaultAuth();
+    const userId = randomUUID();
+    const token = randomBytes(32).toString('base64url');
+    const csrfToken = randomBytes(32).toString('base64url');
+    const tokenHash = createHash('sha256').update(token).digest('hex');
+    const expiresAt = new Date(app.database.clock().getTime() + SESSION_TTL_MS).toISOString();
+    app.database.sql
+        .prepare(
+            'INSERT INTO users(user_id,username,review_identity,salt,password_hash) VALUES (?,?,?,?,?)',
+        )
+        .run(userId, 'reviewer', '审核者甲', salt, hash);
+    app.database.sql
+        .prepare('INSERT INTO sessions(token_hash,user_id,csrf,expires_at) VALUES (?,?,?,?)')
+        .run(tokenHash, userId, csrfToken, expiresAt);
+    const headers = {
+        cookie: `dsh_review_session=${token}`,
+        'x-csrf-token': csrfToken,
+    };
     return { app, dataDir, headers, createCentralApp };
 }
 

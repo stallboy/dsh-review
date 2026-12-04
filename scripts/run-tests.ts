@@ -10,8 +10,8 @@
  */
 
 import { spawn } from 'node:child_process';
-import { readdirSync } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { existsSync, readdirSync } from 'node:fs';
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { run } from 'node:test';
@@ -456,6 +456,112 @@ export function discoverTestFiles(
         .map((name) => path.join(TESTS_DIR, name));
 }
 
+const FIXTURE_GIT_CONFIG_BLOCK =
+    '\n[user]\n\tname = audit-test\n\temail = audit-test@example.com\n[core]\n\tautocrlf = false\n\tfsmonitor = false\n';
+
+function runToolAsync(command: string, args: readonly string[], cwd: string): Promise<boolean> {
+    return new Promise((resolve) => {
+        const child = spawn(command, args, {
+            cwd,
+            windowsHide: true,
+            stdio: 'ignore',
+            env: {
+                ...process.env,
+                GIT_CONFIG_NOSYSTEM: '1',
+                GIT_TERMINAL_PROMPT: '0',
+                GIT_AUTHOR_NAME: 'audit-test',
+                GIT_AUTHOR_EMAIL: 'audit-test@example.com',
+                GIT_COMMITTER_NAME: 'audit-test',
+                GIT_COMMITTER_EMAIL: 'audit-test@example.com',
+            },
+        });
+        child.once('error', () => resolve(false));
+        child.once('close', (code) => resolve(code === 0));
+    });
+}
+
+/** 在测试主进程预先并发生成只读 Git/SVN 基础模板，避免数十个 worker 进程各自重复初始化模板仓库。 */
+async function prepareSharedTemplates(
+    runRoot: string,
+    files: readonly string[],
+): Promise<{
+    gitFixture?: string;
+    gitEmpty?: string;
+    svnEmpty?: string;
+}> {
+    if (files.length < 2) return {};
+    const suites = new Set(files.map((file) => classifyTestFile(file)));
+    const needsGitFixture = [...suites].some((suite) => suite !== 'unit');
+    const needsGitEmpty = suites.has('git') || suites.has('audit') || suites.has('svn');
+    const needsSvnEmpty = suites.has('svn');
+    if (!needsGitFixture && !needsGitEmpty && !needsSvnEmpty) return {};
+
+    const tplRoot = path.join(runRoot, 'templates');
+    await mkdir(tplRoot, { recursive: true });
+    const out: { gitFixture?: string; gitEmpty?: string; svnEmpty?: string } = {};
+
+    const tasks: Promise<void>[] = [];
+    if (needsGitFixture) {
+        tasks.push(
+            (async () => {
+                const dir = path.join(tplRoot, 'git-fixture');
+                await mkdir(path.join(dir, 'src'), { recursive: true });
+                await writeFile(
+                    path.join(dir, 'src', 'math.js'),
+                    'export const add = (a, b) => a - b;\n',
+                    'utf8',
+                );
+                await writeFile(
+                    path.join(dir, 'package.json'),
+                    `${JSON.stringify({ name: 'audit-fixture', private: true, type: 'module' }, null, 2)}\n`,
+                    'utf8',
+                );
+                if (!(await runToolAsync('git', ['init', '-q'], dir))) return;
+                await appendFile(
+                    path.join(dir, '.git', 'config'),
+                    FIXTURE_GIT_CONFIG_BLOCK,
+                    'utf8',
+                );
+                if (!(await runToolAsync('git', ['add', '-A'], dir))) return;
+                if (!(await runToolAsync('git', ['commit', '-q', '-m', 'baseline'], dir))) return;
+                out.gitFixture = dir;
+            })(),
+        );
+    }
+    if (needsGitEmpty) {
+        tasks.push(
+            (async () => {
+                const dir = path.join(tplRoot, 'git-empty');
+                await mkdir(dir, { recursive: true });
+                if (!(await runToolAsync('git', ['init', '-q'], dir))) return;
+                await appendFile(
+                    path.join(dir, '.git', 'config'),
+                    FIXTURE_GIT_CONFIG_BLOCK,
+                    'utf8',
+                );
+                out.gitEmpty = dir;
+            })(),
+        );
+    }
+    if (needsSvnEmpty) {
+        tasks.push(
+            (async () => {
+                const dir = path.join(tplRoot, 'svn-empty');
+                const repoDir = path.join(dir, 'repo');
+                await mkdir(dir, { recursive: true });
+                if (
+                    (await runToolAsync('svnadmin', ['create', repoDir], dir)) &&
+                    existsSync(repoDir)
+                ) {
+                    out.svnEmpty = repoDir;
+                }
+            })(),
+        );
+    }
+    await Promise.all(tasks);
+    return out;
+}
+
 const DEFAULT_PREPACK_RELEASE_BASE = 'https://example.test/releases/download/v0.1.0';
 const DEFAULT_PREPACK_RELEASE_VERSION =
     'https://example.test/releases/latest/download/dsh-review-central-version.json';
@@ -559,10 +665,17 @@ async function main(): Promise<void> {
     const prevRunRoot = process.env.DSH_TEST_RUN_ROOT;
     const prevPackDir = process.env.DSH_TEST_PACK_DIR;
     const prevInnerConcurrency = process.env.DSH_TEST_INNER_CONCURRENCY;
+    const prevGitFixtureTpl = process.env.DSH_TEST_GIT_FIXTURE_TPL;
+    const prevGitEmptyTpl = process.env.DSH_TEST_GIT_EMPTY_TPL;
+    const prevSvnEmptyTpl = process.env.DSH_TEST_SVN_EMPTY_TPL;
     process.env.DSH_TEST_RUN_ROOT = runRoot;
     if (!prevInnerConcurrency) {
         process.env.DSH_TEST_INNER_CONCURRENCY = String(defaultInnerConcurrency(files.length));
     }
+    const templates = await prepareSharedTemplates(runRoot, files);
+    if (templates.gitFixture) process.env.DSH_TEST_GIT_FIXTURE_TPL = templates.gitFixture;
+    if (templates.gitEmpty) process.env.DSH_TEST_GIT_EMPTY_TPL = templates.gitEmpty;
+    if (templates.svnEmpty) process.env.DSH_TEST_SVN_EMPTY_TPL = templates.svnEmpty;
 
     const controller = new AbortController();
     const onSignal = () => controller.abort();
@@ -701,6 +814,12 @@ async function main(): Promise<void> {
         else process.env.DSH_TEST_PACK_DIR = prevPackDir;
         if (prevInnerConcurrency === undefined) delete process.env.DSH_TEST_INNER_CONCURRENCY;
         else process.env.DSH_TEST_INNER_CONCURRENCY = prevInnerConcurrency;
+        if (prevGitFixtureTpl === undefined) delete process.env.DSH_TEST_GIT_FIXTURE_TPL;
+        else process.env.DSH_TEST_GIT_FIXTURE_TPL = prevGitFixtureTpl;
+        if (prevGitEmptyTpl === undefined) delete process.env.DSH_TEST_GIT_EMPTY_TPL;
+        else process.env.DSH_TEST_GIT_EMPTY_TPL = prevGitEmptyTpl;
+        if (prevSvnEmptyTpl === undefined) delete process.env.DSH_TEST_SVN_EMPTY_TPL;
+        else process.env.DSH_TEST_SVN_EMPTY_TPL = prevSvnEmptyTpl;
         await rm(runRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 }).catch(
             () => undefined,
         );

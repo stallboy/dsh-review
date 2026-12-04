@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { chmod, cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { appendFile, chmod, cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -89,8 +89,11 @@ export function runCommand(command, args, cwd, input) {
 let templateGitPromise = null;
 let templateEmptyGitPromise = null;
 let templateEmptySvnPromise = null;
+const FIXTURE_GIT_CONFIG_BLOCK = `\n[user]\n\tname = ${fixtureGitName}\n\temail = ${fixtureGitEmail}\n[core]\n\tautocrlf = false\n\tfsmonitor = false\n`;
 
 async function ensureGitFixtureTemplate() {
+    const shared = process.env.DSH_TEST_GIT_FIXTURE_TPL?.trim();
+    if (shared && existsSync(shared)) return shared;
     if (!templateGitPromise) {
         templateGitPromise = (async () => {
             const template = trackTempDir(await mkdtemp(path.join(os.tmpdir(), 'dsh-audit-tpl-')));
@@ -106,10 +109,11 @@ async function ensureGitFixtureTemplate() {
                 'utf8',
             );
             runCommand('git', ['init', '-q'], template);
-            runCommand('git', ['config', '--local', 'user.name', fixtureGitName], template);
-            runCommand('git', ['config', '--local', 'user.email', fixtureGitEmail], template);
-            runCommand('git', ['config', '--local', 'core.autocrlf', 'false'], template);
-            runCommand('git', ['config', '--local', 'core.fsmonitor', 'false'], template);
+            await appendFile(
+                path.join(template, '.git', 'config'),
+                FIXTURE_GIT_CONFIG_BLOCK,
+                'utf8',
+            );
             runCommand('git', ['add', '-A'], template);
             runCommand('git', ['commit', '-q', '-m', 'baseline'], template);
             return template;
@@ -138,16 +142,19 @@ export async function createGitFixture(t) {
 }
 
 async function ensureEmptyGitTemplate() {
+    const shared = process.env.DSH_TEST_GIT_EMPTY_TPL?.trim();
+    if (shared && existsSync(shared)) return shared;
     if (!templateEmptyGitPromise) {
         templateEmptyGitPromise = (async () => {
             const template = trackTempDir(
                 await mkdtemp(path.join(os.tmpdir(), 'dsh-git-empty-tpl-')),
             );
             runCommand('git', ['init', '-q'], template);
-            runCommand('git', ['config', '--local', 'user.name', fixtureGitName], template);
-            runCommand('git', ['config', '--local', 'user.email', fixtureGitEmail], template);
-            runCommand('git', ['config', '--local', 'core.autocrlf', 'false'], template);
-            runCommand('git', ['config', '--local', 'core.fsmonitor', 'false'], template);
+            await appendFile(
+                path.join(template, '.git', 'config'),
+                FIXTURE_GIT_CONFIG_BLOCK,
+                'utf8',
+            );
             return template;
         })().catch((error) => {
             templateEmptyGitPromise = null;
@@ -174,6 +181,8 @@ export async function createEmptyGitRepo(t, prefix = 'dsh-git-empty-') {
 }
 
 async function ensureEmptySvnRepoTemplate() {
+    const shared = process.env.DSH_TEST_SVN_EMPTY_TPL?.trim();
+    if (shared && existsSync(shared)) return shared;
     if (!templateEmptySvnPromise) {
         templateEmptySvnPromise = (async () => {
             const template = trackTempDir(

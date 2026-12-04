@@ -668,7 +668,7 @@ async function preVerifySvnCommit(
         const addedAncestors: string[] = [];
         for (const ancestor of uniqueAncestors) {
             const info = ancestorStatus.get(ancestor);
-            if (!info || info.item !== 'added') continue;
+            if (info?.item !== 'added') continue;
             if (info.copied) {
                 return { ok: false, errorOutput: `无法核对新增祖先目录：${ancestor}` };
             }
