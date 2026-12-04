@@ -286,7 +286,14 @@ export function createReviewPanel(React: ReactLike): () => unknown {
                     scope.token = value.controlToken;
                     lastControlToken = value.controlToken;
                     scope.ready = true;
-                    setStatus(value);
+                    setStatus((previous) =>
+                        backgroundPoll &&
+                        previous &&
+                        !value.candidates.length &&
+                        previous.candidates.length
+                            ? { ...value, candidates: previous.candidates }
+                            : value,
+                    );
                     setControlReady(true);
                     setLoadError('');
                     if (!initialized.current) {
@@ -346,6 +353,29 @@ export function createReviewPanel(React: ReactLike): () => unknown {
                 if (scopeRef.current === scope) scopeRef.current = null;
             };
         }, [refresh]);
+
+        const refreshCandidates = useCallback(async (): Promise<void> => {
+            const scope = scopeRef.current;
+            if (!scope?.active) return;
+            try {
+                const payload = await scope.reads.get<{
+                    candidates?: ConnectionStatus['candidates'];
+                }>('/candidates');
+                if (!scope.active || !Array.isArray(payload?.candidates)) return;
+                const nextCandidates = payload.candidates;
+                setStatus((previous) =>
+                    previous ? { ...previous, candidates: nextCandidates } : previous,
+                );
+            } catch {
+                // 候选刷新失败不覆盖既有连接状态，避免项目页签白屏。
+            }
+        }, []);
+
+        useEffect(() => {
+            if (tab === 'projects' && confirmed) {
+                void refreshCandidates();
+            }
+        }, [tab, confirmed, refreshCandidates]);
 
         useEffect(() => {
             if (!runningLocalStart) return;
@@ -1320,6 +1350,7 @@ export function createReviewPanel(React: ReactLike): () => unknown {
                         disabled: busy,
                         onClick: () => {
                             void refresh();
+                            if (tab === 'projects') void refreshCandidates();
                         },
                     },
                     '刷新连接',

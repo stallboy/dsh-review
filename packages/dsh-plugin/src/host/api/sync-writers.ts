@@ -281,6 +281,7 @@ export async function handleComment(
     const actor = await host.ownerFor(runtime.root);
     const source = await sharedSourceFor(runtime);
     const detail = await loadAndCheckWritableCandidate(runtime, id, guard, source);
+    assertOwner(detail.candidate.meta.owner, actor, '新增审核意见');
     const inputs = await buildCommentInputs({
         runtime,
         id,
@@ -348,6 +349,7 @@ export async function handleCommentsBatch(
     const actor = await host.ownerFor(runtime.root);
     const source = await sharedSourceFor(runtime);
     const detail = await loadAndCheckWritableCandidate(runtime, id, guard, source);
+    assertOwner(detail.candidate.meta.owner, actor, '新增审核意见');
     const inputs = await buildCommentInputs({
         runtime,
         id,

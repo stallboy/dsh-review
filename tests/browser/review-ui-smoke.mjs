@@ -72,6 +72,8 @@ window.fetch=async(url,init={})=>{
     let value;
     if(String(url).endsWith('/connection/progress')){
         value=status.runtimeProgress??null;
+    }else if(String(url).includes('/connection/candidates')){
+        value={candidates:status.candidates};
     }else if(String(url).includes('/connection')){
         if(init.method==='POST'){
             test.writes++;

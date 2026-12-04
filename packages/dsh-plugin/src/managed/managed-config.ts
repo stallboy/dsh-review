@@ -1,28 +1,23 @@
+/**
+ * 托管节点配置装配与启动入口：
+ * 从独立 `managed/types.ts` 读取共享接口，彻底消除与 `managed-operations.ts` 的循环依赖。
+ */
+
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { ProjectRecord } from '@dsh-review/protocol';
-import type { ManagedJournal } from './managed-journal.js';
-import type { ManagedWorkspace } from './managed-operations.js';
-import type { ApiDeps } from '../host/api/context.js';
 import type { ReviewApi } from '../host/api/api.js';
+import type { ApiDeps } from '../host/api/context.js';
+import type { NodeExecutionSettings } from '../host/domain/types.js';
 import {
     dshHome,
     normalizeNodeExecutionSettings,
     normalizePartialNodeExecutionSettings,
 } from '../host/runtime/settings.js';
-import type { NodeExecutionSettings } from '../host/domain/types.js';
+import type { ManagedJournal } from './managed-journal.js';
+import type { ManagedAuditSessions, ManagedWorkspace } from './types.js';
 
-export type ManagedAuditSessions = Pick<
-    ApiDeps,
-    | 'createAuditSession'
-    | 'withAuditSessionIdle'
-    | 'stopAuditSession'
-    | 'auditSessionTools'
-    | 'auditStageExecutor'
-    | 'auditHostSubagent'
-    | 'hasAuditHostSubagent'
-    | 'auditStageGates'
->;
+export type { ManagedAuditSessions, ManagedWorkspace };
 
 export interface ManagedHandle {
     centerUrl: string;
@@ -53,8 +48,9 @@ export async function startManagedNode(
     onError: (error: Error) => void,
     waitReady = true,
 ): Promise<ManagedHandle> {
-    if (Number(process.versions.node.split('.')[0]) < 24)
+    if (Number(process.versions.node.split('.')[0]) < 24) {
         throw new Error('托管节点需要 Node.js 24 或更新版本');
+    }
     const { ManagedJournal } = await import('./managed-journal.js');
     const { ManagedNode, managedCenterUrl } = await import('./managed-node.js');
     const centerUrl = managedCenterUrl(input.centerUrl);
@@ -74,23 +70,25 @@ export async function startManagedNode(
                 (await fetch(new URL('node-api/v1/status', centerUrl), {
                     method: 'POST',
                     headers: {
-                        authorization: 'Bearer ' + input.token,
+                        authorization: `Bearer ${input.token}`,
                         'content-type': 'application/json',
                     },
                     body: '{}',
                     signal: AbortSignal.timeout(3000),
                     redirect: 'error',
                 }).then(async (response) => {
-                    if (!response.ok)
+                    if (!response.ok) {
                         throw new Error(
-                            '暂时无法核验中央保存的项目绑定（HTTP ' + response.status + '）',
+                            `暂时无法核验中央保存的项目绑定（HTTP ${String(response.status)}）`,
                         );
+                    }
                     const status = (await response.json()) as {
                         nodeId?: string;
                         projects?: ProjectRecord[];
                     };
-                    if (status.nodeId !== input.nodeId || !Array.isArray(status.projects))
+                    if (status.nodeId !== input.nodeId || !Array.isArray(status.projects)) {
                         throw new Error('无法确认中央保存的节点身份或项目绑定');
+                    }
                     return status.projects;
                 }));
             await operations.init(projects);
@@ -107,8 +105,8 @@ export async function startManagedNode(
             },
             journal,
             execute: (...args) => operations.execute(...args),
-            read: (...args) => operations.read(...args),
-            snapshot: (project) => operations.snapshot(project),
+            read: (query, project, signal) => operations.read(query, project, signal),
+            snapshot: (project, signal) => operations.snapshot(project, signal),
             recover: (...args) => operations.recover(...args),
             workspaceIssues: () => operations.workspaceIssues(),
             refreshWorkspaceIssues: (projects) => operations.refreshWorkspaceIssues(projects),
@@ -133,7 +131,7 @@ export async function startManagedNode(
             completeConfiguration: () => node.completeConfiguration(),
             stop: async (disconnect = true) => {
                 await node.stop(disconnect);
-                if (disconnect)
+                if (disconnect) {
                     await fetch(new URL('node-api/v1/disconnect', centerUrl), {
                         method: 'POST',
                         headers: {
@@ -142,7 +140,8 @@ export async function startManagedNode(
                         },
                         body: JSON.stringify({ instanceId: node.instanceId }),
                         signal: AbortSignal.timeout(2000),
-                    }).catch(() => {});
+                    }).catch(() => undefined);
+                }
                 await operations.stop();
                 journal.close();
             },
@@ -173,8 +172,9 @@ export async function loadManagedNode(
         typeof input.tokenReference !== 'string' ||
         !Array.isArray(input.workspaces) ||
         !input.workspaces.length
-    )
+    ) {
         throw new Error('托管节点配置缺少中央地址、节点标识、凭据引用或工作副本');
+    }
     const token =
         process.env[input.tokenReference] ?? (await resolveCredential(input.tokenReference));
     if (!token) throw new Error('托管节点凭据引用无法解析');

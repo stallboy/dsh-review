@@ -1,9 +1,15 @@
+/**
+ * 托管节点轮询、注册、指令派发与事件上行循环（AC-CENTRAL-05 / AC-PLUGIN-CENTRAL-02）：
+ * - 修复 `/ack` 返回非 `accepted` 或 4xx 拒收导致 `journal` 永久死锁 `localBlockers` 的缺陷；
+ * - 在 `cycle()` 早期与末尾循环冲刷 `outbox`，避免事件积压饿死；
+ * - 所有上行请求均绑定 `AbortSignal.any([shutdown.signal, timeout])` 并在各派发点复查 `stopping`；
+ * - 屏蔽 `launch()` 结束后迟到日志定时器，定期清理已移除项目的 `lastSync`/`snapshotErrors` 缓存。
+ */
+
 import { createHash, randomUUID } from 'node:crypto';
 import {
     PROTOCOL_VERSION,
     validateCommand,
-    type ApprovalStage,
-    type ApprovalStageEntry,
     type CommandRecord,
     type ManagedCommand,
     type ManagedQuery,
@@ -14,17 +20,9 @@ import {
     type WorkspaceRegistration,
 } from '@dsh-review/protocol';
 import type { ManagedJournal } from './managed-journal.js';
+import type { ProgressEmitter, SnapshotPayload } from './types.js';
 
-export type SnapshotPayload = Pick<
-    ProjectSnapshot,
-    'vcsSnapshot' | 'queue' | 'findings' | 'audits' | 'errors'
-> &
-    Partial<Pick<ProjectSnapshot, 'currentBase' | 'counts' | 'auditLease'>>;
-
-export type ProgressEmitter = (
-    line: string,
-    stageMeta?: { stage?: ApprovalStage; stages?: ApprovalStageEntry[] },
-) => void;
+export type { ProgressEmitter, SnapshotPayload };
 
 export interface ManagedNodeOptions {
     config: {
@@ -46,8 +44,12 @@ export interface ManagedNodeOptions {
         reportStopping?: (line: string) => Promise<void>,
         nodeShutdown?: AbortSignal,
     ): Promise<ManagedResult>;
-    read(query: ManagedQuery, project: ProjectRecord): Promise<ManagedQueryResult>;
-    snapshot?: (project: ProjectRecord) => Promise<SnapshotPayload>;
+    read(
+        query: ManagedQuery,
+        project: ProjectRecord,
+        signal?: AbortSignal,
+    ): Promise<ManagedQueryResult>;
+    snapshot?: (project: ProjectRecord, signal?: AbortSignal) => Promise<SnapshotPayload>;
     recover?: (
         command: ManagedCommand,
         previous: ManagedResult | undefined,
@@ -70,6 +72,15 @@ interface PollResult {
     recoveryOptions?: Record<string, { discardUnpublishedAudit?: boolean }>;
     projects: ProjectRecord[];
     queries: ManagedQuery[];
+}
+
+class ManagedHttpError extends Error {
+    constructor(
+        readonly status: number,
+        message: string,
+    ) {
+        super(message);
+    }
 }
 
 const registrationFailures = {
@@ -130,8 +141,9 @@ export class NodeRegistrationError extends Error {
 
 export function managedCenterUrl(value: string): URL {
     const url = new URL(value.replace(/\/?$/, '/'));
-    if (url.username || url.password || url.search || url.hash)
+    if (url.username || url.password || url.search || url.hash) {
         throw new Error('中央地址不能包含凭据、查询参数或片段');
+    }
     if (
         url.protocol !== 'https:' &&
         !(url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname))
@@ -140,6 +152,8 @@ export function managedCenterUrl(value: string): URL {
     }
     return url;
 }
+
+const MAX_OUTBOX_BATCHES_PER_FLUSH = 10;
 
 export class ManagedNode {
     private readonly centerUrl: URL;
@@ -181,7 +195,16 @@ export class ManagedNode {
         this.clock = options.clock ?? (() => new Date());
     }
 
-    private async request<T>(pathname: string, payload: unknown): Promise<T> {
+    private transportSignal(timeoutMs: number, ignoreShutdown = false): AbortSignal {
+        const timeout = AbortSignal.timeout(timeoutMs);
+        return ignoreShutdown ? timeout : AbortSignal.any([this.shutdown.signal, timeout]);
+    }
+
+    private async request<T>(
+        pathname: string,
+        payload: unknown,
+        options: { timeoutMs?: number; ignoreShutdown?: boolean } = {},
+    ): Promise<T> {
         const url = new URL(pathname.replace(/^\//, ''), this.centerUrl);
         const response = await this.transport(url, {
             method: 'POST',
@@ -193,7 +216,7 @@ export class ManagedNode {
                     : {}),
             },
             body: JSON.stringify(payload),
-            signal: AbortSignal.timeout(10000),
+            signal: this.transportSignal(options.timeoutMs ?? 10_000, options.ignoreShutdown),
         });
         if (!response.ok) {
             if (response.status === 401 || response.status === 409) this.registered = false;
@@ -205,7 +228,7 @@ export class ManagedNode {
                 const field =
                     response.status === 422
                         ? registrationFields.find(
-                              (field) => `无效协议字段：${field}` === result?.error?.message,
+                              (item) => `无效协议字段：${item}` === result?.error?.message,
                           )
                         : undefined;
                 const rejection =
@@ -217,7 +240,8 @@ export class ManagedNode {
                 throw new NodeRegistrationError(response.status, rejection, field);
             }
             const message = result?.error?.message;
-            throw new Error(
+            throw new ManagedHttpError(
+                response.status,
                 typeof message === 'string' && this.options.config.token
                     ? message.replaceAll(this.options.config.token, '[已隐藏]')
                     : `中央通信失败（${response.status}）`,
@@ -258,10 +282,11 @@ export class ManagedNode {
         if (
             !this.options.workspaceIssues ||
             (this.registered && this.clock().getTime() < this.nextCapabilityCheck)
-        )
+        ) {
             return;
+        }
         const url = new URL('api/v1/info', this.centerUrl);
-        const info = await this.transport(url, { signal: AbortSignal.timeout(3000) })
+        const info = await this.transport(url, { signal: this.transportSignal(3000) })
             .then(async (response) => {
                 if (!response.ok) throw new Error('无法读取中央服务器协议能力');
                 const data = (await response.json()) as {
@@ -272,8 +297,9 @@ export class ManagedNode {
                         auditSelfTest?: boolean;
                     };
                 };
-                if (typeof data?.protocolVersion !== 'number')
+                if (typeof data?.protocolVersion !== 'number') {
                     throw new Error('中央服务器协议能力响应无效');
+                }
                 return data;
             })
             .catch((error) => {
@@ -293,51 +319,178 @@ export class ManagedNode {
         };
     }
 
+    private pruneRemovedProjects(projects: readonly ProjectRecord[]): void {
+        const known = new Set(projects.map((p) => p.projectId));
+        for (const projectId of this.lastSync.keys()) {
+            if (!known.has(projectId)) this.lastSync.delete(projectId);
+        }
+        for (const projectId of this.snapshotErrors.keys()) {
+            if (!known.has(projectId)) this.snapshotErrors.delete(projectId);
+        }
+    }
+
+    private async initializeInterruptedCommands(): Promise<void> {
+        const { journal } = this.options;
+        await this.options.initializeWorkspaces?.();
+        for (const saved of journal.interrupted()) {
+            const checkpoint = journal.recoveryData(saved.command.commandId);
+            if (saved.command.operation === 'audit-self-test') {
+                journal.emit(
+                    saved.command.commandId,
+                    'result',
+                    undefined,
+                    (checkpoint?.result as ManagedResult | undefined) ?? {
+                        outcome: {
+                            status: 'ABORTED',
+                            reason: 'NODE_RESTARTED',
+                            step: checkpoint?.step ?? 'coordinator',
+                            message: '节点在自检期间重启，请重新发起自检',
+                        },
+                        delivery: { state: 'not_required' },
+                    },
+                );
+                continue;
+            }
+            if (checkpoint?.timeoutStopping === true) {
+                journal.emit(saved.command.commandId, 'progress', [
+                    '节点重启，尚无本轮主会话和进程树的停止证据，保留执行中与审查占用。',
+                ]);
+                continue;
+            }
+            const { sessionId, auditId } = checkpoint ?? {};
+            journal.emit(saved.command.commandId, 'recovery_required', undefined, {
+                outcome: {
+                    status: 'RECOVERY_REQUIRED',
+                    reason: 'NODE_RESTARTED',
+                    detail: '节点中断过执行，必须核验 VCS 与工作副本，不能直接重跑',
+                    ...(typeof sessionId === 'string' && typeof auditId === 'string'
+                        ? { sessionId, auditId }
+                        : {}),
+                },
+                delivery: { state: 'unknown' },
+            });
+        }
+        this.initialized = true;
+    }
+
+    private async dispatchPolledCommands(
+        poll: PollResult,
+        workspaces: readonly WorkspaceRegistration[],
+        unavailable: ReadonlyMap<string, string>,
+    ): Promise<void> {
+        const { config, journal } = this.options;
+        const unconfirmed = journal
+            .awaitingAcknowledgement()
+            .filter(
+                (command) => !poll.commands.some((value) => value.commandId === command.commandId),
+            );
+        for (const value of [...poll.commands, ...unconfirmed]) {
+            if (this.stopping) return;
+            const command = validateCommand(value);
+            if (command.nodeId !== config.nodeId) throw new Error('拒绝不属于本节点的指令');
+            if (this.active.has(command.commandId)) continue;
+            if (this.active.size > 0) break;
+            if (
+                [...this.background.values()].some((task) => task.projectId === command.projectId)
+            ) {
+                continue;
+            }
+            const saved = journal.accept(command);
+            if (saved.record.phase !== 'accepted') continue;
+            const project = poll.projects.find((p) => p.projectId === command.projectId);
+            const workspace =
+                project && workspaces.find((w) => w.workspaceId === project.workspaceId);
+            const valid =
+                project &&
+                project.nodeId === config.nodeId &&
+                workspace &&
+                project.bindingGeneration === command.bindingGeneration &&
+                project.projectConfigRevision === command.projectConfigRevision &&
+                workspace.vcsType === project.vcsType &&
+                workspace.target === project.target &&
+                (!command.scheduledAudit || workspace.supportsScheduledAudit) &&
+                (command.operation !== 'audit-self-test' || workspace.auditSelfTest);
+
+            let acknowledged: CommandRecord | undefined;
+            try {
+                const ackRes = await this.request<{ command?: CommandRecord }>(
+                    `/node-api/v1/commands/${command.commandId}/ack`,
+                    {
+                        instanceId: this.instanceId,
+                        ...(command.scheduledAudit && { supportsScheduledAuditNotes: true }),
+                    },
+                );
+                acknowledged = ackRes.command;
+            } catch (error) {
+                // 中央明确返回 404/409/410 说明该未执行指令已不存在或已终止，清理 accepted 占位防止永久死锁 localBlockers。
+                if (
+                    error instanceof ManagedHttpError &&
+                    (error.status === 404 || error.status === 409 || error.status === 410)
+                ) {
+                    journal.discardAccepted(command.commandId);
+                    continue;
+                }
+                throw error;
+            }
+
+            if (acknowledged?.state === 'completed' && acknowledged.result) {
+                journal.settleBeforeExecution(command.commandId, acknowledged.result);
+                continue;
+            }
+            if (acknowledged && acknowledged.state !== 'accepted') {
+                // 非 accepted 且无完整结果（如已被撤回/过期/取消），释放未执行的 accepted 占位避免死锁 localBlockers。
+                journal.discardAccepted(command.commandId);
+                continue;
+            }
+            if (!acknowledged && command.scheduledAudit) {
+                journal.discardAccepted(command.commandId);
+                continue;
+            }
+            if (this.stopping) return;
+            const issue = project && unavailable.get(project.workspaceId);
+            if (issue) {
+                journal.emit(command.commandId, 'result', undefined, {
+                    outcome: {
+                        status: 'ABORTED',
+                        reason: 'STATE_CONFLICT',
+                        message: issue,
+                        ...(command.operation === 'audit-self-test' ? { step: 'workspace' } : {}),
+                    },
+                    delivery: { state: 'not_required' },
+                });
+                continue;
+            }
+            if (!valid) {
+                journal.emit(command.commandId, 'result', undefined, {
+                    outcome: {
+                        status: 'ABORTED',
+                        reason: 'STATE_CONFLICT',
+                        message: '节点项目绑定或执行配置不一致',
+                        ...(command.operation === 'audit-self-test' ? { step: 'workspace' } : {}),
+                    },
+                    delivery: { state: 'not_required' },
+                });
+                continue;
+            }
+            this.launch(
+                command,
+                acknowledged?.cancelRequested === true ||
+                    poll.cancellations.includes(command.commandId),
+                project,
+            );
+        }
+    }
+
     private async cycle(): Promise<void> {
         const { config, journal } = this.options;
+        if (this.stopping) return;
         if (!this.initialized) {
-            await this.options.initializeWorkspaces?.();
-            for (const saved of journal.interrupted()) {
-                const checkpoint = journal.recoveryData(saved.command.commandId);
-                if (saved.command.operation === 'audit-self-test') {
-                    journal.emit(
-                        saved.command.commandId,
-                        'result',
-                        undefined,
-                        (checkpoint?.result as ManagedResult | undefined) ?? {
-                            outcome: {
-                                status: 'ABORTED',
-                                reason: 'NODE_RESTARTED',
-                                step: checkpoint?.step ?? 'coordinator',
-                                message: '节点在自检期间重启，请重新发起自检',
-                            },
-                            delivery: { state: 'not_required' },
-                        },
-                    );
-                    continue;
-                }
-                if (checkpoint?.timeoutStopping === true) {
-                    journal.emit(saved.command.commandId, 'progress', [
-                        '节点重启，尚无本轮主会话和进程树的停止证据，保留执行中与审查占用。',
-                    ]);
-                    continue;
-                }
-                const { sessionId, auditId } = checkpoint ?? {};
-                journal.emit(saved.command.commandId, 'recovery_required', undefined, {
-                    outcome: {
-                        status: 'RECOVERY_REQUIRED',
-                        reason: 'NODE_RESTARTED',
-                        detail: '节点中断过执行，必须核验 VCS 与工作副本，不能直接重跑',
-                        ...(typeof sessionId === 'string' && typeof auditId === 'string'
-                            ? { sessionId, auditId }
-                            : {}),
-                    },
-                    delivery: { state: 'unknown' },
-                });
-            }
-            this.initialized = true;
+            await this.initializeInterruptedCommands();
+            if (this.stopping) return;
         }
         await this.refreshCapabilities();
+        if (this.stopping) return;
+
         const { workspaces } = config;
         const workspaceIssues = this.options.workspaceIssues?.() ?? [];
         const unavailable = new Map(
@@ -377,6 +530,12 @@ export class ManagedNode {
             this.registered = true;
             this.registrationKey = registrationKey;
         }
+        if (this.stopping) return;
+
+        // 优先冲刷既有 outbox，避免积压事件在慢轮询/快照期间饿死。
+        await this.flush();
+        if (this.stopping) return;
+
         const scheduledAuditWorkspaces =
             this.active.size || this.background.size || config.pauseAdmission
                 ? []
@@ -398,6 +557,8 @@ export class ManagedNode {
             })),
         });
         if (this.stopping) return;
+
+        this.pruneRemovedProjects(poll.projects);
         const nowMs = this.clock().getTime();
         const shouldThrottleCheck = this.active.size > 0 && workspaceIssues.length === 0;
         if (
@@ -416,85 +577,21 @@ export class ManagedNode {
             });
         }
         for (const commandId of poll.cancellations) this.active.get(commandId)?.controller.abort();
-        const unconfirmed = journal
-            .awaitingAcknowledgement()
-            .filter(
-                (command) => !poll.commands.some((value) => value.commandId === command.commandId),
-            );
-        for (const value of [...poll.commands, ...unconfirmed]) {
-            const command = validateCommand(value);
-            if (command.nodeId !== config.nodeId) throw new Error('拒绝不属于本节点的指令');
-            if (this.active.has(command.commandId)) continue;
-            if (this.active.size > 0) break;
-            if ([...this.background.values()].some((task) => task.projectId === command.projectId))
-                continue;
-            const saved = journal.accept(command);
-            if (saved.record.phase !== 'accepted') continue;
-            const project = poll.projects.find((p) => p.projectId === command.projectId);
-            const workspace =
-                project && workspaces.find((w) => w.workspaceId === project.workspaceId);
-            const valid =
-                project &&
-                project.nodeId === config.nodeId &&
-                workspace &&
-                project.bindingGeneration === command.bindingGeneration &&
-                project.projectConfigRevision === command.projectConfigRevision &&
-                workspace.vcsType === project.vcsType &&
-                workspace.target === project.target &&
-                (!command.scheduledAudit || workspace.supportsScheduledAudit) &&
-                (command.operation !== 'audit-self-test' || workspace.auditSelfTest);
-            const { command: acknowledged } = await this.request<{ command?: CommandRecord }>(
-                `/node-api/v1/commands/${command.commandId}/ack`,
-                {
-                    instanceId: this.instanceId,
-                    ...(command.scheduledAudit && { supportsScheduledAuditNotes: true }),
-                },
-            );
-            if (acknowledged?.state === 'completed' && acknowledged.result) {
-                journal.settleBeforeExecution(command.commandId, acknowledged.result);
-                continue;
-            }
-            if (acknowledged ? acknowledged.state !== 'accepted' : command.scheduledAudit) continue;
-            if (this.stopping) return;
-            const issue = project && unavailable.get(project.workspaceId);
-            if (issue) {
-                journal.emit(command.commandId, 'result', undefined, {
-                    outcome: {
-                        status: 'ABORTED',
-                        reason: 'STATE_CONFLICT',
-                        message: issue,
-                        ...(command.operation === 'audit-self-test' ? { step: 'workspace' } : {}),
-                    },
-                    delivery: { state: 'not_required' },
-                });
-                continue;
-            }
-            if (!valid) {
-                journal.emit(command.commandId, 'result', undefined, {
-                    outcome: {
-                        status: 'ABORTED',
-                        reason: 'STATE_CONFLICT',
-                        message: '节点项目绑定或执行配置不一致',
-                        ...(command.operation === 'audit-self-test' ? { step: 'workspace' } : {}),
-                    },
-                    delivery: { state: 'not_required' },
-                });
-                continue;
-            }
-            this.launch(
-                command,
-                acknowledged?.cancelRequested === true ||
-                    poll.cancellations.includes(command.commandId),
-                project,
-            );
-        }
+
+        await this.dispatchPolledCommands(poll, workspaces, unavailable);
+        if (this.stopping) return;
+
         for (const id of poll.recoveries) {
+            if (this.stopping) return;
             const saved = journal.get(id);
             if (!saved || this.active.size > 0 || !this.options.recover) continue;
             const project = poll.projects.find((p) => p.projectId === saved.command.projectId);
             if (!project) continue;
-            if ([...this.background.values()].some((task) => task.projectId === project.projectId))
+            if (
+                [...this.background.values()].some((task) => task.projectId === project.projectId)
+            ) {
                 continue;
+            }
             const controller = new AbortController();
             const promise = Promise.resolve()
                 .then(async () => {
@@ -531,6 +628,8 @@ export class ManagedNode {
                 promise,
             });
         }
+
+        if (this.stopping) return;
         const needsSnapshotSync = (project: ProjectRecord): boolean =>
             Boolean(this.options.snapshot) &&
             project.enabled &&
@@ -538,19 +637,21 @@ export class ManagedNode {
             !this.lastSync.has(project.projectId) &&
             !this.snapshotErrors.has(project.projectId);
         for (const query of poll.queries) {
+            if (this.stopping) return;
             if (poll.commands.some((command) => command.projectId === query.projectId)) continue;
-            if ([...this.active.values()].some((task) => task.projectId === query.projectId))
+            if ([...this.active.values()].some((task) => task.projectId === query.projectId)) {
                 continue;
+            }
             const project = poll.projects.find((p) => p.projectId === query.projectId);
             if (!project) continue;
-            // AC-CENTRAL-05：首次启用快照同步或写指令/恢复结束后优先同步最新快照，在该轮快照尝试完成前暂缓消费同项目旧快照回源查询。
             if (needsSnapshotSync(project)) continue;
             this.track(query.projectId, `query:${query.queryId}`, async () => {
                 let result: ManagedQueryResult;
                 try {
-                    if (unavailable.has(project.workspaceId))
+                    if (unavailable.has(project.workspaceId)) {
                         throw new Error(unavailable.get(project.workspaceId));
-                    result = await this.options.read(query, project);
+                    }
+                    result = await this.options.read(query, project, this.shutdown.signal);
                 } catch (error) {
                     result = {
                         queryId: query.queryId,
@@ -582,7 +683,7 @@ export class ManagedNode {
                                     'content-type': 'application/octet-stream',
                                 },
                                 body: bytes,
-                                signal: AbortSignal.timeout(30000),
+                                signal: this.transportSignal(30_000),
                             },
                         );
                         if (!response.ok) throw new Error(`详情附件上传失败（${response.status}）`);
@@ -598,32 +699,36 @@ export class ManagedNode {
                 });
             });
         }
-        if (this.options.snapshot) {
+
+        if (!this.stopping && this.options.snapshot) {
             for (const project of poll.projects.filter(
                 (p) => p.enabled && !unavailable.has(p.workspaceId),
             )) {
-                if (poll.commands.some((command) => command.projectId === project.projectId))
+                if (this.stopping) return;
+                if (poll.commands.some((command) => command.projectId === project.projectId)) {
                     continue;
+                }
                 const projectActive = [...this.active.values()].filter(
                     (task) => task.projectId === project.projectId,
                 );
-                // 写变更类操作期间跳过快照避免中态竞态；只读长审查（audit）与隔离临时目录自检（audit-self-test）期间保留 15s 低频只读快照以维持同步状态与 auditLease 可见性。
                 if (
                     projectActive.some(
                         (task) =>
                             task.operation !== 'audit' && task.operation !== 'audit-self-test',
                     )
-                )
+                ) {
                     continue;
+                }
                 const minSnapshotIntervalMs = projectActive.length > 0 ? 15_000 : 10_000;
                 if (
                     this.clock().getTime() - (this.lastSync.get(project.projectId) ?? 0) <
                     minSnapshotIntervalMs
-                )
+                ) {
                     continue;
+                }
                 this.track(project.projectId, `snapshot:${project.projectId}`, async () => {
                     try {
-                        const content = await this.options.snapshot!(project);
+                        const content = await this.options.snapshot!(project, this.shutdown.signal);
                         const snapshot: ProjectSnapshot = {
                             currentBase: null,
                             counts: {},
@@ -641,6 +746,7 @@ export class ManagedNode {
                         this.snapshotErrors.delete(project.projectId);
                         this.lastSync.set(project.projectId, this.clock().getTime());
                     } catch (error) {
+                        if (this.shutdown.signal.aborted) return;
                         const msg = error instanceof Error ? error.message : String(error);
                         this.snapshotErrors.set(project.projectId, msg.slice(0, 400));
                         throw new Error(`项目 ${project.name} 快照同步失败：${msg}`);
@@ -679,11 +785,13 @@ export class ManagedNode {
                         const LOG_FLUSH_MS = 250;
                         let pendingLogs: string[] = [];
                         let logFlushTimer: ReturnType<typeof setTimeout> | null = null;
-                        const flushPendingLogs = () => {
+                        let finished = false;
+                        const flushPendingLogs = (allowFinal = false) => {
                             if (logFlushTimer) {
                                 clearTimeout(logFlushTimer);
                                 logFlushTimer = null;
                             }
+                            if (finished && !allowFinal) return;
                             if (pendingLogs.length === 0) return;
                             const batch = pendingLogs;
                             pendingLogs = [];
@@ -700,6 +808,7 @@ export class ManagedNode {
                                 command,
                                 controller.signal,
                                 (line, stageMeta) => {
+                                    if (finished) return;
                                     if (stageMeta) {
                                         flushPendingLogs();
                                         this.options.journal.emit(
@@ -718,7 +827,7 @@ export class ManagedNode {
                                             flushPendingLogs();
                                         } else if (!logFlushTimer) {
                                             logFlushTimer = setTimeout(
-                                                flushPendingLogs,
+                                                () => flushPendingLogs(),
                                                 LOG_FLUSH_MS,
                                             );
                                             logFlushTimer.unref?.();
@@ -730,6 +839,7 @@ export class ManagedNode {
                                 },
                                 project,
                                 async (line) => {
+                                    if (finished) return;
                                     flushPendingLogs();
                                     this.options.journal.checkpoint(command.commandId, {
                                         ...this.options.journal.recoveryData(command.commandId),
@@ -755,12 +865,14 @@ export class ManagedNode {
                                 this.shutdown.signal,
                             );
                         } finally {
-                            flushPendingLogs();
+                            finished = true;
+                            flushPendingLogs(true);
                         }
                     }
                 } catch (error) {
-                    if (this.shutdown.signal.aborted && error === this.shutdown.signal.reason)
+                    if (this.shutdown.signal.aborted && error === this.shutdown.signal.reason) {
                         return;
+                    }
                     result =
                         command.operation === 'audit-self-test'
                             ? {
@@ -803,10 +915,11 @@ export class ManagedNode {
     }
 
     private track(projectId: string, key: string, task: () => Promise<void>): void {
-        if (this.background.has(key)) return;
+        if (this.background.has(key) || this.stopping) return;
         const promise = Promise.resolve()
             .then(task)
             .catch((error) => {
+                if (this.shutdown.signal.aborted) return;
                 this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
             })
             .finally(() => {
@@ -815,15 +928,22 @@ export class ManagedNode {
         this.background.set(key, { projectId, promise });
     }
 
-    private async flush(): Promise<void> {
-        const events = this.options.journal.pending();
-        if (!events.length) return;
-        const result = await this.request<{ acks: Record<string, number> }>('/node-api/v1/events', {
-            instanceId: this.instanceId,
-            events,
-        });
-        for (const [id, sequence] of Object.entries(result.acks))
-            this.options.journal.acknowledge(id, sequence);
+    private async flush(ignoreShutdown = false): Promise<void> {
+        for (let batch = 0; batch < MAX_OUTBOX_BATCHES_PER_FLUSH; batch += 1) {
+            const events = this.options.journal.pending();
+            if (!events.length) return;
+            const result = await this.request<{ acks: Record<string, number> }>(
+                '/node-api/v1/events',
+                { instanceId: this.instanceId, events },
+                { ignoreShutdown },
+            );
+            let acked = 0;
+            for (const [id, sequence] of Object.entries(result.acks)) {
+                this.options.journal.acknowledge(id, sequence);
+                acked += 1;
+            }
+            if (acked === 0 || events.length < 100) return;
+        }
     }
 
     async drain(): Promise<void> {
@@ -839,9 +959,9 @@ export class ManagedNode {
         if (this.timer) clearInterval(this.timer);
         this.timer = null;
         for (const value of this.active.values()) value.controller.abort();
-        await this.ticking?.catch(() => {});
+        await this.ticking?.catch(() => undefined);
         for (const value of this.active.values()) value.controller.abort();
         await this.drain();
-        if (flushPending) await this.flush().catch(() => {});
+        if (flushPending) await this.flush(true).catch(() => undefined);
     }
 }

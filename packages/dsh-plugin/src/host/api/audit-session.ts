@@ -278,13 +278,12 @@ async function prepareAuditRun(params: {
         );
         source = await sharedSourceFor(runtime);
         const reviewers = await loadReviewers(runtime.root, source);
-        if (!reviewers.exists || !reviewers.valid) {
+        // AC-ROUTING-01：定时审查允许缺少 reviewers.yml（归属计划审查者），但损坏的 reviewers.yml 必须返回 412。
+        if (reviewers.exists && !reviewers.valid) {
             throw new ApiError(
                 412,
                 'not_configured',
-                !reviewers.exists
-                    ? '缺少共享 .ai-review/reviewers.yml 配置，无法启动审查'
-                    : `.ai-review/reviewers.yml 配置无效，无法启动审查：${reviewers.errors.join('；')}`,
+                `.ai-review/reviewers.yml 配置无效，无法启动审查：${reviewers.errors.join('；')}`,
                 { reviewersInvalid: true, errors: reviewers.errors },
             );
         }

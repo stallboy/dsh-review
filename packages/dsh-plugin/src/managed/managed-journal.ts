@@ -1,3 +1,9 @@
+/**
+ * 托管节点本地持久化执行日志（SQLite WAL）：
+ * - 安全事务封装：仅在 `BEGIN IMMEDIATE` 成功后执行受保护 `ROLLBACK`，绝不掩盖原始异常；
+ * - 提供 `discardAccepted()` 支持在中央 `/ack` 拒绝/撤回未执行指令时即时清理 `accepted` 记录，防止永久锁死 `localBlockers`。
+ */
+
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -46,13 +52,22 @@ export class ManagedJournal {
     }
 
     private transaction<T>(task: () => T): T {
+        let begun = false;
         this.database.exec('BEGIN IMMEDIATE');
+        begun = true;
         try {
             const value = task();
             this.database.exec('COMMIT');
+            begun = false;
             return value;
         } catch (error) {
-            this.database.exec('ROLLBACK');
+            if (begun) {
+                try {
+                    this.database.exec('ROLLBACK');
+                } catch {
+                    // 回滚本身失败时不覆盖原始异常。
+                }
+            }
             throw error;
         }
     }
@@ -75,8 +90,9 @@ export class ManagedJournal {
         return this.transaction(() => {
             const previous = this.get(command.commandId);
             if (previous) {
-                if (previous.command.requestHash !== command.requestHash)
+                if (previous.command.requestHash !== command.requestHash) {
                     throw new Error('同一指令标识的内容摘要冲突');
+                }
                 return { fresh: false, record: previous };
             }
             this.database
@@ -109,6 +125,20 @@ export class ManagedJournal {
                 "UPDATE commands SET phase='completed',result=? WHERE id=? AND phase='accepted'",
             )
             .run(JSON.stringify(result), commandId);
+    }
+
+    /** 中央 `/ack` 明确拒收或撤回尚未进入执行态的指令时移除残留 `accepted` 占位，防止永久死锁 `localBlockers`。 */
+    discardAccepted(commandId: string): void {
+        this.transaction(() => {
+            const row = this.database
+                .prepare("SELECT sequence FROM commands WHERE id=? AND phase='accepted'")
+                .get(commandId);
+            if (!row || Number(row.sequence) !== 0) return;
+            this.database
+                .prepare("DELETE FROM commands WHERE id=? AND phase='accepted'")
+                .run(commandId);
+            this.database.prepare('DELETE FROM checkpoints WHERE command_id=?').run(commandId);
+        });
     }
 
     interrupted(): JournalCommand[] {
@@ -154,10 +184,11 @@ export class ManagedJournal {
                         JSON.stringify(result),
                         commandId,
                     );
-            } else
+            } else {
                 this.database
                     .prepare('UPDATE commands SET sequence=? WHERE id=?')
                     .run(sequence, commandId);
+            }
             this.database
                 .prepare('INSERT INTO outbox VALUES (?,?,?)')
                 .run(commandId, sequence, JSON.stringify(event));
@@ -217,8 +248,9 @@ export class ManagedJournal {
         const saved = this.database
             .prepare('SELECT identity FROM workspaces WHERE workspace_id=?')
             .get(workspaceId);
-        if (saved && saved.identity !== identity)
+        if (saved && saved.identity !== identity) {
             throw new Error('同一 workspaceId 不能指向不同工作副本或目标');
+        }
         this.database
             .prepare('INSERT OR IGNORE INTO workspaces VALUES (?,?)')
             .run(workspaceId, identity);
