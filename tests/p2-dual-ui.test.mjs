@@ -550,7 +550,6 @@ test('P2-15A：中央 Web Tasks.tsx 增量日志轮询具备在途互斥锁，�
                     };
                 },
             },
-            '../App.module.css': { default: {} },
             '../components/Common.js': {
                 Badge: () => null,
                 Empty: ({ children }) => children,
@@ -606,7 +605,6 @@ test('P2-20A：中央 Web Queue.tsx 的 FindingCard 完整涵盖 dir/tag/created
                 useMutation: () => ({ isPending: false, mutate: () => {} }),
             },
             '../api.js': { command: async () => ({}) },
-            '../App.module.css': { default: {} },
             '../components/CandidateList.js': {
                 CandidateList: ({ items }) => {
                     renderedItemIds.length = 0;
@@ -769,7 +767,6 @@ test('P2-23B：中央 Web 勾选人工判断或展开审批面板期间版本更
                 listReviewUsers: async () => ({ users: [] }),
                 request: async () => ({}),
             },
-            '../App.module.css': { default: {} },
             '../components/Common.js': {
                 Badge: () => null,
                 Empty: ({ children }) => children,
@@ -939,7 +936,6 @@ test('AC-ROUTING-01 / G8：中央 Web 支持 Owner 主动派发负责人，非 O
                     }),
                     request: async () => ({}),
                 },
-                '../App.module.css': { default: {} },
                 '../components/Common.js': {
                     Badge: () => null,
                     Empty: ({ children }) => children,

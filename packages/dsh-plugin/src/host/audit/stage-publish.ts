@@ -21,7 +21,7 @@ import type { ReviewersConfig } from '../domain/reviewers.js';
 import type { AuditType, IssueEvidence, IssueKind, ReviewPriority } from '../domain/types.js';
 import { AuditArchive } from '../store/audit-archive.js';
 import { AUDIT_TYPES, ISSUE_KINDS, REVIEW_PRIORITIES } from '../store/frontmatter.js';
-import { oneLine, publishStageArtifacts } from './stage-artifacts.js';
+import { oneLine, publishStageArtifacts } from '../store/stage-artifacts.js';
 import { verifyEvidenceList } from './stage-evidence.js';
 import { asObj, asStrArray, AuditStageState } from './stage-state.js';
 

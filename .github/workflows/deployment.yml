@@ -59,6 +59,8 @@ jobs:
                   svn --version --quiet
                   svnadmin --version --quiet
             - run: npm ci --no-audit --no-fund
+            - run: npm run format:check
+            - run: npm run lint
             - run: npm run typecheck
             - run: npm run build
             - run: node scripts/run-tests.ts

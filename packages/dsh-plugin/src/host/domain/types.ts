@@ -327,23 +327,4 @@ export interface JobRecord {
     error?: string;
 }
 
-export type ApiErrorCode =
-    | 'bad_request'
-    | 'not_configured'
-    | 'not_found'
-    | 'forbidden'
-    | 'conflict'
-    | 'stale'
-    | 'internal';
-
-export class ApiError extends Error {
-    constructor(
-        public readonly status: number,
-        public readonly code: ApiErrorCode,
-        message: string,
-        public readonly details?: Record<string, unknown>,
-    ) {
-        super(message);
-        this.name = 'ApiError';
-    }
-}
+export { ApiError, type ApiErrorCode } from '../runtime/errors.js';

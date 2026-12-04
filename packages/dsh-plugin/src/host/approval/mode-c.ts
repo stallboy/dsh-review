@@ -29,7 +29,7 @@ import {
     type ApprovalAttemptContext,
 } from './context.js';
 import { hasConflictMarkers } from './merge.js';
-import { stampSvnApprovalSource } from './merge-snapshots.js';
+import { stampSvnApprovalSource } from '../vcs/svn-approval-source.js';
 import { digestAiReviewDir, revertAndVerifyClean } from './preconditions.js';
 
 export type ModeCAssistOutcome =

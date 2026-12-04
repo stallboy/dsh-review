@@ -391,7 +391,7 @@ export function queryAuditHistoryEnvelope(
         if (view.status === 'open' && view.pause !== null) {
             followUpCounts.paused += 1;
             const isDateDue = Boolean(view.pause.reviewAfter && view.pause.reviewAfter <= todayUtc);
-            if (isDateDue || Boolean(view.pause.reviewWhen)) {
+            if (isDateDue || view.pause.reviewWhen) {
                 followUpCounts.duePaused += 1;
             }
         }

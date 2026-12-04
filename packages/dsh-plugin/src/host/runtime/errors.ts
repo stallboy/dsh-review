@@ -36,3 +36,31 @@ export function isProcessTreeNotStoppedError(
     if (error instanceof ShadowGitError && error.code === 'PROCESS_TREE_NOT_STOPPED') return true;
     return false;
 }
+
+export type ApiErrorCode =
+    | 'bad_request'
+    | 'not_configured'
+    | 'not_found'
+    | 'forbidden'
+    | 'conflict'
+    | 'stale'
+    | 'internal';
+
+export class ApiError extends Error {
+    constructor(
+        public readonly status: number,
+        public readonly code: ApiErrorCode,
+        message: string,
+        public readonly details?: Record<string, unknown>,
+    ) {
+        super(message);
+        this.name = 'ApiError';
+    }
+}
+
+export class AuditStopUnknown extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'AuditStopUnknown';
+    }
+}

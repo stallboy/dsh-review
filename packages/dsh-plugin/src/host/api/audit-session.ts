@@ -15,7 +15,7 @@ import {
 } from '../audit/auditor.js';
 import { AUDIT_TIMEOUT_MS, type AuditLeaseRecord } from '../audit/lifecycle.js';
 import type { AuditStage } from '../audit/prompts.js';
-import { readSvnAuditUrl } from '../audit/stage-artifacts.js';
+import { readSvnAuditUrl } from '../store/stage-artifacts.js';
 import type { AuditExecutor } from '../audit/stage-runner.js';
 import { AuditStageSession } from '../audit/stage-session.js';
 import type { AuditHistoryQueryParams } from '../domain/audit-history.js';

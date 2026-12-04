@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { readFile, writeFile, mkdtemp, rm, mkdir, access } from 'node:fs/promises';
 import path from 'node:path';
 import { build } from 'esbuild';
-import { parseSections } from '../../packages/dsh-plugin/dist/host/store/frontmatter.js';
+import { parseBodySections } from '../../packages/dsh-plugin/dist/host/store/frontmatter-parse.js';
 
 const root = process.cwd();
 const browser =
@@ -20,7 +20,7 @@ const patch = ['a.ts', 'b.ts']
             `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-old\n+new\n`,
     )
     .join('');
-const sections = parseSections(
+const { sections } = parseBodySections(
     [
         '# 问题与影响',
         '- 第一项',
@@ -48,13 +48,16 @@ import {createRoot} from 'react-dom/client';
 import {flushSync} from 'react-dom';
 import {MemoryRouter,Routes,Route} from 'react-router-dom';
 import {QueryClient,QueryClientProvider} from '@tanstack/react-query';
-import {CandidatePage,FindingCard,UserContext} from './apps/web/src/App.tsx';
+import {CandidatePage} from './apps/web/src/views/CandidatePage.tsx';
+import {FindingCard} from './apps/web/src/components/FindingCard.tsx';
+import {UserContext} from './apps/web/src/components/Common.tsx';
 const h=React.createElement;
 const patch=${JSON.stringify(patch)};
-const group={findingId:'fixture-finding',findingVersion:'stable-v2',title:'互斥方案',summary:'同一发现',status:'open',pause:null,verification:null,resolution:null,hasFailedAttempt:false,allOptionsBanned:false,
+const group={id:'2026-11/demo',findingId:'fixture-finding',title:'互斥方案',summary:'同一发现',owner:'张三',priority:'P2',issueKind:'repair',dependsOn:null,status:'open',pause:null,verification:null,resolution:null,decision:null,repairHints:[],recordRevision:2,updatedAt:'2026-11-17T00:00:00Z',hasFailedAttempt:false,allOptionsBanned:false,
     targetFiles:['a.ts'],baseRevision:'v1',repairPlan:'验证相关用例',options:[
-        {candidateId:'2026-11/demo',tradeoff:'甲方案',status:'open'},{candidateId:'2026-11/other',tradeoff:'乙方案',status:'open'}]};
-const textPlan={...group,findingId:'text-finding',findingVersion:'text-v2',title:'纯文字方案',options:[]};
+        {optionId:'opt-a',patchId:2,title:'甲方案',tradeoff:'甲方案',confidence:0.9,banned:false},
+        {optionId:'opt-b',patchId:2,title:'乙方案',tradeoff:'乙方案',confidence:0.8,banned:false}]};
+const textPlan={...group,id:'2026-11/text-only',findingId:'text-finding',issueKind:'confirm',title:'纯文字方案',options:[]};
 const status={controlToken:'control',configured:false,enabled:false,mode:'local',reviewIdentity:'',centerUrl:'',centralId:'',nodeId:'',phase:'stopped',nodeOnline:false,generation:1,hasCredentials:false,localAvailable:true,candidates:[],projects:[],logs:[]};
 window.test={status,writes:0,cleanups:[],errors:[],root:createRoot(document.getElementById('review-mount'))};
 window.addEventListener('error',event=>test.errors.push(String(event.error||event.message)));
@@ -119,9 +122,21 @@ window.fetch=async(url,init={})=>{
             ],
         }};
     }else if(String(url).includes('/candidate?')){
-        const id=new URL(String(url),location.href).searchParams.get('id')||'2026-11/demo';
-        value={data:{candidate:{id,meta:{title:id.endsWith('/other')?'乙方案候选':'Demo',owner:'张三',status:'open',pause:null,verification:null,resolution:null,currentRevision:2,updatedAt:'2026-11-17T00:00:00Z',humanDecisions:[],comments:[],revisions:[{id:1},{id:2}],gateChecks:[],approval:null,...(test.reviewFindings?{findingId:group.findingId}:{})},sections:{...${JSON.stringify(sections)},...(test.emptySolution ? {solution:""} : {})},humanJudgmentDeclared:true,humanJudgment:[]},patchText:patch,comments:[],validation:[],isBaseBehind:false,...(test.reviewFindings?{finding:group}:{})}};
+        const params=new URL(String(url),location.href).searchParams;
+        const id=params.get('id')||'2026-11/demo';
+        const optionId=params.get('optionId')||'opt-a';
+        const options=[
+            {id:'opt-a',title:'甲方案',summary:'甲方案修复',reason:'原因 A',tradeoff:'甲方案',confidence:0.9,currentPatch:2,gateChecks:['npm run typecheck']},
+            {id:'opt-b',title:'乙方案',summary:'乙方案修复',reason:'原因 B',tradeoff:'乙方案',confidence:0.8,currentPatch:2,gateChecks:['npm run typecheck']},
+        ];
+        const selectedOption=options.find(opt=>opt.id===optionId)||options[0];
+        const patches=[
+            {id:1,optionId:selectedOption.id,patch:'001.patch',baseRevision:'v1',author:'ai',sha256:'0'.repeat(64),createdAt:'2026-11-17T00:00:00Z'},
+            {id:2,optionId:selectedOption.id,patch:'002.patch',baseRevision:'v1',author:'ai',sha256:'1'.repeat(64),createdAt:'2026-11-17T00:00:00Z'},
+        ];
+        value={data:{selection:{optionId:selectedOption.id,patchId:2},selectedOption,selectedPatch:patches[1],selectedPatchBanned:false,candidate:{id,meta:{title:selectedOption.id==='opt-b'?'乙方案候选':'Demo',owner:'张三',status:'open',pause:null,verification:null,resolution:null,issueKind:'repair',priority:'P2',recordRevision:2,updatedAt:'2026-11-17T00:00:00Z',humanDecisions:[],comments:[],options,patches,repairAttempts:[],approval:null,approvalHistory:[],...(test.reviewFindings?{findingId:group.findingId}:{})},sections:{...${JSON.stringify(sections)},...(test.emptySolution ? {solution:""} : {})},humanJudgmentDeclared:true,humanJudgment:[]},patchText:patch,comments:[],validation:[],isBaseBehind:false,...(test.reviewFindings?{finding:group}:{})}};
     }else if(String(url).includes('/diff?')) value={data:{unifiedDiff:patch}};
+    else if(String(url).endsWith('/users')) value={users:[]};
     else if(String(url).includes('/commands') && init.method==='POST'){test.approvalRequest=JSON.parse(init.body);value={command:{commandId:'new-approval'}};}
     else value={project:{projectId:'project-a',name:'Demo',target:'main',vcsType:'git'},writable:true,vcsSnapshot:'v1',freshness:'synced',online:true,snapshot:{findingWorkflow:true}};
     return new Response(JSON.stringify(value),{status:200,headers:{'content-type':'application/json'}});
@@ -133,8 +148,8 @@ test.mountCandidate=()=>{
     test.candidateRoot=createRoot(document.getElementById('candidate-mount'));
     test.candidateRoot.render(h(QueryClientProvider,{client:test.queryClient},h(UserContext.Provider,{value:{userId:'user-a',username:'local',reviewIdentity:'张三'}},h(MemoryRouter,{initialEntries:['/projects/project-a/candidates/2026-11/demo']},h(Routes,null,h(Route,{path:'/projects/:projectId/candidates/*',element:h(CandidatePage)}))))));
 };
-test.mountTextPlan=()=>test.candidateRoot.render(h(QueryClientProvider,{client:test.queryClient},h(MemoryRouter,null,
-    h(FindingCard,{finding:textPlan,projectId:'project-a',writable:true}))));
+test.mountTextPlan=()=>test.candidateRoot.render(h(QueryClientProvider,{client:test.queryClient},h(UserContext.Provider,{value:{userId:'user-a',username:'local',reviewIdentity:'张三'}},h(MemoryRouter,null,
+    h(FindingCard,{finding:textPlan,projectId:'project-a',writable:true})))));
 `;
 const bundled = await build({
     stdin: { contents: bootstrap, resolveDir: root, loader: 'tsx' },
@@ -143,17 +158,6 @@ const bundled = await build({
     outfile: path.join(root, '.tmp/browser.js'),
     format: 'iife',
     jsx: 'automatic',
-    plugins: [
-        {
-            name: 'fixture-exports',
-            setup(builder) {
-                builder.onLoad({ filter: /apps[\\/]web[\\/]src[\\/]App\.tsx$/ }, async (args) => ({
-                    contents: `${await readFile(args.path, 'utf8')}\nexport {CandidatePage,FindingCard,UserContext};`,
-                    loader: 'tsx',
-                }));
-            },
-        },
-    ],
 });
 const js = bundled.outputFiles.find((file) => file.path.endsWith('.js')).text;
 const css = bundled.outputFiles.find((file) => file.path.endsWith('.css'))?.text ?? '';
@@ -211,7 +215,10 @@ const waitFor = async (expression) => {
         if (await evaluate(expression)) return;
         await pause(100);
     }
-    throw new Error(`等待失败：${expression}`);
+    const detail = await evaluate(
+        `JSON.stringify({errors:test.errors,text:(document.querySelector('#candidate-mount')?.textContent||'').slice(0,400)})`,
+    ).catch(() => '');
+    throw new Error(`等待失败：${expression}${detail ? `\n${detail}` : ''}`);
 };
 const check = async (name, expression) => {
     const passed = Boolean(await evaluate(expression));
@@ -427,25 +434,22 @@ try {
         `[...document.querySelectorAll('#candidate-mount details:has(> summary > span)')].every(file=>file.open)`,
     );
     await evaluate('test.reviewFindings=true;test.queryClient.invalidateQueries()');
-    await waitFor(`document.body.textContent.includes('方案 2 · 乙方案')`);
-    await evaluate(
-        `[...document.querySelectorAll('#candidate-mount a')].find(link=>link.textContent.includes('方案 2 · 乙方案')).click()`,
+    await waitFor(`document.body.textContent.includes('乙方案')`);
+    await click('批准并应用 (opt-a) →');
+    await waitFor(
+        `[...document.querySelectorAll('#candidate-mount button')].some(b=>b.textContent==='确认批准并交付')`,
     );
-    await waitFor(`document.body.textContent.includes('乙方案候选')`);
-    await click('接受并应用 →');
-    await waitFor(`document.querySelector('[role="dialog"] input[type="checkbox"]')!==null`);
-    await evaluate(`document.querySelector('[role="dialog"] input[type="checkbox"]').click()`);
     await click('确认批准并交付');
     await waitFor('Boolean(test.approvalRequest)');
     await check(
-        '中央批准绑定当前选项和发现版本',
-        `test.approvalRequest.payload.id==='2026-11/other'&&test.approvalRequest.payload.expectedFindingVersion==='stable-v2'`,
+        '中央批准经页内展开面板提交当前候选与所选方案补丁',
+        `test.approvalRequest.payload.id==='2026-11/demo'&&test.approvalRequest.payload.optionId==='opt-a'&&test.approvalRequest.payload.patchId===2`,
     );
     await evaluate('test.mountTextPlan()');
     await waitFor(`document.querySelector('#candidate-mount').textContent.includes('纯文字方案')`);
     await check(
         '中央纯文字方案没有审批入口',
-        `(()=>{const text=document.querySelector('#candidate-mount').textContent;return text.includes('本次不修改')&&text.includes('人工接手')&&!text.includes('接受并应用')})()`,
+        `(()=>{const text=document.querySelector('#candidate-mount').textContent;return text.includes('接受现状')&&text.includes('人工接手')&&!text.includes('批准并应用')})()`,
     );
     await check('浏览器无异常', `test.errors.length===0`);
     console.log(JSON.stringify(checks, null, 2));

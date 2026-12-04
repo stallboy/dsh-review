@@ -21,7 +21,7 @@ import type { ReviewStore } from '../store/index.js';
 import type { SharedCandidateSource } from '../store/shared-facts.js';
 import type { VcsAdapter } from '../vcs/index.js';
 import type { AuditStage } from './prompts.js';
-import { validSourcePath, type StageSeal } from './stage-artifacts.js';
+import { validSourcePath, type StageSeal } from '../store/stage-artifacts.js';
 import type { AuditExecutor, ExecuteAuditStage, StageRunRequest } from './stage-runner.js';
 
 export interface LeadRecord {

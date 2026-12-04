@@ -11,15 +11,7 @@ import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { debugLog } from '../host/runtime/debug-log.js';
-import {
-    normalizeNodeExecutionSettings,
-    normalizePartialNodeExecutionSettings,
-} from '../host/runtime/settings.js';
-import {
-    startManagedNode,
-    type ManagedConfiguration,
-    type ManagedHandle,
-} from '../managed/managed-config.js';
+import type { ManagedConfiguration, ManagedHandle } from '../managed/managed-config.js';
 import { NodeRegistrationError } from '../managed/managed-node.js';
 import {
     centralRequest,
@@ -37,6 +29,7 @@ import {
     type ConnectionSecrets,
 } from './config.js';
 import { runApplyConnection } from './controller-apply.js';
+import { connectManagedNode, RemoteStatusTracker } from './controller-connect.js';
 import {
     recordClientErrorLog,
     runDisableConnection,
@@ -72,8 +65,6 @@ import {
 
 export { CONNECTION_PREFIX };
 
-const REMOTE_STATUS_POLL_TTL_MS = 10_000;
-
 interface ControllerOptions {
     directory: string;
     candidates(sessionId?: string): Promise<Candidate[]>;
@@ -103,16 +94,7 @@ export class ConnectionController {
     private queue: Promise<unknown> = Promise.resolve();
     private disposed = false;
     private readonly ownershipLock: ConnectionOwnershipLock;
-    private remoteStatusSeq = 0;
-    private remoteStatusCache?: {
-        centralId: string;
-        instanceId: string;
-        generation: number;
-        expiresAt: number;
-        status: NodeStatus | null;
-        reachable: boolean;
-    };
-    private inflightPollStatus?: Promise<{ status: NodeStatus | null; reachable: boolean }>;
+    private readonly remoteStatus = new RemoteStatusTracker();
     private lastCandidates: Candidate[] = [];
     private staticManaged = false;
     private staticManagedConnection: StaticManagedConnection | null = null;
@@ -143,9 +125,7 @@ export class ConnectionController {
     }
 
     private clearRemoteStatusCache(): void {
-        this.remoteStatusSeq += 1;
-        this.remoteStatusCache = undefined;
-        this.inflightPollStatus = undefined;
+        this.remoteStatus.clear();
     }
 
     get configured(): boolean {
@@ -532,89 +512,25 @@ export class ConnectionController {
     private async connectNode(change?: { workspaceId: string; enabled: boolean }): Promise<void> {
         const config = this.config;
         if (!config) throw new Error('尚未配置中央连接');
-        const credentials = this.secrets.nodes[config.centralId];
-        const profile = config.profiles[config.centralId];
-        if (!credentials || !profile) throw new Error('节点凭据或配置档案缺失');
-        const state = await this.request<NodeStatus>(
-            config.centerUrl,
-            'node-api/v1/status',
-            credentials.token,
-            {},
-        );
-        if (state.centralId !== config.centralId || state.nodeId !== credentials.nodeId) {
-            throw new Error('中央或节点身份不匹配');
-        }
-        for (const workspace of profile.workspaces) {
-            const project = state.projects.find(
-                (project) => project.workspaceId === workspace.workspaceId,
-            );
-            if (project && change?.workspaceId !== workspace.workspaceId) {
-                workspace.label = project.name;
-                workspace.enabled = project.enabled;
-                workspace.projectId = project.projectId;
-            }
-        }
-        const active = profile.workspaces.filter((workspace) => workspace.enabled);
-        const nodeDefaults = normalizeNodeExecutionSettings(config.executionSettings);
-        this.node = await startManagedNode(
+        this.node = await connectManagedNode(
             {
-                centerUrl: config.centerUrl,
-                ...credentials,
-                pauseAdmission: true,
-                workspaces: profile.workspaces.map((workspace) => ({
-                    ...workspace,
-                    settings: {
-                        ...nodeDefaults,
-                        ...normalizePartialNodeExecutionSettings(workspace.settings),
-                    },
-                })),
-                boundProjects: state.projects,
+                directory: this.options.directory,
+                config,
+                secrets: this.secrets,
+                ...(this.options.resolveCredential
+                    ? { resolveCredential: this.options.resolveCredential }
+                    : {}),
                 ...(this.options.auditSessions
                     ? { auditSessions: this.options.auditSessions }
                     : {}),
+                isStarting: () => this.phase === 'starting',
+                describe: (error, fallback) => this.describe(error, fallback),
+                record: (message, detail) => this.record(message, detail),
+                request: (centerUrl, endpoint, token, body) =>
+                    this.request(centerUrl, endpoint, token, body),
             },
-            path.join(this.options.directory, 'connections', config.centralId),
-            this.options.resolveCredential ?? (async () => undefined),
-            (error) => {
-                if (this.phase === 'starting') return;
-                const failure = this.describe(error, '节点连接异常');
-                this.record(failure.message, failure.issue?.detail);
-            },
-        ).catch((error) => {
-            throw error instanceof NodeRegistrationError ? registrationIssue(error) : error;
-        });
-        for (const workspace of active) {
-            if (this.node.workspaceIssue(workspace.workspaceId)) continue;
-            let result = await this.request<{
-                project: { projectId: string; name: string; enabled: boolean };
-            }>(config.centerUrl, 'node-api/v1/projects/ensure', credentials.token, {
-                instanceId: this.node.instanceId,
-                workspaceId: workspace.workspaceId,
-                name: workspace.label,
-                enabled: workspace.enabled,
-                restore: true,
-            });
-            if (
-                change?.workspaceId === workspace.workspaceId &&
-                change.enabled !== result.project.enabled
-            ) {
-                result = await this.request<{
-                    project: { projectId: string; name: string; enabled: boolean };
-                }>(config.centerUrl, 'node-api/v1/projects/ensure', credentials.token, {
-                    instanceId: this.node.instanceId,
-                    workspaceId: workspace.workspaceId,
-                    name: result.project.name,
-                    enabled: change.enabled,
-                });
-            }
-            workspace.projectId = result.project.projectId;
-            workspace.label = result.project.name;
-            workspace.enabled = result.project.enabled;
-        }
-        await this.request(config.centerUrl, 'node-api/v1/activate', credentials.token, {
-            instanceId: this.node.instanceId,
-        });
-        this.node.completeConfiguration();
+            change,
+        );
     }
 
     private localBlockers(centralId: string): ConnectionIssueError | undefined {
@@ -820,61 +736,17 @@ export class ConnectionController {
         instanceId: string,
         allowCachedRemote: boolean,
     ): Promise<{ status: NodeStatus | null; reachable: boolean }> {
-        const generation = this.generation;
-        if (allowCachedRemote) {
-            const cached = this.remoteStatusCache;
-            if (
-                cached &&
-                cached.centralId === config.centralId &&
-                cached.instanceId === instanceId &&
-                cached.generation === generation &&
-                Date.now() < cached.expiresAt
-            ) {
-                return { status: cached.status, reachable: cached.reachable };
-            }
-            if (this.inflightPollStatus) return this.inflightPollStatus;
-        } else {
-            this.inflightPollStatus = undefined;
-        }
-
-        const seq = ++this.remoteStatusSeq;
-        const probe = (async (): Promise<{ status: NodeStatus | null; reachable: boolean }> => {
-            try {
-                const remote = await this.request<NodeStatus>(
-                    config.centerUrl,
-                    'node-api/v1/status',
-                    token,
-                    {},
-                );
-                const reachable = remote?.centralId === config.centralId;
-                if (
-                    seq === this.remoteStatusSeq &&
-                    this.generation === generation &&
-                    this.node?.instanceId === instanceId
-                ) {
-                    this.remoteStatusCache = {
-                        centralId: config.centralId,
-                        instanceId,
-                        generation,
-                        expiresAt: Date.now() + REMOTE_STATUS_POLL_TTL_MS,
-                        status: remote,
-                        reachable,
-                    };
-                }
-                return { status: remote, reachable };
-            } catch {
-                if (seq === this.remoteStatusSeq) this.remoteStatusCache = undefined;
-                return { status: null, reachable: false };
-            }
-        })();
-
-        if (!allowCachedRemote) return probe;
-        this.inflightPollStatus = probe;
-        try {
-            return await probe;
-        } finally {
-            if (this.inflightPollStatus === probe) this.inflightPollStatus = undefined;
-        }
+        return this.remoteStatus.fetch({
+            config,
+            token,
+            instanceId,
+            generation: this.generation,
+            allowCachedRemote,
+            getGeneration: () => this.generation,
+            getActiveInstanceId: () => this.node?.instanceId,
+            request: (centerUrl, endpoint, reqToken, body) =>
+                this.request(centerUrl, endpoint, reqToken, body),
+        });
     }
 
     async status(

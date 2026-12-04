@@ -3,14 +3,29 @@
  * 统一走标准 `git()`/`svn()` 封装、结构化 `parseSvnStatusXml` / `parseGitPorcelainZ` 与退出码恒 0 的 `git config --list -z`。
  */
 
-import type { Runtime } from '../api/context.js';
-import type { RepoRecoveryStore } from '../store/recovery-store.js';
+import { ApiError } from '../runtime/errors.js';
 import { runProcess } from '../runtime/shell.js';
-import { ApiError } from '../domain/types.js';
+import type { VcsAdapter } from './index.js';
 import { parseSvnStatusXml } from './svn-xml.js';
 import { git, parseGitConfigListZ, parseGitPorcelainZ, svn } from './types.js';
 
-export async function matchesAuditTarget(runtime: Runtime, target: string): Promise<boolean> {
+export interface ScheduledVcsRuntime {
+    root: string;
+    vcsType: 'git' | 'svn';
+    vcs: Pick<VcsAdapter, 'syncAndGetLatestBase' | 'getCurrentBase' | 'ensureCleanWorkspace'>;
+}
+
+export interface ScheduledRecoveryMarker {
+    markRecoveryRequired(
+        repoRoot: string,
+        entry: { kind: 'sync'; reason: 'SYNC_STATE_UNKNOWN'; detail: string },
+    ): Promise<unknown>;
+}
+
+export async function matchesAuditTarget(
+    runtime: ScheduledVcsRuntime,
+    target: string,
+): Promise<boolean> {
     const result =
         runtime.vcsType === 'git'
             ? await git(runtime.root, ['branch', '--show-current'], 30_000)
@@ -21,9 +36,9 @@ export async function matchesAuditTarget(runtime: Runtime, target: string): Prom
 }
 
 async function uncertain(
-    runtime: Runtime,
+    runtime: ScheduledVcsRuntime,
     message: string,
-    recoveryStore?: RepoRecoveryStore,
+    recoveryStore?: ScheduledRecoveryMarker,
 ): Promise<ApiError> {
     // AC-RECOVERY-01：定时审查同步或状态核验结果不明时，抛出 RECOVERY_REQUIRED 前必须持久化恢复阻塞。
     await recoveryStore
@@ -40,7 +55,7 @@ async function uncertain(
     });
 }
 
-export async function assertScheduledCheckout(runtime: Runtime): Promise<void> {
+export async function assertScheduledCheckout(runtime: ScheduledVcsRuntime): Promise<void> {
     if (runtime.vcsType === 'git') {
         // 使用退出码恒 0 的 `git config --list -z`，避免未配置 `core.sparseCheckout` 时 `--get` 返回 1 触发 Windows PcaSvc。
         const cfg = await git(runtime.root, ['config', '--list', '-z'], 30_000);
@@ -86,11 +101,11 @@ export async function assertScheduledCheckout(runtime: Runtime): Promise<void> {
 }
 
 export async function syncScheduledAudit(
-    runtime: Runtime,
+    runtime: ScheduledVcsRuntime,
     target: string,
     before: string,
     signal: AbortSignal,
-    recoveryStore?: RepoRecoveryStore,
+    recoveryStore?: ScheduledRecoveryMarker,
 ): Promise<string> {
     const { vcs } = runtime;
     const assertNotCancelled = () => {
@@ -215,8 +230,8 @@ export async function syncScheduledAudit(
 }
 
 export async function scheduledReviewDataStatus(
-    runtime: Runtime,
-    recoveryStore?: RepoRecoveryStore,
+    runtime: ScheduledVcsRuntime,
+    recoveryStore?: ScheduledRecoveryMarker,
 ): Promise<{ clean: boolean; paths: string[]; allPaths: string[] }> {
     const result =
         runtime.vcsType === 'git'
@@ -260,8 +275,8 @@ export async function scheduledReviewDataStatus(
 }
 
 export async function scheduledReviewDataClean(
-    runtime: Runtime,
-    recoveryStore?: RepoRecoveryStore,
+    runtime: ScheduledVcsRuntime,
+    recoveryStore?: ScheduledRecoveryMarker,
 ): Promise<boolean> {
     return (await scheduledReviewDataStatus(runtime, recoveryStore)).clean;
 }

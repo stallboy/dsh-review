@@ -74,9 +74,7 @@ export interface ListResult {
     candidatesById?: Map<string, ReviewCandidate>;
 }
 
-export interface BusinessBaseCheck {
-    (fromBase: string, currentBase: string): Promise<boolean>;
-}
+export type BusinessBaseCheck = (fromBase: string, currentBase: string) => Promise<boolean>;
 
 export function emptyStatusCounts(): Record<ReviewStatus, number> {
     return emptyReviewCounts();

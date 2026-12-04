@@ -162,7 +162,6 @@ export function anchorFromPatch(
                 inTarget = plus === target || (side === 'LEFT' && oldFile === target);
             }
             rows.length = 0;
-            continue;
         }
     }
     return inTarget ? flush() : undefined;

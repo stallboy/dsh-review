@@ -5,7 +5,7 @@
 
 import type { AuditHistorySnapshot } from '../domain/audit-history.js';
 import type { AuditStage } from './prompts.js';
-import { compatibleAuditBase } from './stage-artifacts.js';
+import { compatibleAuditBase } from '../store/stage-artifacts.js';
 import { runPatchStage } from './stage-patch.js';
 import type { AuditExecutor } from './stage-runner.js';
 import { resolveEffectiveRunner } from './stage-runner-dispatch.js';

@@ -20,8 +20,17 @@ import {
     type WorkspaceRegistration,
 } from '@dsh-review/protocol';
 import type { ManagedJournal } from './managed-journal.js';
+import {
+    ManagedHttpError,
+    managedCenterUrl,
+    NodeRegistrationError,
+    registrationFailures,
+    registrationFields,
+    runManagedCommand,
+} from './managed-node-execution.js';
 import type { ProgressEmitter, SnapshotPayload } from './types.js';
 
+export { managedCenterUrl, NodeRegistrationError };
 export type { ProgressEmitter, SnapshotPayload };
 
 export interface ManagedNodeOptions {
@@ -72,85 +81,6 @@ interface PollResult {
     recoveryOptions?: Record<string, { discardUnpublishedAudit?: boolean }>;
     projects: ProjectRecord[];
     queries: ManagedQuery[];
-}
-
-class ManagedHttpError extends Error {
-    constructor(
-        readonly status: number,
-        message: string,
-    ) {
-        super(message);
-    }
-}
-
-const registrationFailures = {
-    instance_conflict: '相同节点已有活动实例',
-    binding_mismatch: '既有项目的工作副本目标不能变更',
-    configuration_required: '节点必须继续提供已登记的执行配置摘要',
-    project_busy: '项目有未决操作，不能更改执行配置',
-};
-const registrationFields = [
-    'registration',
-    'protocolVersion',
-    'instanceId',
-    'pluginVersion',
-    'dshVersion',
-    'platform',
-    'workspaces',
-    'workspace',
-    'workspaceId',
-    '重复 workspaceId',
-    'workspace.label',
-    'workspace.vcsType',
-    'workspace.target',
-    'workspace.executionConfigHash',
-    'workspace.supportsScheduledAudit',
-    'workspace.stageExecutors',
-];
-
-export class NodeRegistrationError extends Error {
-    readonly code:
-        | keyof typeof registrationFailures
-        | 'registration_rejected'
-        | 'workspace_rejected'
-        | 'registration_field_invalid';
-
-    constructor(
-        readonly status?: number,
-        rejection?: keyof typeof registrationFailures,
-        readonly protocolField?: string,
-    ) {
-        super(
-            protocolField
-                ? `无效协议字段：${protocolField}`
-                : rejection
-                  ? registrationFailures[rejection]
-                  : status
-                    ? '中央服务器拒绝注册节点'
-                    : '节点注册请求失败',
-        );
-        this.code =
-            rejection ??
-            (protocolField === 'workspace'
-                ? 'workspace_rejected'
-                : protocolField
-                  ? 'registration_field_invalid'
-                  : 'registration_rejected');
-    }
-}
-
-export function managedCenterUrl(value: string): URL {
-    const url = new URL(value.replace(/\/?$/, '/'));
-    if (url.username || url.password || url.search || url.hash) {
-        throw new Error('中央地址不能包含凭据、查询参数或片段');
-    }
-    if (
-        url.protocol !== 'https:' &&
-        !(url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname))
-    ) {
-        throw new Error('跨机器节点通信必须使用 HTTPS');
-    }
-    return url;
 }
 
 const MAX_OUTBOX_BATCHES_PER_FLUSH = 10;
@@ -769,140 +699,15 @@ export class ManagedNode {
         this.options.journal.emit(command.commandId, 'progress');
         const promise = Promise.resolve()
             .then(async () => {
-                let result: ManagedResult;
-                try {
-                    if (controller.signal.aborted) {
-                        result = {
-                            outcome: {
-                                status: 'ABORTED',
-                                reason:
-                                    command.operation === 'approve' ? 'COMMIT_FAILED' : 'CANCELLED',
-                                message: '执行前已取消，没有产生副作用',
-                                ...(command.operation === 'audit-self-test'
-                                    ? { step: 'coordinator' }
-                                    : {}),
-                            },
-                            delivery: { state: 'not_required' },
-                        };
-                    } else {
-                        const LOG_BATCH_MAX = 100;
-                        const LOG_FLUSH_MS = 250;
-                        let pendingLogs: string[] = [];
-                        let logFlushTimer: ReturnType<typeof setTimeout> | null = null;
-                        let finished = false;
-                        const flushPendingLogs = (allowFinal = false) => {
-                            if (logFlushTimer) {
-                                clearTimeout(logFlushTimer);
-                                logFlushTimer = null;
-                            }
-                            if (finished && !allowFinal) return;
-                            if (pendingLogs.length === 0) return;
-                            const batch = pendingLogs;
-                            pendingLogs = [];
-                            for (let i = 0; i < batch.length; i += LOG_BATCH_MAX) {
-                                this.options.journal.emit(
-                                    command.commandId,
-                                    'progress',
-                                    batch.slice(i, i + LOG_BATCH_MAX),
-                                );
-                            }
-                        };
-                        try {
-                            result = await this.options.execute(
-                                command,
-                                controller.signal,
-                                (line, stageMeta) => {
-                                    if (finished) return;
-                                    if (stageMeta) {
-                                        flushPendingLogs();
-                                        this.options.journal.emit(
-                                            command.commandId,
-                                            'progress',
-                                            line ? [line] : undefined,
-                                            undefined,
-                                            undefined,
-                                            stageMeta,
-                                        );
-                                        return;
-                                    }
-                                    if (line) {
-                                        pendingLogs.push(line);
-                                        if (pendingLogs.length >= LOG_BATCH_MAX) {
-                                            flushPendingLogs();
-                                        } else if (!logFlushTimer) {
-                                            logFlushTimer = setTimeout(
-                                                () => flushPendingLogs(),
-                                                LOG_FLUSH_MS,
-                                            );
-                                            logFlushTimer.unref?.();
-                                        }
-                                        return;
-                                    }
-                                    flushPendingLogs();
-                                    this.options.journal.emit(command.commandId, 'progress');
-                                },
-                                project,
-                                async (line) => {
-                                    if (finished) return;
-                                    flushPendingLogs();
-                                    this.options.journal.checkpoint(command.commandId, {
-                                        ...this.options.journal.recoveryData(command.commandId),
-                                        timeoutStopping: true,
-                                    });
-                                    const { sequence } = this.options.journal.emit(
-                                        command.commandId,
-                                        'progress',
-                                        [line],
-                                        undefined,
-                                        true,
-                                    );
-                                    while (
-                                        this.options.journal.hasPendingEvent(
-                                            command.commandId,
-                                            sequence,
-                                        )
-                                    ) {
-                                        this.shutdown.signal.throwIfAborted();
-                                        await new Promise((resolve) => setTimeout(resolve, 100));
-                                    }
-                                },
-                                this.shutdown.signal,
-                            );
-                        } finally {
-                            finished = true;
-                            flushPendingLogs(true);
-                        }
-                    }
-                } catch (error) {
-                    if (this.shutdown.signal.aborted && error === this.shutdown.signal.reason) {
-                        return;
-                    }
-                    result =
-                        command.operation === 'audit-self-test'
-                            ? {
-                                  outcome: {
-                                      status: 'ABORTED',
-                                      reason: 'SELF_TEST_FAILED',
-                                      step:
-                                          this.options.journal.recoveryData(command.commandId)
-                                              ?.step ?? 'workspace',
-                                      message:
-                                          error instanceof Error ? error.message : '自检执行器异常',
-                                  },
-                                  delivery: { state: 'not_required' },
-                              }
-                            : {
-                                  outcome: {
-                                      status: 'RECOVERY_REQUIRED',
-                                      reason: 'EXECUTION_EXCEPTION',
-                                      detail:
-                                          error instanceof Error
-                                              ? error.message
-                                              : '执行器异常，需要核验现场',
-                                  },
-                                  delivery: { state: 'unknown' },
-                              };
-                }
+                const result = await runManagedCommand({
+                    command,
+                    project,
+                    signal: controller.signal,
+                    shutdownSignal: this.shutdown.signal,
+                    journal: this.options.journal,
+                    execute: this.options.execute,
+                });
+                if (!result) return;
                 this.options.journal.emit(command.commandId, 'result', undefined, result);
                 this.lastSync.delete(command.projectId);
                 this.snapshotErrors.delete(command.projectId);

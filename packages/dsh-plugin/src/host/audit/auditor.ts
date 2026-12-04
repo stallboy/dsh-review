@@ -22,7 +22,7 @@ import type { SharedCandidateSource } from '../store/shared-facts.js';
 import type { VcsAdapter } from '../vcs/index.js';
 import { AUDIT_TIMEOUT_MS, type AuditLeaseRecord } from './lifecycle.js';
 import type { AuditStage } from './prompts.js';
-import type { StageSeal } from './stage-artifacts.js';
+import type { StageSeal } from '../store/stage-artifacts.js';
 import { openAuditStageChannel } from './stage-channel.js';
 import type { AuditExecutor, ExecuteAuditStage, StageRunRequest } from './stage-runner.js';
 import { AuditStageSession } from './stage-session.js';

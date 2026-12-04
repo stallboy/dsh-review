@@ -4,7 +4,7 @@
  */
 
 import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
-import { ApiError } from '../domain/types.js';
+import { ApiError } from './errors.js';
 
 const BODY_LIMIT = 2 * 1024 * 1024;
 const INTERNAL_BODY = Symbol('internal-body');

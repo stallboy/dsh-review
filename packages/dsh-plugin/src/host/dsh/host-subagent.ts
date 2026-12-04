@@ -13,7 +13,7 @@ import {
 } from '../audit/stage-runner.js';
 import { debugLog } from '../runtime/debug-log.js';
 import { describeSessionError, resolveMatchingWorkspace } from './host-services.js';
-import { parseJsonPayload } from './stream.js';
+import { parseJsonPayload } from '../runtime/stream.js';
 import type {
     AuditSessionHost,
     DshSessionController,

@@ -7,7 +7,7 @@ import { lstat, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { ManagedCommand, ManagedResult, ProjectRecord } from '@dsh-review/protocol';
 import type { Runtime } from '../host/api/context.js';
-import { readSvnAuditUrl } from '../host/audit/stage-artifacts.js';
+import { readSvnAuditUrl } from '../host/store/stage-artifacts.js';
 import { sameRepoRoot } from '../host/store/recovery-store.js';
 import { scheduledReviewDataStatus } from '../host/vcs/scheduled-vcs.js';
 import type { ManagedJournal } from './managed-journal.js';

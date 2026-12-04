@@ -20,7 +20,7 @@ import { parseReviewMarkdown } from '../store/frontmatter.js';
 import { ReviewStore } from '../store/index.js';
 import { createVcs, type VcsAdapter } from '../vcs/index.js';
 import { openProductionAuditStageChannel, type ProductionAuditStageChannel } from './auditor.js';
-import type { StageSeal } from './stage-artifacts.js';
+import type { StageSeal } from '../store/stage-artifacts.js';
 import {
     executeAuditCli,
     normalizeExecutorName,

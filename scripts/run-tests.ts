@@ -240,6 +240,77 @@ function defaultConcurrency(fileCount: number): number {
     return Math.min(cap, Math.max(1, fileCount));
 }
 
+export const MAX_DEPLOY_CONCURRENCY = 2;
+
+export interface ExecutionPhase {
+    label: 'main' | 'deploy';
+    files: string[];
+    concurrency: number;
+}
+
+export function resolveDeployConcurrencyCap(
+    envValue = process.env.DSH_TEST_DEPLOY_CONCURRENCY,
+): number {
+    const parsed = Number.parseInt(envValue ?? '', 10);
+    if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    return MAX_DEPLOY_CONCURRENCY;
+}
+
+/**
+ * 在不调高 Windows 总并发度的前提下，为包含 `npm ci/install` 重磁盘 I/O 的 `deploy` 套件提供独立并发上限（默认 ≤ 2）：
+ * - 纯非 deploy 文件：单阶段按 `baseConcurrency` 运行；
+ * - 纯 deploy 文件：单阶段按 `Math.min(baseConcurrency, deployCap)` 运行（若显式传入 `--concurrency` 则尊重用户指定）；
+ * - 混合套件（如 `all`）：拆为 `main` 与 `deploy` 两阶段顺序执行，避免多个 `npm install` 与大量 git/svn 仓库测试并发争抢 NTFS I/O 触发超时。
+ */
+export function resolveExecutionPhases(
+    files: readonly string[],
+    baseConcurrency: number,
+    options?: {
+        explicitConcurrency?: boolean;
+        deployCap?: number;
+    },
+): ExecutionPhase[] {
+    const deployFiles = files.filter((file) => isDeployTestFile(file));
+    const nonDeployFiles = files.filter((file) => !isDeployTestFile(file));
+    const deployCap = Math.max(1, options?.deployCap ?? resolveDeployConcurrencyCap());
+    const effectiveDeployConcurrency = options?.explicitConcurrency
+        ? Math.min(baseConcurrency, deployFiles.length)
+        : Math.min(baseConcurrency, deployCap, deployFiles.length);
+
+    if (deployFiles.length === 0) {
+        return nonDeployFiles.length > 0
+            ? [
+                  {
+                      label: 'main',
+                      files: nonDeployFiles,
+                      concurrency: Math.min(baseConcurrency, nonDeployFiles.length),
+                  },
+              ]
+            : [];
+    }
+    if (nonDeployFiles.length === 0) {
+        return [
+            {
+                label: 'deploy',
+                files: deployFiles,
+                concurrency: effectiveDeployConcurrency,
+            },
+        ];
+    }
+    return [
+        {
+            label: 'main',
+            files: nonDeployFiles,
+            concurrency: Math.min(baseConcurrency, nonDeployFiles.length),
+        },
+        {
+            label: 'deploy',
+            files: deployFiles,
+            concurrency: effectiveDeployConcurrency,
+        },
+    ];
+}
+
 function defaultInnerConcurrency(fileCount: number): number {
     const envValue = Number.parseInt(process.env.DSH_TEST_INNER_CONCURRENCY ?? '', 10);
     if (Number.isInteger(envValue) && envValue > 0) return envValue;
@@ -471,12 +542,16 @@ async function main(): Promise<void> {
         }
     }
 
-    const concurrency =
+    const hasExplicitConcurrency =
         parsed.concurrency !== null &&
         Number.isInteger(parsed.concurrency) &&
-        parsed.concurrency > 0
-            ? Math.min(parsed.concurrency, files.length)
-            : defaultConcurrency(files.length);
+        parsed.concurrency > 0;
+    const concurrency = hasExplicitConcurrency
+        ? Math.min(parsed.concurrency as number, files.length)
+        : defaultConcurrency(files.length);
+    const phases = resolveExecutionPhases(files, concurrency, {
+        explicitConcurrency: hasExplicitConcurrency,
+    });
 
     const runRoot = await mkdtemp(path.join(os.tmpdir(), 'dsh-test-run-'));
     const prevRunRoot = process.env.DSH_TEST_RUN_ROOT;
@@ -499,27 +574,6 @@ async function main(): Promise<void> {
     const fileDurations = new Map<string, number>();
 
     try {
-        const deployTests = files.filter((file) => isDeployTestFile(file));
-        if (deployTests.length >= 2) {
-            const packDir = path.join(runRoot, 'prebuilt-packs');
-            await mkdir(packDir, { recursive: true });
-            const prepackStart = Date.now();
-            await prebuildDeployArchives(packDir);
-            prepackMs = Date.now() - prepackStart;
-            process.env.DSH_TEST_PACK_DIR = packDir;
-        }
-
-        const stream = run({
-            files,
-            concurrency,
-            isolation: 'process',
-            execArgv: ['--import', SETUP_HOOK],
-            signal: controller.signal,
-            ...(parsed.timeout !== null && Number.isInteger(parsed.timeout) && parsed.timeout > 0
-                ? { timeout: parsed.timeout }
-                : {}),
-        });
-
         const recordTiming = (event: {
             file?: string;
             nesting?: number;
@@ -532,23 +586,48 @@ async function main(): Promise<void> {
             fileDurations.set(key, (fileDurations.get(key) ?? 0) + duration);
         };
 
-        stream.on('test:fail', (event) => {
-            failed = true;
-            recordTiming(event);
-        });
-        stream.on('test:pass', (event) => {
-            totalTests += 1;
-            recordTiming(event);
-        });
+        for (const phase of phases) {
+            if (controller.signal.aborted) break;
+            if (phase.label === 'deploy' && phase.files.length >= 2) {
+                const packDir = path.join(runRoot, 'prebuilt-packs');
+                await mkdir(packDir, { recursive: true });
+                const prepackStart = Date.now();
+                await prebuildDeployArchives(packDir);
+                prepackMs = Date.now() - prepackStart;
+                process.env.DSH_TEST_PACK_DIR = packDir;
+            }
 
-        const formatted = stream.compose(resolveReporter(parsed.reporter));
-        formatted.pipe(process.stdout);
+            const stream = run({
+                files: phase.files,
+                concurrency: phase.concurrency,
+                isolation: 'process',
+                execArgv: ['--import', SETUP_HOOK],
+                signal: controller.signal,
+                ...(parsed.timeout !== null &&
+                Number.isInteger(parsed.timeout) &&
+                parsed.timeout > 0
+                    ? { timeout: parsed.timeout }
+                    : {}),
+            });
 
-        await new Promise<void>((resolve, reject) => {
-            formatted.once('end', () => resolve());
-            formatted.once('error', reject);
-            stream.once('error', reject);
-        });
+            stream.on('test:fail', (event) => {
+                failed = true;
+                recordTiming(event);
+            });
+            stream.on('test:pass', (event) => {
+                totalTests += 1;
+                recordTiming(event);
+            });
+
+            const formatted = stream.compose(resolveReporter(parsed.reporter));
+            formatted.pipe(process.stdout, { end: false });
+
+            await new Promise<void>((resolve, reject) => {
+                formatted.once('end', () => resolve());
+                formatted.once('error', reject);
+                stream.once('error', reject);
+            });
+        }
 
         const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
         if (files.length >= 4) {
@@ -556,8 +635,12 @@ async function main(): Promise<void> {
                 .sort((left, right) => right[1] - left[1])
                 .slice(0, 10);
             const prepackNote = prepackMs > 0 ? `, prepack=${(prepackMs / 1000).toFixed(1)}s` : '';
+            const phaseNote =
+                phases.length > 1
+                    ? `, phases=${phases.map((p) => `${p.label}:${String(p.concurrency)}`).join('+')}`
+                    : '';
             console.error(
-                `\n[run-tests] suite=${parsed.suite}, files=${String(files.length)}, concurrency=${String(concurrency)}, inner=${process.env.DSH_TEST_INNER_CONCURRENCY ?? '1'}, elapsed=${elapsedSec}s${prepackNote}`,
+                `\n[run-tests] suite=${parsed.suite}, files=${String(files.length)}, concurrency=${String(concurrency)}${phaseNote}, inner=${process.env.DSH_TEST_INNER_CONCURRENCY ?? '1'}, elapsed=${elapsedSec}s${prepackNote}`,
             );
             if (topSlow.length > 0) {
                 console.error(
