@@ -187,7 +187,7 @@ export async function detectSvnSneakyCommit(params: {
                     (item) =>
                         item.action === 'D' &&
                         !existsSync(path.join(vcs.root, item.path)) &&
-                        (!localDirtySet || !localDirtySet.has(item.path)),
+                        !localDirtySet?.has(item.path),
                 );
             if (sneaky) {
                 return {

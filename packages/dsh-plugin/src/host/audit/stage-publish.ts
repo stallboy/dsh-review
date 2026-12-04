@@ -113,7 +113,7 @@ export async function buildRecoveryPublicationPayload(
             summary: record.reason,
             rootCause: record.reason,
             repairPlan: hasProposals
-                ? proposals[0]!.proposal.summary || record.reason
+                ? proposals[0]?.proposal.summary || record.reason
                 : `本轮审查因节点中断由持久化核验状态收缩交付；请根据复核证据处理：${record.reason}`,
         });
     }
@@ -189,7 +189,7 @@ export async function publishAuditPayload(params: {
         const item = asObj(rawItem, 'findings[]');
         const subjectId = typeof item['subjectId'] === 'string' ? item['subjectId'].trim() : '';
         const verified = state.verified.get(subjectId);
-        if (!verified || verified.verdict !== 'confirmed') {
+        if (verified?.verdict !== 'confirmed') {
             throw new Error(`发布发现 ${subjectId} 未通过独立复核 confirmed`);
         }
 

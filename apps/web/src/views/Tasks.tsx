@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { canClearRecoveryResult } from '@dsh-review/protocol';
 import {
-    approvalStageLabel,
-    approvalStageStatusLabel,
-    canClearRecoveryResult,
-} from '@dsh-review/protocol';
-import { command, request, type CommandRecord } from '../api.js';
-import s from '../App.module.css';
+    command,
+    encodePathSegment,
+    request,
+    type CommandRecord,
+    type TaskLogsResponse,
+} from '../api.js';
 import {
     Badge,
     Empty,
@@ -17,14 +18,8 @@ import {
     Panel,
     time,
 } from '../components/Common.js';
-
-interface TaskLogsResponse {
-    log: string[];
-    logOffset: number;
-    totalLogLines: number;
-    earliestLogOffset: number;
-    logResetRequired: boolean;
-}
+import { ApprovalStageBar } from '../components/SharedControls.js';
+import s from '../styles/Common.module.css';
 
 export function Tasks() {
     const location = useLocation();
@@ -36,11 +31,18 @@ export function Tasks() {
     const [confirmStopped, setConfirmStopped] = useState(false);
     const [discardUnpublishedAudit, setDiscardUnpublishedAudit] = useState(false);
 
+    useEffect(() => {
+        if (linkedId) setSelectedId('');
+    }, [linkedId]);
+
     const tasks = useQuery({
         queryKey: ['tasks', projectId],
-        queryFn: () =>
+        queryFn: ({ signal }) =>
             request<{ tasks: CommandRecord[] }>(
-                `/tasks${projectId ? `?projectId=${projectId}` : ''}`,
+                `/tasks${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ''}`,
+                'GET',
+                undefined,
+                signal,
             ),
         refetchInterval: 2000,
     });
@@ -48,15 +50,20 @@ export function Tasks() {
     const fromList = tasks.data?.tasks.find((task) => task.commandId === targetId);
     const linkedTask = useQuery({
         queryKey: ['tasks', 'command', targetId],
-        queryFn: () =>
-            request<{ command: CommandRecord }>(`/commands/${encodeURIComponent(targetId)}`),
+        queryFn: ({ signal }) =>
+            request<{ command: CommandRecord }>(
+                `/commands/${encodePathSegment(targetId)}`,
+                'GET',
+                undefined,
+                signal,
+            ),
         enabled: Boolean(targetId && !fromList && tasks.isSuccess),
         refetchInterval: 2000,
     });
     const selected = targetId ? (fromList ?? linkedTask.data?.command) : tasks.data?.tasks[0];
     const selectedCommandId = selected?.commandId ?? '';
 
-    // 按 SPEC §6.2 绝对偏移增量拉取日志；切换任务或收到 logResetRequired 时全量替换本地缓冲。
+    // 按绝对偏移增量拉取日志；切换任务或收到 logResetRequired 时全量替换本地缓冲，并用 AbortController 取消离场请求。
     const [logLines, setLogLines] = useState<string[]>([]);
     const [logError, setLogError] = useState<unknown>(null);
     const logOffsetRef = useRef<number | null>(null);
@@ -76,6 +83,7 @@ export function Tasks() {
         if (!selectedCommandId) return;
         let active = true;
         let inFlight = false;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
         const poll = async () => {
             if (inFlight) return;
             inFlight = true;
@@ -83,7 +91,10 @@ export function Tasks() {
                 const since = logOffsetRef.current;
                 const query = since === null ? '' : `?since=${String(since)}`;
                 const data = await request<TaskLogsResponse>(
-                    `/tasks/${encodeURIComponent(selectedCommandId)}/logs${query}`,
+                    `/tasks/${encodePathSegment(selectedCommandId)}/logs${query}`,
+                    'GET',
+                    undefined,
+                    controller?.signal,
                 );
                 if (!active || logCommandRef.current !== selectedCommandId) return;
                 if (since === null || data.logResetRequired) {
@@ -97,31 +108,41 @@ export function Tasks() {
                 logOffsetRef.current = data.logOffset;
                 setLogError(null);
             } catch (err) {
-                if (active && logCommandRef.current === selectedCommandId) setLogError(err);
+                if (
+                    active &&
+                    logCommandRef.current === selectedCommandId &&
+                    !(err instanceof DOMException && err.name === 'AbortError')
+                ) {
+                    setLogError(err);
+                }
             } finally {
                 inFlight = false;
             }
         };
         void poll();
-        if (selectedState === 'completed')
+        if (selectedState === 'completed') {
             return () => {
                 active = false;
+                controller?.abort();
             };
+        }
         const timer = setInterval(() => {
             void poll();
         }, 2000);
         return () => {
             active = false;
             clearInterval(timer);
+            controller?.abort();
         };
     }, [selectedCommandId, selectedState]);
 
     const control = useMutation({
-        mutationFn: (operation: string) =>
-            operation === 'recovery-clear'
-                ? command(selected!.projectId, 'recovery-clear', { confirmWorkspaceChecked: true })
+        mutationFn: (operation: string) => {
+            if (!selected) throw new Error('未选择目标任务');
+            return operation === 'recovery-clear'
+                ? command(selected.projectId, 'recovery-clear', { confirmWorkspaceChecked: true })
                 : request(
-                      `/commands/${selected!.commandId}/${operation}`,
+                      `/commands/${encodePathSegment(selected.commandId)}/${encodePathSegment(operation)}`,
                       'POST',
                       operation === 'recover'
                           ? {
@@ -131,7 +152,8 @@ export function Tasks() {
                                     : {}),
                             }
                           : {},
-                  ),
+                  );
+        },
         onSuccess: () => {
             setConfirmStopped(false);
             setDiscardUnpublishedAudit(false);
@@ -163,6 +185,7 @@ export function Tasks() {
                     <div className={s.stack}>
                         {tasks.data?.tasks.map((task) => (
                             <button
+                                type="button"
                                 className={`${s.reportRow} ${selected?.commandId === task.commandId ? s.selected : ''}`}
                                 key={task.commandId}
                                 onClick={() => {
@@ -203,76 +226,7 @@ export function Tasks() {
                                     </>
                                 )}
                             </div>
-                            {selected.stages && selected.stages.length > 0 ? (
-                                (() => {
-                                    // 中央模式含 deliver 阶段时与 commit 合并展示为第 6 步“原子提交与远端交付”，保持 6 步视图对齐 SPEC §5.7 / §6.5。
-                                    const deliverEntry = selected.stages.find(
-                                        (entry) => entry.stage === 'deliver',
-                                    );
-                                    const visibleStages = selected.stages
-                                        .filter((entry) => entry.stage !== 'deliver')
-                                        .map((entry) => {
-                                            if (entry.stage !== 'commit' || !deliverEntry) {
-                                                return {
-                                                    key: entry.stage,
-                                                    title: approvalStageLabel(entry.stage),
-                                                    status: entry.status,
-                                                    detail: entry.detail,
-                                                };
-                                            }
-                                            const combinedStatus =
-                                                entry.status === 'failed' ||
-                                                deliverEntry.status === 'failed'
-                                                    ? 'failed'
-                                                    : entry.status === 'running' ||
-                                                        deliverEntry.status === 'running'
-                                                      ? 'running'
-                                                      : deliverEntry.status === 'completed'
-                                                        ? 'completed'
-                                                        : entry.status;
-                                            return {
-                                                key: 'commit-deliver',
-                                                title: '原子提交与远端交付',
-                                                status: combinedStatus,
-                                                detail: deliverEntry.detail ?? entry.detail,
-                                            };
-                                        });
-                                    return (
-                                        <div className={s.stageBar} aria-label="审批执行阶段进度">
-                                            {visibleStages.map((entry, idx) => (
-                                                <div
-                                                    key={entry.key}
-                                                    className={`${s.stageItem} ${
-                                                        entry.status === 'running'
-                                                            ? s.stageRunning
-                                                            : entry.status === 'completed'
-                                                              ? s.stageCompleted
-                                                              : entry.status === 'failed'
-                                                                ? s.stageFailed
-                                                                : entry.status === 'skipped'
-                                                                  ? s.stageSkipped
-                                                                  : ''
-                                                    }`}
-                                                >
-                                                    <b>
-                                                        {idx + 1}. {entry.title}
-                                                    </b>
-                                                    <small>
-                                                        {approvalStageStatusLabel(entry.status)}
-                                                        {entry.detail ? ` · ${entry.detail}` : ''}
-                                                    </small>
-                                                </div>
-                                            ))}
-                                        </div>
-                                    );
-                                })()
-                            ) : selected.stage ? (
-                                <div className={s.actions}>
-                                    <span className={`${s.badge} ${s.executing}`}>
-                                        当前阶段：{approvalStageLabel(selected.stage)}
-                                    </span>
-                                </div>
-                            ) : null}
+                            <ApprovalStageBar stage={selected.stage} stages={selected.stages} />
                             {selected.scheduledAudit && (
                                 <p>
                                     定时触发 · 计划开始 {time(selected.scheduledAudit.scheduledAt)}{' '}
@@ -303,6 +257,7 @@ export function Tasks() {
                             {selected.state !== 'completed' &&
                                 selected.state !== 'recovery_required' && (
                                     <button
+                                        type="button"
                                         disabled={control.isPending || selected.cancelRequested}
                                         onClick={() => control.mutate('cancel')}
                                     >
@@ -344,6 +299,7 @@ export function Tasks() {
                                     )}
                                     <div className={s.actions}>
                                         <button
+                                            type="button"
                                             className={s.primary}
                                             disabled={!confirmStopped || control.isPending}
                                             onClick={() => control.mutate('recover')}
@@ -356,6 +312,7 @@ export function Tasks() {
                                         </button>
                                         {canClearRecoveryResult(selected.result) && (
                                             <button
+                                                type="button"
                                                 disabled={!confirmStopped || control.isPending}
                                                 onClick={() => control.mutate('recovery-clear')}
                                             >

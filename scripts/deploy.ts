@@ -289,7 +289,9 @@ async function sourcePackage(
             return {
                 archive: canonical(values.package),
                 launcherRoot: scriptRoot,
-                cleanup: async () => {},
+                cleanup: async () => {
+                    return;
+                },
             };
         console.log('正在安装构建依赖并构建部署包…');
         npm(['ci', '--no-audit', '--no-fund', '--cache', '.npm-cache'], source);

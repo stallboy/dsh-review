@@ -269,7 +269,7 @@ export function parseStagedIndex(output: string): Map<string, { mode: string; ha
     for (const record of output.split('\0')) {
         if (!record) continue;
         const match = /^(\d{6}) ([0-9a-f]+) (\d)\t(.+)$/s.exec(record);
-        if (!match || match[3] !== '0') continue;
+        if (match?.[3] !== '0') continue;
         const [, mode = '', hash = '', , file = ''] = match;
         if (file) entries.set(file, { mode, hash });
     }

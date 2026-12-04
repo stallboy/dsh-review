@@ -152,20 +152,24 @@ export function createConnectionFeedback(React: ReactLike) {
                                     )
                                   : null,
                               status?.phase === 'ready' && blocker.projectId
-                                  ? h(
-                                        'button',
-                                        {
-                                            className: 'dcr-btn',
-                                            disabled: controlsLocked,
-                                            onClick: () =>
-                                                onOpenBlocker(
-                                                    status.centralId,
-                                                    blocker.projectId!,
-                                                    blocker.commandId,
-                                                ),
-                                        },
-                                        '查看原任务',
-                                    )
+                                  ? (() => {
+                                        const blockerProjectId = blocker.projectId;
+                                        return h(
+                                            'button',
+                                            {
+                                                type: 'button',
+                                                className: 'dcr-btn',
+                                                disabled: controlsLocked,
+                                                onClick: () =>
+                                                    onOpenBlocker(
+                                                        status.centralId,
+                                                        blockerProjectId,
+                                                        blocker.commandId,
+                                                    ),
+                                            },
+                                            '查看原任务',
+                                        );
+                                    })()
                                   : null,
                           ),
                       ),
@@ -188,7 +192,11 @@ export function createConnectionFeedback(React: ReactLike) {
                   h(
                       'div',
                       { className: 'dcr-connection-actions' },
-                      h('button', { className: 'dcr-btn', onClick: onCopy }, '复制诊断'),
+                      h(
+                          'button',
+                          { type: 'button', className: 'dcr-btn', onClick: onCopy },
+                          '复制诊断',
+                      ),
                       h('span', { role: 'status' }, copyNotice),
                   ),
               )

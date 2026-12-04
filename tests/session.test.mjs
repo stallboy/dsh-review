@@ -205,7 +205,7 @@ test('审查不继承所有者完整权限预设，按 SPEC 软引导 + Host 强
                     inherited.push('current');
                     return session === ownerSession ? 'danger-full-access' : 'workspace-write';
                 },
-                set(session, name) {
+                set(_session, name) {
                     inherited.push(`set:${name}`);
                 },
             },

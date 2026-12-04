@@ -369,7 +369,7 @@ export function applyIssueDecision(
                     `当前状态 ${meta.status}${meta.verification ? ` (${meta.verification})` : ''} 不允许执行 human_takeover`,
                 );
             }
-            if (isTakeoverAwaiting && (!request.reason || !request.reason.trim())) {
+            if (isTakeoverAwaiting && !request.reason?.trim()) {
                 throw new ApiError(
                     422,
                     'bad_request',

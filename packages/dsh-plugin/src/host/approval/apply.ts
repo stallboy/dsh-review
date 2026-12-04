@@ -466,8 +466,9 @@ export async function runProgrammaticApply(params: {
 
     emitStage('apply', 'completed', '合并产生冲突，转入冲突解决');
     emitStage('agent_assist', 'running');
-    const preShadowGitHead = merged.svnShadowHandle
-        ? await merged.svnShadowHandle.getHead().catch(() => null)
+    const svnShadowHandle = merged.svnShadowHandle;
+    const preShadowGitHead = svnShadowHandle
+        ? await svnShadowHandle.getHead().catch(() => null)
         : null;
     const assist = await runModeCAssist({
         ctx,
@@ -475,10 +476,10 @@ export async function runProgrammaticApply(params: {
         conflictPaths: merged.conflictPaths,
         preShadowGitHead,
         ...(merged.patchRestore ? { patchRestore: merged.patchRestore } : {}),
-        ...(merged.svnShadowHandle
+        ...(svnShadowHandle
             ? {
-                  getShadowGitHead: () => merged.svnShadowHandle!.getHead(),
-                  clearSvnShadowMerge: () => merged.svnShadowHandle!.clearMergeState(),
+                  getShadowGitHead: () => svnShadowHandle.getHead(),
+                  clearSvnShadowMerge: () => svnShadowHandle.clearMergeState(),
               }
             : {}),
     });

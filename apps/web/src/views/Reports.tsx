@@ -2,8 +2,14 @@ import { useEffect } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { entityId } from '@dsh-review/protocol';
-import { ApiError, detail, request, type CommandRecord } from '../api.js';
-import s from '../App.module.css';
+import {
+    ApiError,
+    detail,
+    encodePathSegment,
+    request,
+    type AuditReportDetail,
+    type CommandRecord,
+} from '../api.js';
 import {
     Badge,
     candidateUrl,
@@ -14,17 +20,7 @@ import {
     time,
     useProjects,
 } from '../components/Common.js';
-
-interface AuditReportDetail {
-    body: string;
-    meta: {
-        auditId: string;
-        scope: string;
-        baseRevision: string;
-        trigger: string;
-        issues: string[];
-    };
-}
+import s from '../styles/Common.module.css';
 
 const SNAPSHOT_SYNC_POLL_MS = 1500;
 const SNAPSHOT_SYNC_MAX_TICKS = 5;
@@ -34,7 +30,8 @@ export function Reports() {
     const projects = useProjects();
     const auditTasks = useQuery({
         queryKey: ['tasks', 'audit-attempts'],
-        queryFn: () => request<{ tasks: CommandRecord[] }>('/tasks'),
+        queryFn: ({ signal }) =>
+            request<{ tasks: CommandRecord[] }>('/tasks', 'GET', undefined, signal),
         refetchInterval: 5000,
     });
     const [params, setParams] = useSearchParams();
@@ -56,6 +53,7 @@ export function Reports() {
     );
     const vcsSnapshot = selectedProject?.vcsSnapshot ?? null;
     const queue = selectedProject?.snapshot?.queue;
+
     // AC-CENTRAL-05：审查报告查询键绑定当前项目 vcsSnapshot，同报告随快照推进刷新时保留已加载内容避免界面闪烁。
     const report = useQuery({
         queryKey: ['report', projectId, auditId, vcsSnapshot],
@@ -83,8 +81,9 @@ export function Reports() {
     const isSnapshotMoved =
         report.error instanceof ApiError && report.error.code === 'snapshot_moved';
 
+    const snapshotRefreshKey = `${projectId}:${auditId}:${vcsSnapshot ?? ''}`;
     useEffect(() => {
-        if (!isSnapshotMoved) return;
+        if (!isSnapshotMoved || !snapshotRefreshKey) return;
         // AC-CENTRAL-05：遇到 snapshot_moved 时立即并短周期刷新项目快照，待新 vcsSnapshot 到达后由 queryKey 自动重拉。
         void queryClient.invalidateQueries({ queryKey: ['projects'] });
         let ticks = 0;
@@ -94,7 +93,7 @@ export function Reports() {
             if (ticks >= SNAPSHOT_SYNC_MAX_TICKS) clearInterval(timer);
         }, SNAPSHOT_SYNC_POLL_MS);
         return () => clearInterval(timer);
-    }, [isSnapshotMoved, queryClient, projectId, auditId, vcsSnapshot]);
+    }, [isSnapshotMoved, queryClient, snapshotRefreshKey]);
 
     return (
         <>
@@ -112,6 +111,7 @@ export function Reports() {
                                     view.project.projectId === projectId && id === auditId;
                                 return (
                                     <button
+                                        type="button"
                                         key={`${view.project.projectId}/${id}`}
                                         className={
                                             selected ? `${s.reportRow} ${s.selected}` : s.reportRow
@@ -188,6 +188,7 @@ export function Reports() {
                             <Empty>仓库版本已更新，正在同步最新快照并重新读取报告…</Empty>
                             <div>
                                 <button
+                                    type="button"
                                     onClick={() => {
                                         void queryClient.invalidateQueries({
                                             queryKey: ['projects'],
@@ -201,6 +202,7 @@ export function Reports() {
                         </div>
                     ) : (
                         <button
+                            type="button"
                             onClick={() => {
                                 void queryClient.invalidateQueries({ queryKey: ['projects'] });
                                 void report.refetch();
@@ -222,7 +224,7 @@ export function Reports() {
                                 <Link
                                     key={task.commandId}
                                     className={s.reportRow}
-                                    to={`/tasks?projectId=${encodeURIComponent(task.projectId)}&commandId=${encodeURIComponent(task.commandId)}`}
+                                    to={`/tasks?projectId=${encodePathSegment(task.projectId)}&commandId=${encodeURIComponent(task.commandId)}`}
                                 >
                                     <span>
                                         <b>

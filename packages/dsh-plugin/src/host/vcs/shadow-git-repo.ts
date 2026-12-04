@@ -225,7 +225,7 @@ export async function checkShadowVolumeGuardrails(
     for (const rel of files) {
         const abs = path.join(svnRoot, rel);
         const st = await lstat(abs).catch(() => null);
-        if (!st || !st.isFile() || st.isSymbolicLink()) continue;
+        if (!st?.isFile() || st.isSymbolicLink()) continue;
         if (st.size > config.maxFileBytes) {
             return {
                 ok: false,

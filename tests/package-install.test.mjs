@@ -149,7 +149,7 @@ describe('独立包离线安装验证', { concurrency: testConcurrency(2) }, () 
             assert.equal((await app.inject('/health')).json().service, 'dsh-review-central');
             const page = await app.inject('/');
             assert.equal(page.statusCode, 200);
-            const asset = /src="([^\"]+\.js)"/.exec(page.body)?.[1];
+            const asset = /src="([^"]+\\.js)"/.exec(page.body)?.[1];
             assert.ok(asset);
             assert.equal((await app.inject(asset)).statusCode, 200);
             assert.equal((await app.inject('/projects/test')).statusCode, 200);

@@ -1,25 +1,29 @@
 import { Link } from 'react-router-dom';
 import { issueKindLabel } from '@dsh-review/protocol';
 import type { QueueItem } from '../api.js';
-import s from '../App.module.css';
+import cand from '../styles/Candidate.module.css';
+import s from '../styles/Common.module.css';
 import { Badge, candidateUrl, Empty } from './Common.js';
 
 export function CandidateList({ items, loading }: { items: QueueItem[]; loading?: boolean }) {
     if (!items.length) return <Empty>{loading ? '正在加载问题…' : '当前没有匹配的问题。'}</Empty>;
 
     return (
-        <div className={s.candidateList}>
+        <div className={cand.candidateList}>
             {items.map((item) => (
-                <div className={s.candidateRow} key={`${item.projectId}/${item.id}`}>
+                <div className={cand.candidateRow} key={`${item.projectId}/${item.id}`}>
                     <div className={s.grow}>
                         {item.localOnly ? (
                             <b>{item.title}</b>
                         ) : (
-                            <Link className={s.rowTitle} to={candidateUrl(item.projectId, item.id)}>
+                            <Link
+                                className={cand.rowTitle}
+                                to={candidateUrl(item.projectId, item.id)}
+                            >
                                 {item.title || item.id}
                             </Link>
                         )}
-                        <div className={s.rowMeta}>
+                        <div className={cand.rowMeta}>
                             <span>{item.projectName}</span>
                             <span>{item.priority}</span>
                             <span>{issueKindLabel(item.issueKind)}</span>
@@ -46,7 +50,7 @@ export function CandidateList({ items, loading }: { items: QueueItem[]; loading?
                             )}
                         </div>
                         {item.options.length > 0 && (
-                            <div className={s.rowMeta} style={{ marginTop: 6 }}>
+                            <div className={`${cand.rowMeta} ${s.mtSm}`}>
                                 {item.options.map((opt) => (
                                     <span key={opt.id}>
                                         {opt.id}#{opt.currentPatch} (+{opt.patchStats.additions}/−
@@ -62,7 +66,7 @@ export function CandidateList({ items, loading }: { items: QueueItem[]; loading?
                         )}
                         {item.parseError && <p className={s.dangerText}>{item.parseError}</p>}
                     </div>
-                    <div className={s.end}>
+                    <div className={cand.end}>
                         {item.health === 'broken' || !item.status ? (
                             <Badge value="broken" domain="health" />
                         ) : (
@@ -74,13 +78,17 @@ export function CandidateList({ items, loading }: { items: QueueItem[]; loading?
                         )}
                         {item.resolution && <Badge value={item.resolution} domain="resolution" />}
                         {item.allOptionsBanned && item.status === 'open' ? (
-                            <span className={`${s.badge} ${s.danger}`}>全部方案已封禁</span>
+                            <Badge value="all_banned" tone="danger">
+                                全部方案已封禁
+                            </Badge>
                         ) : (
                             item.hasFailedAttempt &&
                             item.status === 'open' && <Badge value="failed_attempt" />
                         )}
                         {item.isBaseBehind && (
-                            <span className={`${s.badge} ${s.stale}`}>基线落后</span>
+                            <Badge value="stale" tone="caution">
+                                基线落后
+                            </Badge>
                         )}
                         {item.local && <small>本地诊断</small>}
                         {item.options.length > 0 ? (

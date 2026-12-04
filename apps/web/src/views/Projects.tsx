@@ -1,27 +1,33 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { request, type NodeRecord } from '../api.js';
-import s from '../App.module.css';
+import { encodePathSegment, request, type NodeRecord } from '../api.js';
 import { Badge, Empty, ErrorBox, Heading, Panel, time, useProjects } from '../components/Common.js';
+import s from '../styles/Common.module.css';
 
 export function Projects() {
     const client = useQueryClient();
     const projects = useProjects();
     const nodes = useQuery({
         queryKey: ['nodes'],
-        queryFn: () => request<{ nodes: NodeRecord[] }>('/nodes'),
+        queryFn: ({ signal }) =>
+            request<{ nodes: NodeRecord[] }>('/nodes', 'GET', undefined, signal),
         refetchInterval: 5000,
     });
     const [open, setOpen] = useState(false);
     const [name, setName] = useState('');
     const [nodeId, setNodeId] = useState('');
     const [workspaceId, setWorkspaceId] = useState('');
+    const resetForm = () => {
+        setOpen(false);
+        setName('');
+        setNodeId('');
+        setWorkspaceId('');
+    };
     const add = useMutation({
         mutationFn: () => request('/projects', 'POST', { name, nodeId, workspaceId }),
         onSuccess: () => {
-            setOpen(false);
-            setName('');
+            resetForm();
             void client.invalidateQueries({ queryKey: ['projects'] });
         },
     });
@@ -33,7 +39,7 @@ export function Projects() {
                 eyebrow="PROJECTS"
                 title="项目管理"
                 actions={
-                    <button className={s.primary} onClick={() => setOpen(!open)}>
+                    <button type="button" className={s.primary} onClick={() => setOpen(!open)}>
                         ＋ 接入项目
                     </button>
                 }
@@ -98,10 +104,10 @@ export function Projects() {
                         </label>
                         <ErrorBox error={add.error} />
                         <div className={s.actions}>
-                            <button className={s.primary} disabled={add.isPending}>
+                            <button type="submit" className={s.primary} disabled={add.isPending}>
                                 确认接入
                             </button>
-                            <button type="button" onClick={() => setOpen(false)}>
+                            <button type="button" onClick={resetForm}>
                                 取消
                             </button>
                         </div>
@@ -112,7 +118,7 @@ export function Projects() {
                 {projects.data?.projects.map((view) => (
                     <Link
                         className={s.projectCard}
-                        to={`/projects/${view.project.projectId}`}
+                        to={`/projects/${encodePathSegment(view.project.projectId)}`}
                         key={view.project.projectId}
                     >
                         <div className={s.actions}>

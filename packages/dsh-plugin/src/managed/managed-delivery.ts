@@ -58,8 +58,11 @@ export class ManagedDelivery {
         for (const entry of log.stdout.matchAll(
             /<logentry\s+revision="(\d+)"[^>]*>([\s\S]*?)<\/logentry>/g,
         )) {
-            const message = /<msg>([\s\S]*?)<\/msg>/.exec(entry[2]!)?.[1];
-            if (message?.split(/\r?\n/).includes(marker)) return entry[1]!;
+            const rev = entry[1];
+            const body = entry[2];
+            if (!rev || !body) continue;
+            const message = /<msg>([\s\S]*?)<\/msg>/.exec(body)?.[1];
+            if (message?.split(/\r?\n/).includes(marker)) return rev;
         }
         return null;
     }

@@ -108,8 +108,8 @@ export function buildLineCommentAnchor(
         line.kind !== 'meta' && (side === 'LEFT' ? line.oldNo !== null : line.newNo !== null);
     let before: string | undefined;
     for (let i = index - 1; i >= 0; i -= 1) {
-        const candidate = lines[i]!;
-        if (candidate.kind === 'meta') break;
+        const candidate = lines[i];
+        if (!candidate || candidate.kind === 'meta') break;
         if (onSide(candidate)) {
             before = candidate.text;
             break;
@@ -117,8 +117,8 @@ export function buildLineCommentAnchor(
     }
     let after: string | undefined;
     for (let i = index + 1; i < lines.length; i += 1) {
-        const candidate = lines[i]!;
-        if (candidate.kind === 'meta') break;
+        const candidate = lines[i];
+        if (!candidate || candidate.kind === 'meta') break;
         if (onSide(candidate)) {
             after = candidate.text;
             break;

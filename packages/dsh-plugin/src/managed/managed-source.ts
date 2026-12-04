@@ -88,7 +88,7 @@ export class SvnRevisionSource extends SvnBaseCandidateSource {
             ...new Set(
                 (listing ?? '').split(/\r?\n/).flatMap((line) => {
                     const match = /^(\d{4}-\d{2}\/[^/]+)\/review\.md$/.exec(line.trim());
-                    return match ? [match[1]!] : [];
+                    return match?.[1] ? [match[1]] : [];
                 }),
             ),
         ];

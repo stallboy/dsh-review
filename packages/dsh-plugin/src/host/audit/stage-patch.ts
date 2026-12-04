@@ -49,7 +49,7 @@ async function preparePatchSpec(
 ): Promise<PreparedPatchSpec> {
     const subjectId = typeof rawTask['subjectId'] === 'string' ? rawTask['subjectId'].trim() : '';
     const verified = state.verified.get(subjectId);
-    if (!verified || verified.verdict !== 'confirmed') {
+    if (verified?.verdict !== 'confirmed') {
         throw new Error(`${fieldPrefix}.subjectId 必须先经独立复核确认（confirmed）：${subjectId}`);
     }
     const auditType =
@@ -425,7 +425,7 @@ async function runPatchBatchStage(params: {
             subjectId: specs.map((s) => s.subjectId).join(','),
             confirmedFact: `经济模式批量补丁生成（共 ${String(specs.length)} 条已确认问题）：请在同一产物目录 ${artifactRel} 中为每条问题各自生成独立完整统一 diff 文件（严禁把多个问题的改动混入同一补丁文件），并按 results[] 逐条返回结果；每条补丁仅可触及各自 item.allowedPaths 范围内的文件。`,
             evidence: specs.flatMap((s) => s.verified.evidence),
-            auditType: specs[0]!.auditType,
+            auditType: specs[0]?.auditType ?? 'bugfix',
             allowedPaths: [...new Set(specs.flatMap((s) => s.allowedPaths))],
             acceptance: specs.flatMap((s) => s.acceptance.map((a) => `[${s.subjectId}] ${a}`)),
             gateCommands: [...new Set(specs.flatMap((s) => s.gateCommands))],

@@ -179,10 +179,8 @@ async function pollManagedJob(params: {
             const stageChanged = Boolean(stageMeta && stageKey !== lastStageKey);
             if (newLines.length > 0) {
                 for (let i = 0; i < newLines.length; i += 1) {
-                    emit(
-                        newLines[i]!,
-                        i === newLines.length - 1 && stageChanged ? stageMeta : undefined,
-                    );
+                    const line = newLines[i] ?? '';
+                    emit(line, i === newLines.length - 1 && stageChanged ? stageMeta : undefined);
                 }
                 if (stageChanged) lastStageKey = stageKey;
             } else if (stageChanged) {
@@ -417,10 +415,10 @@ export async function executeManagedCommand(params: {
     });
 
     if (commit && !unverifiedRecovery) {
-        const savedStages = Array.isArray(journal.recoveryData(command.commandId)?.stages)
-            ? (structuredClone(
-                  journal.recoveryData(command.commandId)!.stages,
-              ) as ApprovalStageEntry[])
+        const deliveryCommit = commit;
+        const recovery = journal.recoveryData(command.commandId);
+        const savedStages = Array.isArray(recovery?.stages)
+            ? (structuredClone(recovery.stages) as ApprovalStageEntry[])
             : undefined;
         if (savedStages) {
             const deliverStart = new Date().toISOString();
@@ -430,7 +428,7 @@ export async function executeManagedCommand(params: {
             ];
             emit('正在交付远端…', { stage: 'deliver', stages: withRunning });
             result.delivery = await runtime.api.withWriteLock(runtime.root, () =>
-                runtime.delivery.deliver(commit!, nodeShutdown),
+                runtime.delivery.deliver(deliveryCommit, nodeShutdown),
             );
             const deliveredOk =
                 result.delivery.state === 'delivered' || result.delivery.state === 'not_required';
@@ -452,7 +450,7 @@ export async function executeManagedCommand(params: {
             );
         } else {
             result.delivery = await runtime.api.withWriteLock(runtime.root, () =>
-                runtime.delivery.deliver(commit!, nodeShutdown),
+                runtime.delivery.deliver(deliveryCommit, nodeShutdown),
             );
         }
     }

@@ -331,7 +331,8 @@ export class WorkspaceRegistry {
         if (this.stopped) throw new Error('托管执行器已停止');
         const runtime = this.runtimes.get(project.workspaceId);
         if (runtime) return runtime;
-        const config = this.configs.get(project.workspaceId)!;
+        const config = this.configs.get(project.workspaceId);
+        if (!config) throw new Error('工作副本配置不存在');
         return this.runtimeForConfig({
             ...config,
             vcsType: project.vcsType,

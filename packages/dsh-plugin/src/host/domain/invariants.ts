@@ -688,7 +688,7 @@ function validateApprovalRejectionAndCommitMessage(
             if (meta.pause.reviewWhen !== undefined && !meta.pause.reviewWhen.trim()) {
                 errors.push('pause.review_when 若提供则不能为空');
             }
-            if (!latestLifecycle || latestLifecycle.action !== 'defer') {
+            if (latestLifecycle?.action !== 'defer') {
                 errors.push(
                     'I8: status 为 open 且 pause 非空时，decisions[] 最新生命周期处置必须为同步的 defer 记录',
                 );
@@ -731,10 +731,7 @@ function validateApprovalRejectionAndCommitMessage(
         if (meta.rejection !== null) {
             errors.push('I8: status 为 human_takeover 时 rejection 必须为 null');
         }
-        if (
-            meta.verification === 'awaiting' &&
-            (!latestLifecycle || latestLifecycle.action !== 'external_completed')
-        ) {
+        if (meta.verification === 'awaiting' && latestLifecycle?.action !== 'external_completed') {
             errors.push(
                 'I8: status 为 human_takeover 且 verification 为 awaiting 时，decisions[] 最新生命周期处置必须为 external_completed',
             );
@@ -798,7 +795,7 @@ function validateApprovalRejectionAndCommitMessage(
             );
         }
         if (meta.status === 'rejected') {
-            if (!latestLifecycle || latestLifecycle.action !== 'accept_as_is') {
+            if (latestLifecycle?.action !== 'accept_as_is') {
                 errors.push(
                     'I8: status 为 rejected 时 decisions[] 的最新生命周期处置必须为同步的 accept_as_is 记录',
                 );

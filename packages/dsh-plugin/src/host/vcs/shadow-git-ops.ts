@@ -234,6 +234,300 @@ function createShadowHandle(params: {
     };
 }
 
+async function resolveShadowMergeCommits(params: {
+    repo: Awaited<ReturnType<typeof openOrCreateShadowRepo>>;
+    svnRoot: string;
+    config: ShadowGitConfig;
+    baseRev: string;
+    curRev: string;
+    approvedPatchPaths: readonly string[];
+    sourceBinding: ReturnType<typeof svnApprovalBinding>;
+    signal?: AbortSignal;
+}): Promise<
+    | { ok: true; baseCommit: string; targetHeadCommit: string; usingSynthetic: boolean }
+    | { ok: false; result: SvnShadowMergeResult }
+> {
+    const { repo, svnRoot, config, baseRev, curRev, approvedPatchPaths, sourceBinding, signal } =
+        params;
+    const mappedBase = repo.meta.revMap[baseRev];
+    if (mappedBase) {
+        const exists = await runShadowGit(
+            repo.repoGitDir,
+            svnRoot,
+            ['cat-file', '-e', `${mappedBase}^{commit}`],
+            { ...(signal ? { signal } : {}) },
+        );
+        if (exists.processTreeStopped === false) {
+            return {
+                ok: false,
+                result: {
+                    status: 'process_tree_not_stopped',
+                    detail: `核验影子 Git 基线提交退出后无法确认进程树完全停止，已保留现场：${describeProcess(exists)}`,
+                },
+            };
+        }
+        if (exists.code === 0) {
+            const synced = await ensureMainBranchSynced({
+                repoGitDir: repo.repoGitDir,
+                metaPath: repo.metaPath,
+                svnRoot,
+                meta: repo.meta,
+                config,
+                currentSvnRev: curRev,
+                ...(signal ? { signal } : {}),
+            });
+            if (!synced.ok) {
+                return {
+                    ok: false,
+                    result:
+                        synced.kind === 'process_tree_not_stopped'
+                            ? { status: 'process_tree_not_stopped', detail: synced.detail }
+                            : synced.kind === 'invalid_candidate'
+                              ? { status: 'invalid_candidate', detail: synced.detail }
+                              : { status: 'unavailable', detail: synced.detail },
+                };
+            }
+            const isAnc = await runShadowGit(
+                repo.repoGitDir,
+                svnRoot,
+                ['merge-base', '--is-ancestor', mappedBase, synced.head],
+                { ...(signal ? { signal } : {}) },
+            );
+            if (isAnc.processTreeStopped === false) {
+                return {
+                    ok: false,
+                    result: {
+                        status: 'process_tree_not_stopped',
+                        detail: `核验影子 Git 祖先链退出后无法确认进程树完全停止，已保留现场：${describeProcess(isAnc)}`,
+                    },
+                };
+            }
+            if (isAnc.code === 0) {
+                return {
+                    ok: true,
+                    baseCommit: mappedBase,
+                    targetHeadCommit: synced.head,
+                    usingSynthetic: false,
+                };
+            }
+        }
+    }
+
+    if (!sourceBinding) {
+        return {
+            ok: false,
+            result: {
+                status: 'source_mismatch',
+                detail: '影子 Git 缺少该基准映射且补丁未记录可核验的 svn_approval_source',
+            },
+        };
+    }
+    const synthetic = await buildSyntheticBaseAndCurrent({
+        repoGitDir: repo.repoGitDir,
+        svnRoot,
+        baseRevision: baseRev,
+        currentSvnRev: curRev,
+        approvedPatchPaths,
+        ...(signal ? { signal } : {}),
+    });
+    if (!synthetic.ok) {
+        return {
+            ok: false,
+            result:
+                synthetic.kind === 'process_tree_not_stopped'
+                    ? { status: 'process_tree_not_stopped', detail: synthetic.detail }
+                    : synthetic.kind === 'invalid_candidate'
+                      ? { status: 'invalid_candidate', detail: synthetic.detail }
+                      : synthetic.kind === 'sync_failed'
+                        ? { status: 'sync_failed', detail: synthetic.detail }
+                        : { status: 'unavailable', detail: synthetic.detail },
+        };
+    }
+    return {
+        ok: true,
+        baseCommit: synthetic.baseCommit,
+        targetHeadCommit: synthetic.currentCommit,
+        usingSynthetic: true,
+    };
+}
+
+async function verifyAndFinalizeShadowMerge(params: {
+    repoGitDir: string;
+    svnRoot: string;
+    allowedSet: ReadonlySet<string>;
+    mergeRes: Awaited<ReturnType<typeof runShadowGit>>;
+    handle: ReturnType<typeof createShadowHandle>;
+    signal?: AbortSignal;
+}): Promise<SvnShadowMergeResult> {
+    const { repoGitDir, svnRoot, allowedSet, mergeRes, handle, signal } = params;
+
+    // I19：严禁吞掉按归属还原异常，还原失败或进程树未停均须明确上抛以转入 RECOVERY_REQUIRED。
+    const tryRestoreOwned = async (): Promise<
+        | { ok: true }
+        | { ok: false; kind: 'process_tree_not_stopped' | 'restore_failed'; detail: string }
+    > => {
+        try {
+            await handle.restoreOwned();
+            return { ok: true };
+        } catch (error) {
+            if (isProcessTreeNotStoppedError(error)) {
+                return { ok: false, kind: 'process_tree_not_stopped', detail: error.message };
+            }
+            return {
+                ok: false,
+                kind: 'restore_failed',
+                detail: `SVN 影子 Git 按归属还原失败，已保留现场：${error instanceof Error ? error.message : String(error)}`,
+            };
+        }
+    };
+
+    if (mergeRes.aborted || mergeRes.timedOut) {
+        const restored = await tryRestoreOwned();
+        if (!restored.ok) return { status: restored.kind, detail: restored.detail };
+        return {
+            status: 'unavailable',
+            detail: `SVN 影子 Git 三方合并中断或超时：${describeProcess(mergeRes)}`,
+        };
+    }
+
+    if (mergeRes.code === 0) {
+        const diffRes = await runShadowGit(
+            repoGitDir,
+            svnRoot,
+            ['diff', '--cached', '--name-only', '-z'],
+            { ...(signal ? { signal } : {}) },
+        );
+        if (diffRes.processTreeStopped === false) {
+            return {
+                status: 'process_tree_not_stopped',
+                detail: `读取影子 Git 合并结果差异退出后无法确认进程树完全停止，已保留现场：${describeProcess(diffRes)}`,
+            };
+        }
+        if (diffRes.code !== 0 || diffRes.truncated) {
+            const restored = await tryRestoreOwned();
+            if (!restored.ok) return { status: restored.kind, detail: restored.detail };
+            return {
+                status: 'unavailable',
+                detail: `无法读取影子 Git 合并结果差异：${describeProcess(diffRes)}`,
+            };
+        }
+        const changedPaths = diffRes.stdout
+            .split('\0')
+            .map((s) => toRepoRelative(s))
+            .filter(Boolean);
+        if (changedPaths.length === 0) {
+            const restored = await tryRestoreOwned();
+            if (!restored.ok) return { status: restored.kind, detail: restored.detail };
+            return {
+                status: 'conflict',
+                conflictPaths: [],
+                detail: '三方合并结果为空（补丁改动可能已在当前 SVN 基线生效）',
+                handle,
+            };
+        }
+        const outOfScope = changedPaths.filter((p) => !allowedSet.has(p) || isAiReviewPath(p));
+        if (outOfScope.length > 0) {
+            const restored = await tryRestoreOwned();
+            if (!restored.ok) return { status: restored.kind, detail: restored.detail };
+            if (outOfScope.some((p) => isAiReviewPath(p))) {
+                return {
+                    status: 'restore_failed',
+                    detail: `SVN 影子 Git 合并触及禁止路径（${outOfScope.join(', ')}），无法按归属确认完整还原，已保留现场`,
+                };
+            }
+            const statusCheck = await svn(
+                svnRoot,
+                ['status', '--xml', '--ignore-externals', '--', '.'],
+                { ...(signal ? { signal } : {}) },
+            );
+            if (statusCheck.processTreeStopped === false) {
+                return {
+                    status: 'process_tree_not_stopped',
+                    detail: `核验 SVN 范围外路径还原状态退出后无法确认进程树完全停止，已保留现场：${describeProcess(statusCheck)}`,
+                };
+            }
+            const outOfScopeSet = new Set(outOfScope);
+            const hasRemainingOutOfScope =
+                statusCheck.code !== 0 ||
+                statusCheck.truncated ||
+                !/<\/status>\s*$/.test(statusCheck.stdout) ||
+                parseSvnStatusXml(statusCheck.stdout).some((entry) =>
+                    outOfScopeSet.has(normalizeCommitPath(svnRoot, entry.path)),
+                );
+            if (hasRemainingOutOfScope) {
+                return {
+                    status: 'restore_failed',
+                    detail: `SVN 影子 Git 合并产生范围外脏路径且未能确认完整还原：${outOfScope.join(', ')}`,
+                };
+            }
+            return {
+                status: 'unavailable',
+                detail: `SVN 影子 Git 合并产生范围外改动：${outOfScope.join(', ')}`,
+            };
+        }
+        for (const rel of changedPaths) {
+            const abs = path.join(svnRoot, rel);
+            if (!existsSync(abs)) continue;
+            const buf = await readFile(abs).catch(() => null);
+            if (buf && hasConflictMarkers(buf)) {
+                return {
+                    status: 'conflict',
+                    conflictPaths: [rel],
+                    detail: `合并结果残留冲突标记：${rel}`,
+                    handle,
+                };
+            }
+        }
+        try {
+            await handle.clearMergeState();
+        } catch (error) {
+            if (isProcessTreeNotStoppedError(error)) {
+                return { status: 'process_tree_not_stopped', detail: error.message };
+            }
+            return {
+                status: 'restore_failed',
+                detail: `清理 SVN 影子 Git 合并态失败，已保留现场：${error instanceof Error ? error.message : String(error)}`,
+            };
+        }
+        return { status: 'merged', changedPaths, handle };
+    }
+
+    const unmergedRes = await runShadowGit(repoGitDir, svnRoot, ['ls-files', '-u', '-z'], {
+        ...(signal ? { signal } : {}),
+    });
+    if (unmergedRes.processTreeStopped === false) {
+        return {
+            status: 'process_tree_not_stopped',
+            detail: `读取影子 Git 冲突列表退出后无法确认进程树完全停止，已保留现场：${describeProcess(unmergedRes)}`,
+        };
+    }
+    const conflictPaths = [
+        ...new Set(
+            unmergedRes.stdout
+                .split('\0')
+                .map((record) => {
+                    const tab = record.indexOf('\t');
+                    return tab >= 0 ? toRepoRelative(record.slice(tab + 1)) : '';
+                })
+                .filter(Boolean),
+        ),
+    ];
+    if (conflictPaths.length > 0) {
+        return {
+            status: 'conflict',
+            conflictPaths,
+            detail: tailLines(describeProcess(mergeRes), 80),
+            handle,
+        };
+    }
+    const restored = await tryRestoreOwned();
+    if (!restored.ok) return { status: restored.kind, detail: restored.detail };
+    return {
+        status: 'unavailable',
+        detail: `SVN 影子 Git 三方合并失败：${tailLines(describeProcess(mergeRes), 80)}`,
+    };
+}
+
 /**
  * 原生 SVN 外部纯元数据影子 Git 三方合并（AC-APPROVE-MERGE-01）：
  * 1. 校验外部隔离路径、白名单、体积护栏与 `svn_approval_source`；
@@ -356,91 +650,18 @@ export async function mergeSvnPatchWithShadowGit(params: {
         }
     }
 
-    let baseCommit: string | null = null;
-    let targetHeadCommit: string | null = null;
-    let usingSynthetic = false;
-
-    const mappedBase = repo.meta.revMap[baseRev];
-    if (mappedBase) {
-        const exists = await runShadowGit(
-            repo.repoGitDir,
-            svnRoot,
-            ['cat-file', '-e', `${mappedBase}^{commit}`],
-            { ...(signal ? { signal } : {}) },
-        );
-        if (exists.processTreeStopped === false) {
-            return {
-                status: 'process_tree_not_stopped',
-                detail: `核验影子 Git 基线提交退出后无法确认进程树完全停止，已保留现场：${describeProcess(exists)}`,
-            };
-        }
-        if (exists.code === 0) {
-            const synced = await ensureMainBranchSynced({
-                repoGitDir: repo.repoGitDir,
-                metaPath: repo.metaPath,
-                svnRoot,
-                meta: repo.meta,
-                config,
-                currentSvnRev: curRev,
-                ...(signal ? { signal } : {}),
-            });
-            if (!synced.ok) {
-                if (synced.kind === 'process_tree_not_stopped') {
-                    return { status: 'process_tree_not_stopped', detail: synced.detail };
-                }
-                return synced.kind === 'invalid_candidate'
-                    ? { status: 'invalid_candidate', detail: synced.detail }
-                    : { status: 'unavailable', detail: synced.detail };
-            }
-            const isAnc = await runShadowGit(
-                repo.repoGitDir,
-                svnRoot,
-                ['merge-base', '--is-ancestor', mappedBase, synced.head],
-                { ...(signal ? { signal } : {}) },
-            );
-            if (isAnc.processTreeStopped === false) {
-                return {
-                    status: 'process_tree_not_stopped',
-                    detail: `核验影子 Git 祖先链退出后无法确认进程树完全停止，已保留现场：${describeProcess(isAnc)}`,
-                };
-            }
-            if (isAnc.code === 0) {
-                baseCommit = mappedBase;
-                targetHeadCommit = synced.head;
-            }
-        }
-    }
-
-    if (!baseCommit || !targetHeadCommit) {
-        if (!sourceBinding) {
-            return {
-                status: 'source_mismatch',
-                detail: '影子 Git 缺少该基准映射且补丁未记录可核验的 svn_approval_source',
-            };
-        }
-        const synthetic = await buildSyntheticBaseAndCurrent({
-            repoGitDir: repo.repoGitDir,
-            svnRoot,
-            baseRevision: baseRev,
-            currentSvnRev: curRev,
-            approvedPatchPaths,
-            ...(signal ? { signal } : {}),
-        });
-        if (!synthetic.ok) {
-            if (synthetic.kind === 'process_tree_not_stopped') {
-                return { status: 'process_tree_not_stopped', detail: synthetic.detail };
-            }
-            if (synthetic.kind === 'invalid_candidate') {
-                return { status: 'invalid_candidate', detail: synthetic.detail };
-            }
-            return synthetic.kind === 'sync_failed'
-                ? { status: 'sync_failed', detail: synthetic.detail }
-                : { status: 'unavailable', detail: synthetic.detail };
-        }
-        baseCommit = synthetic.baseCommit;
-        targetHeadCommit = synthetic.currentCommit;
-        usingSynthetic = true;
-    }
+    const resolvedCommits = await resolveShadowMergeCommits({
+        repo,
+        svnRoot,
+        config,
+        baseRev,
+        curRev,
+        approvedPatchPaths,
+        sourceBinding,
+        ...(signal ? { signal } : {}),
+    });
+    if (!resolvedCommits.ok) return resolvedCommits.result;
+    const { baseCommit, targetHeadCommit, usingSynthetic } = resolvedCommits;
 
     const normalizedApproved = [...new Set(approvedPatchPaths.map(toRepoRelative).filter(Boolean))];
     const existedBefore = new Set<string>();
@@ -596,169 +817,12 @@ export async function mergeSvnPatchWithShadowGit(params: {
         dirsExistedBefore,
     });
 
-    // I19：严禁吞掉按归属还原异常，还原失败或进程树未停均须明确上抛以转入 RECOVERY_REQUIRED。
-    const tryRestoreOwned = async (): Promise<
-        | { ok: true }
-        | { ok: false; kind: 'process_tree_not_stopped' | 'restore_failed'; detail: string }
-    > => {
-        try {
-            await handle.restoreOwned();
-            return { ok: true };
-        } catch (error) {
-            if (isProcessTreeNotStoppedError(error)) {
-                return { ok: false, kind: 'process_tree_not_stopped', detail: error.message };
-            }
-            return {
-                ok: false,
-                kind: 'restore_failed',
-                detail: `SVN 影子 Git 按归属还原失败，已保留现场：${error instanceof Error ? error.message : String(error)}`,
-            };
-        }
-    };
-
-    if (mergeRes.aborted || mergeRes.timedOut) {
-        const restored = await tryRestoreOwned();
-        if (!restored.ok) return { status: restored.kind, detail: restored.detail };
-        return {
-            status: 'unavailable',
-            detail: `SVN 影子 Git 三方合并中断或超时：${describeProcess(mergeRes)}`,
-        };
-    }
-
-    if (mergeRes.code === 0) {
-        const diffRes = await runShadowGit(
-            repo.repoGitDir,
-            svnRoot,
-            ['diff', '--cached', '--name-only', '-z'],
-            { ...(signal ? { signal } : {}) },
-        );
-        if (diffRes.processTreeStopped === false) {
-            return {
-                status: 'process_tree_not_stopped',
-                detail: `读取影子 Git 合并结果差异退出后无法确认进程树完全停止，已保留现场：${describeProcess(diffRes)}`,
-            };
-        }
-        if (diffRes.code !== 0 || diffRes.truncated) {
-            const restored = await tryRestoreOwned();
-            if (!restored.ok) return { status: restored.kind, detail: restored.detail };
-            return {
-                status: 'unavailable',
-                detail: `无法读取影子 Git 合并结果差异：${describeProcess(diffRes)}`,
-            };
-        }
-        const changedPaths = diffRes.stdout
-            .split('\0')
-            .map((s) => toRepoRelative(s))
-            .filter(Boolean);
-        if (changedPaths.length === 0) {
-            const restored = await tryRestoreOwned();
-            if (!restored.ok) return { status: restored.kind, detail: restored.detail };
-            return {
-                status: 'conflict',
-                conflictPaths: [],
-                detail: '三方合并结果为空（补丁改动可能已在当前 SVN 基线生效）',
-                handle,
-            };
-        }
-        const outOfScope = changedPaths.filter((p) => !allowedSet.has(p) || isAiReviewPath(p));
-        if (outOfScope.length > 0) {
-            const restored = await tryRestoreOwned();
-            if (!restored.ok) return { status: restored.kind, detail: restored.detail };
-            if (outOfScope.some((p) => isAiReviewPath(p))) {
-                return {
-                    status: 'restore_failed',
-                    detail: `SVN 影子 Git 合并触及禁止路径（${outOfScope.join(', ')}），无法按归属确认完整还原，已保留现场`,
-                };
-            }
-            const statusCheck = await svn(
-                svnRoot,
-                ['status', '--xml', '--ignore-externals', '--', '.'],
-                { ...(signal ? { signal } : {}) },
-            );
-            if (statusCheck.processTreeStopped === false) {
-                return {
-                    status: 'process_tree_not_stopped',
-                    detail: `核验 SVN 范围外路径还原状态退出后无法确认进程树完全停止，已保留现场：${describeProcess(statusCheck)}`,
-                };
-            }
-            const outOfScopeSet = new Set(outOfScope);
-            const hasRemainingOutOfScope =
-                statusCheck.code !== 0 ||
-                statusCheck.truncated ||
-                !/<\/status>\s*$/.test(statusCheck.stdout) ||
-                parseSvnStatusXml(statusCheck.stdout).some((entry) =>
-                    outOfScopeSet.has(normalizeCommitPath(svnRoot, entry.path)),
-                );
-            if (hasRemainingOutOfScope) {
-                return {
-                    status: 'restore_failed',
-                    detail: `SVN 影子 Git 合并产生范围外脏路径且未能确认完整还原：${outOfScope.join(', ')}`,
-                };
-            }
-            return {
-                status: 'unavailable',
-                detail: `SVN 影子 Git 合并产生范围外改动：${outOfScope.join(', ')}`,
-            };
-        }
-        for (const rel of changedPaths) {
-            const abs = path.join(svnRoot, rel);
-            if (!existsSync(abs)) continue;
-            const buf = await readFile(abs).catch(() => null);
-            if (buf && hasConflictMarkers(buf)) {
-                return {
-                    status: 'conflict',
-                    conflictPaths: [rel],
-                    detail: `合并结果残留冲突标记：${rel}`,
-                    handle,
-                };
-            }
-        }
-        try {
-            await handle.clearMergeState();
-        } catch (error) {
-            if (isProcessTreeNotStoppedError(error)) {
-                return { status: 'process_tree_not_stopped', detail: error.message };
-            }
-            return {
-                status: 'restore_failed',
-                detail: `清理 SVN 影子 Git 合并态失败，已保留现场：${error instanceof Error ? error.message : String(error)}`,
-            };
-        }
-        return { status: 'merged', changedPaths, handle };
-    }
-
-    const unmergedRes = await runShadowGit(repo.repoGitDir, svnRoot, ['ls-files', '-u', '-z'], {
+    return verifyAndFinalizeShadowMerge({
+        repoGitDir: repo.repoGitDir,
+        svnRoot,
+        allowedSet,
+        mergeRes,
+        handle,
         ...(signal ? { signal } : {}),
     });
-    if (unmergedRes.processTreeStopped === false) {
-        return {
-            status: 'process_tree_not_stopped',
-            detail: `读取影子 Git 冲突列表退出后无法确认进程树完全停止，已保留现场：${describeProcess(unmergedRes)}`,
-        };
-    }
-    const conflictPaths = [
-        ...new Set(
-            unmergedRes.stdout
-                .split('\0')
-                .map((record) => {
-                    const tab = record.indexOf('\t');
-                    return tab >= 0 ? toRepoRelative(record.slice(tab + 1)) : '';
-                })
-                .filter(Boolean),
-        ),
-    ];
-    if (conflictPaths.length > 0) {
-        return {
-            status: 'conflict',
-            conflictPaths,
-            detail: tailLines(describeProcess(mergeRes), 80),
-            handle,
-        };
-    }
-    const restored = await tryRestoreOwned();
-    if (!restored.ok) return { status: restored.kind, detail: restored.detail };
-    return {
-        status: 'unavailable',
-        detail: `SVN 影子 Git 三方合并失败：${tailLines(describeProcess(mergeRes), 80)}`,
-    };
 }

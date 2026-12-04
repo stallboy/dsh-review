@@ -217,7 +217,8 @@ export async function runProjectUpdate(
         throw new Error('请先启用中央连接');
     }
     if (typeof input.enabled !== 'boolean') throw new Error('项目接入状态无效');
-    const profile = config.profiles[config.centralId]!;
+    const profile = config.profiles[config.centralId];
+    if (!profile) throw new Error('中央配置档案缺失，请重新连接');
     const previousWorkspaces = structuredClone(profile.workspaces);
     const workspaces = structuredClone(profile.workspaces);
     let workspace = workspaces.find((value) => value.workspaceId === input.workspaceId);
@@ -256,31 +257,25 @@ export async function runProjectUpdate(
     ctx.clearRemoteStatusCache();
     ctx.setPhase('starting');
     const secrets = ctx.getSecrets();
+    const nodeSecret = secrets.nodes[config.centralId];
+    if (!nodeSecret) throw new Error('节点凭据缺失，请重新连接');
     try {
         const project = state?.projects.find((item) => item.workspaceId === workspace.workspaceId);
         if (!input.enabled && project?.enabled) {
-            await ctx.request(
-                config.centerUrl,
-                'node-api/v1/projects/ensure',
-                secrets.nodes[config.centralId]!.token,
-                {
-                    instanceId: ctx.getNode()?.instanceId ?? state!.instanceId,
-                    workspaceId: workspace.workspaceId,
-                    name: project.name,
-                    enabled: false,
-                },
-            );
+            await ctx.request(config.centerUrl, 'node-api/v1/projects/ensure', nodeSecret.token, {
+                instanceId: ctx.getNode()?.instanceId ?? state?.instanceId ?? '',
+                workspaceId: workspace.workspaceId,
+                name: project.name,
+                enabled: false,
+            });
         }
         const node = ctx.getNode();
         ctx.setNode(null);
         if (node) await node.stop();
         else if (state?.instanceId) {
-            await ctx.request(
-                config.centerUrl,
-                'node-api/v1/disconnect',
-                secrets.nodes[config.centralId]!.token,
-                { instanceId: state.instanceId },
-            );
+            await ctx.request(config.centerUrl, 'node-api/v1/disconnect', nodeSecret.token, {
+                instanceId: state.instanceId,
+            });
         }
         profile.workspaces = workspaces;
         await ctx.connectNode({
@@ -315,7 +310,7 @@ export async function runSettingsUpdate(
     const profile = config.profiles[config.centralId];
 
     let nextDefaults = currentDefaults;
-    let nextWorkspaces = profile ? structuredClone(profile.workspaces) : undefined;
+    const nextWorkspaces = profile ? structuredClone(profile.workspaces) : undefined;
 
     if (scope === 'node') {
         if (!input.settings || typeof input.settings !== 'object') {
@@ -368,13 +363,13 @@ export async function runSettingsUpdate(
             const node = ctx.getNode();
             ctx.setNode(null);
             if (node) await node.stop();
-            else if (state?.instanceId) {
-                await ctx.request(
-                    config.centerUrl,
-                    'node-api/v1/disconnect',
-                    secrets.nodes[config.centralId]!.token,
-                    { instanceId: state.instanceId },
-                );
+            else if (state?.instanceId && secrets.nodes[config.centralId]) {
+                const token = secrets.nodes[config.centralId]?.token;
+                if (token) {
+                    await ctx.request(config.centerUrl, 'node-api/v1/disconnect', token, {
+                        instanceId: state.instanceId,
+                    });
+                }
             }
         }
         config.executionSettings = nextDefaults;

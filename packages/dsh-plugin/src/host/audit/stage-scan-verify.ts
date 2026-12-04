@@ -311,7 +311,7 @@ async function runVerifyBatchStage(params: {
     const expectedBehavior = batchItems.map((it) => {
         const extraText =
             it.indexes.length > 0
-                ? `；额外业务约束：${it.indexes.map((i) => extraReqs[i]!).join(' / ')}`
+                ? `；额外业务约束：${it.indexes.map((i) => extraReqs[i] ?? '').join(' / ')}`
                 : '';
         return `[${it.subjectId}] 场景 ${it.scenario}（定位 ${it.fallbackNav.path}:${String(it.fallbackNav.line)}）：独立核查是否成立，并在 results[] 中返回对应 subjectId 的 verdict、reason、evidence（仅基线业务源码）与可选 artifacts${extraText}`;
     });
@@ -457,9 +457,10 @@ async function runVerifySingleStage(params: {
         ? { path: lead.path, line: lead.line }
         : {
               path:
-                  awaitingCandidate!.meta.observations.at(-1)?.evidence[0]?.path ??
-                  awaitingCandidate!.meta.targetFiles[0]!,
-              line: awaitingCandidate!.meta.observations.at(-1)?.evidence[0]?.line ?? 1,
+                  awaitingCandidate?.meta.observations.at(-1)?.evidence[0]?.path ??
+                  awaitingCandidate?.meta.targetFiles[0] ??
+                  '',
+              line: awaitingCandidate?.meta.observations.at(-1)?.evidence[0]?.line ?? 1,
           };
 
     const scenario =
@@ -477,11 +478,11 @@ async function runVerifySingleStage(params: {
     const expectedBehavior = isAwaitingExternal
         ? [
               `请针对场景 ${scenario} 独立核查：在 ${fallbackNav.path}:${String(fallbackNav.line)} 附近，原待核验问题是否已由当前基线代码真正修复（resolved）或仍然成立（confirmed），并给出可回读代码证据。`,
-              ...indexes.map((i) => `额外业务约束：${extraReqs[i]!}`),
+              ...indexes.map((i) => `额外业务约束：${extraReqs[i] ?? ''}`),
           ]
         : [
               `请针对场景 ${scenario} 独立核查：在 ${fallbackNav.path}:${String(fallbackNav.line)} 附近是否存在可触发的缺陷或冗余行为。`,
-              ...indexes.map((i) => `额外业务约束：${extraReqs[i]!}`),
+              ...indexes.map((i) => `额外业务约束：${extraReqs[i] ?? ''}`),
           ];
 
     const prompt = await renderAuditTemplate('verify', {
@@ -512,15 +513,15 @@ async function runVerifySingleStage(params: {
         });
     } catch (error) {
         if (error instanceof AuditStopUnknown) throw error;
-        if (isAwaitingExternal && !signal.aborted) {
-            state.attemptedExternalVerifications.add(awaitingCandidate!.meta.findingId);
+        if (isAwaitingExternal && awaitingCandidate && !signal.aborted) {
+            state.attemptedExternalVerifications.add(awaitingCandidate.meta.findingId);
             state.stageFailures += 1;
             await state.persist();
         }
         throw error;
     }
-    if (isAwaitingExternal && (outcome.ok || outcome.reason !== 'aborted')) {
-        state.attemptedExternalVerifications.add(awaitingCandidate!.meta.findingId);
+    if (isAwaitingExternal && awaitingCandidate && (outcome.ok || outcome.reason !== 'aborted')) {
+        state.attemptedExternalVerifications.add(awaitingCandidate.meta.findingId);
     }
     if (!outcome.ok) {
         state.stageFailures += 1;
@@ -541,7 +542,7 @@ async function runVerifySingleStage(params: {
     const independenceDegraded =
         state.scanExecutors.size > 0 && state.scanExecutors.has(usedExecutor);
 
-    if (isAwaitingExternal) {
+    if (isAwaitingExternal && awaitingCandidate) {
         const rawVerdict = data['verdict'];
         if (
             rawVerdict !== 'confirmed' &&
@@ -581,7 +582,7 @@ async function runVerifySingleStage(params: {
                       : 'unverified'
                   : 'unverified';
         const extRecord: VerifiedExternalReview = {
-            findingId: awaitingCandidate!.meta.findingId,
+            findingId: awaitingCandidate.meta.findingId,
             verdict: mappedVerdict,
             reason:
                 checked.errors.length > 0

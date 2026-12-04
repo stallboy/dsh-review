@@ -160,7 +160,7 @@ test('Phase 5B：本仓库 .ai-review/ 仅保留合法配置且零遗留旧数�
 
     const reviewers = await loadReviewers(REPO_ROOT);
     assert.ok(
-        reviewers && reviewers.valid,
+        reviewers?.valid,
         `reviewers.yml 必须有效（缺失或合法可选配置）：${JSON.stringify(reviewers?.errors)}`,
     );
 

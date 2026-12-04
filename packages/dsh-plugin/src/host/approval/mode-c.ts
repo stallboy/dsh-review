@@ -45,7 +45,7 @@ async function scanRemainingConflictMarkers(
         if (!isRepoRelativePath(rel) || isAiReviewPath(rel)) continue;
         const abs = path.join(root, rel);
         const st = await lstat(abs).catch(() => null);
-        if (!st || !st.isFile() || st.isSymbolicLink()) continue;
+        if (!st?.isFile() || st.isSymbolicLink()) continue;
         const content = await readFile(abs).catch(() => null);
         if (content && hasConflictMarkers(content)) {
             remaining.push(rel);

@@ -1,4 +1,4 @@
-/** 中央连接配置表单与二次确认卡片子视图。 */
+/** 中央连接配置表单与二次确认卡片子视图（分组 Props）。 */
 
 import { runtimeBytes } from './api.js';
 import { compatibilityStep, type CheckStep } from './connection-feedback.js';
@@ -10,6 +10,13 @@ import type {
     ReactLike,
 } from './types.js';
 
+export interface DeleteConfirmationState {
+    centralId: string;
+    name: string;
+    stopCurrent: boolean;
+    force?: boolean;
+}
+
 export interface ConnectionConfirmationsProps {
     confirmationPanel: { current: HTMLElement | null };
     downloadConfirmation: {
@@ -17,41 +24,49 @@ export interface ConnectionConfirmationsProps {
         submit: () => void;
     } | null;
     forceConfirmation: string | null;
-    deleteConfirmation: { centralId: string; name: string; stopCurrent: boolean } | null;
+    deleteConfirmation: DeleteConfirmationState | null;
     onCancelDownload(): void;
     onConfirmForceStop(centralId: string): void;
     onCancelForceStop(): void;
-    onConfirmDelete(centralId: string, stopCurrent: boolean): void;
+    onConfirmDelete(centralId: string, stopCurrent: boolean, force?: boolean): void;
     onCancelDelete(): void;
 }
 
 export interface ConnectionFormProps {
     status: ConnectionStatus | null;
     draft: ConnectionDraft;
-    hasConnection: boolean;
-    working: boolean;
-    controlsLocked: boolean;
-    disabled: boolean;
-    unchanged: boolean;
-    editing: boolean;
-    pendingAction: string;
-    applyLabel: string;
-    localIdentity: string;
-    localDownload: ConnectionStatus['localRuntimeDownload'];
-    localUnavailable: boolean;
-    savedCredentials: boolean;
-    hasSelectedSaved: boolean;
-    feedbackId: string;
-    fieldError: 'centerUrl' | 'nodeId' | 'token' | undefined;
-    visibleFailure: ConnectionFailure | null;
-    formFailure: ConnectionFailure | null;
-    check: ConnectionCheck | null;
-    renderFeedback(problem: ConnectionFailure): unknown;
-    renderCheckSteps(items: CheckStep[]): unknown;
-    onEdit(change: Partial<ConnectionDraft>): void;
-    onApply(): void;
-    onTest(): void;
-    onCancelEditing(): void;
+    flags: {
+        hasConnection: boolean;
+        working: boolean;
+        controlsLocked: boolean;
+        disabled: boolean;
+        unchanged: boolean;
+        editing: boolean;
+        pendingAction: string;
+        applyLabel: string;
+        savedCredentials: boolean;
+        hasSelectedSaved: boolean;
+    };
+    local: {
+        identity: string;
+        download: ConnectionStatus['localRuntimeDownload'];
+        unavailable: boolean;
+    };
+    feedback: {
+        feedbackId: string;
+        fieldError: 'centerUrl' | 'nodeId' | 'token' | undefined;
+        visibleFailure: ConnectionFailure | null;
+        formFailure: ConnectionFailure | null;
+        check: ConnectionCheck | null;
+        renderFeedback(problem: ConnectionFailure): unknown;
+        renderCheckSteps(items: CheckStep[]): unknown;
+    };
+    actions: {
+        onEdit(change: Partial<ConnectionDraft>): void;
+        onApply(): void;
+        onTest(): void;
+        onCancelEditing(): void;
+    };
 }
 
 export function createConnectionConfirmations(
@@ -92,10 +107,18 @@ export function createConnectionConfirmations(
                           { className: 'dcr-connection-actions' },
                           h(
                               'button',
-                              { className: 'dcr-btn p', onClick: downloadConfirmation.submit },
+                              {
+                                  type: 'button',
+                                  className: 'dcr-btn p',
+                                  onClick: downloadConfirmation.submit,
+                              },
                               '下载并启动',
                           ),
-                          h('button', { className: 'dcr-btn', onClick: onCancelDownload }, '取消'),
+                          h(
+                              'button',
+                              { type: 'button', className: 'dcr-btn', onClick: onCancelDownload },
+                              '取消',
+                          ),
                       ),
                   )
                 : null,
@@ -121,12 +144,17 @@ export function createConnectionConfirmations(
                           h(
                               'button',
                               {
+                                  type: 'button',
                                   className: 'dcr-btn d',
                                   onClick: () => onConfirmForceStop(forceConfirmation),
                               },
                               '确认强制退出',
                           ),
-                          h('button', { className: 'dcr-btn', onClick: onCancelForceStop }, '取消'),
+                          h(
+                              'button',
+                              { type: 'button', className: 'dcr-btn', onClick: onCancelForceStop },
+                              '取消',
+                          ),
                       ),
                   )
                 : null,
@@ -143,12 +171,14 @@ export function createConnectionConfirmations(
                       h(
                           'h2',
                           { id: 'dcr-delete-connection-title' },
-                          `删除连接「${deleteConfirmation.name}」`,
+                          `${deleteConfirmation.force ? '强制删除连接' : '删除连接'}「${deleteConfirmation.name}」`,
                       ),
                       h(
                           'p',
                           null,
-                          `${deleteConfirmation.stopCurrent ? '此操作会先停止插件连接。' : ''}本机保存的地址、名称和节点凭据将被移除。审核历史和项目绑定会保留。`,
+                          deleteConfirmation.force
+                              ? '原中央暂不可达或常规核验失败。强制删除会跳过远端核验并移除本机保存的地址、名称与节点凭据，仅在确认原中央已下线或无未决任务时使用。'
+                              : `${deleteConfirmation.stopCurrent ? '此操作会先停止插件连接。' : ''}本机保存的地址、名称和节点凭据将被移除。审核历史和项目绑定会保留。`,
                       ),
                       h(
                           'div',
@@ -156,16 +186,26 @@ export function createConnectionConfirmations(
                           h(
                               'button',
                               {
+                                  type: 'button',
                                   className: 'dcr-btn d',
                                   onClick: () =>
                                       onConfirmDelete(
                                           deleteConfirmation.centralId,
                                           deleteConfirmation.stopCurrent,
+                                          deleteConfirmation.force,
                                       ),
                               },
-                              deleteConfirmation.stopCurrent ? '确认停止并删除' : '确认删除',
+                              deleteConfirmation.force
+                                  ? '确认强制删除'
+                                  : deleteConfirmation.stopCurrent
+                                    ? '确认停止并删除'
+                                    : '确认删除',
                           ),
-                          h('button', { className: 'dcr-btn', onClick: onCancelDelete }, '取消'),
+                          h(
+                              'button',
+                              { type: 'button', className: 'dcr-btn', onClick: onCancelDelete },
+                              '取消',
+                          ),
                       ),
                   )
                 : null,
@@ -178,30 +218,10 @@ export function createConnectionForm(React: ReactLike): (props: ConnectionFormPr
     return function ConnectionForm({
         status,
         draft,
-        hasConnection,
-        working,
-        controlsLocked,
-        disabled,
-        unchanged,
-        editing,
-        pendingAction,
-        applyLabel,
-        localIdentity,
-        localDownload,
-        localUnavailable,
-        savedCredentials,
-        hasSelectedSaved,
-        feedbackId,
-        fieldError,
-        visibleFailure,
-        formFailure,
-        check,
-        renderFeedback,
-        renderCheckSteps,
-        onEdit,
-        onApply,
-        onTest,
-        onCancelEditing,
+        flags,
+        local,
+        feedback,
+        actions,
     }: ConnectionFormProps) {
         const field = (
             label: string,
@@ -218,13 +238,14 @@ export function createConnectionForm(React: ReactLike): (props: ConnectionFormPr
                     autoComplete: key === 'token' ? 'new-password' : 'off',
                     inputMode: key === 'centerUrl' ? 'url' : undefined,
                     placeholder: key === 'centerUrl' ? 'https://review.example.com' : undefined,
-                    'aria-invalid': fieldError === key || undefined,
-                    'aria-describedby': fieldError === key ? feedbackId : undefined,
+                    'aria-invalid': feedback.fieldError === key || undefined,
+                    'aria-describedby':
+                        feedback.fieldError === key ? feedback.feedbackId : undefined,
                     value: draft[key] ?? '',
-                    disabled: controlsLocked,
+                    disabled: flags.controlsLocked,
                     maxLength: key === 'label' ? 80 : undefined,
                     onChange: (event: { target: { value: string } }) =>
-                        onEdit({ [key]: event.target.value }),
+                        actions.onEdit({ [key]: event.target.value }),
                 }),
             );
 
@@ -233,16 +254,17 @@ export function createConnectionForm(React: ReactLike): (props: ConnectionFormPr
             label: string,
             description: string,
         ): unknown => {
-            const id = `${feedbackId}-${mode}`;
+            const id = `${feedback.feedbackId}-${mode}`;
             return h(
                 'button',
                 {
+                    type: 'button',
                     className: 'dcr-connection-mode',
                     'aria-label': label,
                     'aria-pressed': draft.mode === mode,
                     'aria-describedby': id,
-                    disabled: controlsLocked,
-                    onClick: () => onEdit({ mode }),
+                    disabled: flags.controlsLocked,
+                    onClick: () => actions.onEdit({ mode }),
                 },
                 h('strong', null, label),
                 h('span', { id, className: 'dcr-muted' }, description),
@@ -251,8 +273,8 @@ export function createConnectionForm(React: ReactLike): (props: ConnectionFormPr
 
         return h(
             'section',
-            { className: 'dcr-card dcr-connection-card', 'aria-busy': working },
-            h('h2', null, hasConnection ? '修改配置' : '选择连接方式'),
+            { className: 'dcr-card dcr-connection-card', 'aria-busy': flags.working },
+            h('h2', null, flags.hasConnection ? '修改配置' : '选择连接方式'),
             h(
                 'div',
                 { className: 'dcr-connection-modes', role: 'group', 'aria-label': '连接方式' },
@@ -271,13 +293,13 @@ export function createConnectionForm(React: ReactLike): (props: ConnectionFormPr
                           field('节点 Token', 'token'),
                           field('连接名称（可选）', 'label'),
                       ),
-                      savedCredentials
+                      flags.savedCredentials
                           ? h(
                                 'p',
                                 { className: 'dcr-muted' },
                                 'Token 留空时使用为此节点保存的凭据。',
                             )
-                          : hasSelectedSaved
+                          : flags.hasSelectedSaved
                             ? h(
                                   'p',
                                   { className: 'dcr-muted' },
@@ -288,21 +310,21 @@ export function createConnectionForm(React: ReactLike): (props: ConnectionFormPr
                 : h(
                       'div',
                       { className: 'dcr-connection-section' },
-                      localIdentity
+                      local.identity
                           ? h(
                                 'dl',
                                 { className: 'dcr-connection-meta' },
                                 h('dt', null, '本机审核身份'),
-                                h('dd', null, localIdentity),
+                                h('dd', null, local.identity),
                             )
                           : h(
                                 'div',
                                 { className: 'dcr-connection-fields' },
                                 field('审核身份', 'reviewIdentity'),
                             ),
-                      localDownload
+                      local.download
                           ? h('p', { className: 'dcr-muted' }, '首次启动需确认下载本机中央运行包。')
-                          : localUnavailable
+                          : local.unavailable
                             ? h(
                                   'p',
                                   { className: 'dcr-muted' },
@@ -310,21 +332,21 @@ export function createConnectionForm(React: ReactLike): (props: ConnectionFormPr
                               )
                             : null,
                   ),
-            visibleFailure && (formFailure || !status?.configured)
-                ? renderFeedback(visibleFailure)
+            feedback.visibleFailure && (feedback.formFailure || !status?.configured)
+                ? feedback.renderFeedback(feedback.visibleFailure)
                 : null,
-            check
+            feedback.check
                 ? h(
                       'div',
                       { className: 'dcr-connection-feedback', role: 'status' },
-                      renderCheckSteps([
+                      feedback.renderCheckSteps([
                           ['服务器可访问', 'passed'],
-                          check.authenticated
+                          feedback.check.authenticated
                               ? ['节点凭据有效', 'passed']
                               : ['节点凭据未验证', 'waiting'],
-                          compatibilityStep(check.registrationCompatibility),
+                          compatibilityStep(feedback.check.registrationCompatibility),
                       ]),
-                      check.registrationCompatibility === 'incompatible'
+                      feedback.check.registrationCompatibility === 'incompatible'
                           ? h(
                                 'p',
                                 { className: 'dcr-banner warn' },
@@ -339,37 +361,40 @@ export function createConnectionForm(React: ReactLike): (props: ConnectionFormPr
                 h(
                     'button',
                     {
+                        type: 'button',
                         className: 'dcr-btn p',
                         disabled:
-                            disabled ||
-                            (status?.phase === 'ready' && unchanged) ||
+                            flags.disabled ||
+                            (status?.phase === 'ready' && flags.unchanged) ||
                             (draft.mode === 'local'
-                                ? localUnavailable ||
-                                  (!localIdentity && !draft.reviewIdentity.trim())
+                                ? local.unavailable ||
+                                  (!local.identity && !draft.reviewIdentity.trim())
                                 : !draft.centerUrl.trim() ||
-                                  check?.registrationCompatibility === 'incompatible'),
-                        onClick: onApply,
+                                  feedback.check?.registrationCompatibility === 'incompatible'),
+                        onClick: actions.onApply,
                     },
-                    applyLabel,
+                    flags.applyLabel,
                 ),
                 draft.mode === 'external'
                     ? h(
                           'button',
                           {
+                              type: 'button',
                               className: 'dcr-btn',
-                              disabled: disabled || !draft.centerUrl.trim(),
-                              onClick: onTest,
+                              disabled: flags.disabled || !draft.centerUrl.trim(),
+                              onClick: actions.onTest,
                           },
-                          pendingAction === '/test' ? '正在检查…' : '检查连接',
+                          flags.pendingAction === '/test' ? '正在检查…' : '检查连接',
                       )
                     : null,
-                editing && status?.configured
+                flags.editing && status?.configured
                     ? h(
                           'button',
                           {
+                              type: 'button',
                               className: 'dcr-btn g',
-                              disabled: controlsLocked,
-                              onClick: onCancelEditing,
+                              disabled: flags.controlsLocked,
+                              onClick: actions.onCancelEditing,
                           },
                           '取消修改',
                       )

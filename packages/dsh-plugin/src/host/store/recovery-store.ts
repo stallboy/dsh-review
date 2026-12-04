@@ -345,7 +345,7 @@ export class RepoRecoveryStore {
         if (this.corruptFileDetail) return;
         const key = canonicalRepoKey(repoRoot);
         const existing = this.records.get(key);
-        if (!existing || existing.state !== 'active_write') return;
+        if (existing?.state !== 'active_write') return;
         this.records.set(key, {
             ...existing,
             commitProbe,
@@ -397,7 +397,7 @@ export class RepoRecoveryStore {
         if (this.corruptFileDetail) return;
         const key = canonicalRepoKey(repoRoot);
         const existing = this.records.get(key);
-        if (!existing || existing.state !== 'active_write') return;
+        if (existing?.state !== 'active_write') return;
         this.records.delete(key);
         await this.save();
     }

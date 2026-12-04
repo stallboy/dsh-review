@@ -180,9 +180,10 @@ export class AuditLifecycle {
         return this.enqueueMutation(async () => {
             this.assertWritable();
             const index = this.leases.findIndex((lease) => lease.auditId === auditId);
-            if (index < 0) throw new LeaseTransitionError(`审查租约不存在：${auditId}`);
+            const existing = index >= 0 ? this.leases[index] : undefined;
+            if (!existing) throw new LeaseTransitionError(`审查租约不存在：${auditId}`);
             const snapshot = this.leases.map(cloneLease);
-            const next = cloneLease(this.leases[index]!);
+            const next = cloneLease(existing);
             if ('sessionId' in patch) {
                 if (patch.sessionId) next.sessionId = patch.sessionId;
                 else delete next.sessionId;
@@ -218,8 +219,8 @@ export class AuditLifecycle {
         return this.enqueueMutation(async () => {
             this.assertWritable();
             const index = this.leases.findIndex((lease) => lease.auditId === auditId);
-            if (index < 0) throw new LeaseTransitionError(`审查租约不存在：${auditId}`);
-            const current = this.leases[index]!;
+            const current = index >= 0 ? this.leases[index] : undefined;
+            if (!current) throw new LeaseTransitionError(`审查租约不存在：${auditId}`);
             if (
                 current.state === next &&
                 (commitOutcomeUnknown === undefined ||
@@ -253,7 +254,7 @@ export class AuditLifecycle {
             if (this.closed) return false;
             const index = this.leases.findIndex((lease) => lease.auditId === auditId);
             const current = index >= 0 ? this.leases[index] : undefined;
-            if (!current || current.state !== 'active') return false;
+            if (current?.state !== 'active') return false;
             const snapshot = this.leases.map(cloneLease);
             const updated = cloneLease(current);
             updated.state = 'releasable';

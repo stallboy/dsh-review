@@ -10,11 +10,11 @@
         "includes": [
             "**",
             "!**/package-lock.json",
-            "!packages/dsh-plugin/src/host/vendor/**",
-            "!.ai-review/**",
-            "!.claude/**",
-            "!.kimi/**",
-            "!.worktrees/**"
+            "!packages/dsh-plugin/src/host/vendor",
+            "!.ai-review",
+            "!.claude",
+            "!.kimi",
+            "!.worktrees"
         ]
     },
     "formatter": {
@@ -38,17 +38,18 @@
                 "noUnsafeFinally": "error",
                 "noUnusedImports": "error",
                 "noUnusedVariables": "error",
-                "useExhaustiveDependencies": "warn",
+                "useExhaustiveDependencies": "error",
                 "useHookAtTopLevel": "error",
                 "useValidForDirection": "error"
             },
             "suspicious": {
+                "noConfusingVoidType": "off",
                 "noDoubleEquals": "error",
                 "noDuplicateCase": "error",
                 "noDuplicateClassMembers": "error",
                 "noDuplicateObjectKeys": "error",
                 "noDuplicateParameters": "error",
-                "noEmptyBlockStatements": "warn",
+                "noEmptyBlockStatements": "error",
                 "noExplicitAny": "error",
                 "noFallthroughSwitchClause": "error",
                 "noGlobalAssign": "error",
@@ -61,16 +62,28 @@
                 "useImportType": "error"
             },
             "a11y": {
-                "useButtonType": "warn",
+                "useButtonType": "error",
                 "noSvgWithoutTitle": "off",
                 "noAutofocus": "off",
-                "useAriaPropsSupportedByRole": "warn"
+                "useAriaPropsSupportedByRole": "error"
             },
             "complexity": {
                 "useLiteralKeys": "off"
             }
         }
     },
+    "overrides": [
+        {
+            "includes": ["tests/**"],
+            "linter": {
+                "rules": {
+                    "suspicious": {
+                        "noEmptyBlockStatements": "off"
+                    }
+                }
+            }
+        }
+    ],
     "assist": {
         "enabled": false
     },

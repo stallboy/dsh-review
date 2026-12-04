@@ -100,7 +100,9 @@ export class ManagedJournal {
                     "INSERT INTO commands(id,request_hash,envelope,phase) VALUES (?,?,?,'accepted')",
                 )
                 .run(command.commandId, command.requestHash, JSON.stringify(command));
-            return { fresh: true, record: this.get(command.commandId)! };
+            const created = this.get(command.commandId);
+            if (!created) throw new Error('指令写入本地日志后无法读回');
+            return { fresh: true, record: created };
         });
     }
 
@@ -145,7 +147,10 @@ export class ManagedJournal {
         return this.database
             .prepare("SELECT id FROM commands WHERE phase='executing'")
             .all()
-            .map((row) => this.get(String(row.id))!);
+            .flatMap((row) => {
+                const record = this.get(String(row.id));
+                return record ? [record] : [];
+            });
     }
 
     emit(

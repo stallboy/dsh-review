@@ -97,9 +97,14 @@ export class GitAdapter implements VcsAdapter {
                     this.metaPathsPromise = undefined;
                     return null;
                 }
-                const commonDir = path.resolve(this.root, lines[0]!);
+                const commonDirLine = lines[0];
+                if (!commonDirLine) {
+                    this.metaPathsPromise = undefined;
+                    return null;
+                }
+                const commonDir = path.resolve(this.root, commonDirLine);
                 const markers = GIT_OP_MARKERS.map(([, op], idx) => ({
-                    file: path.resolve(this.root, lines[idx + 1]!),
+                    file: path.resolve(this.root, lines[idx + 1] ?? ''),
                     op,
                 }));
                 return { commonDir, markers };
@@ -543,7 +548,7 @@ export class GitAdapter implements VcsAdapter {
             : remoteList.includes('origin')
               ? 'origin'
               : remoteList.length === 1
-                ? remoteList[0]!
+                ? (remoteList[0] ?? '')
                 : '';
         if (!remoteName || remoteName.startsWith('-')) {
             return {

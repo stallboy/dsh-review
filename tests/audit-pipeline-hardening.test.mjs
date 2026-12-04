@@ -44,7 +44,7 @@ async function createSampleRepo(t) {
             '    return Number(raw);',
             '}',
             'export function buildUrl(host, port) {',
-            '    return `http://${host}:${port}`;',
+            ['    return `http://$', '{host}:$', '{port}`;'].join(''),
             '}',
         ].join('\n') + '\n',
         'utf8',
@@ -647,7 +647,9 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
                                     {
                                         path: 'src/app.js',
                                         line: 5,
-                                        excerpt: 'return `http://${host}:${port}`;',
+                                        excerpt: ['return `http://$', '{host}:$', '{port}`;'].join(
+                                            '',
+                                        ),
                                         reason: '仅拼接已校验入参',
                                     },
                                 ],

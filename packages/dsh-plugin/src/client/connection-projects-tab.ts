@@ -20,7 +20,13 @@ export interface ConnectionProjectsTabProps {
     onSaveWorkspaceSettings(
         workspaceId: string,
         settings: Partial<NodeExecutionSettings> | null,
-    ): void;
+    ): Promise<boolean>;
+}
+
+/** Windows 盘符路径忽略大小写与反斜杠差异，POSIX 路径保持精确区分。 */
+function normalizeWorkspaceRootKey(raw: string): string {
+    const unified = raw.trim().replaceAll('\\', '/').replace(/\/+$/, '');
+    return /^[a-zA-Z]:(?:\/|$)/.test(unified) ? unified.toLowerCase() : unified;
 }
 
 export function createConnectionProjectsTab(
@@ -68,7 +74,10 @@ export function createConnectionProjectsTab(
                     ),
                 ),
                 ...(status?.candidates ?? []).map((candidate) => {
-                    const project = status?.projects.find((value) => value.root === candidate.root);
+                    const candidateKey = normalizeWorkspaceRootKey(candidate.root);
+                    const project = status?.projects.find(
+                        (value) => normalizeWorkspaceRootKey(value.root) === candidateKey,
+                    );
                     return h(
                         'section',
                         { className: 'dcr-card', key: candidate.id },
@@ -91,6 +100,7 @@ export function createConnectionProjectsTab(
                             : h(
                                   'button',
                                   {
+                                      type: 'button',
                                       className: 'dcr-btn p',
                                       disabled:
                                           disabled ||
@@ -116,6 +126,7 @@ export function createConnectionProjectsTab(
                     );
                     const editingThis = expandedSettings === project.workspaceId;
                     const effective = project.effectiveSettings ?? status?.executionSettings;
+                    const projectId = project.projectId;
                     return h(
                         'section',
                         { className: 'dcr-card', key: project.workspaceId },
@@ -155,6 +166,7 @@ export function createConnectionProjectsTab(
                             h(
                                 'button',
                                 {
+                                    type: 'button',
                                     className: 'dcr-btn',
                                     disabled,
                                     onClick: () =>
@@ -166,6 +178,7 @@ export function createConnectionProjectsTab(
                                 ? h(
                                       'button',
                                       {
+                                          type: 'button',
                                           className: 'dcr-btn',
                                           disabled,
                                           onClick: () =>
@@ -176,14 +189,14 @@ export function createConnectionProjectsTab(
                                       editingThis ? '收起执行配置' : '执行配置',
                                   )
                                 : null,
-                            project.projectId
+                            projectId
                                 ? h(
                                       'a',
                                       {
                                           className: 'dcr-btn',
-                                          href: `/dsh-code-review/central/projects/${encodeURIComponent(project.projectId)}`,
+                                          href: `/dsh-code-review/central/projects/${encodeURIComponent(projectId)}`,
                                           onClick: (event: { preventDefault(): void }) =>
-                                              onOpenProject(project.projectId!, event),
+                                              onOpenProject(projectId, event),
                                       },
                                       '打开项目',
                                   )
@@ -201,8 +214,7 @@ export function createConnectionProjectsTab(
                                   onSave: (next: NodeExecutionSettings) => {
                                       const base = status?.executionSettings;
                                       if (!base) {
-                                          onSaveWorkspaceSettings(project.workspaceId, next);
-                                          return;
+                                          return onSaveWorkspaceSettings(project.workspaceId, next);
                                       }
                                       const diff: Partial<NodeExecutionSettings> = {};
                                       for (const key of Object.keys(next) as Array<
@@ -215,7 +227,7 @@ export function createConnectionProjectsTab(
                                               (diff as Record<string, unknown>)[key] = next[key];
                                           }
                                       }
-                                      onSaveWorkspaceSettings(
+                                      return onSaveWorkspaceSettings(
                                           project.workspaceId,
                                           Object.keys(diff).length > 0 ? diff : null,
                                       );

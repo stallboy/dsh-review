@@ -871,7 +871,7 @@ test('P2-05a / I18 / AC-RECOVERY-01：runModeBJob 失败与取消两处还原异
 // P2-05b & P2-05c：verifyOnProbeChange 同步核验 relPatch + probeExpectation + 分支 3 自动清理
 // ============================================================================
 
-async function writeValidModeBDraft(root, candidate, baseRev, commentId = 'c1') {
+async function writeValidModeBDraft(_root, candidate, baseRev, commentId = 'c1') {
     const raw = await readFile(candidate.reviewPath, 'utf8');
     const parsed = parseReviewMarkdown(raw);
     const p2Text = patchFixture({ to: 'export const add = (a, b) => a + b; // modeb-v2' });

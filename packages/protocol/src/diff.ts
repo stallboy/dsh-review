@@ -118,7 +118,8 @@ export function unquoteGitPath(raw: string, gitPaths = false): string {
         for (let index = 0; index < inner.length; index += 1) {
             const char = inner[index] ?? '';
             if (char !== '\\') {
-                const cp = inner.codePointAt(index)!;
+                const cp = inner.codePointAt(index);
+                if (cp === undefined) break;
                 const symbol = String.fromCodePoint(cp);
                 bytes.push(...encodeUtf8(symbol));
                 if (cp > 0xffff) index += 1;
@@ -137,7 +138,8 @@ export function unquoteGitPath(raw: string, gitPaths = false): string {
                 bytes.push(esc);
                 index += 1;
             } else {
-                const cp = inner.codePointAt(index + 1)!;
+                const cp = inner.codePointAt(index + 1);
+                if (cp === undefined) break;
                 const symbol = String.fromCodePoint(cp);
                 bytes.push(...encodeUtf8(symbol));
                 index += cp > 0xffff ? 2 : 1;
@@ -779,8 +781,8 @@ export function relocateInlineComments(
                 cursor >= 0 && cursor < file.lines.length;
                 cursor += step
             ) {
-                const probe = file.lines[cursor]!;
-                if (probe.kind === 'meta') break;
+                const probe = file.lines[cursor];
+                if (!probe || probe.kind === 'meta') break;
                 if (side === 'LEFT' ? probe.oldNo !== null : probe.newNo !== null) return probe;
             }
             return undefined;
@@ -789,8 +791,13 @@ export function relocateInlineComments(
         let bestIndex = -1;
         let bestScore = -1;
         for (let idx = 0; idx < file.lines.length; idx += 1) {
-            const candidate = file.lines[idx]!;
-            if (candidate.kind === 'meta' || candidate.text !== comment.anchor.snippet) continue;
+            const candidate = file.lines[idx];
+            if (
+                !candidate ||
+                candidate.kind === 'meta' ||
+                candidate.text !== comment.anchor.snippet
+            )
+                continue;
             const targetSide =
                 comment.side === 'LEFT' && candidate.oldNo !== null ? 'LEFT' : rowSideOf(candidate);
             let score = 1;
@@ -812,8 +819,8 @@ export function relocateInlineComments(
                 bestIndex = idx;
             }
         }
-        if (bestIndex >= 0) {
-            const target = file.lines[bestIndex]!;
+        const target = bestIndex >= 0 ? file.lines[bestIndex] : undefined;
+        if (target) {
             const side =
                 comment.side === 'LEFT' && target.oldNo !== null ? 'LEFT' : rowSideOf(target);
             const lineNo = side === 'LEFT' ? target.oldNo : target.newNo;

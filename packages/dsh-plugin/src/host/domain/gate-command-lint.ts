@@ -230,12 +230,12 @@ function splitCommandSegments(command: string): string[] {
     let current = '';
     let quote: "'" | '"' | null = null;
     for (let i = 0; i < command.length; i++) {
-        const ch = command[i]!;
+        const ch = command[i] ?? '';
         const next = command[i + 1] ?? '';
         if (quote) {
             current += ch;
             if (ch === '\\' && quote === '"' && i + 1 < command.length) {
-                current += command[++i]!;
+                current += command[++i] ?? '';
             } else if (ch === quote) {
                 quote = null;
             }
@@ -271,10 +271,10 @@ function tokenizeSimpleSegment(segment: string): string[] | null {
     let quote: "'" | '"' | null = null;
     let hasToken = false;
     for (let i = 0; i < segment.length; i++) {
-        const ch = segment[i]!;
+        const ch = segment[i] ?? '';
         if (quote) {
             if (ch === '\\' && quote === '"' && i + 1 < segment.length) {
-                current += segment[++i]!;
+                current += segment[++i] ?? '';
             } else if (ch === quote) {
                 quote = null;
             } else {
@@ -306,14 +306,14 @@ function tokenizeSimpleSegment(segment: string): string[] | null {
 function stripLeadingEnvAssignments(tokens: string[]): string[] {
     let idx = 0;
     while (idx < tokens.length) {
-        const tok = tokens[idx]!;
+        const tok = tokens[idx] ?? '';
         if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
             idx++;
             continue;
         }
         if (tok === 'cross-env' || tok === 'env') {
             idx++;
-            while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!)) {
+            while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx] ?? '')) {
                 idx++;
             }
             continue;
@@ -353,7 +353,7 @@ function parseNpmInvocation(args: string[]): ParsedScriptInvocation | null {
     const positionals: string[] = [];
 
     for (let i = 0; i < args.length; i++) {
-        const arg = args[i]!;
+        const arg = args[i] ?? '';
         if (arg === '--') break;
         if (arg === '--if-present') return null;
         if (arg === '--workspaces' || arg === '-ws') {
@@ -411,7 +411,7 @@ function parsePnpmInvocation(args: string[]): ParsedScriptInvocation | null {
     const positionals: string[] = [];
 
     for (let i = 0; i < args.length; i++) {
-        const arg = args[i]!;
+        const arg = args[i] ?? '';
         if (arg === '--') break;
         if (arg === '--if-present' || arg === '-r' || arg === '--recursive') return null;
         if (arg === '-F' || arg === '--filter') {
@@ -460,7 +460,7 @@ function parseYarnInvocation(args: string[]): ParsedScriptInvocation | null {
     const positionals: string[] = [];
 
     for (let i = 0; i < args.length; i++) {
-        const arg = args[i]!;
+        const arg = args[i] ?? '';
         if (arg === '--') break;
         if (arg === '--cwd') {
             const next = args[++i];
@@ -527,8 +527,9 @@ function parseYarnInvocation(args: string[]): ParsedScriptInvocation | null {
 
 function parseInvocation(tokens: string[]): ParsedScriptInvocation | null {
     const clean = stripLeadingEnvAssignments(tokens);
-    if (clean.length === 0) return null;
-    const bin = path.basename(clean[0]!).toLowerCase();
+    const firstToken = clean[0];
+    if (!firstToken) return null;
+    const bin = path.basename(firstToken).toLowerCase();
     const args = clean.slice(1);
     if (bin === 'npm' || bin === 'npm.cmd') return parseNpmInvocation(args);
     if (bin === 'pnpm' || bin === 'pnpm.cmd') return parsePnpmInvocation(args);

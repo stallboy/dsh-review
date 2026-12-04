@@ -104,7 +104,15 @@ export async function resolveMatchingWorkspace(
                 : 'DSH 中找不到审查工作副本所属的项目，请登记工作副本根目录';
             throw new ApiError(412, 'not_configured', `${detail}：${cwd}`);
         }
-        return matches[0]!.candidate;
+        const matched = matches[0];
+        if (!matched) {
+            throw new ApiError(
+                412,
+                'not_configured',
+                `DSH 中找不到审查工作副本所属的项目，请登记工作副本根目录：${cwd}`,
+            );
+        }
+        return matched.candidate;
     }
 
     if (!options.strictExact) return resolved;

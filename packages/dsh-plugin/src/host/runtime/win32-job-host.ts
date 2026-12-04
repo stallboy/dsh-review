@@ -197,9 +197,17 @@ async function openPipeSet(needsStdinPipe: boolean): Promise<{
         for (const pipe of opened) safeClosePipe(pipe, true);
         throw firstFailure.reason;
     }
-    const stdoutPipe = opened[0]!;
-    const stderrPipe = opened[1]!;
-    const stdinPipe = needsStdinPipe ? opened[2]! : null;
+    const stdoutPipe = opened[0];
+    const stderrPipe = opened[1];
+    if (!stdoutPipe || !stderrPipe) {
+        for (const pipe of opened) safeClosePipe(pipe, true);
+        throw new Error('Windows Job stdout/stderr 命名管道初始化失败');
+    }
+    const stdinPipe = needsStdinPipe ? (opened[2] ?? null) : null;
+    if (needsStdinPipe && !stdinPipe) {
+        for (const pipe of opened) safeClosePipe(pipe, true);
+        throw new Error('Windows Job stdin 命名管道初始化失败');
+    }
     let stdinNulFd: number | null = null;
     if (!needsStdinPipe) {
         try {
@@ -347,6 +355,8 @@ async function executeWin32Job(
 
     const startedAt = Date.now();
     try {
+        const stdinFd = stdinPipe ? stdinPipe.fd : stdinNulFd;
+        if (stdinFd === null) throw new Error('Windows Job stdin 句柄不可用');
         child = mod.spawnCurrentTokenJobProcess(api, {
             applicationName: target.applicationName,
             command: target.command,
@@ -354,7 +364,7 @@ async function executeWin32Job(
             cwd: options.cwd,
             env,
             stdio: {
-                stdin: stdinPipe ? stdinPipe.fd : stdinNulFd!,
+                stdin: stdinFd,
                 stdout: stdoutPipe.fd,
                 stderr: stderrPipe.fd,
             },
@@ -418,7 +428,7 @@ async function executeWin32Job(
             exitCode = mod.pollProcessExit(api, child.process);
             if (exitCode !== undefined) break;
             await sleepWakeable(
-                POLL_BACKOFF_MS[Math.min(pollAttempt, POLL_BACKOFF_MS.length - 1)]!,
+                POLL_BACKOFF_MS[Math.min(pollAttempt, POLL_BACKOFF_MS.length - 1)] ?? 100,
             );
             pollAttempt += 1;
         }
@@ -438,7 +448,7 @@ async function executeWin32Job(
         let drainAttempt = 0;
         while (!mod.isJobEmpty(api, child.job) && Date.now() < drainDeadline) {
             await sleepWakeable(
-                POLL_BACKOFF_MS[Math.min(drainAttempt, POLL_BACKOFF_MS.length - 1)]!,
+                POLL_BACKOFF_MS[Math.min(drainAttempt, POLL_BACKOFF_MS.length - 1)] ?? 100,
             );
             drainAttempt += 1;
         }

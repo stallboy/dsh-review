@@ -32,7 +32,7 @@ import {
 } from './stage-runner.js';
 import { AuditStageSession } from './stage-session.js';
 
-export { type AuditExecutor };
+export type { AuditExecutor };
 export const SELF_TEST_TIMEOUT_MS = 5 * 60_000;
 
 const LARGE_SAMPLE_FILE = 'large-sample.txt';
@@ -126,7 +126,7 @@ async function postStageChannel(
         error?: unknown;
     } | null;
     const result =
-        body && body.result && typeof body.result === 'object' && !Array.isArray(body.result)
+        body?.result && typeof body.result === 'object' && !Array.isArray(body.result)
             ? (body.result as Record<string, unknown>)
             : undefined;
     const error = typeof body?.error === 'string' ? body.error : undefined;
@@ -519,7 +519,14 @@ async function verifyPublishedSelfTestArtifacts(params: {
         };
     }
 
-    const publishedCandidateId = sealedIssueIds[0]!;
+    const publishedCandidateId = sealedIssueIds[0];
+    if (!publishedCandidateId) {
+        return {
+            ok: false,
+            step: 'sealed_publish',
+            message: '缺少已发布的候选记录 ID（sealedIssueIds 为空）',
+        };
+    }
     const sealedReviewFile = path.join(tempRoot, '.ai-review', publishedCandidateId, 'review.md');
     const sealedAuditFile = path.join(
         tempRoot,
@@ -602,7 +609,12 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
         tempDirCleaned: false,
     };
     const stageExecutors = Array.isArray(input.stageExecutors) ? input.stageExecutors : [];
-    const log = typeof input.log === 'function' ? input.log : () => {};
+    const log =
+        typeof input.log === 'function'
+            ? input.log
+            : () => {
+                  return;
+              };
     const startedAt = Date.now();
     const timeoutSignal = AbortSignal.timeout(SELF_TEST_TIMEOUT_MS);
     const combinedSignal = input.signal
@@ -790,7 +802,7 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
                 settings: effectiveSettings,
                 cwd: tempRoot,
                 prompt: fullPrompt,
-                log: (line) => log(channel!.redact(line)),
+                log: (line) => log(channel ? channel.redact(line) : line),
                 timeoutMs: remainingMs,
                 label: '节点审查流程自检总调度',
                 signal: combinedSignal,

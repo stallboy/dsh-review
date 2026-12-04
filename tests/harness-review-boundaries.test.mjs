@@ -191,7 +191,7 @@ describe('harness-review-boundaries 前半段并发', { concurrency: testConcurr
 
     for (const failure of [false, true])
         test(`子阶段失败或未完成初审时安全隔离且阻断非法发布（执行器${failure ? '抛异常' : '返回失败'}）`, async (t) => {
-            let stageStates = [];
+            const stageStates = [];
             const root = await createGitFixture();
             t.after(() => rm(root, { recursive: true, force: true }));
             await mkdir(path.join(root, '.ai-review'), { recursive: true });

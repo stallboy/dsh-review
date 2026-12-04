@@ -592,12 +592,14 @@ export class ManagedNode {
             ) {
                 continue;
             }
+            const recover = this.options.recover;
+            if (!recover) continue;
             const controller = new AbortController();
             const promise = Promise.resolve()
                 .then(async () => {
                     let result: ManagedResult;
                     try {
-                        result = await this.options.recover!(
+                        result = await recover(
                             saved.command,
                             saved.result,
                             project,
@@ -726,9 +728,11 @@ export class ManagedNode {
                 ) {
                     continue;
                 }
+                const snapshotLoader = this.options.snapshot;
+                if (!snapshotLoader) continue;
                 this.track(project.projectId, `snapshot:${project.projectId}`, async () => {
                     try {
-                        const content = await this.options.snapshot!(project, this.shutdown.signal);
+                        const content = await snapshotLoader(project, this.shutdown.signal);
                         const snapshot: ProjectSnapshot = {
                             currentBase: null,
                             counts: {},

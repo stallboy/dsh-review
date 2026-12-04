@@ -281,7 +281,7 @@ export async function handleComment(
     const actor = await host.ownerFor(runtime.root);
     const source = await sharedSourceFor(runtime);
     const detail = await loadAndCheckWritableCandidate(runtime, id, guard, source);
-    assertOwner(detail.candidate.meta.owner, actor, '新增审核意见');
+    // G8 / AC-API-01：意见评论对所有已认证评审用户开放（记录真实 author: actor），处理与状态流转仅限当前 Owner。
     const inputs = await buildCommentInputs({
         runtime,
         id,
@@ -300,7 +300,8 @@ export async function handleComment(
         new Date(),
         detail,
     );
-    const comment = added[0]!;
+    const comment = added[0];
+    if (!comment) throw new Error('新增审核意见失败：未生成意见记录');
     const commitRevision = await commitSingleReviewWithRecovery(
         host,
         runtime,
@@ -349,7 +350,7 @@ export async function handleCommentsBatch(
     const actor = await host.ownerFor(runtime.root);
     const source = await sharedSourceFor(runtime);
     const detail = await loadAndCheckWritableCandidate(runtime, id, guard, source);
-    assertOwner(detail.candidate.meta.owner, actor, '新增审核意见');
+    // G8 / AC-API-01：意见评论对所有已认证评审用户开放（记录真实 author: actor），处理与状态流转仅限当前 Owner。
     const inputs = await buildCommentInputs({
         runtime,
         id,

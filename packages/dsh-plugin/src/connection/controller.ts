@@ -388,7 +388,8 @@ export class ConnectionController {
     }
 
     private async resume(entry?: URL): Promise<void> {
-        const config = this.config!;
+        const config = this.config;
+        if (!config) throw new Error('尚未配置中央连接');
         let centralReady = false;
         this.phase = 'starting';
         this.error = '';
@@ -512,7 +513,8 @@ export class ConnectionController {
     }
 
     private connectGateway(): void {
-        const config = this.config!;
+        const config = this.config;
+        if (!config) return;
         // 已缓存的旧版运行包仍依赖网关代登录。
         this.gateway.connect(
             config.centerUrl,
@@ -528,9 +530,11 @@ export class ConnectionController {
     }
 
     private async connectNode(change?: { workspaceId: string; enabled: boolean }): Promise<void> {
-        const config = this.config!;
-        const credentials = this.secrets.nodes[config.centralId]!;
-        const profile = config.profiles[config.centralId]!;
+        const config = this.config;
+        if (!config) throw new Error('尚未配置中央连接');
+        const credentials = this.secrets.nodes[config.centralId];
+        const profile = config.profiles[config.centralId];
+        if (!credentials || !profile) throw new Error('节点凭据或配置档案缺失');
         const state = await this.request<NodeStatus>(
             config.centerUrl,
             'node-api/v1/status',

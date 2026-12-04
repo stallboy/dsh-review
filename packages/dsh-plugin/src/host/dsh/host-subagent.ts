@@ -264,8 +264,11 @@ export async function runDshHostSubagent(
             if (ev?.type !== 'assistant/message') continue;
             const parts = ev.data?.message?.content ?? [];
             const text = parts
-                .filter((p) => p?.type === 'text' && typeof p.text === 'string')
-                .map((p) => p.text!)
+                .filter(
+                    (p): p is { type: string; text: string } =>
+                        p?.type === 'text' && typeof p.text === 'string',
+                )
+                .map((p) => p.text)
                 .join('\n')
                 .trim();
             if (!text) continue;

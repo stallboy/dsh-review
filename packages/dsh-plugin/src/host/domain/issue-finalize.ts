@@ -231,7 +231,7 @@ async function loadOrSynthesizeAuditDraft(
     const reviewersConfig = await loadReviewers(store.repoRoot, deps.candidateSource).catch(
         () => null,
     );
-    if (reviewersConfig && reviewersConfig.exists && !reviewersConfig.valid) {
+    if (reviewersConfig?.exists && !reviewersConfig.valid) {
         const errors = reviewersConfig.errors;
         dataValidation.push({ path: '.ai-review/reviewers.yml', errors });
         return {

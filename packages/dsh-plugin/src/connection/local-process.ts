@@ -181,7 +181,8 @@ export class LocalCentralProcess {
                     child.off('exit', onExit);
                     child.off('message', onMessage);
                     if (error) reject(error);
-                    else resolve(value!);
+                    else if (value) resolve(value);
+                    else reject(new Error('本机中央未返回启动就绪信息'));
                 };
                 child.once('error', onError);
                 child.once('exit', onExit);

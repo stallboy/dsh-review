@@ -140,10 +140,11 @@ export async function runApplyConnection(
     );
     if (
         same &&
+        currentConfig &&
         ctx.getPhase() === 'ready' &&
-        (mode === 'local' || currentConfig!.centerUrl === centerUrl)
+        (mode === 'local' || currentConfig.centerUrl === centerUrl)
     ) {
-        const profile = currentConfig!.profiles[centralId];
+        const profile = currentConfig.profiles[centralId];
         if (
             mode === 'external' &&
             profile &&

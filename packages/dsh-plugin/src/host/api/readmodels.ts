@@ -244,7 +244,8 @@ async function businessBehindChecker(
     return async (fromBase: string, currentBase: string): Promise<boolean> => {
         if (fromBase === currentBase) return false;
         const key = `${fromBase}..${currentBase}`;
-        if (memo.has(key)) return memo.get(key)!;
+        const cached = memo.get(key);
+        if (cached !== undefined) return cached;
         const changed = await runtime.vcs
             .businessChangesBetween(fromBase, currentBase)
             .catch(() => null);
@@ -663,7 +664,9 @@ export async function handleAudits(
     const view = await sharedViewFor(runtime);
     const archive = new AuditArchive(runtime.root);
     const records = await archive.list(view?.source);
-    const errors = records.filter((r) => r.parseError).map((r) => `${r.auditId}: ${r.parseError!}`);
+    const errors = records
+        .filter((r): r is typeof r & { parseError: string } => Boolean(r.parseError))
+        .map((r) => `${r.auditId}: ${r.parseError}`);
     const audits = records
         .filter((r) => !r.parseError)
         .map((r) => ({

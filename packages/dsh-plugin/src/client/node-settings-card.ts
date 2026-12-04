@@ -1,4 +1,4 @@
-/** 节点与工作副本本地执行配置表单（SPEC §6.4 / AC-SETTINGS-01）。 */
+/** 节点与工作副本本地执行配置表单（AC-SETTINGS-01）。 */
 
 import type { NodeExecutionSettings, ReactLike } from './types.js';
 
@@ -9,8 +9,8 @@ export interface NodeSettingsEditorProps {
     value: NodeExecutionSettings;
     disabled: boolean;
     hasOverride?: boolean;
-    onSave(next: NodeExecutionSettings): void;
-    onReset?(): void;
+    onSave(next: NodeExecutionSettings): Promise<boolean> | boolean;
+    onReset?(): Promise<boolean> | boolean;
 }
 
 function parseStageExecutors(raw: string): string[] {
@@ -43,6 +43,14 @@ export function createNodeSettingsEditor(
         );
         const [dirty, setDirty] = useState(false);
         const lastKey = useRef(JSON.stringify(value));
+        const mountedRef = useRef(true);
+
+        useEffect(() => {
+            mountedRef.current = true;
+            return () => {
+                mountedRef.current = false;
+            };
+        }, []);
 
         useEffect(() => {
             const nextKey = JSON.stringify(value);
@@ -59,7 +67,7 @@ export function createNodeSettingsEditor(
             setDraft((prev) => ({ ...prev, ...change }));
         };
 
-        const submit = (): void => {
+        const submit = async (): Promise<void> => {
             const parsedSec = Number(timeoutSec);
             const gateTimeoutMs =
                 Number.isFinite(parsedSec) && parsedSec > 1
@@ -70,9 +78,19 @@ export function createNodeSettingsEditor(
                 stageExecutors: parseStageExecutors(stageText),
                 gateTimeoutMs,
             };
-            setDirty(false);
-            lastKey.current = JSON.stringify(next);
-            onSave(next);
+            const saved = await onSave(next);
+            if (mountedRef.current && saved !== false) {
+                setDirty(false);
+                lastKey.current = JSON.stringify(next);
+            }
+        };
+
+        const handleReset = async (): Promise<void> => {
+            if (!onReset) return;
+            const saved = await onReset();
+            if (mountedRef.current && saved !== false) {
+                setDirty(false);
+            }
         };
 
         return h(
@@ -258,7 +276,9 @@ export function createNodeSettingsEditor(
                         type: 'button',
                         className: 'dcr-btn p',
                         disabled,
-                        onClick: submit,
+                        onClick: () => {
+                            void submit();
+                        },
                     },
                     '保存执行配置',
                 ),
@@ -270,8 +290,7 @@ export function createNodeSettingsEditor(
                               className: 'dcr-btn',
                               disabled,
                               onClick: () => {
-                                  setDirty(false);
-                                  onReset();
+                                  void handleReset();
                               },
                           },
                           '恢复继承节点默认',

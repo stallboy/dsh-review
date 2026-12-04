@@ -67,7 +67,7 @@ async function retryFixture(t) {
     return root;
 }
 
-async function fakeStageExecutor({ stage, runner, cwd, artifactDir, prompt }) {
+async function fakeStageExecutor({ stage, runner, artifactDir, prompt }) {
     if (stage === 'scan') {
         return {
             ok: true,

@@ -873,8 +873,7 @@ export async function buildIssuePublication(
         if (seenFindingIds.has(reviewed.findingId)) continue;
         const existing = input.existingByFindingId.get(reviewed.findingId);
         if (
-            !existing ||
-            existing.meta.status !== 'human_takeover' ||
+            existing?.meta.status !== 'human_takeover' ||
             existing.meta.verification !== 'awaiting'
         ) {
             continue;

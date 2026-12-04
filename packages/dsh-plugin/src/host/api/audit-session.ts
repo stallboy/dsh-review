@@ -55,7 +55,7 @@ export function runAuditStageForSession(
     const bound = host.auditCoordinator.getStageSession(sessionId);
     if (!bound) throw new Error('审查会话未绑定活跃阶段租约');
     const lease = host.leaseLookup(bound.auditId);
-    if (!lease || lease.state !== 'active' || lease.sessionId !== sessionId) {
+    if (lease?.state !== 'active' || lease.sessionId !== sessionId) {
         throw new Error('审查租约已失效，禁止继续执行阶段任务');
     }
     return bound.session.runStage(stage, runner, task, signal);
@@ -70,7 +70,7 @@ export function publishAuditStagesForSession(
     const bound = host.auditCoordinator.getStageSession(sessionId);
     if (!bound) throw new Error('审查会话未绑定活跃阶段租约');
     const lease = host.leaseLookup(bound.auditId);
-    if (!lease || lease.state !== 'active' || lease.sessionId !== sessionId) {
+    if (lease?.state !== 'active' || lease.sessionId !== sessionId) {
         throw new Error('审查租约已失效，禁止发布审查产物');
     }
     return bound.session.publish(publication, signal);
@@ -376,7 +376,7 @@ async function openManualStageChannel(params: {
         const channel = await openProductionAuditStageChannel(stageSession, {
             beforeDispatch: () => {
                 const current = host.leaseLookup(auditId);
-                if (!current || current.state !== 'active') {
+                if (current?.state !== 'active') {
                     throw new Error('审查租约已失效，阶段入口已关闭');
                 }
             },

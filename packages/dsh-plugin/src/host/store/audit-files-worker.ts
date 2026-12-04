@@ -334,7 +334,7 @@ function rollbackStageFiles(
                 writeLeaf(leaf, directory, Buffer.from(item.previousText, 'utf8'), false);
             } else {
                 const info = inspect(leaf);
-                if (!info || !info.isFile() || info.isSymbolicLink() || info.nlink !== 1n) {
+                if (!info?.isFile() || info.isSymbolicLink() || info.nlink !== 1n) {
                     throw new Error(`清理前新建产物异常：${item.path}`);
                 }
                 safeUnlinkVerifiedFile(

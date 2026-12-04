@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -422,42 +422,72 @@ function makeFinding(overrides = {}) {
 }
 
 function loadWebView(relPath, mocks) {
-    const filePath = path.join(root, relPath);
-    const source = readFileSync(filePath, 'utf8');
-    const js = ts.transpileModule(source, {
-        compilerOptions: {
-            module: ts.ModuleKind.CommonJS,
-            target: ts.ScriptTarget.ES2022,
-            jsx: ts.JsxEmit.ReactJSX,
-            esModuleInterop: true,
-        },
-    }).outputText;
-    const mod = { exports: {} };
-    const ctx = vm.createContext({
-        exports: mod.exports,
-        module: mod,
-        URL,
-        URLSearchParams,
-        structuredClone,
-        console,
-        setInterval: mocks.setInterval ?? setInterval,
-        clearInterval: mocks.clearInterval ?? clearInterval,
-        sessionStorage: mocks.sessionStorage ?? {
-            getItem: () => null,
-            setItem() {},
-            removeItem() {},
-        },
-        window: mocks.window ?? { confirm: () => true },
-        require: (spec) => {
-            if (spec === 'react') return mocks.React;
-            if (spec === 'react/jsx-runtime') return jsx;
-            if (spec === '@dsh-review/protocol') return protocol;
-            if (spec in mocks.modules) return mocks.modules[spec];
-            throw new Error(`Unexpected web module import: ${spec}`);
-        },
-    });
-    vm.runInContext(js, ctx, { filename: filePath });
-    return mod.exports;
+    const entryFile = path.join(root, relPath);
+    const entryDir = path.dirname(entryFile);
+    const cache = new Map();
+    const resolveLocal = (fromFile, spec) => {
+        const base = path.resolve(path.dirname(fromFile), spec.replace(/\.js$/, ''));
+        for (const ext of ['.tsx', '.ts']) {
+            if (existsSync(`${base}${ext}`)) return `${base}${ext}`;
+        }
+        return null;
+    };
+    const loadFile = (filePath) => {
+        if (cache.has(filePath)) return cache.get(filePath).exports;
+        const source = readFileSync(filePath, 'utf8');
+        const js = ts.transpileModule(source, {
+            compilerOptions: {
+                module: ts.ModuleKind.CommonJS,
+                target: ts.ScriptTarget.ES2022,
+                jsx: ts.JsxEmit.ReactJSX,
+                esModuleInterop: true,
+            },
+        }).outputText;
+        const mod = { exports: {} };
+        cache.set(filePath, mod);
+        const ctx = vm.createContext({
+            exports: mod.exports,
+            module: mod,
+            URL,
+            URLSearchParams,
+            AbortController,
+            DOMException,
+            structuredClone,
+            console,
+            setInterval: mocks.setInterval ?? setInterval,
+            clearInterval: mocks.clearInterval ?? clearInterval,
+            sessionStorage: mocks.sessionStorage ?? {
+                getItem: () => null,
+                setItem() {},
+                removeItem() {},
+            },
+            window: mocks.window ?? { confirm: () => true },
+            require: (spec) => {
+                if (spec === 'react') return mocks.React;
+                if (spec === 'react/jsx-runtime') return jsx;
+                if (spec === '@dsh-review/protocol') return protocol;
+                if (spec.endsWith('.css')) return { default: {} };
+                if (spec in mocks.modules) return mocks.modules[spec];
+                if (spec.startsWith('./') || spec.startsWith('../')) {
+                    const resolved = resolveLocal(filePath, spec);
+                    if (resolved) {
+                        const relFromEntry = path
+                            .relative(entryDir, resolved)
+                            .replaceAll('\\', '/');
+                        const normalizedKey = (
+                            relFromEntry.startsWith('.') ? relFromEntry : `./${relFromEntry}`
+                        ).replace(/\.(tsx|ts)$/, '.js');
+                        if (normalizedKey in mocks.modules) return mocks.modules[normalizedKey];
+                        return loadFile(resolved);
+                    }
+                }
+                throw new Error(`Unexpected web module import: ${spec} (from ${filePath})`);
+            },
+        });
+        vm.runInContext(js, ctx, { filename: filePath });
+        return mod.exports;
+    };
+    return loadFile(entryFile);
 }
 
 test('P2-15A：中央 Web Tasks.tsx 增量日志轮询具备在途互斥锁，慢响应不重复追加日志', async () => {
@@ -507,6 +537,7 @@ test('P2-15A：中央 Web Tasks.tsx 增量日志轮询具备在途互斥锁，�
             },
             '../api.js': {
                 command: async () => ({}),
+                encodePathSegment: encodeURIComponent,
                 request: async (url) => {
                     logRequests.push(url);
                     if (logRequests.length === 1) return firstLog.promise;
@@ -734,6 +765,7 @@ test('P2-23B：中央 Web 勾选人工判断或展开审批面板期间版本更
             '../api.js': {
                 command: async () => ({}),
                 detail: async () => ({}),
+                encodePathSegment: encodeURIComponent,
                 listReviewUsers: async () => ({ users: [] }),
                 request: async () => ({}),
             },
@@ -901,6 +933,7 @@ test('AC-ROUTING-01 / G8：中央 Web 支持 Owner 主动派发负责人，非 O
                 '../api.js': {
                     command: async () => ({ command: { commandId: 'cmd-1', state: 'completed' } }),
                     detail: async () => ({}),
+                    encodePathSegment: encodeURIComponent,
                     listReviewUsers: async () => ({
                         users: [{ reviewIdentity: 'alice' }, { reviewIdentity: 'bob' }],
                     }),

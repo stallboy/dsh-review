@@ -391,7 +391,9 @@ export class LocalCentralRuntime {
             const current = currentVersion.split('.').map(Number);
             const latest = latestVersion.split('.').map(Number);
             const different = latest.findIndex((part, index) => part !== current[index]);
-            if (different >= 0 && latest[different]! > current[different]!) {
+            const latestPart = different >= 0 ? latest[different] : undefined;
+            const currentPart = different >= 0 ? current[different] : undefined;
+            if (latestPart !== undefined && currentPart !== undefined && latestPart > currentPart) {
                 return { currentVersion, latestVersion };
             }
         } catch {

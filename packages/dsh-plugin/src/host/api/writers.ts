@@ -349,11 +349,13 @@ async function verifyAndCommitModeBProposal(params: {
         : null;
     log(`Mode B 校验通过，提交 ${relReview} 与 ${relPatch}`);
 
+    if (!newPatch) throw new Error('Mode B 校验通过但缺失新补丁记录');
+    const createdPatch = newPatch;
     const probePaths = [relReview, relPatch];
     await host.recoveryStore.beginWriteWindow(runtime.root, {
         kind: 'commit',
         reason: 'MODE_B_PROPOSAL_COMMIT',
-        detail: `修订方案 ${selection.optionId}，追加补丁 ${newPatch!.patch}`,
+        detail: `修订方案 ${selection.optionId}，追加补丁 ${createdPatch.patch}`,
         candidateId: id,
     });
     let commitOutcome: Awaited<ReturnType<typeof commitWithThreeBranchRecovery>>;
@@ -362,7 +364,7 @@ async function verifyAndCommitModeBProposal(params: {
             vcs: runtime.vcs,
             probePaths,
             commitInput: {
-                message: `review(${id}): 修订方案 ${selection.optionId}，追加补丁 ${newPatch!.patch} [skip ci]`,
+                message: `review(${id}): 修订方案 ${selection.optionId}，追加补丁 ${createdPatch.patch} [skip ci]`,
                 paths: probePaths,
                 verifyEntries: [
                     { path: relReview, blobHash: reviewBlob },
@@ -436,12 +438,12 @@ async function verifyAndCommitModeBProposal(params: {
         return {
             status: 'COMMITTED',
             newRevision: meta.recordRevision,
-            newPatchId: newPatch!.id,
+            newPatchId: createdPatch.id,
             optionId: selection.optionId,
             commitRevision: commitOutcome.commitRevision,
             message: commitOutcome.recoveredFromProbe
                 ? `提交命令异常但核实提案已更新至记录版本 ${String(meta.recordRevision)}（${commitOutcome.commitRevision.slice(0, 12)}）`
-                : `提案已更新至记录版本 ${String(meta.recordRevision)}（补丁 ${newPatch!.patch}）`,
+                : `提案已更新至记录版本 ${String(meta.recordRevision)}（补丁 ${createdPatch.patch}）`,
         };
     }
     if (commitOutcome.status === 'recovery_required') {

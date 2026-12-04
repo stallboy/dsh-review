@@ -3,8 +3,9 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useMutation } from '@tanstack/react-query';
 import Markdown from 'react-markdown';
 import { getFindingActionPermissions, isFindingReasonRequired } from '@dsh-review/protocol';
-import { command, type FindingView } from '../api.js';
-import s from '../App.module.css';
+import { command, encodePathSegment, type FindingView } from '../api.js';
+import badgeStyles from '../styles/Badge.module.css';
+import s from '../styles/Common.module.css';
 import { Badge, candidateUrl, ErrorBox, Panel, UserContext } from './Common.js';
 
 export function FindingCard({
@@ -35,13 +36,18 @@ export function FindingCard({
         expectedOwner: finding.owner,
         expectedUpdatedAt: finding.updatedAt,
     };
+    const resetForm = () => {
+        setAction('');
+        setReason('');
+        setReviewAfter('');
+        setReviewWhen('');
+    };
     const run = useMutation({
         mutationFn: (payload: Record<string, unknown>) =>
             command(projectId, 'finding-decision', { id: finding.id, ...payload }, guard),
         onSuccess: () => {
-            setAction('');
-            setReason('');
-            navigate(`/tasks?projectId=${projectId}`);
+            resetForm();
+            navigate(`/tasks?projectId=${encodePathSegment(projectId)}`);
         },
     });
     const disabled = !canAct || run.isPending;
@@ -71,7 +77,9 @@ export function FindingCard({
                         <Badge value="failed_attempt" />
                     )}
                     <Badge value={finding.issueKind} kind />
-                    {finding.options.length === 0 && <span className={s.badge}>无补丁</span>}
+                    {finding.options.length === 0 && (
+                        <span className={badgeStyles.badge}>无补丁</span>
+                    )}
                 </div>
             }
         >
@@ -134,17 +142,26 @@ export function FindingCard({
                 <ErrorBox error={run.error} />
                 <div className={s.actions}>
                     {canAcceptAsIs && (
-                        <button disabled={disabled} onClick={() => setAction('accept_as_is')}>
+                        <button
+                            type="button"
+                            disabled={disabled}
+                            onClick={() => setAction('accept_as_is')}
+                        >
                             接受现状
                         </button>
                     )}
                     {canDefer && (
-                        <button disabled={disabled} onClick={() => setAction('defer')}>
+                        <button
+                            type="button"
+                            disabled={disabled}
+                            onClick={() => setAction('defer')}
+                        >
                             延期
                         </button>
                     )}
                     {canHumanTakeover && (
                         <button
+                            type="button"
                             disabled={disabled}
                             onClick={() =>
                                 canWithdrawCompletion
@@ -156,21 +173,34 @@ export function FindingCard({
                         </button>
                     )}
                     {canResumeReview && (
-                        <button disabled={disabled} onClick={() => setAction('resume_review')}>
+                        <button
+                            type="button"
+                            disabled={disabled}
+                            onClick={() => setAction('resume_review')}
+                        >
                             {finding.pause ? '解除延期' : '恢复审核'}
                         </button>
                     )}
                     {canAddRepairHint && (
-                        <button disabled={disabled} onClick={() => setAction('add_repair_hint')}>
+                        <button
+                            type="button"
+                            disabled={disabled}
+                            onClick={() => setAction('add_repair_hint')}
+                        >
                             提交修复线索
                         </button>
                     )}
                     {canExternalCompleted && (
-                        <button disabled={disabled} onClick={() => setAction('external_completed')}>
+                        <button
+                            type="button"
+                            disabled={disabled}
+                            onClick={() => setAction('external_completed')}
+                        >
                             反馈外部完成
                         </button>
                     )}
                     <button
+                        type="button"
                         onClick={() =>
                             void navigator.clipboard
                                 .writeText(
@@ -249,16 +279,13 @@ export function FindingCard({
                             </>
                         )}
                         <div className={s.actions}>
-                            <button disabled={disabled || (reasonRequired && !reason.trim())}>
+                            <button
+                                type="submit"
+                                disabled={disabled || (reasonRequired && !reason.trim())}
+                            >
                                 保存
                             </button>
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    setAction('');
-                                    setReason('');
-                                }}
-                            >
+                            <button type="button" onClick={resetForm}>
                                 取消
                             </button>
                         </div>

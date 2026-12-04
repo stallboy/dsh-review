@@ -61,19 +61,21 @@ export function resolveEffectiveRunner(
                 `[降级] 请求的外部执行器 ${whitelistDegradedFrom} 未在 stageExecutors 白名单中，自动改用本 Harness 独立子代理 dsh-subagent`,
             );
         }
-    } else if (runner !== 'dsh-subagent' && state.failedRunners.has(runner)) {
-        const prevReason = state.failedRunners.get(runner)!;
-        if (fallbackPolicy === 'never') {
-            circuitShortCircuit = {
-                reason: 'unavailable',
-                diagnostic: `外部执行器 ${runner} 本轮已熔断（${prevReason}），且当前降级策略为 never（禁止降级）`,
-            };
-        } else {
-            whitelistDegradedFrom = runner;
-            runner = 'dsh-subagent';
-            state.options.onLog?.(
-                `[降级] 外部执行器 ${whitelistDegradedFrom} 本轮已熔断（${prevReason}），跳过重试直接改用 dsh-subagent`,
-            );
+    } else if (runner !== 'dsh-subagent') {
+        const prevReason = state.failedRunners.get(runner);
+        if (prevReason !== undefined) {
+            if (fallbackPolicy === 'never') {
+                circuitShortCircuit = {
+                    reason: 'unavailable',
+                    diagnostic: `外部执行器 ${runner} 本轮已熔断（${prevReason}），且当前降级策略为 never（禁止降级）`,
+                };
+            } else {
+                whitelistDegradedFrom = runner;
+                runner = 'dsh-subagent';
+                state.options.onLog?.(
+                    `[降级] 外部执行器 ${whitelistDegradedFrom} 本轮已熔断（${prevReason}），跳过重试直接改用 dsh-subagent`,
+                );
+            }
         }
     }
 

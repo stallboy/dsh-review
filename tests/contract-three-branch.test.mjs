@@ -28,7 +28,7 @@ async function writeCandidate(root, slug = SLUG) {
 function wrapVcs(real, overrides) {
     return new Proxy(real, {
         get(target, prop) {
-            if (Object.prototype.hasOwnProperty.call(overrides, prop)) return overrides[prop];
+            if (Object.hasOwn(overrides, prop)) return overrides[prop];
             const value = target[prop];
             return typeof value === 'function' ? value.bind(target) : value;
         },
