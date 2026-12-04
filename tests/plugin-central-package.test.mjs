@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { fork, spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
+import { fork, spawnSync } from 'node:child_process';
 import { copyFile, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import test, { describe } from 'node:test';
@@ -10,6 +9,7 @@ import {
     createPackDir,
     installArchiveIsolated,
     resolvePrebuiltArchives,
+    runNpmArgsAsync,
     runPackIsolated,
 } from './pack-helpers.mjs';
 
@@ -93,14 +93,24 @@ async function stopped(owned, reason) {
 
 describe('插件整合包与普通包隔离验证', { concurrency: testConcurrency(2) }, () => {
     test('本机整合插件离线隔离安装后保留 DSH 身份并实际完成中央 IPC 启停', async (t) => {
-        const packDir = await createPackDir(t, 'plugin-pack-local-');
-        const { node: prebuiltPlugin } = await resolvePrebuiltArchives(t);
-        const copiedPlain = path.join(packDir, 'dsh-code-review-0.3.0.tgz');
-        await copyFile(prebuiltPlugin, copiedPlain);
-        const ordinary = await readFile(copiedPlain);
-        runPackIsolated('plugin-local', packDir);
-        assert.deepEqual(await readFile(copiedPlain), ordinary);
-        const directory = await install(t, path.join(packDir, 'dsh-code-review-local-0.3.0.tgz'));
+        const prebuilt = await resolvePrebuiltArchives(t);
+        let localArchivePath = prebuilt.local;
+        if (!localArchivePath) {
+            const packDir = await createPackDir(t, 'plugin-pack-local-');
+            const copiedPlain = path.join(packDir, 'dsh-code-review-0.3.0.tgz');
+            await copyFile(prebuilt.node, copiedPlain);
+            const ordinary = await readFile(copiedPlain);
+            runPackIsolated('plugin-local', packDir);
+            assert.deepEqual(await readFile(copiedPlain), ordinary);
+            localArchivePath = path.join(packDir, 'dsh-code-review-local-0.3.0.tgz');
+        } else {
+            // 预打包已同目录产出普通包与整合包，确认二者并存且互不覆盖
+            assert.notEqual(
+                (await readFile(prebuilt.node)).byteLength,
+                (await readFile(localArchivePath)).byteLength,
+            );
+        }
+        const directory = await install(t, localArchivePath);
         const pluginRoot = path.join(directory, 'node_modules/dsh-code-review');
         const manifest = JSON.parse(await readFile(path.join(pluginRoot, 'package.json'), 'utf8'));
         assert.equal(manifest.name, 'dsh-code-review');
@@ -145,9 +155,7 @@ describe('插件整合包与普通包隔离验证', { concurrency: testConcurren
 
         await t.test('从开发市场索引按包名和版本安装后能启动中央', async (t) => {
             const { servePreviewMarket } = await import('../scripts/preview-market.ts');
-            const archive = await readFile(
-                path.join(packDir, `dsh-code-review-local-${manifest.version}.tgz`),
-            );
+            const archive = await readFile(localArchivePath);
             const { server, origin } = await servePreviewMarket(manifest, archive);
             t.after(
                 () =>
@@ -175,31 +183,15 @@ describe('插件整合包与普通包隔离验证', { concurrency: testConcurren
                 path.join(installRoot, 'package.json'),
                 JSON.stringify({ private: true, dependencies: { [plugin.name]: version.version } }),
             );
-            const installer = spawn(
-                'npm install --ignore-scripts --no-audit --no-fund --cache ./cache',
+            await runNpmArgsAsync(
+                ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--cache', './cache'],
+                installRoot,
                 {
-                    cwd: installRoot,
-                    shell: true,
-                    windowsHide: true,
-                    timeout: 60000,
-                    stdio: ['ignore', 'pipe', 'pipe'],
-                    env: {
-                        ...process.env,
-                        NODE_PATH: '',
-                        NODE_OPTIONS: '',
-                        npm_config_registry: version.source.registry,
-                        npm_config_fetch_retries: '0',
-                    },
+                    npm_config_registry: version.source.registry,
+                    npm_config_fetch_retries: '0',
                 },
+                60000,
             );
-            let output = '';
-            installer.stdout.on('data', (bytes) => {
-                output += bytes;
-            });
-            installer.stderr.on('data', (bytes) => {
-                output += bytes;
-            });
-            assert.equal((await once(installer, 'close'))[0], 0, output);
 
             const installedRoot = path.join(installRoot, 'node_modules', plugin.name);
             const { apply } = await import(

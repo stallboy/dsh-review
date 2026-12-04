@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after } from 'node:test';
@@ -17,9 +17,19 @@ export const password = 'deployment-test-password';
 
 let artifacts;
 let ownPackDir = null;
+let predeployedCentralPromise = null;
+let predeployedCentralRoot = null;
 const processes = new WeakMap();
 
 after(async () => {
+    if (predeployedCentralRoot) {
+        const dir = predeployedCentralRoot;
+        predeployedCentralRoot = null;
+        predeployedCentralPromise = null;
+        await rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }).catch(
+            () => undefined,
+        );
+    }
     if (ownPackDir) {
         await rm(ownPackDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
         ownPackDir = null;
@@ -146,6 +156,47 @@ export async function deployCentral(t, extra = []) {
             ...extra,
         ]),
     );
+    return { directory, target, archive };
+}
+
+/**
+ * 进程内缓存一份标准中央首次部署目录供同文件只读/失败恢复用例复用：
+ * 拷贝到独立 `'部署 & space'` 目标后，重写 `deployment.json` 中的绝对 `dataDir` 防止跨用例共享数据库。
+ */
+export async function clonePredeployedCentral(t) {
+    const archive = (await packages()).central;
+    if (!predeployedCentralPromise) {
+        predeployedCentralPromise = (async () => {
+            const temporaryRoot = await realpath(os.tmpdir());
+            const rootDir = await mkdtemp(path.join(temporaryRoot, 'dsh-deploy-tpl-'));
+            predeployedCentralRoot = rootDir;
+            const templateTarget = path.join(rootDir, '部署 & space');
+            successful(
+                await runAsync(deploy, [
+                    '--role',
+                    'central',
+                    '--target',
+                    templateTarget,
+                    '--package',
+                    archive,
+                    '--port',
+                    '0',
+                ]),
+            );
+            return templateTarget;
+        })().catch((error) => {
+            predeployedCentralPromise = null;
+            throw error;
+        });
+    }
+    const templateTarget = await predeployedCentralPromise;
+    const directory = await fixture(t);
+    const target = path.join(directory, '部署 & space');
+    await cp(templateTarget, target, { recursive: true });
+    const manifestPath = path.join(target, 'deployment.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+    manifest.dataDir = await realpath(path.join(target, 'data'));
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 4)}\n`, 'utf8');
     return { directory, target, archive };
 }
 

@@ -227,7 +227,26 @@ describe('一键部署与启动入口', { concurrency: testConcurrency(3) }, () 
         const remoteStart = path.join(repository, 'scripts/start.ts'),
             launcher = await readFile(remoteStart, 'utf8');
         await writeFile(remoteStart, `${launcher}\nexport const launcherGeneration = '0.1.1';\n`);
-        await copyFile((await packages()).central, path.join(repository, 'payload.tgz'));
+        // 构造 0 外部依赖的极简 @dsh-review/server 假包（内置 node:sqlite 满足 deploy.ts bootstrap 契约），避免在 --git 用例里反复重压/重装完整 central 依赖树
+        await mkdir(path.join(repository, 'fake-server/dist'), { recursive: true });
+        await writeFile(
+            path.join(repository, 'fake-server/dist/database.js'),
+            `import { mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+export class CentralDatabase {
+    constructor(dataDir) {
+        mkdirSync(dataDir, { recursive: true });
+        this.sql = new DatabaseSync(path.join(dataDir, 'central.sqlite'));
+        this.sql.exec('CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, review_identity TEXT NOT NULL, password TEXT NOT NULL)');
+    }
+    createUser({ username, reviewIdentity, password }) {
+        this.sql.prepare('INSERT INTO users(username, review_identity, password) VALUES (?, ?, ?)').run(username, reviewIdentity, password);
+    }
+    close() { this.sql.close(); }
+}
+`,
+        );
         const manifest = {
             name: 'deploy-git-fixture',
             version: '1.0.0',
@@ -247,7 +266,7 @@ describe('一键部署与启动入口', { concurrency: testConcurrency(3) }, () 
         );
         await writeFile(
             path.join(repository, 'build.mjs'),
-            `import fs from 'node:fs';import {execFileSync} from 'node:child_process';fs.mkdirSync('build',{recursive:true});fs.mkdirSync('dist',{recursive:true});execFileSync('tar',['-xzf','payload.tgz','-C','build']);const p=JSON.parse(fs.readFileSync('build/package/package.json'));p.version=JSON.parse(fs.readFileSync('apps/server/package.json')).version;fs.writeFileSync('build/package/package.json',JSON.stringify(p));fs.writeFileSync('build/package/dist/generation.txt',p.version);execFileSync(process.execPath,[process.env.npm_execpath,'pack','--ignore-scripts','--workspaces=false','--pack-destination','../../dist'],{cwd:'build/package'});`,
+            `import fs from 'node:fs';import {execFileSync} from 'node:child_process';fs.mkdirSync('dist',{recursive:true});const v=JSON.parse(fs.readFileSync('apps/server/package.json','utf8')).version;fs.writeFileSync('fake-server/package.json',JSON.stringify({name:'@dsh-review/server',version:v,type:'module',files:['dist']}));fs.writeFileSync('fake-server/dist/generation.txt',v);execFileSync(process.execPath,[process.env.npm_execpath,'pack','--ignore-scripts','--workspaces=false','--pack-destination','../dist'],{cwd:'fake-server'});`,
         );
         await writeFile(
             path.join(repository, 'apps/server/package.json'),

@@ -7,11 +7,11 @@ import path from 'node:path';
 import test, { describe } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { testConcurrency } from './helpers.mjs';
-import { deploy, deployCentral, root, run } from './deployment-helpers.mjs';
+import { clonePredeployedCentral, deploy, root, run } from './deployment-helpers.mjs';
 
 describe('中央部署失败恢复', { concurrency: testConcurrency(2) }, () => {
     test('安装失败不破坏旧部署，数据目录与程序重叠时拒绝', async (t) => {
-        const { target, directory } = await deployCentral(t);
+        const { target, directory } = await clonePredeployedCentral(t);
         const before = await readFile(path.join(target, 'deployment.json'), 'utf8');
         const invalid = path.join(directory, 'invalid.tgz');
         await writeFile(invalid, 'not a package');
@@ -34,7 +34,7 @@ describe('中央部署失败恢复', { concurrency: testConcurrency(2) }, () => 
     });
 
     test('发布配置失败时恢复旧程序和全部启动文件', async (t) => {
-        const { target, directory, archive } = await deployCentral(t);
+        const { target, directory, archive } = await clonePredeployedCentral(t);
         const files = [
             'scripts/start.ts',
             'scripts/deployment-common.ts',

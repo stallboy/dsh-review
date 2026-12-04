@@ -9,18 +9,34 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { setupCentral } from './central-helpers.mjs';
-import { createPackDir, installArchiveIsolated, runPackIsolated } from './pack-helpers.mjs';
+import {
+    createPackDir,
+    DEFAULT_TEST_RELEASE_BASE,
+    DEFAULT_TEST_RELEASE_VERSION,
+    installArchiveIsolated,
+    resolvePrebuiltArchives,
+    runPackIsolated,
+} from './pack-helpers.mjs';
 
 async function install(t, archivePath) {
     return installArchiveIsolated(t, archivePath, 'plugin-central-package-');
 }
 
 test('可下载插件隔离安装后须明确确认，校验失败保留原连接，成功后可离线恢复', async (t) => {
-    const packDir = await createPackDir(t, 'plugin-pack-downloadable-');
-    runPackIsolated('plugin-downloadable', packDir, [
-        'https://example.test/releases/download/v0.1.0',
-        'https://example.test/releases/latest/download/dsh-review-central-version.json',
-    ]);
+    const prebuilt = await resolvePrebuiltArchives();
+    let downloadableArchivePath = prebuilt.downloadable;
+    let runtimeArchivePath = prebuilt.central;
+    let versionFilePath = prebuilt.versionFile;
+    if (!downloadableArchivePath || !versionFilePath) {
+        const packDir = await createPackDir(t, 'plugin-pack-downloadable-');
+        runPackIsolated('plugin-downloadable', packDir, [
+            DEFAULT_TEST_RELEASE_BASE,
+            DEFAULT_TEST_RELEASE_VERSION,
+        ]);
+        downloadableArchivePath = path.join(packDir, 'dsh-code-review-downloadable-0.3.0.tgz');
+        runtimeArchivePath = path.join(packDir, 'dsh-review-server-0.1.0.tgz');
+        versionFilePath = path.join(packDir, 'dsh-review-central-version.json');
+    }
     let controller;
     let repair;
     let offline;
@@ -29,14 +45,9 @@ test('可下载插件隔离安装后须明确确认，校验失败保留原连�
         await repair?.stop();
         await controller?.stop();
     });
-    const directory = await install(
-        t,
-        path.join(packDir, 'dsh-code-review-downloadable-0.3.0.tgz'),
-    );
-    const runtimeArchive = await readFile(path.join(packDir, 'dsh-review-server-0.1.0.tgz'));
-    const versionFile = JSON.parse(
-        await readFile(path.join(packDir, 'dsh-review-central-version.json'), 'utf8'),
-    );
+    const directory = await install(t, downloadableArchivePath);
+    const runtimeArchive = await readFile(runtimeArchivePath);
+    const versionFile = JSON.parse(await readFile(versionFilePath, 'utf8'));
     const pluginRoot = path.join(directory, 'node_modules', 'dsh-code-review');
     const sourceFile = path.join(pluginRoot, 'assets/central-runtime-source.json');
     const source = JSON.parse(await readFile(sourceFile, 'utf8'));

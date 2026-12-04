@@ -182,17 +182,18 @@ const HEAVY_PRIORITY = new Map<string, number>([
     ['p1-svn-approval.test.mjs', 109],
     ['phase2b-svn-shadow-git.test.mjs', 108],
     ['phase3-audit-tools.test.mjs', 106],
-    ['deployment.test.mjs', 105],
-    ['deployment-central-recovery.test.mjs', 104],
-    ['deployment-central-public.test.mjs', 103],
-    ['deployment-central.test.mjs', 102],
+    ['deployment-central-recovery.test.mjs', 105],
+    ['plugin-central-package.test.mjs', 104],
+    ['deployment-central.test.mjs', 103],
+    ['deployment-central-public.test.mjs', 102],
     ['plugin-central-connection-switch.test.mjs', 100],
     ['phase2a-git-merge-mode-c.test.mjs', 99],
     ['contract-approve-guard.test.mjs', 98],
     ['spec-workflow-closure-audit.test.mjs', 96],
     ['spec-workflow-closure.test.mjs', 95],
-    ['plugin-central-package.test.mjs', 94],
+    ['package-install.test.mjs', 94],
     ['plugin-central-package-downloadable.test.mjs', 93],
+    ['deployment.test.mjs', 91],
     ['harness-review-boundaries.test.mjs', 92],
     ['central-scheduled-audit-node.test.mjs', 90],
     ['central-operations.test.mjs', 89],
@@ -214,7 +215,6 @@ const HEAVY_PRIORITY = new Map<string, number>([
     ['central-scheduled-audit-integrity.test.mjs', 65],
     ['central-svn.test.mjs', 63],
     ['issue-workflow.test.mjs', 62],
-    ['package-install.test.mjs', 61],
     ['spec-v1-batch2-regression.test.mjs', 60],
     ['central-commands.test.mjs', 59],
     ['audit-unified-flow.test.mjs', 58],
@@ -456,9 +456,13 @@ export function discoverTestFiles(
         .map((name) => path.join(TESTS_DIR, name));
 }
 
-function runPackAsync(role: 'central' | 'plugin', packDir: string): Promise<void> {
-    const cacheDir = path.join(packDir, `.npm-cache-${role}`);
-    const stageRoot = path.join(packDir, `.pack-stage-${role}`);
+const DEFAULT_PREPACK_RELEASE_BASE = 'https://example.test/releases/download/v0.1.0';
+const DEFAULT_PREPACK_RELEASE_VERSION =
+    'https://example.test/releases/latest/download/dsh-review-central-version.json';
+
+function prebuildDeployArchives(packDir: string): Promise<void> {
+    const cacheDir = path.join(packDir, '.npm-cache-all');
+    const stageRoot = path.join(packDir, '.pack-stage-all');
     return new Promise((resolve, reject) => {
         const child = spawn(
             process.execPath,
@@ -470,7 +474,11 @@ function runPackAsync(role: 'central' | 'plugin', packDir: string): Promise<void
                 cacheDir,
                 '--stage-root',
                 stageRoot,
-                role,
+                '--release-base',
+                DEFAULT_PREPACK_RELEASE_BASE,
+                '--release-version',
+                DEFAULT_PREPACK_RELEASE_VERSION,
+                'all',
             ],
             {
                 cwd: ROOT,
@@ -489,7 +497,7 @@ function runPackAsync(role: 'central' | 'plugin', packDir: string): Promise<void
         });
         const timer = setTimeout(() => {
             child.kill();
-            reject(new Error(`预打包 ${role} 超时：\n${stdout}\n${stderr}`));
+            reject(new Error(`预打包全部产物超时：\n${stdout}\n${stderr}`));
         }, 180_000);
         child.once('error', (error) => {
             clearTimeout(timer);
@@ -500,16 +508,10 @@ function runPackAsync(role: 'central' | 'plugin', packDir: string): Promise<void
             if (code === 0) resolve();
             else
                 reject(
-                    new Error(
-                        `预打包 ${role} 失败（exit ${String(code)}）：\n${stdout}\n${stderr}`,
-                    ),
+                    new Error(`预打包全部产物失败（exit ${String(code)}）：\n${stdout}\n${stderr}`),
                 );
         });
     });
-}
-
-async function prebuildDeployArchives(packDir: string): Promise<void> {
-    await Promise.all([runPackAsync('central', packDir), runPackAsync('plugin', packDir)]);
 }
 
 async function main(): Promise<void> {
@@ -586,15 +588,30 @@ async function main(): Promise<void> {
             fileDurations.set(key, (fileDurations.get(key) ?? 0) + duration);
         };
 
+        const deployPhase = phases.find((phase) => phase.label === 'deploy');
+        const shouldPrepack = Boolean(deployPhase && deployPhase.files.length >= 2);
+        const prepackDir = path.join(runRoot, 'prebuilt-packs');
+        let prepackPromise: Promise<void> | null = null;
+        let prepackStartedAt = 0;
+
+        const startPrepackIfNeeded = (): void => {
+            if (!shouldPrepack || prepackPromise || controller.signal.aborted) return;
+            prepackStartedAt = Date.now();
+            prepackPromise = mkdir(prepackDir, { recursive: true })
+                .then(() => prebuildDeployArchives(prepackDir))
+                .then(() => {
+                    prepackMs = Date.now() - prepackStartedAt;
+                });
+            // 防止在 main 阶段提前失败时产生未处理的 rejection
+            prepackPromise.catch(() => undefined);
+        };
+
         for (const phase of phases) {
             if (controller.signal.aborted) break;
-            if (phase.label === 'deploy' && phase.files.length >= 2) {
-                const packDir = path.join(runRoot, 'prebuilt-packs');
-                await mkdir(packDir, { recursive: true });
-                const prepackStart = Date.now();
-                await prebuildDeployArchives(packDir);
-                prepackMs = Date.now() - prepackStart;
-                process.env.DSH_TEST_PACK_DIR = packDir;
+            if (phase.label === 'deploy' && shouldPrepack) {
+                startPrepackIfNeeded();
+                await prepackPromise;
+                process.env.DSH_TEST_PACK_DIR = prepackDir;
             }
 
             const stream = run({
@@ -610,13 +627,31 @@ async function main(): Promise<void> {
                     : {}),
             });
 
+            const completedPhaseFiles = new Set<string>();
+            const trackPhaseFileDone = (event: { file?: string; nesting?: number }): void => {
+                if (!event.file || event.nesting !== 0) return;
+                completedPhaseFiles.add(event.file);
+                // 混合运行且 main 阶段尾部空出 >=2 个并发槽位时，在不突破 Windows 并发上限的前提下提前启动单进程预打包
+                if (
+                    phase.label === 'main' &&
+                    shouldPrepack &&
+                    !prepackPromise &&
+                    phase.files.length - completedPhaseFiles.size <=
+                        Math.max(1, phase.concurrency - 2)
+                ) {
+                    startPrepackIfNeeded();
+                }
+            };
+
             stream.on('test:fail', (event) => {
                 failed = true;
                 recordTiming(event);
+                trackPhaseFileDone(event);
             });
             stream.on('test:pass', (event) => {
                 totalTests += 1;
                 recordTiming(event);
+                trackPhaseFileDone(event);
             });
 
             const formatted = stream.compose(resolveReporter(parsed.reporter));
