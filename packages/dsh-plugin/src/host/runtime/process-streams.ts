@@ -47,6 +47,8 @@ export interface ProcessOptions {
     captureStdout?: boolean;
     /** 为 true 时在 Windows 上经 Job Object、在 POSIX 上经独立进程组保证退出后整棵后代进程树停止并汇报 processTreeStopped。 */
     killTreeOnExit?: boolean;
+    /** 为 true 时表示调用方确认该命令为无外部 hook/无后台孙进程的本地单进程叶子命令；Windows 下正常退出直走原生 spawn，超时/取消/超限时仍走整树清理。 */
+    fastLeafProcess?: boolean;
     /** 取消会触发进程树清理，命令在清理尝试结束后返回。 */
     signal?: AbortSignal;
 }

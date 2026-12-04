@@ -278,6 +278,7 @@ export async function readSvnApprovalBinding(
             timeoutMs: SVN_XML_TIMEOUT_MS,
             maxBytes: MAX_XML_OUTPUT_BYTES,
             killTreeOnExit: true,
+            fastLeafProcess: true,
             ...(signal ? { signal } : {}),
         },
     );

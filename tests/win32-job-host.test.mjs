@@ -100,6 +100,34 @@ test('killTreeOnExit 子进程在当前平台正常执行并回传 stdout', asyn
     assert.equal(bufResult.code, 0, JSON.stringify(bufResult));
     assert.deepEqual([...bufResult.stdout], [1, 2, 3]);
     assert.equal(bufResult.processTreeStopped, true);
+
+    const fastText = await runProcess(
+        process.execPath,
+        ['-e', 'process.stdout.write("ok-fast-leaf")'],
+        {
+            cwd: process.cwd(),
+            timeoutMs: 10_000,
+            killTreeOnExit: true,
+            fastLeafProcess: true,
+        },
+    );
+    assert.equal(fastText.code, 0, JSON.stringify(fastText));
+    assert.equal(fastText.stdout, 'ok-fast-leaf');
+    assert.equal(fastText.processTreeStopped, true);
+
+    const fastBuf = await runProcessBuffer(
+        process.execPath,
+        ['-e', 'process.stdout.write(Buffer.from([4, 5, 6]))'],
+        {
+            cwd: process.cwd(),
+            timeoutMs: 10_000,
+            killTreeOnExit: true,
+            fastLeafProcess: true,
+        },
+    );
+    assert.equal(fastBuf.code, 0, JSON.stringify(fastBuf));
+    assert.deepEqual([...fastBuf.stdout], [4, 5, 6]);
+    assert.equal(fastBuf.processTreeStopped, true);
 });
 
 test('debugLog 落盘到 plugin-debug.log 并自动脱敏 Bearer 与敏感字段', async (t) => {

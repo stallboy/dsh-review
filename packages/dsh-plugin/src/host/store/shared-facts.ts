@@ -116,6 +116,7 @@ async function gitShowBytes(root: string, spec: string): Promise<Buffer | null> 
         timeoutMs: VCS_TIMEOUT_MS,
         maxBytes: MAX_BYTES,
         killTreeOnExit: true,
+        fastLeafProcess: true,
     });
     if (result.processTreeStopped === false) {
         throw new Error(`读取共享字节进程树未确认停止：${spec}`);
@@ -140,6 +141,7 @@ async function svnCatBytes(root: string, revision: string, url: string): Promise
             timeoutMs: VCS_TIMEOUT_MS,
             maxBytes: MAX_BYTES,
             killTreeOnExit: true,
+            fastLeafProcess: true,
         },
     );
     if (result.processTreeStopped === false) {

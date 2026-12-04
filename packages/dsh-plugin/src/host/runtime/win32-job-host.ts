@@ -424,9 +424,16 @@ async function executeWin32Job(
     try {
         let exitCode: number | undefined;
         let pollAttempt = 0;
+        let postCloseImmediateAttempts = 0;
         for (;;) {
             exitCode = mod.pollProcessExit(api, child.process);
             if (exitCode !== undefined) break;
+            // stdout/stderr 管道均已关闭但进程退出码尚未就绪时，先用 setImmediate 快速复探两次，避免立刻撞 Windows 15.6ms timer tick
+            if (outClosed && errClosed && postCloseImmediateAttempts < 2) {
+                postCloseImmediateAttempts += 1;
+                await new Promise<void>((resolve) => setImmediate(resolve));
+                continue;
+            }
             await sleepWakeable(
                 POLL_BACKOFF_MS[Math.min(pollAttempt, POLL_BACKOFF_MS.length - 1)] ?? 100,
             );

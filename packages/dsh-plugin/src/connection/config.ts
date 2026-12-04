@@ -83,6 +83,7 @@ export async function resolveWorktree(
             cwd: targetDir,
             timeoutMs: 10000,
             killTreeOnExit: true,
+            fastLeafProcess: true,
         });
         if (svn.code !== 0) throw new Error('不是有效的 Git/SVN 工作副本，或所需工具不可用');
         const root = await realpath(svn.stdout.trim());
@@ -96,6 +97,7 @@ export async function resolveWorktree(
             cwd: targetDir,
             timeoutMs: 10000,
             killTreeOnExit: true,
+            fastLeafProcess: true,
         });
         if (git.code !== 0) throw new Error('不是有效的 Git/SVN 工作副本，或所需工具不可用');
         const root = await realpath(git.stdout.trim());
@@ -117,7 +119,7 @@ async function resolveTargetForWorktree(root: string, vcsType: 'git' | 'svn'): P
         vcsType === 'git'
             ? ['branch', '--show-current']
             : ['info', '--show-item', 'relative-url', '.'],
-        { cwd: root, timeoutMs: 10000, killTreeOnExit: true },
+        { cwd: root, timeoutMs: 10000, killTreeOnExit: true, fastLeafProcess: true },
     );
     const target = branch.stdout.trim();
     if (branch.code !== 0 || !target) {

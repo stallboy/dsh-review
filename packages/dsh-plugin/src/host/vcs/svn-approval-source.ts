@@ -75,6 +75,7 @@ export async function stampSvnApprovalSource(
                         timeoutMs: COMMAND_TIMEOUT_MS,
                         maxBytes: MAX_INPUT_BYTES,
                         killTreeOnExit: true,
+                        fastLeafProcess: true,
                     },
                 ).catch(() => null);
                 if (

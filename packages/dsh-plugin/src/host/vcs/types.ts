@@ -312,6 +312,78 @@ export interface VcsCommandOptions {
     env?: Record<string, string>;
 }
 
+const FAST_LEAF_GIT_SUBCOMMANDS = new Set([
+    'cat-file',
+    'check-ignore',
+    'commit-tree',
+    'config',
+    'diff',
+    'diff-tree',
+    'for-each-ref',
+    'hash-object',
+    'log',
+    'ls-files',
+    'ls-tree',
+    'merge-base',
+    'read-tree',
+    'rev-list',
+    'rev-parse',
+    'show',
+    'status',
+    'symbolic-ref',
+    'update-index',
+    'update-ref',
+    'write-tree',
+]);
+
+const FAST_LEAF_SVN_SUBCOMMANDS = new Set([
+    'cat',
+    'diff',
+    'info',
+    'list',
+    'log',
+    'propget',
+    'proplist',
+    'status',
+]);
+
+function firstGitSubcommand(args: readonly string[]): string | null {
+    for (let i = 0; i < args.length; i += 1) {
+        const token = args[i];
+        if (!token) continue;
+        if (token === '--') return null;
+        if (token === '-c' || token === '-C' || token === '--git-dir' || token === '--work-tree') {
+            i += 1;
+            continue;
+        }
+        if (token.startsWith('-')) continue;
+        return token;
+    }
+    return null;
+}
+
+function firstSvnSubcommand(args: readonly string[]): string | null {
+    for (const token of args) {
+        if (!token) continue;
+        if (token === '--') return null;
+        if (token.startsWith('-')) continue;
+        return token;
+    }
+    return null;
+}
+
+/** 判定 Git 命令是否属于无外部 hook/无后台孙进程的本地单进程查询或 Plumbing 操作。 */
+export function isFastLeafGitArgs(args: readonly string[]): boolean {
+    const sub = firstGitSubcommand(args);
+    return sub !== null && FAST_LEAF_GIT_SUBCOMMANDS.has(sub);
+}
+
+/** 判定 SVN 命令是否属于无客户端 hook/无后台孙进程的本地只读查询。 */
+export function isFastLeafSvnArgs(args: readonly string[]): boolean {
+    const sub = firstSvnSubcommand(args);
+    return sub !== null && FAST_LEAF_SVN_SUBCOMMANDS.has(sub);
+}
+
 export async function git(
     root: string,
     args: string[],
@@ -319,6 +391,7 @@ export async function git(
 ): Promise<ProcessResult> {
     const opts: VcsCommandOptions =
         typeof timeoutOrOptions === 'number' ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
+    const fastLeaf = isFastLeafGitArgs(args);
     return runProcess(
         'git',
         [
@@ -338,6 +411,7 @@ export async function git(
             ...(opts.env ? { env: opts.env } : {}),
             ...(opts.signal ? { signal: opts.signal } : {}),
             killTreeOnExit: true,
+            ...(fastLeaf ? { fastLeafProcess: true } : {}),
         },
     );
 }
@@ -360,6 +434,7 @@ export async function svn(
 ): Promise<ProcessResult> {
     const opts: VcsCommandOptions =
         typeof timeoutOrOptions === 'number' ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
+    const fastLeaf = isFastLeafSvnArgs(args);
     return runProcess('svn', ['--non-interactive', ...args], {
         cwd: root,
         timeoutMs: opts.timeoutMs ?? VCS_TIMEOUT_MS,
@@ -367,6 +442,7 @@ export async function svn(
         env: { ...svnLocaleEnv(), ...(opts.env ?? {}) },
         ...(opts.signal ? { signal: opts.signal } : {}),
         killTreeOnExit: true,
+        ...(fastLeaf ? { fastLeafProcess: true } : {}),
     });
 }
 

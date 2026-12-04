@@ -107,7 +107,11 @@ export function runProcess(
     args: string[],
     options: ProcessOptions,
 ): Promise<ProcessResult> {
-    if (process.platform === 'win32' && options.killTreeOnExit === true) {
+    if (
+        process.platform === 'win32' &&
+        options.killTreeOnExit === true &&
+        options.fastLeafProcess !== true
+    ) {
         return runWin32JobProcess(exe, args, options);
     }
     return new Promise((resolve) => {
@@ -183,12 +187,19 @@ export function runProcess(
             collector.markSettled();
             clearTimeout(timer);
             options.signal?.removeEventListener('abort', onAbort);
+            const fastLeafNormalExit =
+                process.platform === 'win32' &&
+                options.fastLeafProcess === true &&
+                !timedOut &&
+                !aborted;
             const shouldKill =
                 timedOut ||
                 aborted ||
                 process.platform !== 'win32' ||
-                options.killTreeOnExit === true;
-            const cleanup = shouldKill ? terminate() : Promise.resolve(undefined);
+                (options.killTreeOnExit === true && !fastLeafNormalExit);
+            const cleanup = shouldKill
+                ? terminate()
+                : Promise.resolve(fastLeafNormalExit ? true : undefined);
             void cleanup.then((processTreeStopped) => {
                 collector.flushPendingLines();
                 const collected = collector.snapshot();
@@ -221,7 +232,11 @@ export function runProcessBuffer(
     args: string[],
     options: Omit<ProcessOptions, 'onLine' | 'captureStdout' | 'input'>,
 ): Promise<ProcessBufferResult> {
-    if (process.platform === 'win32' && options.killTreeOnExit === true) {
+    if (
+        process.platform === 'win32' &&
+        options.killTreeOnExit === true &&
+        options.fastLeafProcess !== true
+    ) {
         return runWin32JobBuffer(exe, args, options);
     }
     return new Promise((resolve) => {
@@ -299,13 +314,21 @@ export function runProcessBuffer(
             clearTimeout(timer);
             options.signal?.removeEventListener('abort', onAbort);
             const overflowed = collector.isOverflowed();
+            const fastLeafNormalExit =
+                process.platform === 'win32' &&
+                options.fastLeafProcess === true &&
+                !timedOut &&
+                !aborted &&
+                !overflowed;
             const shouldKill =
                 timedOut ||
                 aborted ||
                 overflowed ||
                 process.platform !== 'win32' ||
-                options.killTreeOnExit === true;
-            const cleanup = shouldKill ? terminate() : Promise.resolve(undefined);
+                (options.killTreeOnExit === true && !fastLeafNormalExit);
+            const cleanup = shouldKill
+                ? terminate()
+                : Promise.resolve(fastLeafNormalExit ? true : undefined);
             void cleanup.then((processTreeStopped) => {
                 const collected = collector.snapshot();
                 resolve({

@@ -12,7 +12,7 @@ import path from 'node:path';
 import { isAiReviewPath, isRepoRelativePath, type ShadowGitConfig } from '@dsh-review/protocol';
 import { dshHome } from '../runtime/settings.js';
 import { runProcess, type ProcessResult } from '../runtime/shell.js';
-import { describeProcess, toRepoRelative, VCS_TIMEOUT_MS } from './types.js';
+import { describeProcess, isFastLeafGitArgs, toRepoRelative, VCS_TIMEOUT_MS } from './types.js';
 
 export const SHADOW_MAX_OUTPUT = 8 * 1024 * 1024;
 export const EMPTY_TREE_OID = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -337,6 +337,7 @@ export async function runShadowGit(
             maxBytes: SHADOW_MAX_OUTPUT,
             env: shadowGitEnv(repoGitDir, svnRoot, options?.env),
             killTreeOnExit: true,
+            ...(isFastLeafGitArgs(args) ? { fastLeafProcess: true } : {}),
             ...(options?.input !== undefined ? { input: options.input } : {}),
             ...(options?.signal ? { signal: options.signal } : {}),
         },
