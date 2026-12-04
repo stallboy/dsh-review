@@ -12,7 +12,7 @@ import {
 } from '../packages/dsh-plugin/dist/host/audit/stage-runner.js';
 import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit/stage-session.js';
 import { runHeadlessPhasedAudit } from '../packages/dsh-plugin/dist/host/audit/auditor.js';
-import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/dsh/stream.js';
+import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/runtime/stream.js';
 import {
     parseReviewMarkdown,
     serializeReviewMarkdown,

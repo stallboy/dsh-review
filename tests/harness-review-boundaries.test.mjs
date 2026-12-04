@@ -24,7 +24,7 @@ import {
     cleanAuditRootFiles,
     createArtifactDirectory,
     publishStageArtifacts,
-} from '../packages/dsh-plugin/dist/host/audit/stage-artifacts.js';
+} from '../packages/dsh-plugin/dist/host/store/stage-artifacts.js';
 import { AuditStopUnknown } from '../packages/dsh-plugin/dist/host/audit/stage-runner.js';
 import {
     GitAdapter,

@@ -23,7 +23,7 @@ import {
     oneLine,
     validSourcePath,
     withinScope,
-} from './stage-artifacts.js';
+} from '../store/stage-artifacts.js';
 import { AuditStopUnknown } from './stage-runner.js';
 import {
     runStageWithHandoffCleanup,

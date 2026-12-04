@@ -9,7 +9,7 @@ import {
     AUDIT_TIMEOUT_MS,
 } from '../packages/dsh-plugin/dist/host/audit/lifecycle.js';
 import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit/stage-session.js';
-import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/dsh/stream.js';
+import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/runtime/stream.js';
 import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/domain/history-guard.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';

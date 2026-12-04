@@ -15,7 +15,7 @@ import {
     serializeReviewMarkdown,
 } from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
 import { buildIssuePublication } from '../packages/dsh-plugin/dist/host/domain/issue-publication.js';
-import { publishStageArtifacts } from '../packages/dsh-plugin/dist/host/audit/stage-artifacts.js';
+import { publishStageArtifacts } from '../packages/dsh-plugin/dist/host/store/stage-artifacts.js';
 import { finalizeIssueAudit } from '../packages/dsh-plugin/dist/host/domain/issue-finalize.js';
 import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import { AuditArchive } from '../packages/dsh-plugin/dist/host/store/audit-archive.js';

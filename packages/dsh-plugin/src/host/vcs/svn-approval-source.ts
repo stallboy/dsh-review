@@ -6,10 +6,9 @@
 
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import type { PatchEntry } from '@dsh-review/protocol';
-import { isRepoRelativePath } from '../domain/invariants.js';
+import { isRepoRelativePath, type PatchEntry } from '@dsh-review/protocol';
 import { runProcessBuffer } from '../runtime/shell.js';
-import type { VcsAdapter } from '../vcs/index.js';
+import type { VcsAdapter } from './index.js';
 import {
     SVN_APPROVAL_SOURCE,
     parseSvnInfoXml,
@@ -18,7 +17,7 @@ import {
     svnApprovalSourceMetadata,
     svnPeg,
     type SvnApprovalBinding,
-} from '../vcs/svn-xml.js';
+} from './svn-xml.js';
 
 export {
     SVN_APPROVAL_SOURCE,

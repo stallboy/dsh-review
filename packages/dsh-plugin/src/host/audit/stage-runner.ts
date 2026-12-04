@@ -9,10 +9,11 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { StageFallbackPolicy } from '../domain/types.js';
-import { DshEventStreamParser, parseJsonPayload } from '../dsh/stream.js';
 import { debugLog } from '../runtime/debug-log.js';
+import { AuditStopUnknown } from '../runtime/errors.js';
 import { splitCommandLine } from '../runtime/runner.js';
 import { commandExists, runProcess } from '../runtime/shell.js';
+import { DshEventStreamParser, parseJsonPayload } from '../runtime/stream.js';
 import type { AuditStage } from './prompts.js';
 
 export type AuditExecutor = 'codex' | 'claude' | 'claude-code' | 'dsh-subagent';
@@ -51,12 +52,7 @@ export interface StageRunOutcome {
 
 export type ExecuteAuditStage = (request: StageRunRequest) => Promise<StageRunOutcome>;
 
-export class AuditStopUnknown extends Error {
-    constructor(message: string) {
-        super(message);
-        this.name = 'AuditStopUnknown';
-    }
-}
+export { AuditStopUnknown };
 
 export function normalizeExecutorName(raw: string): AuditExecutor {
     const lower = raw.trim().toLowerCase();

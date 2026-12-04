@@ -7,7 +7,7 @@ import path from 'node:path';
 import type { IssueEvidence } from '../domain/types.js';
 import { isPathInsideDir } from '../runtime/paths.js';
 import type { VcsAdapter } from '../vcs/index.js';
-import { cleanAuditRootFiles, oneLine, validSourcePath } from './stage-artifacts.js';
+import { cleanAuditRootFiles, oneLine, validSourcePath } from '../store/stage-artifacts.js';
 import type { AuditStageState, VerifiedArtifact } from './stage-state.js';
 
 /** 在当前固定基线上独立核验代码证据（路径、行号与精确原文子串）。 */

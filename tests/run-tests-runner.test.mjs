@@ -7,8 +7,10 @@ import {
     classifyTestFile,
     discoverTestFiles,
     isDeployTestFile,
+    MAX_DEPLOY_CONCURRENCY,
     PRIMARY_SUITES,
     parseCliArgs,
+    resolveExecutionPhases,
 } from '../scripts/run-tests.ts';
 
 const ROOT = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
@@ -122,4 +124,42 @@ test('CLI --suite deploy/unit/fast --list 输出与预期一致', () => {
     assert.ok(!fastOut.includes('tests/p1-svn-approval.test.mjs'));
     assert.ok(!fastOut.includes('tests/central-rolling-upgrade.test.mjs'));
     assert.ok(fastOut.includes('tests/run-tests-runner.test.mjs'));
+});
+
+test('resolveExecutionPhases 为 deploy 套件施加独立并发上限并在混合套件中拆分为两阶段', () => {
+    const unitFiles = discoverTestFiles([], 'unit');
+    const deployFiles = discoverTestFiles([], 'deploy');
+    const allFiles = discoverTestFiles([], 'all');
+
+    const unitPhases = resolveExecutionPhases(unitFiles, 6);
+    assert.equal(unitPhases.length, 1);
+    assert.equal(unitPhases[0]?.label, 'main');
+    assert.equal(unitPhases[0]?.concurrency, 6);
+
+    const deployPhases = resolveExecutionPhases(deployFiles, 6);
+    assert.equal(deployPhases.length, 1);
+    assert.equal(deployPhases[0]?.label, 'deploy');
+    assert.equal(deployPhases[0]?.concurrency, MAX_DEPLOY_CONCURRENCY);
+
+    const explicitDeployPhases = resolveExecutionPhases(deployFiles, 4, {
+        explicitConcurrency: true,
+    });
+    assert.equal(explicitDeployPhases.length, 1);
+    assert.equal(explicitDeployPhases[0]?.concurrency, 4);
+
+    const allPhases = resolveExecutionPhases(allFiles, 6);
+    assert.equal(allPhases.length, 2);
+    assert.equal(allPhases[0]?.label, 'main');
+    assert.equal(allPhases[0]?.concurrency, 6);
+    assert.equal(allPhases[1]?.label, 'deploy');
+    assert.equal(allPhases[1]?.concurrency, MAX_DEPLOY_CONCURRENCY);
+    assert.equal(allPhases[0].files.length + allPhases[1].files.length, allFiles.length);
+    assert.equal(
+        allPhases[0].files.some((file) => isDeployTestFile(file)),
+        false,
+    );
+    assert.equal(
+        allPhases[1].files.every((file) => isDeployTestFile(file)),
+        true,
+    );
 });

@@ -6,7 +6,7 @@ import { readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { StageFallbackPolicy } from '../domain/types.js';
 import type { AuditStage } from './prompts.js';
-import { compatibleAuditBase } from './stage-artifacts.js';
+import { compatibleAuditBase } from '../store/stage-artifacts.js';
 import { cleanupAfterSubStage } from './stage-evidence.js';
 import {
     AuditStopUnknown,

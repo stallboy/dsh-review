@@ -67,9 +67,12 @@ export function writePersistedPanelState(next: PersistedPanelState): void {
     }
 }
 
-export interface ClientErrorReporter {
-    (payload: { source: string; message: string; stack?: string; route?: string }): void;
-}
+export type ClientErrorReporter = (payload: {
+    source: string;
+    message: string;
+    stack?: string;
+    route?: string;
+}) => void;
 
 export function createClientErrorReporter(getControlToken: () => string): ClientErrorReporter {
     let lastReportAt = 0;

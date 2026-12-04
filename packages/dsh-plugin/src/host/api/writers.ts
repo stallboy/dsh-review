@@ -7,7 +7,7 @@
 
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
-import { stampSvnApprovalSource } from '../approval/merge-snapshots.js';
+import { stampSvnApprovalSource } from '../vcs/svn-approval-source.js';
 import { commitWithThreeBranchRecovery } from '../domain/commit-recovery.js';
 import { assertAppendOnlyHistory } from '../domain/history-guard.js';
 import {

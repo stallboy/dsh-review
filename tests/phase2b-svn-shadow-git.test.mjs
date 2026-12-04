@@ -9,7 +9,7 @@ import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approva
 import {
     readSvnApprovalBinding,
     stampSvnApprovalSource,
-} from '../packages/dsh-plugin/dist/host/approval/merge-snapshots.js';
+} from '../packages/dsh-plugin/dist/host/vcs/svn-approval-source.js';
 import {
     loadReviewers,
     parseReviewersYaml,

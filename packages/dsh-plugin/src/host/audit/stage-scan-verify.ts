@@ -7,7 +7,7 @@ import type { ReviewPriority } from '../domain/types.js';
 import { scopeCovers } from '../store/audit-archive.js';
 import { REVIEW_PRIORITIES } from '../store/frontmatter.js';
 import { renderAuditTemplate } from './prompts.js';
-import { oneLine, validSourcePath, withinScope } from './stage-artifacts.js';
+import { oneLine, validSourcePath, withinScope } from '../store/stage-artifacts.js';
 import { verifyArtifactList, verifyEvidenceList } from './stage-evidence.js';
 import { AuditStopUnknown, type AuditExecutor, type StageRunOutcome } from './stage-runner.js';
 import {
