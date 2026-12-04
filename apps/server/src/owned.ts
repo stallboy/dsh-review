@@ -7,10 +7,11 @@ let startup: Promise<void> | undefined;
 let stopping = false;
 
 async function send(message: Record<string, unknown>): Promise<void> {
-    if (!process.connected || !process.send) return;
-    await new Promise<void>((resolve, reject) =>
-        process.send!(message, (error) => (error ? reject(error) : resolve())),
-    );
+    const sendMessage = process.send;
+    if (!process.connected || !sendMessage) return;
+    await new Promise<void>((resolve, reject) => {
+        sendMessage.call(process, message, (error) => (error ? reject(error) : resolve()));
+    });
 }
 
 async function stop(code = 0): Promise<void> {
@@ -20,7 +21,7 @@ async function stop(code = 0): Promise<void> {
     const deadline = setTimeout(() => process.exit(code), 5000);
     deadline.unref();
     try {
-        await startup?.catch(() => {});
+        await startup?.catch(() => undefined);
         await app?.close();
     } catch {
         process.exitCode = 1;
@@ -48,7 +49,7 @@ async function start(value: unknown): Promise<void> {
     app = owned.app;
     if (stopping) return;
     const centerUrl = await app.listen({ host: '127.0.0.1', port: 0 });
-    if (!stopping)
+    if (!stopping) {
         await send({
             type: 'ready',
             centerUrl,
@@ -56,17 +57,20 @@ async function start(value: unknown): Promise<void> {
             ...owned.node,
             localAccess: true,
         });
+    }
 }
 
-if (!process.connected || !process.send) process.exitCode = 1;
-else {
+if (!process.connected || !process.send) {
+    process.exitCode = 1;
+} else {
     process.once('disconnect', () => {
         void stop();
     });
-    for (const signal of ['SIGINT', 'SIGTERM'] as const)
+    for (const signal of ['SIGINT', 'SIGTERM'] as const) {
         process.once(signal, () => {
             void stop();
         });
+    }
     process.on('message', (value) => {
         if (value && typeof value === 'object' && 'type' in value && value.type === 'stop') {
             void stop();

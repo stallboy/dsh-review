@@ -2,12 +2,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
+    filterQueryParams,
     record,
     textValue,
     validateSnapshot,
     type JsonRecord,
     type ManagedQuery,
     type ProjectSnapshot,
+    type ProjectView,
     type QueryKind,
 } from '@dsh-review/protocol';
 import { digest, stableJson } from './auth.js';
@@ -21,47 +23,16 @@ import {
 } from './database.js';
 import type { AuditSchedules } from './audit-schedule.js';
 
+export { filterQueryParams };
+
 const MAX_RETIRED_QUERIES_PER_PROJECT = 16;
 const MAX_CACHED_QUERIES_PER_PROJECT = 256;
 const ARTIFACT_RENAME_RETRY_DELAYS_MS = [15, 40, 100, 200] as const;
-
-const QUERY_PARAM_WHITELIST: Record<QueryKind, readonly string[]> = {
-    candidate: ['id', 'optionId', 'patchId'],
-    patch: ['id', 'name'],
-    diff: ['id', 'from', 'to', 'optionId', 'patchId'],
-    audit: ['id'],
-    reviewers: [],
-    findings: [
-        'scope',
-        'statuses',
-        'paused',
-        'verification',
-        'resolution',
-        'owner',
-        'text',
-        'findingId',
-    ],
-};
-
-/** AC-CENTRAL-05：按 QueryKind 白名单过滤查询参数，避免无关参数放大缓存键。 */
-export function filterQueryParams(kind: QueryKind, raw: unknown): JsonRecord {
-    const allowed = QUERY_PARAM_WHITELIST[kind];
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-    const source = raw as Record<string, unknown>;
-    const filtered: JsonRecord = {};
-    for (const key of allowed) {
-        const value = source[key];
-        if (typeof value === 'string') {
-            if (value !== '') filtered[key] = value;
-        } else if (typeof value === 'number' || typeof value === 'boolean') {
-            filtered[key] = String(value);
-        } else if (Array.isArray(value)) {
-            const first = value.find((item) => typeof item === 'string' && item !== '');
-            if (typeof first === 'string') filtered[key] = first;
-        }
-    }
-    return filtered;
-}
+const KEEP_COMPLETED_COMMAND_EVENTS = 200;
+const EVENT_GC_AGE_MS = 10 * 60 * 1000;
+const ARTIFACT_GC_MIN_COUNT = 256;
+const ARTIFACT_GC_GRACE_MS = 10 * 60 * 1000;
+const GC_INTERVAL_MS = 60 * 1000;
 
 export interface ArtifactFs {
     mkdir: typeof mkdir;
@@ -72,9 +43,16 @@ export interface ArtifactFs {
     writeFile: typeof writeFile;
 }
 
+export interface SnapshotProjectView extends ProjectView {
+    collectedAt: string | null;
+    snapshotSequence: number | null;
+}
+
 export class Snapshots {
     private readonly fs: ArtifactFs;
     private readonly syncErrors = new Map<string, string>();
+    private readonly recentArtifactUploads = new Map<string, number>();
+    private lastGcRealMs = 0;
 
     constructor(
         private readonly database: CentralDatabase,
@@ -102,25 +80,36 @@ export class Snapshots {
         }
     }
 
+    private readSnapshotRow(
+        projectId: string,
+    ): { snapshot: ProjectSnapshot; receivedAt: string } | null {
+        const row = this.database.sql
+            .prepare('SELECT payload, received_at FROM snapshots WHERE project_id=?')
+            .get(projectId) as Row | undefined;
+        if (!row) return null;
+        return {
+            snapshot: JSON.parse(rowStr(row, 'payload')) as ProjectSnapshot,
+            receivedAt: rowStr(row, 'received_at'),
+        };
+    }
+
     get(projectId: string): ProjectSnapshot | null {
         this.database.getProject(projectId);
-        const row = this.database.sql
-            .prepare('SELECT payload FROM snapshots WHERE project_id=?')
-            .get(projectId) as Row | undefined;
-        return row ? (JSON.parse(rowStr(row, 'payload')) as ProjectSnapshot) : null;
+        return this.readSnapshotRow(projectId)?.snapshot ?? null;
     }
 
     publish(nodeId: string, value: unknown): ProjectSnapshot {
-        const snapshot = validateSnapshot(value),
-            db = this.database;
-        return db.transaction(() => {
+        const snapshot = validateSnapshot(value);
+        const db = this.database;
+        const published = db.transaction(() => {
             const project = db.assertNodeProject(nodeId, snapshot.projectId);
             if (
                 snapshot.bindingGeneration !== project.bindingGeneration ||
                 snapshot.projectConfigRevision !== project.projectConfigRevision
-            )
+            ) {
                 throw new CentralError(409, 'binding_mismatch', '快照绑定或配置不一致');
-            const old = this.get(snapshot.projectId);
+            }
+            const old = this.readSnapshotRow(snapshot.projectId)?.snapshot ?? null;
             if (
                 old &&
                 old.bindingGeneration === snapshot.bindingGeneration &&
@@ -129,12 +118,12 @@ export class Snapshots {
                 if (stableJson(old) === stableJson(snapshot)) return old;
                 throw new CentralError(409, 'stale_snapshot', '拒绝过期或冲突快照');
             }
+            const selectArtifact = db.sql.prepare('SELECT size FROM artifacts WHERE hash=?');
             for (const artifact of snapshot.artifacts ?? []) {
-                const saved = db.sql
-                    .prepare('SELECT size FROM artifacts WHERE hash=?')
-                    .get(artifact.hash) as Row | undefined;
-                if (!saved || rowNum(saved, 'size') !== artifact.size)
+                const saved = selectArtifact.get(artifact.hash) as Row | undefined;
+                if (!saved || rowNum(saved, 'size') !== artifact.size) {
                     throw new CentralError(409, 'missing_artifact', '快照附件尚未完整同步');
+                }
             }
             db.sql
                 .prepare('INSERT OR REPLACE INTO snapshots VALUES (?,?,?,?,?,?)')
@@ -155,6 +144,96 @@ export class Snapshots {
             });
             return snapshot;
         });
+        this.maybeRunBackgroundGc();
+        return published;
+    }
+
+    /** 节流清理已归档终态任务的历史事件与无引用过期附件，防止长期运行库膨胀。 */
+    private maybeRunBackgroundGc(): void {
+        const realNow = Date.now();
+        if (realNow - this.lastGcRealMs < GC_INTERVAL_MS) return;
+        this.lastGcRealMs = realNow;
+        this.pruneCompletedCommandEvents();
+        void this.pruneUnreferencedArtifacts().catch(() => undefined);
+    }
+
+    pruneCompletedCommandEvents(): number {
+        const cutoff = new Date(this.database.clock().getTime() - EVENT_GC_AGE_MS).toISOString();
+        const result = this.database.sql
+            .prepare(`DELETE FROM events
+                WHERE command_id IN (
+                    SELECT command_id FROM commands
+                    WHERE state='completed' AND updated_at<?
+                    AND command_id NOT IN (
+                        SELECT command_id FROM commands
+                        WHERE state='completed'
+                        ORDER BY updated_at DESC LIMIT ?
+                    )
+                )`)
+            .run(cutoff, KEEP_COMPLETED_COMMAND_EVENTS);
+        return Number(result.changes ?? 0);
+    }
+
+    async pruneUnreferencedArtifacts(): Promise<number> {
+        const countRow = this.database.sql
+            .prepare('SELECT COUNT(*) AS count FROM artifacts')
+            .get() as Row | undefined;
+        if (!countRow || rowNum(countRow, 'count') < ARTIFACT_GC_MIN_COUNT) return 0;
+
+        const referenced = new Set<string>();
+        const snapshotRows = this.database.sql
+            .prepare('SELECT payload FROM snapshots')
+            .all() as Row[];
+        for (const row of snapshotRows) {
+            try {
+                const payload = JSON.parse(rowStr(row, 'payload')) as ProjectSnapshot;
+                for (const artifact of payload.artifacts ?? []) referenced.add(artifact.hash);
+            } catch {
+                // 跳过损坏快照载荷。
+            }
+        }
+        const queryRows = this.database.sql
+            .prepare("SELECT result FROM queries WHERE state='ready' AND result IS NOT NULL")
+            .all() as Row[];
+        for (const row of queryRows) {
+            try {
+                const parsed = JSON.parse(rowStr(row, 'result')) as {
+                    type?: unknown;
+                    hash?: unknown;
+                };
+                if (parsed?.type === 'central-artifact' && typeof parsed.hash === 'string') {
+                    referenced.add(parsed.hash);
+                }
+            } catch {
+                // 跳过非附件查询结果。
+            }
+        }
+
+        const realNow = Date.now();
+        for (const [hash, uploadedAt] of this.recentArtifactUploads) {
+            if (realNow - uploadedAt >= ARTIFACT_GC_GRACE_MS) {
+                this.recentArtifactUploads.delete(hash);
+            }
+        }
+
+        const allArtifacts = this.database.sql.prepare('SELECT hash FROM artifacts').all() as Row[];
+        const directory = path.join(this.database.dataDir, 'artifacts');
+        let removed = 0;
+        for (const row of allArtifacts) {
+            const hash = rowStr(row, 'hash');
+            if (referenced.has(hash) || this.recentArtifactUploads.has(hash)) continue;
+            const filePath = path.join(directory, hash);
+            try {
+                const info = await this.fs.stat(filePath);
+                if (realNow - info.mtimeMs < ARTIFACT_GC_GRACE_MS) continue;
+            } catch {
+                // 磁盘文件已不存在时仍可清理数据库索引记录。
+            }
+            this.database.sql.prepare('DELETE FROM artifacts WHERE hash=?').run(hash);
+            await this.fs.unlink(filePath).catch(() => undefined);
+            removed++;
+        }
+        return removed;
     }
 
     /** AC-CENTRAL-05：淘汰过期快照版本查询及多余的 retired/缓存记录，防止 queries 表无限膨胀。 */
@@ -237,23 +316,25 @@ export class Snapshots {
         }
     }
 
-    view(projectId: string) {
-        const project = this.database.getProject(projectId),
-            node = this.database.getNode(project.nodeId),
-            snapshot = this.get(projectId);
+    /** 单次读取与解析快照同时构建视图与原始快照，避免调用方二次查询与重复 JSON.parse。 */
+    viewWithSnapshot(projectId: string): {
+        view: SnapshotProjectView;
+        snapshot: ProjectSnapshot | null;
+    } {
+        const project = this.database.getProject(projectId);
+        const node = this.database.getNode(project.nodeId);
+        const snapshotRow = this.readSnapshotRow(projectId);
+        const snapshot = snapshotRow?.snapshot ?? null;
+        const receivedAt = snapshotRow?.receivedAt ?? null;
         const issues = this.database.workspaceIssues(project.nodeId);
         const workspaceIssue = Object.hasOwn(issues, project.workspaceId)
             ? issues[project.workspaceId]
             : undefined;
-        const received = this.database.sql
-            .prepare('SELECT received_at FROM snapshots WHERE project_id=?')
-            .get(projectId) as Row | undefined;
-        const receivedAt = received ? rowOptStr(received, 'received_at') : null;
         const fresh =
             snapshot?.bindingGeneration === project.bindingGeneration &&
             snapshot.projectConfigRevision === project.projectConfigRevision &&
             receivedAt !== null &&
-            Date.parse(this.database.now()) - Date.parse(receivedAt) <= 30000;
+            Date.parse(this.database.now()) - Date.parse(receivedAt) <= 30_000;
         const recoveryRow = this.database.sql
             .prepare(
                 "SELECT command_id, envelope FROM commands WHERE project_id=? AND state='recovery_required' ORDER BY updated_at DESC LIMIT 1",
@@ -268,7 +349,8 @@ export class Snapshots {
                   ),
               }
             : undefined;
-        return {
+        const syncError = this.syncErrors.get(projectId);
+        const view: SnapshotProjectView = {
             project,
             online: node.online,
             compatible: node.compatible,
@@ -284,9 +366,7 @@ export class Snapshots {
                     ? 'synced'
                     : 'stale',
             ...(workspaceIssue ? { workspaceIssue } : {}),
-            ...(this.syncErrors.get(projectId)
-                ? { syncError: this.syncErrors.get(projectId) }
-                : {}),
+            ...(syncError ? { syncError } : {}),
             ...(recoveryCommand ? { recoveryCommand } : {}),
             writable: Boolean(
                 project.enabled &&
@@ -297,6 +377,11 @@ export class Snapshots {
                     !this.schedules.blocksManual(projectId),
             ),
         };
+        return { view, snapshot };
+    }
+
+    view(projectId: string): SnapshotProjectView {
+        return this.viewWithSnapshot(projectId).view;
     }
 
     query(
@@ -304,15 +389,15 @@ export class Snapshots {
         kind: QueryKind,
         params: JsonRecord,
     ): { status: number; body: JsonRecord } {
-        const project = this.database.getProject(projectId),
-            view = this.view(projectId),
-            snapshot = this.get(projectId);
+        const { view, snapshot } = this.viewWithSnapshot(projectId);
+        const { project } = view;
         if (
             !snapshot ||
             snapshot.bindingGeneration !== project.bindingGeneration ||
             snapshot.projectConfigRevision !== project.projectConfigRevision
-        )
+        ) {
             throw new CentralError(503, 'not_synced', '项目配置尚未同步');
+        }
         const normalizedParams = filterQueryParams(kind, params);
         const cacheKey = digest(
             stableJson({
@@ -327,12 +412,15 @@ export class Snapshots {
         const row = this.database.sql
             .prepare('SELECT query_id,state,result FROM queries WHERE cache_key=?')
             .get(cacheKey) as Row | undefined;
-        if (row && rowStr(row, 'state') === 'ready')
+        if (row && rowStr(row, 'state') === 'ready') {
             return { status: 200, body: { ...view, data: JSON.parse(rowStr(row, 'result')) } };
-        if (!view.online)
+        }
+        if (!view.online) {
             throw new CentralError(503, 'node_offline', '节点离线且该版本详情尚未缓存');
-        if (view.workspaceIssue)
+        }
+        if (view.workspaceIssue) {
             throw new CentralError(503, 'workspace_unavailable', view.workspaceIssue);
+        }
         const queryId = this.database.transaction(() => {
             let current = this.database.sql
                 .prepare('SELECT query_id,state FROM queries WHERE cache_key=?')
@@ -389,41 +477,47 @@ export class Snapshots {
     }
 
     complete(nodeId: string, value: unknown): void {
-        const result = record(value, 'queryResult'),
-            queryId = textValue(result.queryId, 'queryId');
-        const row = this.database.sql
-            .prepare('SELECT * FROM queries WHERE query_id=?')
-            .get(queryId) as Row | undefined;
-        if (!row) throw new CentralError(404, 'not_found', '查询不存在');
-        const query = JSON.parse(rowStr(row, 'envelope')) as ManagedQuery;
-        const project = this.database.assertNodeProject(nodeId, query.projectId);
-        if (project.bindingGeneration !== query.bindingGeneration)
-            throw new CentralError(409, 'binding_mismatch', '查询绑定已变化');
-        const state = rowStr(row, 'state');
-        if (state === 'retired' || state === 'ready') return;
-        if (!['ready', 'snapshot_moved', 'error'].includes(String(result.status)))
-            throw new CentralError(422, 'bad_request', '查询结果无效');
-        if (result.status === 'ready' && result.vcsSnapshot !== query.vcsSnapshot)
-            throw new CentralError(409, 'snapshot_mismatch', '不能把其他快照放入查询缓存');
-        const content = result.data as JsonRecord | undefined;
-        if (result.status === 'ready' && content?.type === 'central-artifact') {
-            const artifact = this.database.sql
-                .prepare('SELECT size FROM artifacts WHERE hash=?')
-                .get(String(content.hash)) as Row | undefined;
-            if (!artifact || rowNum(artifact, 'size') !== content.size)
-                throw new CentralError(409, 'missing_artifact', '详情附件尚未完整同步');
-        }
-        this.database.sql
-            .prepare('UPDATE queries SET state=?,result=? WHERE query_id=?')
-            .run(
-                String(result.status),
-                JSON.stringify(
-                    result.status === 'ready'
-                        ? (result.data ?? null)
-                        : { error: result.error ?? String(result.status) },
-                ),
-                queryId,
-            );
+        const result = record(value, 'queryResult');
+        const queryId = textValue(result.queryId, 'queryId');
+        this.database.transaction(() => {
+            const row = this.database.sql
+                .prepare('SELECT * FROM queries WHERE query_id=?')
+                .get(queryId) as Row | undefined;
+            if (!row) throw new CentralError(404, 'not_found', '查询不存在');
+            const query = JSON.parse(rowStr(row, 'envelope')) as ManagedQuery;
+            const project = this.database.assertNodeProject(nodeId, query.projectId);
+            if (project.bindingGeneration !== query.bindingGeneration) {
+                throw new CentralError(409, 'binding_mismatch', '查询绑定已变化');
+            }
+            const state = rowStr(row, 'state');
+            if (state === 'retired' || state === 'ready') return;
+            if (!['ready', 'snapshot_moved', 'error'].includes(String(result.status))) {
+                throw new CentralError(422, 'bad_request', '查询结果无效');
+            }
+            if (result.status === 'ready' && result.vcsSnapshot !== query.vcsSnapshot) {
+                throw new CentralError(409, 'snapshot_mismatch', '不能把其他快照放入查询缓存');
+            }
+            const content = result.data as JsonRecord | undefined;
+            if (result.status === 'ready' && content?.type === 'central-artifact') {
+                const artifact = this.database.sql
+                    .prepare('SELECT size FROM artifacts WHERE hash=?')
+                    .get(String(content.hash)) as Row | undefined;
+                if (!artifact || rowNum(artifact, 'size') !== content.size) {
+                    throw new CentralError(409, 'missing_artifact', '详情附件尚未完整同步');
+                }
+            }
+            this.database.sql
+                .prepare('UPDATE queries SET state=?,result=? WHERE query_id=?')
+                .run(
+                    String(result.status),
+                    JSON.stringify(
+                        result.status === 'ready'
+                            ? (result.data ?? null)
+                            : { error: result.error ?? String(result.status) },
+                    ),
+                    queryId,
+                );
+        });
     }
 
     queryStatus(queryId: string): JsonRecord {
@@ -433,8 +527,9 @@ export class Snapshots {
         if (!row) throw new CentralError(404, 'not_found', '查询不存在');
         const query = JSON.parse(rowStr(row, 'envelope')) as ManagedQuery;
         const current = this.get(query.projectId);
-        if (current?.vcsSnapshot !== query.vcsSnapshot)
+        if (current?.vcsSnapshot !== query.vcsSnapshot) {
             return { state: 'snapshot_moved', projectId: query.projectId };
+        }
         const resultRaw = rowOptStr(row, 'result');
         return {
             state: rowStr(row, 'state'),
@@ -445,10 +540,12 @@ export class Snapshots {
     }
 
     async putArtifact(hash: string, bytes: Buffer): Promise<void> {
-        if (!/^[a-f0-9]{64}$/.test(hash))
+        if (!/^[a-f0-9]{64}$/.test(hash)) {
             throw new CentralError(422, 'bad_request', '附件摘要无效');
-        if (createHash('sha256').update(bytes).digest('hex') !== hash)
+        }
+        if (createHash('sha256').update(bytes).digest('hex') !== hash) {
             throw new CentralError(422, 'hash_mismatch', '附件摘要不匹配');
+        }
         const directory = path.join(this.database.dataDir, 'artifacts');
         await this.fs.mkdir(directory, { recursive: true, mode: 0o700 });
         const target = path.join(directory, hash);
@@ -502,6 +599,7 @@ export class Snapshots {
                 }
             }
         }
+        this.recentArtifactUploads.set(hash, Date.now());
         this.database.sql
             .prepare('INSERT OR REPLACE INTO artifacts VALUES (?,?)')
             .run(hash, bytes.length);
@@ -511,8 +609,9 @@ export class Snapshots {
         if (
             !/^[a-f0-9]{64}$/.test(hash) ||
             !this.database.sql.prepare('SELECT 1 FROM artifacts WHERE hash=?').get(hash)
-        )
+        ) {
             throw new CentralError(404, 'not_found', '附件不存在');
+        }
         return this.fs.readFile(path.join(this.database.dataDir, 'artifacts', hash));
     }
 }

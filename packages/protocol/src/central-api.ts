@@ -33,7 +33,7 @@ export interface ProjectView {
     recoveryCommand?: { commandId: string; operation: string };
     lastSyncedAt: string | null;
     vcsSnapshot: string | null;
-    snapshot?: ProjectSnapshot;
+    snapshot?: ProjectSnapshot | null;
 }
 
 export interface AuditPlanRun {
