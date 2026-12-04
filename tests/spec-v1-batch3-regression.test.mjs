@@ -3,13 +3,13 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
+import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import {
     AuditLifecycle,
     AUDIT_TIMEOUT_MS,
-} from '../packages/dsh-plugin/dist/host/audit-lifecycle.js';
-import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
-import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/dsh-stream.js';
+} from '../packages/dsh-plugin/dist/host/audit/lifecycle.js';
+import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit/stage-session.js';
+import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/dsh/stream.js';
 import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/domain/history-guard.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';

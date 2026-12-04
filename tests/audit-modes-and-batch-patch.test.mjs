@@ -12,7 +12,7 @@ import {
     PATCH_BATCH_LIMIT,
     STAGE_MAX_TIMEOUT_MS,
     VERIFY_BATCH_LIMIT,
-} from '../packages/dsh-plugin/dist/host/audit-stages.js';
+} from '../packages/dsh-plugin/dist/host/audit/stage-session.js';
 import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs/git.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { CentralDatabase } from '../apps/server/dist/database.js';
@@ -710,7 +710,7 @@ describe('audit-modes-and-batch-patch', { concurrency: testConcurrency(4) }, () 
 
     test('audit-stage-runner 调用 claude -p 时不再传递多余的位置参数 "-"', async () => {
         const src = await readFile(
-            path.resolve('packages/dsh-plugin/src/host/audit-stage-runner.ts'),
+            path.resolve('packages/dsh-plugin/src/host/audit/stage-runner.ts'),
             'utf8',
         );
         const match = src.match(/const args =\s*executor === 'codex'[\s\S]*?\];/);

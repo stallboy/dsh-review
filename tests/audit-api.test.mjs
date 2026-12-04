@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
+import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { createGitFixture, fakeAuditAgentPath, runCommand } from './helpers.mjs';
 import { patchFixture, sha256Hex, writeCandidate } from './fixtures/contract.mjs';

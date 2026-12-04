@@ -4,15 +4,15 @@ import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
+import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import {
     parseReviewMarkdown,
     serializeReviewMarkdown,
 } from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
-import { AuditLifecycle } from '../packages/dsh-plugin/dist/host/audit-lifecycle.js';
+import { AuditLifecycle } from '../packages/dsh-plugin/dist/host/audit/lifecycle.js';
 import { SvnAdapter, createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
-import { previewAuditPrompt } from '../packages/dsh-plugin/dist/host/auditor.js';
+import { previewAuditPrompt } from '../packages/dsh-plugin/dist/host/audit/auditor.js';
 import { finalizeIssueAudit } from '../packages/dsh-plugin/dist/host/domain/issue-finalize.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';

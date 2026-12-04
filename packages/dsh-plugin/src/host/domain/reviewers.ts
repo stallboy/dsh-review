@@ -22,6 +22,7 @@ export interface ReviewersConfig {
     exists: boolean;
     valid: boolean;
     errors: string[];
+    shadowGitErrors: string[];
 }
 
 export const DEFAULT_STALE_DAYS = 14;
@@ -55,29 +56,32 @@ function stringArray(value: unknown, field: string, errors: string[]): string[] 
 /** AC-ROUTING-01：.ai-review/reviewers.yml 为纯可选配置，历史键（default_owner、rules、max_anti_patterns 等）向后忽略。 */
 export function parseReviewersYaml(text: string): ReviewersConfig {
     const errors: string[] = [];
+    const shadowGitErrors: string[] = [];
     let doc: unknown;
     try {
         doc = readYamlDocument(text.replace(/^\uFEFF/, ''));
     } catch (error) {
+        const msg = `reviewers.yml YAML 解析失败：${error instanceof Error ? error.message : String(error)}`;
         return {
             staleDays: DEFAULT_STALE_DAYS,
             rejectionMemoryDays: DEFAULT_REJECTION_MEMORY_DAYS,
             shadowGit: defaultShadowGitConfig(),
             exists: true,
             valid: false,
-            errors: [
-                `reviewers.yml YAML 解析失败：${error instanceof Error ? error.message : String(error)}`,
-            ],
+            errors: [msg],
+            shadowGitErrors: [msg],
         };
     }
     if (typeof doc !== 'object' || doc === null || Array.isArray(doc)) {
+        const msg = 'reviewers.yml 顶层必须是对象';
         return {
             staleDays: DEFAULT_STALE_DAYS,
             rejectionMemoryDays: DEFAULT_REJECTION_MEMORY_DAYS,
             shadowGit: defaultShadowGitConfig(),
             exists: true,
             valid: false,
-            errors: ['reviewers.yml 顶层必须是对象'],
+            errors: [msg],
+            shadowGitErrors: [msg],
         };
     }
     const record = doc as Record<string, unknown>;
@@ -94,9 +98,12 @@ export function parseReviewersYaml(text: string): ReviewersConfig {
     if (record['shadow_git'] !== undefined) {
         const rawShadow = record['shadow_git'];
         if (typeof rawShadow !== 'object' || rawShadow === null || Array.isArray(rawShadow)) {
-            errors.push('shadow_git 必须是对象');
+            const msg = 'shadow_git 必须是对象';
+            errors.push(msg);
+            shadowGitErrors.push(msg);
         } else {
             const sg = rawShadow as Record<string, unknown>;
+            const beforeShadowCount = errors.length;
             const rawIncludes = stringArray(
                 sg['include_paths'],
                 'shadow_git.include_paths',
@@ -148,6 +155,7 @@ export function parseReviewersYaml(text: string): ReviewersConfig {
                 'shadow_git.max_total_bytes',
                 errors,
             );
+            shadowGitErrors.push(...errors.slice(beforeShadowCount));
         }
     }
 
@@ -158,6 +166,7 @@ export function parseReviewersYaml(text: string): ReviewersConfig {
         exists: true,
         valid: errors.length === 0,
         errors,
+        shadowGitErrors,
     };
 }
 
@@ -184,6 +193,7 @@ export async function loadReviewers(
             exists: false,
             valid: true,
             errors: [],
+            shadowGitErrors: [],
         };
     }
     return parseReviewersYaml(text);

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
-import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
+import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval/transaction.js';
 import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/store/recovery-store.js';
 import { parseModeCOutput, runAgent } from '../packages/dsh-plugin/dist/host/runtime/runner.js';
 import { syncScheduledAudit } from '../packages/dsh-plugin/dist/host/vcs/scheduled-vcs.js';

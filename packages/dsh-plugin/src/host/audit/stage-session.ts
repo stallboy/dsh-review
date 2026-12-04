@@ -1,0 +1,253 @@
+/**
+ * 分阶段审查状态机薄门面协调器（scan → verify → patch → publish）：
+ * 组合 `stage-state`、`stage-evidence`、`stage-executors` 与 `stage-publish`，对外保持单一清晰入口。
+ */
+
+import {
+    loadAuditHistory,
+    parseAuditHistoryQueryParams,
+    queryAuditHistoryEnvelope,
+    type AuditHistoryQueryParams,
+    type AuditHistorySnapshot,
+} from '../domain/audit-history.js';
+import { loadReviewers, type ReviewersConfig } from '../domain/reviewers.js';
+import { renderAuditTemplate, type AuditStage } from './prompts.js';
+import { dispatchAuditStage } from './stage-executors.js';
+import { buildRecoveryPublicationPayload, publishAuditPayload } from './stage-publish.js';
+import { AuditStopUnknown, probeStageExecutors, type AuditExecutor } from './stage-runner.js';
+import {
+    AuditStageState,
+    ECONOMY_BATCH_STAGE_TIMEOUT_MS,
+    PATCH_BATCH_LIMIT,
+    STAGE_MAX_TIMEOUT_MS,
+    VERIFY_BATCH_LIMIT,
+    type AuditStageClock,
+    type AuditStageSessionOptions,
+    type PersistedAuditStageState,
+    type VerifiedArtifact,
+} from './stage-state.js';
+
+export {
+    ECONOMY_BATCH_STAGE_TIMEOUT_MS,
+    PATCH_BATCH_LIMIT,
+    STAGE_MAX_TIMEOUT_MS,
+    VERIFY_BATCH_LIMIT,
+    type AuditStageClock,
+    type AuditStageSessionOptions,
+    type PersistedAuditStageState,
+    type VerifiedArtifact,
+};
+
+export class AuditStageSession {
+    private readonly state: AuditStageState;
+    private historyCache: AuditHistorySnapshot | undefined;
+    private reviewersCache: ReviewersConfig | undefined;
+
+    constructor(private readonly options: AuditStageSessionOptions) {
+        this.state = new AuditStageState(options);
+    }
+
+    static loadPersistedState(stateFilePath: string): Promise<PersistedAuditStageState | null> {
+        return AuditStageState.loadFromDisk(stateFilePath);
+    }
+
+    static clearPersistedState(stateFilePath: string | undefined): Promise<void> {
+        return AuditStageState.clearOnDisk(stateFilePath);
+    }
+
+    restoreFromDisk(): Promise<boolean> {
+        return this.state.restoreFromDisk();
+    }
+
+    buildRecoveryPublication(): Promise<Record<string, unknown> | null> {
+        return buildRecoveryPublicationPayload(
+            this.state,
+            () => this.getHistory(),
+            () => this.getReviewers(),
+        );
+    }
+
+    get isPublished(): boolean {
+        return this.state.published;
+    }
+
+    getScanCount(): number {
+        return this.state.scanCount;
+    }
+
+    hasStageFailure(): boolean {
+        return this.state.stageFailures > 0;
+    }
+
+    getStopUnknownReason(): string | null {
+        return this.state.stopUnknownReason;
+    }
+
+    getDirtyWorkspaceReason(): string | null {
+        return this.state.dirtyWorkspaceReason;
+    }
+
+    private async getHistory(): Promise<AuditHistorySnapshot> {
+        if (!this.historyCache) {
+            const reviewers = await this.getReviewers().catch(() => null);
+            this.historyCache = await loadAuditHistory(
+                this.options.store,
+                this.options.source,
+                this.options.scope,
+                new Date(),
+                reviewers?.rejectionMemoryDays,
+            );
+        }
+        return this.historyCache;
+    }
+
+    private async getReviewers(): Promise<ReviewersConfig> {
+        if (!this.reviewersCache) {
+            this.reviewersCache = await loadReviewers(this.options.root, this.options.source);
+        }
+        return this.reviewersCache;
+    }
+
+    async buildOrchestratorPrompt(
+        executionMode: 'session' | 'headless' | 'manual',
+    ): Promise<string> {
+        const history = await this.getHistory();
+        const hostSubagentAvailable = this.options.hasHostSubagent
+            ? this.options.hasHostSubagent()
+            : Boolean(this.options.hostSubagent);
+        const probe = probeStageExecutors(this.options.stageExecutors, this.options.dshCommand, {
+            hasHostSubagent: hostSubagentAvailable,
+            ...(this.options.stageFallbackPolicy
+                ? { fallbackPolicy: this.options.stageFallbackPolicy }
+                : {}),
+        });
+        const reportPath = `.ai-review/audits/${this.options.auditId}/audit.md`;
+        const extraRequirements = this.options.note.trim()
+            ? this.options.note
+                  .split(/\r?\n/)
+                  .map((l) => l.trim())
+                  .filter(Boolean)
+            : [];
+
+        return renderAuditTemplate('orchestrator', {
+            auditId: this.options.auditId,
+            baseRevision: this.options.baseRevision,
+            scope: this.options.scope || '.',
+            vcsType: this.options.vcs.type,
+            trigger: this.options.trigger,
+            auditMode: this.state.auditMode,
+            deadlineAt: this.options.deadlineAt,
+            reportPath,
+            executionMode,
+            availableRunners: probe.availableRunners,
+            stageFallbackPolicy: this.options.stageFallbackPolicy ?? 'on_failure',
+            ownerRouting: {
+                defaultOwner: this.options.owner,
+                automaticCandidates: true,
+            },
+            history: history.summary,
+            focus: this.options.note.trim()
+                ? [this.options.note.trim()]
+                : ['正确性', '安全性', '稳定性', '可测试性', '性能', '精简'],
+            extraRequirements,
+        });
+    }
+
+    async queryHistory(rawQuery?: AuditHistoryQueryParams): Promise<unknown> {
+        const params = parseAuditHistoryQueryParams(rawQuery);
+        const history = await this.getHistory();
+        this.state.historyQueryCount += 1;
+        await this.state.persist();
+        return {
+            ...queryAuditHistoryEnvelope(
+                history.allCandidates,
+                this.options.scope,
+                params,
+                history.windowDays,
+            ),
+            clock: this.state.buildClock(),
+        };
+    }
+
+    async runStage(
+        stage: AuditStage,
+        requestedRunner: AuditExecutor,
+        rawTask: unknown,
+        signal: AbortSignal,
+    ): Promise<unknown> {
+        if (this.state.stopUnknownReason) {
+            throw new AuditStopUnknown(this.state.stopUnknownReason);
+        }
+        if (this.state.dirtyWorkspaceReason) {
+            throw new Error(this.state.dirtyWorkspaceReason);
+        }
+        if (this.state.published) throw new Error('本轮审查已发布，不能继续派发阶段任务');
+        if (this.state.activeWork) {
+            throw new Error(
+                `本轮审查正在执行 ${this.state.activeWork}，同一审查会话必须严格串行执行阶段与发布`,
+            );
+        }
+        this.state.activeWork = `stage:${stage}`;
+        try {
+            return await dispatchAuditStage({
+                state: this.state,
+                stage,
+                requestedRunner,
+                rawTask,
+                signal,
+                getHistory: () => this.getHistory(),
+            });
+        } finally {
+            if (!this.state.stopUnknownReason) {
+                this.state.activeWork = null;
+            }
+        }
+    }
+
+    async publish(rawPublication: unknown, _signal: AbortSignal): Promise<unknown> {
+        return this.runPublish(rawPublication, false);
+    }
+
+    /** 节点重启后基于本机持久态的显式收缩发布入口，无需通过空跑 queryHistory 绕过历史校验。 */
+    async publishRecovery(rawPublication: unknown, _signal: AbortSignal): Promise<unknown> {
+        return this.runPublish(rawPublication, true);
+    }
+
+    private async runPublish(rawPublication: unknown, isRecovery: boolean): Promise<unknown> {
+        if (this.state.stopUnknownReason) {
+            throw new AuditStopUnknown(this.state.stopUnknownReason);
+        }
+        if (this.state.dirtyWorkspaceReason) {
+            throw new Error(this.state.dirtyWorkspaceReason);
+        }
+        if (this.state.published) throw new Error('本轮审查已发布，不能重复发布');
+        if (this.state.activeWork) {
+            throw new Error(
+                `本轮审查正在执行 ${this.state.activeWork}，同一审查会话必须严格串行执行阶段与发布`,
+            );
+        }
+        if (this.state.scanCount === 0 && this.state.verifiedExternal.size === 0) {
+            throw new Error('发布前至少需要完成一次初审（scan）');
+        }
+        this.state.activeWork = 'publish';
+        try {
+            return await publishAuditPayload({
+                state: this.state,
+                rawPublication,
+                isRecovery,
+                getHistory: () => this.getHistory(),
+                getReviewers: () => this.getReviewers(),
+            });
+        } catch (error) {
+            if (error instanceof AuditStopUnknown) {
+                this.state.stopUnknownReason = error.message;
+                await this.state.persist();
+            }
+            throw error;
+        } finally {
+            if (!this.state.stopUnknownReason) {
+                this.state.activeWork = null;
+            }
+        }
+    }
+}

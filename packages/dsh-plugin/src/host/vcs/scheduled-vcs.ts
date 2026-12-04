@@ -3,7 +3,7 @@
  * 统一走标准 `git()`/`svn()` 封装、结构化 `parseSvnStatusXml` / `parseGitPorcelainZ` 与退出码恒 0 的 `git config --list -z`。
  */
 
-import type { Runtime } from '../api-context.js';
+import type { Runtime } from '../api/context.js';
 import type { RepoRecoveryStore } from '../store/recovery-store.js';
 import { runProcess } from '../runtime/shell.js';
 import { ApiError } from '../domain/types.js';

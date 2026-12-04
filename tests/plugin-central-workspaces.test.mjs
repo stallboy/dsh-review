@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { bindProject, setupCentral } from './central-helpers.mjs';
 import { createGitFixture, reportOnlyAgentPath, runCommand } from './helpers.mjs';
-import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
+import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { startManagedNode } from '../packages/dsh-plugin/dist/managed/managed-config.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';

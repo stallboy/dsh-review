@@ -5,11 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test, { describe } from 'node:test';
-import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
+import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval/transaction.js';
 import {
     readSvnApprovalBinding,
     stampSvnApprovalSource,
-} from '../packages/dsh-plugin/dist/host/approval-merge-snapshots.js';
+} from '../packages/dsh-plugin/dist/host/approval/merge-snapshots.js';
 import {
     loadReviewers,
     parseReviewersYaml,

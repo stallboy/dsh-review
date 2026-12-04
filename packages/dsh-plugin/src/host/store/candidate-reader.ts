@@ -71,6 +71,7 @@ export interface ListResult {
     items: CandidateSummary[];
     errors: string[];
     counts: Record<ReviewStatus, number>;
+    candidatesById?: Map<string, ReviewCandidate>;
 }
 
 export interface BusinessBaseCheck {
@@ -515,7 +516,9 @@ export async function listCandidates(params: {
     };
 
     const summaries: CandidateSummary[] = [];
+    const candidatesById = new Map<string, ReviewCandidate>();
     for (const { candidate, local } of loadedShared) {
+        if (!local && !candidate.parseError) candidatesById.set(candidate.id, candidate);
         summaries.push(
             await toSummary(candidate, activeSource, true, local ? { local: true } : {}),
         );
@@ -537,7 +540,7 @@ export async function listCandidates(params: {
         return rMs - lMs || left.id.localeCompare(right.id);
     });
 
-    return { items: filtered, errors, counts };
+    return { items: filtered, errors, counts, candidatesById };
 }
 
 export async function findDuplicateFindingIdDirs(

@@ -5,15 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
 import { validateSnapshot } from '../packages/protocol/dist/index.js';
-import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
-import { registerAuditStageTools } from '../packages/dsh-plugin/dist/host/audit-stage-tools.js';
+import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
+import { registerAuditStageTools } from '../packages/dsh-plugin/dist/host/audit/stage-tools.js';
 import {
     executeAuditCli,
     probeStageExecutors,
     toCodexStrictSchema,
-} from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
-import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
-import { runAuditSelfTest } from '../packages/dsh-plugin/dist/host/audit-self-test.js';
+} from '../packages/dsh-plugin/dist/host/audit/stage-runner.js';
+import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit/stage-session.js';
+import { runAuditSelfTest } from '../packages/dsh-plugin/dist/host/audit/self-test.js';
 import {
     DEFAULT_SETTINGS,
     normalizeNodeExecutionSettings,

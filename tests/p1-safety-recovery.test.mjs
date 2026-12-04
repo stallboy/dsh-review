@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
-import { RepoLock } from '../packages/dsh-plugin/dist/host/api-context.js';
-import { AuditLifecycle } from '../packages/dsh-plugin/dist/host/audit-lifecycle.js';
+import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
+import { RepoLock } from '../packages/dsh-plugin/dist/host/api/context.js';
+import { AuditLifecycle } from '../packages/dsh-plugin/dist/host/audit/lifecycle.js';
 import {
     parseReviewMarkdown,
     serializeReviewMarkdown,

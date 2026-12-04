@@ -11,7 +11,7 @@ import {
     relocateInlineComments,
     safeExternalHref,
 } from '../packages/protocol/dist/index.js';
-import { executeAuditCli } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
+import { executeAuditCli } from '../packages/dsh-plugin/dist/host/audit/stage-runner.js';
 import { finalizeIssueAudit } from '../packages/dsh-plugin/dist/host/domain/issue-finalize.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';

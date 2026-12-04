@@ -4,7 +4,7 @@
  * - 复用 `computeRetiredOptionIds` 单一真源，移除过时的 `B 类文字方案` 文案。
  */
 
-import type { StageCandidate } from '../audit-stage-artifacts.js';
+import type { StageCandidate } from '../audit/stage-artifacts.js';
 import {
     auditIdTimestampUtc,
     serializeAuditMarkdown,

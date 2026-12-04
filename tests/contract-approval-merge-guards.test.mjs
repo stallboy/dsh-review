@@ -5,8 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
-import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
-import { readSvnApprovalBinding } from '../packages/dsh-plugin/dist/host/approval-merge-snapshots.js';
+import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval/transaction.js';
+import { readSvnApprovalBinding } from '../packages/dsh-plugin/dist/host/approval/merge-snapshots.js';
 import {
     GitHeadCandidateSource,
     SvnBaseCandidateSource,

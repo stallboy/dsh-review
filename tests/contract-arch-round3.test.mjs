@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
+import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { createVcs, gitBlobHash } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
@@ -145,7 +145,7 @@ test('§5.7：基线落后时 Rebase 受理并返回 Mode B 提示词（manual �
 
 test('§5.7：Rebase 的“业务基线未变”守卫存在且使用 businessChangesBetween 判定（B4）', async () => {
     const writers = await readFile(
-        new URL('../packages/dsh-plugin/src/host/api-writers.ts', import.meta.url),
+        new URL('../packages/dsh-plugin/src/host/api/writers.ts', import.meta.url),
         'utf8',
     );
     assert.match(writers, /businessChangesBetween\(/, 'Rebase 必须用业务基线变更判定');

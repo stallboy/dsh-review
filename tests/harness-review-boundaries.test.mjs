@@ -14,7 +14,7 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
+import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit/stage-session.js';
 import {
     auditFiles,
     AuditFilesRollbackError,
@@ -24,8 +24,8 @@ import {
     cleanAuditRootFiles,
     createArtifactDirectory,
     publishStageArtifacts,
-} from '../packages/dsh-plugin/dist/host/audit-stage-artifacts.js';
-import { AuditStopUnknown } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
+} from '../packages/dsh-plugin/dist/host/audit/stage-artifacts.js';
+import { AuditStopUnknown } from '../packages/dsh-plugin/dist/host/audit/stage-runner.js';
 import {
     GitAdapter,
     classifySvnApprovalPatch,

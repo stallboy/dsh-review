@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import test, { describe } from 'node:test';
-import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
+import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval/transaction.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
-import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
+import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/domain/invariants.js';
 import { resolveIssueModule } from '../packages/dsh-plugin/dist/host/domain/issue-publication.js';
 import { serializeReviewMarkdown } from '../packages/dsh-plugin/dist/host/store/frontmatter.js';

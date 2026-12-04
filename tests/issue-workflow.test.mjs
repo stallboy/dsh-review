@@ -8,16 +8,16 @@ import { pathToFileURL } from 'node:url';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { GitAdapter, SvnAdapter } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
-import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
+import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval/transaction.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import {
     parseReviewMarkdown,
     serializeReviewMarkdown,
 } from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
 import { buildIssuePublication } from '../packages/dsh-plugin/dist/host/domain/issue-publication.js';
-import { publishStageArtifacts } from '../packages/dsh-plugin/dist/host/audit-stage-artifacts.js';
+import { publishStageArtifacts } from '../packages/dsh-plugin/dist/host/audit/stage-artifacts.js';
 import { finalizeIssueAudit } from '../packages/dsh-plugin/dist/host/domain/issue-finalize.js';
-import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
+import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import { AuditArchive } from '../packages/dsh-plugin/dist/host/store/audit-archive.js';
 import { fullPatch } from './fixtures/proposal-patch.mjs';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';

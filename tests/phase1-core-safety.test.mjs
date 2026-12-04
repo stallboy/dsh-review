@@ -12,12 +12,12 @@ import {
     validateCommand,
     validateSnapshot,
 } from '../packages/protocol/dist/index.js';
-import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
+import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import {
     auditInvariantErrors,
     parseAuditMarkdown,
 } from '../packages/dsh-plugin/dist/host/store/audit-archive.js';
-import { hasSymlinkEscape } from '../packages/dsh-plugin/dist/host/approval-preconditions.js';
+import { hasSymlinkEscape } from '../packages/dsh-plugin/dist/host/approval/preconditions.js';
 import {
     buildCommitDetails,
     composeCommitMessage,

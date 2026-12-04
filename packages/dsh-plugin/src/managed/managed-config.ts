@@ -3,8 +3,8 @@ import path from 'node:path';
 import type { ProjectRecord } from '@dsh-review/protocol';
 import type { ManagedJournal } from './managed-journal.js';
 import type { ManagedWorkspace } from './managed-operations.js';
-import type { ApiDeps } from '../host/api-context.js';
-import type { ReviewApi } from '../host/api.js';
+import type { ApiDeps } from '../host/api/context.js';
+import type { ReviewApi } from '../host/api/api.js';
 import {
     dshHome,
     normalizeNodeExecutionSettings,

@@ -93,6 +93,56 @@ export function sameRepoRoot(left: string, right: string): boolean {
     return canonicalRepoKey(left) === canonicalRepoKey(right);
 }
 
+/**
+ * 统一还原业务工作区并强制核验洁净（I18 / AC-RECOVERY-01）：
+ * 供 audit/auditor.ts（审查取消还原）与 api/writers.ts（Mode B 取消/失败/收尾还原）共用，
+ * 任一步骤异常或工作区仍残留脏文件时自动登记持久化 RECOVERY_REQUIRED / RESTORE_INCOMPLETE。
+ */
+export async function revertAndVerifyBusinessWorkspace(params: {
+    vcs: VcsAdapter;
+    recoveryStore?: RepoRecoveryStore;
+    root: string;
+    kind: RecoveryKind;
+    contextLabel: string;
+    candidateId?: string;
+}): Promise<{ ok: true } | { ok: false; detail: string }> {
+    const { vcs, recoveryStore, root, kind, contextLabel, candidateId } = params;
+    let revertError: string | null = null;
+    try {
+        await vcs.revertBusinessWorkspace();
+    } catch (error) {
+        revertError = error instanceof Error ? error.message : String(error);
+    }
+    let cleanError: string | null = null;
+    let clean: Awaited<ReturnType<VcsAdapter['ensureCleanWorkspace']>> | null = null;
+    try {
+        clean = await vcs.ensureCleanWorkspace();
+    } catch (error) {
+        cleanError = error instanceof Error ? error.message : String(error);
+    }
+    if (revertError !== null || !clean?.clean) {
+        const parts: string[] = [];
+        if (revertError) parts.push(`还原异常：${revertError}`);
+        if (cleanError) parts.push(`洁净校验异常：${cleanError}`);
+        else if (clean && !clean.clean) {
+            parts.push(
+                `残留路径：${clean.dirtyPaths.join(', ') || clean.message || '工作区不干净'}`,
+            );
+        }
+        const detail = `${contextLabel}后业务工作区未能还原干净（${parts.join('；')}）`;
+        await recoveryStore
+            ?.markRecoveryRequired(root, {
+                kind,
+                reason: 'RESTORE_INCOMPLETE',
+                detail,
+                ...(candidateId ? { candidateId } : {}),
+            })
+            .catch(() => undefined);
+        return { ok: false, detail };
+    }
+    return { ok: true };
+}
+
 /** 统一核验仓库现场是否已彻底洁净，可供 `RepoRecoveryStore.clearIfVerified` 与托管节点恢复命令复用。 */
 export async function verifyRecoveryClean(
     repoRoot: string,

@@ -1,5 +1,5 @@
 import type { ManagedResult } from '@dsh-review/protocol';
-import { currentTrustedActor } from '../host/api-context.js';
+import { currentTrustedActor } from '../host/api/context.js';
 import { runProcess } from '../host/runtime/shell.js';
 import type { VcsAdapter } from '../host/vcs/index.js';
 

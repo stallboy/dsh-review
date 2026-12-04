@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
+import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import {
     AuditArchive,
@@ -115,9 +115,9 @@ test('P6: 档案写入/读取与非规范平铺文件忽略', async () => {
 });
 
 test('P6: scopeCovers 覆盖判定', () => {
-    assert.equal(scopeCovers('.', ['src/net/session.ts', 'src/host/api.ts']), true);
-    assert.equal(scopeCovers('src/host', ['src/host/api.ts']), true);
-    assert.equal(scopeCovers('src/host', ['src/host/api.ts', 'src/net/session.ts']), false);
+    assert.equal(scopeCovers('.', ['src/net/session.ts', 'src/host/api/api.ts']), true);
+    assert.equal(scopeCovers('src/host', ['src/host/api/api.ts']), true);
+    assert.equal(scopeCovers('src/host', ['src/host/api/api.ts', 'src/net/session.ts']), false);
 });
 
 test('P6: API /audits 与 /findings 统一来自单一问题账本（含 4 业务态）', async () => {

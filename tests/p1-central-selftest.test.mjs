@@ -12,8 +12,8 @@ import {
     resolveWorktree,
 } from '../packages/dsh-plugin/dist/connection/config.js';
 import { ConnectionController } from '../packages/dsh-plugin/dist/connection/controller.js';
-import { runAuditSelfTest } from '../packages/dsh-plugin/dist/host/audit-self-test.js';
-import { executeAuditCli } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
+import { runAuditSelfTest } from '../packages/dsh-plugin/dist/host/audit/self-test.js';
+import { executeAuditCli } from '../packages/dsh-plugin/dist/host/audit/stage-runner.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedNode } from '../packages/dsh-plugin/dist/managed/managed-node.js';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';

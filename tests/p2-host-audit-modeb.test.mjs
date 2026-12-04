@@ -5,14 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
 import { validateManagedResult } from '../packages/protocol/dist/index.js';
-import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
+import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import {
     AuditStopUnknown,
     executeAuditCli,
-} from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
-import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
-import { runHeadlessPhasedAudit } from '../packages/dsh-plugin/dist/host/auditor.js';
-import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/dsh-stream.js';
+} from '../packages/dsh-plugin/dist/host/audit/stage-runner.js';
+import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit/stage-session.js';
+import { runHeadlessPhasedAudit } from '../packages/dsh-plugin/dist/host/audit/auditor.js';
+import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/dsh/stream.js';
 import {
     parseReviewMarkdown,
     serializeReviewMarkdown,

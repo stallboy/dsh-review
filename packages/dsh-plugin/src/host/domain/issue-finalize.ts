@@ -10,12 +10,12 @@
 import { lstat, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { isAiReviewPath, isRepoRelativePath } from '@dsh-review/protocol';
-import { stampSvnApprovalSource } from '../approval-merge-snapshots.js';
+import { stampSvnApprovalSource } from '../approval/merge-snapshots.js';
 import {
     assertStageArtifacts,
     compatibleAuditBase,
     type StageSeal,
-} from '../audit-stage-artifacts.js';
+} from '../audit/stage-artifacts.js';
 import {
     AuditArchive,
     auditIdTimestampUtc,
