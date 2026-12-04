@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
-import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
+import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval/transaction.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
+import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
+import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
 import { writeCandidate as writeSchemaCandidate } from './fixtures/contract.mjs';
 
@@ -28,7 +28,7 @@ async function writeCandidate(root, slug = SLUG) {
 function wrapVcs(real, overrides) {
     return new Proxy(real, {
         get(target, prop) {
-            if (Object.prototype.hasOwnProperty.call(overrides, prop)) return overrides[prop];
+            if (Object.hasOwn(overrides, prop)) return overrides[prop];
             const value = target[prop];
             return typeof value === 'function' ? value.bind(target) : value;
         },

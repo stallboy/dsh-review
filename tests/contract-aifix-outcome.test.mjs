@@ -4,8 +4,8 @@ import { createServer } from 'node:http';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { createGitFixture } from './helpers.mjs';
 import { commitCandidate, guardFixture } from './fixtures/contract.mjs';
 
@@ -150,7 +150,7 @@ test('§5.6：/ai-fix 在 manual Runner 下返回 MANUAL_REQUIRED + manualPrompt
 });
 
 test('§5.6：实现源码中 ai_fix 端点严格使用 AiFixOutcome 判别联合，不得返回旧非判别对象', async () => {
-    const hostFiles = ['api.ts', 'api-writers.ts', 'api-readmodels.ts'];
+    const hostFiles = ['api/api.ts', 'api/writers.ts', 'api/readmodels.ts'];
     const sources = await Promise.all(
         hostFiles.map(async (name) => [
             name,

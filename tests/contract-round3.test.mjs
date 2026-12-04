@@ -1,13 +1,13 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { readFile, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
-import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
-import { parseReviewersYaml } from '../packages/dsh-plugin/dist/host/reviewers.js';
-import { queryAuditHistoryEnvelope } from '../packages/dsh-plugin/dist/host/audit-history.js';
+import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
+import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
+import { parseReviewersYaml } from '../packages/dsh-plugin/dist/host/domain/reviewers.js';
+import { queryAuditHistoryEnvelope } from '../packages/dsh-plugin/dist/host/domain/audit-history.js';
 import { createGitFixture, runCommand, createIsolatedStatePath } from './helpers.mjs';
 import { writeCandidate } from './fixtures/contract.mjs';
 

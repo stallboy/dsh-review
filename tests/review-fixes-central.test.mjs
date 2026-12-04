@@ -9,7 +9,6 @@ import { createGitFixture, runCommand } from './helpers.mjs';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedNode } from '../packages/dsh-plugin/dist/managed/managed-node.js';
-import { digest, stableJson } from '../apps/server/dist/auth.js';
 
 test('AC-CENTRAL-01 不兼容节点不能通过 ACK 首次受理写指令', async (t) => {
     const { app, headers } = await setupCentral(t);

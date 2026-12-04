@@ -1,9 +1,17 @@
 import { Component, useContext, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
 import { Link, NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ApiError, clearSession, request, setSession, type Session } from './api.js';
-import s from './App.module.css';
+import {
+    ApiError,
+    clearSession,
+    registerUnauthorizedHandler,
+    request,
+    setSession,
+    type Session,
+} from './api.js';
 import { Empty, ErrorBox, message, UserContext } from './components/Common.js';
+import common from './styles/Common.module.css';
+import layout from './styles/Layout.module.css';
 import { CandidatePage } from './views/CandidatePage.js';
 import { Login } from './views/Login.js';
 import { Nodes } from './views/Nodes.js';
@@ -61,13 +69,13 @@ class WebErrorBoundary extends Component<WebErrorBoundaryProps, WebErrorBoundary
     override render() {
         if (this.state.error) {
             return (
-                <div className={s.notice} role="alert">
+                <div className={common.notice} role="alert">
                     <strong>页面渲染出现异常</strong>
                     <p>{this.state.error.message || '未知前端错误'}</p>
-                    <div className={s.actions}>
+                    <div className={common.actions}>
                         <button
                             type="button"
-                            className={s.primary}
+                            className={common.primary}
                             onClick={() => this.setState({ error: null })}
                         >
                             重试当前页面
@@ -83,26 +91,56 @@ class WebErrorBoundary extends Component<WebErrorBoundaryProps, WebErrorBoundary
     }
 }
 
+const NAVIGATION: ReadonlyArray<readonly [string, string, string]> = [
+    ['/', '◫', '工作台'],
+    ['/projects', '▤', '项目管理'],
+    ['/reports', '≡', '审查报告'],
+    ['/queue', '◇', '问题队列'],
+    ['/tasks', '↗', '任务记录'],
+    ['/nodes', '⌘', '执行节点'],
+];
+
 export function App() {
     const queryClient = useQueryClient();
+
+    useEffect(() => {
+        registerUnauthorizedHandler(() => clearSession(queryClient));
+        return () => registerUnauthorizedHandler(null);
+    }, [queryClient]);
+
     const session = useQuery({
         queryKey: ['session'],
-        queryFn: ({ signal }) => request<Session>('/auth/session', 'GET', undefined, signal),
-        refetchInterval: 60000,
+        queryFn: async ({ signal }) => {
+            try {
+                const value = await request<Session>('/auth/session', 'GET', undefined, signal);
+                // 在 queryFn 内同步写入 csrfToken，消除子组件挂载时 csrfToken 尚未更新的时序竞态。
+                setSession(value);
+                return value;
+            } catch (error) {
+                if (error instanceof ApiError && error.status === 401) {
+                    setSession(null);
+                }
+                throw error;
+            }
+        },
+        refetchInterval: 60_000,
     });
 
     useEffect(() => {
-        if (session.error instanceof ApiError && session.error.status === 401)
+        if (session.error instanceof ApiError && session.error.status === 401) {
             clearSession(queryClient);
-        else setSession(session.data ?? null);
+        } else if (session.data) {
+            setSession(session.data);
+        }
     }, [session.data, session.error, queryClient]);
 
-    if (session.isPending)
+    if (session.isPending) {
         return (
-            <main className={s.login}>
+            <main className={layout.login}>
                 <Empty>正在连接评审中心…</Empty>
             </main>
         );
+    }
     if (!session.data) {
         return (
             <Login
@@ -152,39 +190,31 @@ function Shell({ onLogout }: { onLogout?: () => Promise<void> }) {
             // 忽略嵌入路由同步失败。
         }
     }, [currentRoute]);
-    const navigation = [
-        ['/', '◫', '工作台'],
-        ['/projects', '▤', '项目管理'],
-        ['/reports', '≡', '审查报告'],
-        ['/queue', '◇', '问题队列'],
-        ['/tasks', '↗', '任务记录'],
-        ['/nodes', '⌘', '执行节点'],
-    ];
 
     return (
-        <div className={s.shell}>
-            <aside className={s.sidebar}>
-                <Link className={s.brand} to="/">
-                    <span className={s.mark}>R</span>
+        <div className={layout.shell}>
+            <aside className={layout.sidebar}>
+                <Link className={layout.brand} to="/">
+                    <span className={layout.mark}>R</span>
                     <span>
                         评审中心<small>DSH REVIEW</small>
                     </span>
                 </Link>
-                <div className={s.navLabel}>工作空间</div>
+                <div className={layout.navLabel}>工作空间</div>
                 <nav>
-                    {navigation.map(([path, icon, title]) => (
+                    {NAVIGATION.map(([path, icon, title]) => (
                         <NavLink
                             key={path}
-                            to={path!}
+                            to={path}
                             end={path === '/'}
-                            className={({ isActive }) => (isActive ? s.activeNav : '')}
+                            className={({ isActive }) => (isActive ? layout.activeNav : '')}
                         >
                             <span aria-hidden>{icon}</span>
                             {title}
                         </NavLink>
                     ))}
                 </nav>
-                <div className={s.sidebarFoot}>
+                <div className={layout.sidebarFoot}>
                     <b>审查 · 决策 · 交付</b>
                     <p>
                         事实随仓库保存
@@ -193,22 +223,23 @@ function Shell({ onLogout }: { onLogout?: () => Promise<void> }) {
                     </p>
                 </div>
             </aside>
-            <div className={s.main}>
-                <header className={s.topbar}>
-                    <span className={s.crumb}>
+            <div className={layout.main}>
+                <header className={layout.topbar}>
+                    <span className={layout.crumb}>
                         工作空间{' '}
                         <span>
                             /{' '}
-                            {navigation.find(([path]) => path === location.pathname)?.[2] ??
+                            {NAVIGATION.find(([path]) => path === location.pathname)?.[2] ??
                                 '项目详情'}
                         </span>
                     </span>
-                    <div className={s.actions}>
-                        <span className={s.avatar}>{user.reviewIdentity.slice(0, 1)}</span>
+                    <div className={common.actions}>
+                        <span className={layout.avatar}>{user.reviewIdentity.slice(0, 1)}</span>
                         <span>{user.reviewIdentity}</span>
                         {onLogout && (
                             <button
-                                className={s.textButton}
+                                type="button"
+                                className={common.textButton}
                                 onClick={() =>
                                     void onLogout().catch((err) => setError(message(err)))
                                 }
@@ -218,7 +249,7 @@ function Shell({ onLogout }: { onLogout?: () => Promise<void> }) {
                         )}
                     </div>
                 </header>
-                <main className={s.body}>
+                <main className={layout.body}>
                     <ErrorBox error={error} />
                     <WebErrorBoundary resetKey={currentRoute}>
                         <Routes>

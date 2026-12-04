@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import {
     parseHumanJudgmentItems,
     isEmptyHumanJudgmentText,
-} from '../packages/dsh-plugin/dist/host/frontmatter.js';
+} from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
 import { writeCandidate as writeSchemaCandidate } from './fixtures/contract.mjs';
 

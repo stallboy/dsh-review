@@ -1,8 +1,9 @@
 import { useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { request, type Session } from '../api.js';
-import s from '../App.module.css';
 import { ErrorBox } from '../components/Common.js';
+import common from '../styles/Common.module.css';
+import layout from '../styles/Layout.module.css';
 
 export function Login({ onLogin, error }: { onLogin(value: Session): void; error: unknown }) {
     const [username, setUsername] = useState('');
@@ -13,16 +14,16 @@ export function Login({ onLogin, error }: { onLogin(value: Session): void; error
     });
 
     return (
-        <main className={s.login}>
+        <main className={layout.login}>
             <form
-                className={s.loginCard}
+                className={layout.loginCard}
                 onSubmit={(event) => {
                     event.preventDefault();
                     login.mutate();
                 }}
             >
-                <div className={s.mark}>R</div>
-                <div className={s.eyebrow}>DSH REVIEW CENTER</div>
+                <div className={layout.mark}>R</div>
+                <div className={layout.eyebrow}>DSH REVIEW CENTER</div>
                 <h1>
                     让每一次修改
                     <br />
@@ -49,7 +50,7 @@ export function Login({ onLogin, error }: { onLogin(value: Session): void; error
                     />
                 </label>
                 <ErrorBox error={login.error ?? error} />
-                <button className={s.primary} disabled={login.isPending}>
+                <button type="submit" className={common.primary} disabled={login.isPending}>
                     {login.isPending ? '正在登录…' : '登录工作台 →'}
                 </button>
                 <small>账号由管理员在中央服务创建。</small>

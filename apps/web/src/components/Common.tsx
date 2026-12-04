@@ -18,10 +18,12 @@ import {
     summarizeGateFailureOutput,
     verificationLabel,
 } from '@dsh-review/protocol';
-import { request, type ProjectView, type Session } from '../api.js';
-import s from '../App.module.css';
+import { encodePathSegment, request, type ProjectView, type Session } from '../api.js';
+import badgeStyles from '../styles/Badge.module.css';
+import s from '../styles/Common.module.css';
 
-export const UserContext = createContext<Session['user']>(null!);
+const DEFAULT_USER: Session['user'] = { userId: '', username: '', reviewIdentity: '' };
+export const UserContext = createContext<Session['user']>(DEFAULT_USER);
 
 export const labels: Record<string, string> = {
     ...COMMENT_STATUS_LABELS,
@@ -64,7 +66,7 @@ export const message = (error: unknown): string =>
     error instanceof Error ? error.message : String(error);
 
 export const candidateUrl = (projectId: string, id: string): string =>
-    `/projects/${projectId}/candidates/${id.split('/').map(encodeURIComponent).join('/')}`;
+    `/projects/${encodePathSegment(projectId)}/candidates/${id.split('/').map(encodeURIComponent).join('/')}`;
 
 export type BadgeDomain =
     | 'status'
@@ -75,47 +77,105 @@ export type BadgeDomain =
     | 'kind'
     | 'delivery';
 
+export type BadgeTone =
+    | 'neutral'
+    | 'warning'
+    | 'caution'
+    | 'danger'
+    | 'purple'
+    | 'info'
+    | 'success'
+    | 'verified'
+    | 'muted'
+    | 'paused'
+    | 'active';
+
+const VALUE_TONE_MAP: Readonly<Record<string, BadgeTone>> = {
+    open: 'warning',
+    pending: 'warning',
+    queued: 'warning',
+    accepted: 'warning',
+    waiting: 'warning',
+    recovery_required: 'caution',
+    conflict: 'caution',
+    RECOVERY_REQUIRED: 'caution',
+    FALLBACK_TO_OPEN: 'caution',
+    stale: 'caution',
+    failed_attempt: 'danger',
+    REPAIR_FAILED: 'danger',
+    broken: 'danger',
+    ABORTED: 'danger',
+    VALIDATION_FAILED: 'danger',
+    human_takeover: 'purple',
+    in_progress: 'purple',
+    awaiting: 'info',
+    closed: 'success',
+    approved: 'success',
+    delivered: 'success',
+    COMMITTED: 'success',
+    synced: 'success',
+    SUCCEEDED: 'success',
+    online: 'success',
+    rejected: 'muted',
+    external_verified: 'verified',
+    resolved: 'verified',
+    paused: 'paused',
+    executing: 'active',
+    dispatched: 'active',
+};
+
+export function resolveBadgeTone(value: string, tone?: BadgeTone): BadgeTone {
+    return tone ?? VALUE_TONE_MAP[value] ?? 'neutral';
+}
+
 export function Badge({
     value,
     delivery = false,
     kind = false,
     domain,
+    tone,
+    children,
 }: {
     value: string;
     delivery?: boolean;
     kind?: boolean;
     domain?: BadgeDomain;
+    tone?: BadgeTone;
+    children?: ReactNode;
 }) {
     const resolvedDomain: BadgeDomain | undefined =
         domain ?? (kind ? 'kind' : delivery ? 'delivery' : undefined);
-    let text: string;
-    switch (resolvedDomain) {
-        case 'status':
-            text = reviewStatusLabel(value);
-            break;
-        case 'verification':
-            text = verificationLabel(value);
-            break;
-        case 'resolution':
-            text = resolutionLabel(value);
-            break;
-        case 'health':
-            text = healthLabel(value);
-            break;
-        case 'outcome':
-            text = outcomeLabel(value);
-            break;
-        case 'kind':
-            text = issueKindLabel(value);
-            break;
-        case 'delivery':
-            text = value === 'pending' ? '待交付远端' : label(value);
-            break;
-        default:
-            text = label(value);
-            break;
+    let text: ReactNode = children;
+    if (text === undefined) {
+        switch (resolvedDomain) {
+            case 'status':
+                text = reviewStatusLabel(value);
+                break;
+            case 'verification':
+                text = verificationLabel(value);
+                break;
+            case 'resolution':
+                text = resolutionLabel(value);
+                break;
+            case 'health':
+                text = healthLabel(value);
+                break;
+            case 'outcome':
+                text = outcomeLabel(value);
+                break;
+            case 'kind':
+                text = issueKindLabel(value);
+                break;
+            case 'delivery':
+                text = value === 'pending' ? '待交付远端' : label(value);
+                break;
+            default:
+                text = label(value);
+                break;
+        }
     }
-    return <span className={`${s.badge} ${s[value] ?? ''}`}>{text}</span>;
+    const toneClass = badgeStyles[resolveBadgeTone(value, tone)] ?? '';
+    return <span className={`${badgeStyles.badge} ${toneClass}`}>{text}</span>;
 }
 
 export function ErrorBox({ error }: { error: unknown }) {
@@ -183,7 +243,7 @@ export function FailedGatesSummary({ outcome }: { outcome: unknown }) {
     if (failed.length === 0) return null;
     const withOutput = failed.filter((item) => item.outputTail);
     return (
-        <div style={{ width: '100%' }}>
+        <div className={s.fullWidth}>
             {failed.map((item, idx) => {
                 const brief = summarizeGateFailureOutput(item.outputTail);
                 const statusText = item.timedOut
@@ -192,13 +252,13 @@ export function FailedGatesSummary({ outcome }: { outcome: unknown }) {
                       ? `exit ${String(item.exitCode)}`
                       : '失败';
                 return (
-                    <div key={`${item.command}-${String(idx)}`} style={{ marginTop: 4 }}>
+                    <div key={`${item.command}-${String(idx)}`} className={s.mtXs}>
                         <code>{item.command}</code>（{statusText}）{brief ? `：${brief}` : ''}
                     </div>
                 );
             })}
             {withOutput.length > 0 && (
-                <details style={{ marginTop: 6 }}>
+                <details className={s.mtSm}>
                     <summary>查看门禁输出</summary>
                     <pre className={s.logs}>
                         {withOutput
@@ -214,7 +274,8 @@ export function FailedGatesSummary({ outcome }: { outcome: unknown }) {
 export function useProjects() {
     return useQuery({
         queryKey: ['projects'],
-        queryFn: () => request<{ projects: ProjectView[] }>('/projects'),
+        queryFn: ({ signal }) =>
+            request<{ projects: ProjectView[] }>('/projects', 'GET', undefined, signal),
         refetchInterval: 5000,
     });
 }

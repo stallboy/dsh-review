@@ -3,17 +3,17 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
+import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import {
     AuditLifecycle,
     AUDIT_TIMEOUT_MS,
-} from '../packages/dsh-plugin/dist/host/audit-lifecycle.js';
-import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
-import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/dsh-stream.js';
-import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/history-guard.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
+} from '../packages/dsh-plugin/dist/host/audit/lifecycle.js';
+import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit/stage-session.js';
+import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/dsh/stream.js';
+import { assertAppendOnlyHistory } from '../packages/dsh-plugin/dist/host/domain/history-guard.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
+import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { reviewFixture, writeCandidate } from './fixtures/contract.mjs';
 import { createGitFixture, runCommand } from './helpers.mjs';
 
@@ -490,13 +490,11 @@ test('Batch 3: GET /findings 支持 awaiting_verification，全部初审失败�
                 query: { id: '2026-11/issue-a' },
             })
         ).body.candidate.meta;
-        const issueB = (
-            await api.invoke({
-                method: 'GET',
-                path: '/candidate',
-                query: { id: '2026-11/issue-b' },
-            })
-        ).body.candidate.meta;
+        await api.invoke({
+            method: 'GET',
+            path: '/candidate',
+            query: { id: '2026-11/issue-b' },
+        });
 
         // 原纯本地 /fix-session 已废止，不可达
         const fixRes = await api.invoke({

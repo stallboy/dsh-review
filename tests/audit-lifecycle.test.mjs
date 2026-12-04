@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
     AuditLifecycle,
     LeaseTransitionError,
-} from '../packages/dsh-plugin/dist/host/audit-lifecycle.js';
+} from '../packages/dsh-plugin/dist/host/audit/lifecycle.js';
 
 function memoryStore() {
     let saved = [];

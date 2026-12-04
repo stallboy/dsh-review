@@ -47,10 +47,10 @@ describe('独立包离线安装验证', { concurrency: testConcurrency(2) }, () 
         const manifest = require('dsh-code-review/package.json');
         assert.equal(manifest.dsh.client.platform, 'web');
         const packageRoot = path.dirname(require.resolve('dsh-code-review/package.json'));
-        const { previewAuditPrompt } = await import('./node_modules/dsh-code-review/dist/host/auditor.js');
-        const { loadProposalSystemPrompt, loadModeCSystemPrompt } = await import('./node_modules/dsh-code-review/dist/host/runner.js');
-        const { ReviewStore } = await import('./node_modules/dsh-code-review/dist/host/store.js');
-        const { createVcs } = await import('./node_modules/dsh-code-review/dist/host/vcs.js');
+        const { previewAuditPrompt } = await import('./node_modules/dsh-code-review/dist/host/audit/auditor.js');
+        const { loadProposalSystemPrompt, loadModeCSystemPrompt } = await import('./node_modules/dsh-code-review/dist/host/runtime/runner.js');
+        const { ReviewStore } = await import('./node_modules/dsh-code-review/dist/host/store/index.js');
+        const { createVcs } = await import('./node_modules/dsh-code-review/dist/host/vcs/index.js');
         assert.ok((await loadProposalSystemPrompt()).length > 100);
         assert.ok((await loadModeCSystemPrompt()).length > 100);
         assert.match(readFileSync(require.resolve('dsh-code-review/client'), 'utf8'), /__ModuleLoader__/);
@@ -73,9 +73,9 @@ describe('独立包离线安装验证', { concurrency: testConcurrency(2) }, () 
         git('add', 'README.md', '.ai-review/reviewers.yml');
         git('-c', 'user.name=offline', '-c', 'user.email=offline@example.com', 'commit', '-qm', 'baseline');
         const host = './node_modules/dsh-code-review/dist/host/';
-        const { ReviewApi } = await import(host + 'api.js');
-        const { DEFAULT_SETTINGS } = await import(host + 'settings.js');
-        const { GitHeadCandidateSource } = await import(host + 'shared-facts.js');
+        const { ReviewApi } = await import(host + 'api/api.js');
+        const { DEFAULT_SETTINGS } = await import(host + 'runtime/settings.js');
+        const { GitHeadCandidateSource } = await import(host + 'store/shared-facts.js');
         const preview = await previewAuditPrompt({
             store: new ReviewStore(repo),
             vcs: createVcs('git', repo),
@@ -149,7 +149,7 @@ describe('独立包离线安装验证', { concurrency: testConcurrency(2) }, () 
             assert.equal((await app.inject('/health')).json().service, 'dsh-review-central');
             const page = await app.inject('/');
             assert.equal(page.statusCode, 200);
-            const asset = /src="([^\"]+\.js)"/.exec(page.body)?.[1];
+            const asset = /src="([^"]+\\.js)"/.exec(page.body)?.[1];
             assert.ok(asset);
             assert.equal((await app.inject(asset)).statusCode, 200);
             assert.equal((await app.inject('/projects/test')).statusCode, 200);

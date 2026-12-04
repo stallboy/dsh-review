@@ -9,11 +9,11 @@ import {
     auditInvariantErrors,
     parseAuditMarkdown,
     serializeAuditMarkdown,
-} from '../packages/dsh-plugin/dist/host/audit-archive.js';
+} from '../packages/dsh-plugin/dist/host/store/audit-archive.js';
 import {
     parseReviewMarkdown,
     serializeReviewMarkdown,
-} from '../packages/dsh-plugin/dist/host/frontmatter.js';
+} from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
 import { reviewFixture } from './fixtures/contract.mjs';
 
 const auditId = '20261119-120000-repo';

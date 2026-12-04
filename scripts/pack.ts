@@ -58,12 +58,14 @@ function resolveNpmCli(): string {
         if (existsSync(file)) {
             try {
                 candidates.push(realpathSync(file));
-            } catch {}
+            } catch {
+                // 候选路径不存在或无权解析符号链接时忽略
+            }
         }
     }
     const cli = candidates.find(
         (file): file is string =>
-            Boolean(file) && /\.(?:c?js|mjs)$/.test(file!) && existsSync(file!),
+            typeof file === 'string' && /\.(?:c?js|mjs)$/.test(file) && existsSync(file),
     );
     if (!cli) throw new Error('未找到 npm CLI，请确认 Node.js/npm 已完整安装');
     return cli;

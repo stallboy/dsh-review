@@ -331,7 +331,10 @@ function decodeSessionEvents(file: string): SessionEvent[] {
     const buffer = readFileSync(file);
     const chunks: Buffer[] = [];
     let offset = 0;
-    while ((offset = buffer.indexOf(ZSTD_MAGIC, offset)) >= 0) {
+    for (;;) {
+        const nextOffset = buffer.indexOf(ZSTD_MAGIC, offset);
+        if (nextOffset < 0) break;
+        offset = nextOffset;
         try {
             const chunk = zstdDecompressSync(buffer.subarray(offset));
             if (chunk.length > 0) chunks.push(chunk);

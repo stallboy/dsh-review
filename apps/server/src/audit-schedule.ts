@@ -2,11 +2,13 @@ import { randomUUID } from 'node:crypto';
 import {
     AUDIT_MODES,
     DEFAULT_AUDIT_MODE,
-    SCHEDULED_AUDIT_WAIT_MS,
     entityId,
     normalizeAuditMode,
     positiveInteger,
+    SCHEDULED_AUDIT_WAIT_MS,
     type AuditMode,
+    type AuditPlan,
+    type AuditPlanRun,
     type AuditPlanSettings,
     type AuditRecurrence,
     type CommandRecord,
@@ -16,7 +18,7 @@ import {
 } from '@dsh-review/protocol';
 import { digest, stableJson } from './auth.js';
 import {
-    CentralDatabase,
+    type CentralDatabase,
     CentralError,
     rowNum,
     rowOptStr,
@@ -28,12 +30,14 @@ import {
 const DAY_MS = 24 * 60 * 60_000;
 const MAX_INTERVAL_DAYS = 365;
 const END_OF_PROTOCOL_TIME = Date.parse('+010000-01-01T00:00:00Z');
+const EXPIRE_THROTTLE_MS = 1000;
 const EXPIRED_REASON = 'SCHEDULE_WINDOW_EXPIRED';
 const EXPIRED_MESSAGE = '30 分钟等待期已结束，本轮未启动';
 const CHANGED_REASON = 'SCHEDULE_CHANGED';
 const CHANGED_MESSAGE = '定时设置已修改，本轮未启动';
 const NOTES_UNSUPPORTED = 'SCHEDULE_NOTES_UNSUPPORTED';
 const SCHEDULE_KEY_PREFIX = 'scheduled-audit:';
+const WITHDRAWN_KEY_PREFIX = 'withdrawn-scheduled:';
 const UNACCEPTED_SCHEDULED =
     "state IN ('queued','dispatched') AND json_extract(envelope,'$.scheduledAudit') IS NOT NULL";
 
@@ -62,6 +66,14 @@ function keyPrefix(planId: string): string {
 
 function keysFor(planId: string): string {
     return `${keyPrefix(planId)}????-??-??`;
+}
+
+function withdrawnPrefix(planId: string): string {
+    return `${WITHDRAWN_KEY_PREFIX}${planId}:`;
+}
+
+function withdrawnKeysFor(planId: string): string {
+    return `${withdrawnPrefix(planId)}*`;
 }
 
 function localMinute(formatter: Intl.DateTimeFormat, date: Date): number {
@@ -127,8 +139,9 @@ function slotAt(formatter: Intl.DateTimeFormat, policy: SchedulePolicy, day: num
         start === null ||
         start < Date.parse(policy.effectiveAt) ||
         start + SCHEDULED_AUDIT_WAIT_MS >= END_OF_PROTOCOL_TIME
-    )
+    ) {
         return null;
+    }
     return {
         key: `${keyPrefix(policy.planId)}${date}`,
         scheduledAt: new Date(start).toISOString(),
@@ -255,8 +268,9 @@ function readRecurrence(value: unknown): AuditRecurrence {
         /^[1-9]\d{3}-\d{2}-\d{2}$/.test(startDate)
     ) {
         const anchor = new Date(`${startDate}T00:00:00Z`);
-        if (Number.isFinite(anchor.valueOf()) && anchor.toISOString().slice(0, 10) === startDate)
+        if (Number.isFinite(anchor.valueOf()) && anchor.toISOString().slice(0, 10) === startDate) {
             return { kind, days, startDate };
+        }
     }
     throw new CentralError(
         422,
@@ -283,7 +297,16 @@ function policyFrom(row: Row): SchedulePolicy {
 }
 
 export class AuditSchedules {
+    private nextExpiryIso: string | null | 'unknown' = 'unknown';
+    private lastExpireRealMs = 0;
+    private lastExpireClockMs = Number.NEGATIVE_INFINITY;
+
     constructor(private readonly database: CentralDatabase) {}
+
+    /** 新建或更新定时任务时立即失效过期节流缓存，确保不漏检。 */
+    invalidateExpireCache(): void {
+        this.nextExpiryIso = 'unknown';
+    }
 
     private policy(projectId: string, planId: string): SchedulePolicy | null {
         const row = this.database.sql
@@ -299,7 +322,12 @@ export class AuditSchedules {
         return rows.map(policyFrom);
     }
 
-    createPlan(project: ProjectRecord, input: JsonRecord, user: User, requestKey: unknown) {
+    createPlan(
+        project: ProjectRecord,
+        input: JsonRecord,
+        user: User,
+        requestKey: unknown,
+    ): AuditPlan {
         const settings = planSettings(input);
         const key = requestKey === undefined ? null : entityId(requestKey, 'Idempotency-Key');
         const sql = this.database.sql;
@@ -312,30 +340,32 @@ export class AuditSchedules {
                     )
                     .get(project.projectId, key);
                 if (replay) {
-                    if (replay.request_hash !== hash)
+                    if (replay.request_hash !== hash) {
                         throw new CentralError(
                             409,
                             'idempotency_conflict',
                             '同一幂等键已用于其他计划设置',
                         );
+                    }
                     const plan = this.policy(project.projectId, String(replay.plan_id));
                     if (!plan) throw new CentralError(410, 'plan_deleted', '该次创建的计划已删除');
                     return this.planView(project, plan, this.database.now());
                 }
             }
             const plan = this.save(project, randomUUID(), null, settings, user);
-            if (key)
+            if (key) {
                 sql.prepare('INSERT INTO audit_plan_creations VALUES (?,?,?,?)').run(
                     project.projectId,
                     key,
                     hash,
                     plan.planId,
                 );
+            }
             return plan;
         });
     }
 
-    updatePlan(project: ProjectRecord, planId: string, input: JsonRecord, user: User) {
+    updatePlan(project: ProjectRecord, planId: string, input: JsonRecord, user: User): AuditPlan {
         const { expectedVersion, ...fields } = input;
         const version = positiveInteger(expectedVersion, 'expectedVersion');
         const settings = planSettings(fields);
@@ -352,7 +382,12 @@ export class AuditSchedules {
         });
     }
 
-    setPlanEnabled(project: ProjectRecord, planId: string, input: JsonRecord, user: User) {
+    setPlanEnabled(
+        project: ProjectRecord,
+        planId: string,
+        input: JsonRecord,
+        user: User,
+    ): AuditPlan {
         const { enabled } = input;
         if (typeof enabled !== 'boolean' || Object.keys(input).length !== 1) {
             throw new CentralError(422, 'bad_request', '只接受计划启用状态');
@@ -375,7 +410,7 @@ export class AuditSchedules {
         old: SchedulePolicy | null,
         settings: AuditPlanSettings,
         user: User,
-    ) {
+    ): AuditPlan {
         const db = this.database;
         const now = db.now();
         const recurrence = JSON.stringify(settings.recurrence);
@@ -398,8 +433,9 @@ export class AuditSchedules {
             old.auditMode !== auditMode ||
             old.reviewIdentity !== resolvedReviewIdentity ||
             JSON.stringify(old.recurrence) !== recurrence;
-        if (old && !executionChanged && old.name === settings.name)
+        if (old && !executionChanged && old.name === settings.name) {
             return this.planView(project, old, now);
+        }
         const lastRun = old && executionChanged ? this.planView(project, old, now).lastRun : null;
         const missed =
             lastRun?.state === 'skipped' && !lastRun.commandId
@@ -440,11 +476,24 @@ export class AuditSchedules {
         });
     }
 
+    /**
+     * AC-CENTRAL-SCHEDULE-06：撤回未受理定时任务时改写为保留 planId 的退役键
+     * `withdrawn-scheduled:<planId>:<commandId>`，既不阻塞当日改期后的新时间槽重新派发，
+     * 又保持 `plan.lastRun` 兜底查询继续准确指向该已跳过任务。
+     */
     private withdraw(projectId: string, planId: string, now: string): void {
         this.database.sql
-            .prepare(`UPDATE commands SET state='completed',updated_at=?,result=?
+            .prepare(`UPDATE commands
+            SET state='completed', updated_at=?, idempotency_key=? || command_id, result=?
             WHERE project_id=? AND idempotency_key GLOB ? AND ${UNACCEPTED_SCHEDULED}`)
-            .run(now, this.skipped(CHANGED_REASON, CHANGED_MESSAGE), projectId, keysFor(planId));
+            .run(
+                now,
+                withdrawnPrefix(planId),
+                this.skipped(CHANGED_REASON, CHANGED_MESSAGE),
+                projectId,
+                keysFor(planId),
+            );
+        this.invalidateExpireCache();
     }
 
     private skipped(reason: string, message: string): string {
@@ -463,15 +512,37 @@ export class AuditSchedules {
                 this.skipped(NOTES_UNSUPPORTED, '执行节点不支持定时审查要求，本轮未启动'),
                 commandId,
             );
+        this.invalidateExpireCache();
     }
 
     expire(now = this.database.now()): void {
-        const expired = `${UNACCEPTED_SCHEDULED} AND json_extract(envelope,'$.scheduledAudit.expiresAt')<=?`;
-        if (!this.database.sql.prepare(`SELECT 1 FROM commands WHERE ${expired} LIMIT 1`).get(now))
+        const realNow = Date.now();
+        const clockMs = Date.parse(now);
+        if (
+            this.nextExpiryIso !== 'unknown' &&
+            realNow - this.lastExpireRealMs < EXPIRE_THROTTLE_MS &&
+            Math.abs(clockMs - this.lastExpireClockMs) < EXPIRE_THROTTLE_MS &&
+            (this.nextExpiryIso === null || now < this.nextExpiryIso)
+        ) {
             return;
-        this.database.sql
-            .prepare(`UPDATE commands SET state='completed',updated_at=?,result=? WHERE ${expired}`)
-            .run(now, this.skipped(EXPIRED_REASON, EXPIRED_MESSAGE), now);
+        }
+
+        const expired = `${UNACCEPTED_SCHEDULED} AND json_extract(envelope,'$.scheduledAudit.expiresAt')<=?`;
+        if (this.database.sql.prepare(`SELECT 1 FROM commands WHERE ${expired} LIMIT 1`).get(now)) {
+            this.database.sql
+                .prepare(
+                    `UPDATE commands SET state='completed',updated_at=?,result=? WHERE ${expired}`,
+                )
+                .run(now, this.skipped(EXPIRED_REASON, EXPIRED_MESSAGE), now);
+        }
+        const nextRow = this.database.sql
+            .prepare(
+                `SELECT MIN(json_extract(envelope,'$.scheduledAudit.expiresAt')) AS next_exp FROM commands WHERE ${UNACCEPTED_SCHEDULED}`,
+            )
+            .get() as Row | undefined;
+        this.nextExpiryIso = nextRow ? rowOptStr(nextRow, 'next_exp') : null;
+        this.lastExpireRealMs = realNow;
+        this.lastExpireClockMs = clockMs;
     }
 
     rememberMissedWindow(project: ProjectRecord): void {
@@ -536,6 +607,7 @@ export class AuditSchedules {
                 this.skipped('SCHEDULE_MANUAL_PRIORITY', '本次派发已让位于手动任务'),
                 projectId,
             );
+        this.invalidateExpireCache();
     }
 
     private run(projectId: string, planId: string, slot?: Slot): Run | null {
@@ -548,8 +620,9 @@ export class AuditSchedules {
                   .get(projectId, slot.key) as Row | undefined)
             : (db.sql
                   .prepare(`SELECT command_id,state,result,envelope FROM commands WHERE project_id=?
-                AND idempotency_key GLOB ? ORDER BY created_at DESC,rowid DESC LIMIT 1`)
-                  .get(projectId, keysFor(planId)) as Row | undefined);
+                AND (idempotency_key GLOB ? OR idempotency_key GLOB ?)
+                ORDER BY created_at DESC,rowid DESC LIMIT 1`)
+                  .get(projectId, keysFor(planId), withdrawnKeysFor(planId)) as Row | undefined);
         if (!row) return null;
         const resultRaw = rowOptStr(row, 'result');
         const envelope = JSON.parse(rowStr(row, 'envelope')) as { scheduledAudit: ScheduledAudit };
@@ -561,7 +634,7 @@ export class AuditSchedules {
         };
     }
 
-    private runView(run: Run, now: string) {
+    private runView(run: Run, now: string): AuditPlanRun {
         const outcome = run.result?.outcome;
         const unacceptedExpired =
             (run.state === 'queued' || run.state === 'dispatched') && now >= run.expiresAt;
@@ -582,7 +655,7 @@ export class AuditSchedules {
         return {
             commandId: run.commandId,
             scheduledAt: run.scheduledAt,
-            state: skipped ? ('skipped' as const) : run.state,
+            state: skipped ? 'skipped' : run.state,
             reason: unacceptedExpired
                 ? EXPIRED_MESSAGE
                 : typeof reason === 'string'
@@ -623,7 +696,7 @@ export class AuditSchedules {
         };
     }
 
-    private planView(project: ProjectRecord, policy: SchedulePolicy, now: string) {
+    private planView(project: ProjectRecord, policy: SchedulePolicy, now: string): AuditPlan {
         const {
             planId,
             version,
@@ -644,11 +717,11 @@ export class AuditSchedules {
         const notesUnsupported =
             Boolean(note) &&
             this.database.nodeSupportsScheduledAuditNotes(project.nodeId) === false;
-        const currentWindow =
+        const currentWindow: AuditPlanRun | null =
             last && !run
                 ? {
                       scheduledAt: last.scheduledAt,
-                      state: now < last.expiresAt ? ('waiting' as const) : ('skipped' as const),
+                      state: now < last.expiresAt ? 'waiting' : 'skipped',
                       reason: notesUnsupported
                           ? now < last.expiresAt
                               ? `${NOTES_UNSUPPORTED}：执行节点不支持定时审查要求，升级节点后本轮将自动启动`
@@ -659,10 +732,10 @@ export class AuditSchedules {
                       commandId: null,
                   }
                 : null;
-        const savedSkip = policy.lastMissedAt
+        const savedSkip: AuditPlanRun | null = policy.lastMissedAt
             ? {
                   scheduledAt: policy.lastMissedAt,
-                  state: 'skipped' as const,
+                  state: 'skipped',
                   reason: EXPIRED_MESSAGE,
                   commandId: null,
               }
@@ -686,7 +759,7 @@ export class AuditSchedules {
         };
     }
 
-    list(project: ProjectRecord, now = this.database.now()) {
+    list(project: ProjectRecord, now = this.database.now()): AuditPlan[] {
         return this.policies(project.projectId).map((policy) =>
             this.planView(project, policy, now),
         );

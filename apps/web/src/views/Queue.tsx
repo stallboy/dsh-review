@@ -1,20 +1,29 @@
 import { useContext, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { filterQueueItems, REVIEW_STATUSES, scopeMatchesPaths } from '@dsh-review/protocol';
-import { command, type FindingView, type QueueItem } from '../api.js';
-import s from '../App.module.css';
-import { CandidateList } from '../components/CandidateList.js';
 import {
-    ErrorBox,
-    Heading,
-    label,
-    Panel,
-    time,
-    useProjects,
-    UserContext,
-} from '../components/Common.js';
+    filterFindingViews,
+    filterQueueItems,
+    REVIEW_STATUSES,
+    type AuditLeaseSummary,
+} from '@dsh-review/protocol';
+import {
+    command,
+    encodePathSegment,
+    type FindingView,
+    type ProjectView,
+    type QueueItem,
+} from '../api.js';
+import { CandidateList } from '../components/CandidateList.js';
+import { ErrorBox, Heading, label, Panel, useProjects, UserContext } from '../components/Common.js';
 import { FindingCard } from '../components/FindingCard.js';
+import { AuditLeaseBanner } from '../components/SharedControls.js';
+import s from '../styles/Common.module.css';
+
+function safeIso(raw: string): string | undefined {
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
+}
 
 export function Queue() {
     const user = useContext(UserContext);
@@ -29,8 +38,6 @@ export function Queue() {
     const [dir, setDir] = useState('');
     const [createdAfter, setCreatedAfter] = useState('');
     const [createdBefore, setCreatedBefore] = useState('');
-    const [armedFinalize, setArmedFinalize] = useState<string>('');
-    const [armedRelease, setArmedRelease] = useState<string>('');
 
     const leaseAction = useMutation({
         mutationFn: ({
@@ -43,10 +50,8 @@ export function Queue() {
             payload: Record<string, unknown>;
         }) => command(targetProjectId, operation, payload),
         onSuccess: (_data, variables) => {
-            setArmedFinalize('');
-            setArmedRelease('');
             void client.invalidateQueries({ queryKey: ['projects'] });
-            navigate(`/tasks?projectId=${variables.targetProjectId}`);
+            navigate(`/tasks?projectId=${encodePathSegment(variables.targetProjectId)}`);
         },
     });
 
@@ -54,7 +59,12 @@ export function Queue() {
     const selectedViews = views.filter(
         (view) => !projectId || view.project.projectId === projectId,
     );
-    const leaseViews = selectedViews.filter((view) => Boolean(view.snapshot?.auditLease));
+    const leaseEntries: Array<{ view: ProjectView; lease: AuditLeaseSummary }> = [];
+    for (const view of selectedViews) {
+        if (view.snapshot?.auditLease) {
+            leaseEntries.push({ view, lease: view.snapshot.auditLease });
+        }
+    }
 
     const allItems: QueueItem[] = selectedViews.flatMap((view) =>
         (view.snapshot?.queue ?? []).map((item) => ({
@@ -63,10 +73,6 @@ export function Queue() {
             projectName: view.project.name,
         })),
     );
-    const safeIso = (raw: string): string | undefined => {
-        const ms = Date.parse(raw);
-        return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
-    };
     const createdAfterIso = createdAfter ? safeIso(createdAfter) : undefined;
     const createdBeforeIso = createdBefore ? safeIso(`${createdBefore}T23:59:59.999Z`) : undefined;
     const { items, counts } = filterQueueItems(allItems, {
@@ -79,7 +85,6 @@ export function Queue() {
         ...(createdBeforeIso ? { createdBefore: createdBeforeIso } : {}),
     });
 
-    const q = search.trim().toLowerCase();
     const findings: Array<{ finding: FindingView; projectId: string; writable: boolean }> =
         selectedViews.flatMap((view) =>
             (view.snapshot?.findings ?? []).map((finding) => ({
@@ -91,41 +96,29 @@ export function Queue() {
     const allItemKeys = new Set(allItems.map((item) => `${item.projectId}\0${item.id}`));
     const matchedItemKeys = new Set(items.map((item) => `${item.projectId}\0${item.id}`));
     const hasQueueOnlyFilter = Boolean(tag.trim() || createdAfterIso || createdBeforeIso);
-    const dirFilter = dir.trim();
-    const dirLower = dirFilter.toLowerCase();
-    const normalizedDirLower = dirLower
-        .replaceAll('\\', '/')
-        .replace(/^(?:\.\/)+/, '')
-        .replace(/\/+$/, '');
+
+    // 复用 protocol/filter.ts 的 filterFindingViews 筛选未出现在 queue 中的纯 finding 条目，避免手写重复过滤逻辑。
+    const orphanFindings = hasQueueOnlyFilter
+        ? []
+        : findings.filter(
+              ({ finding, projectId: itemProjectId }) =>
+                  !allItemKeys.has(`${itemProjectId}\0${finding.id}`),
+          );
+    const matchedOrphanSet = new Set(
+        filterFindingViews(
+            orphanFindings.map((entry) => entry.finding),
+            {
+                ...(owner ? { owner } : {}),
+                ...(status ? { statuses: status } : {}),
+                ...(dir.trim() ? { scope: dir.trim() } : {}),
+                ...(search.trim() ? { text: search.trim() } : {}),
+            },
+        ),
+    );
     const filteredFindings = findings.filter(({ finding, projectId: itemProjectId }) => {
         const key = `${itemProjectId}\0${finding.id}`;
-        if (allItemKeys.has(key)) {
-            return matchedItemKeys.has(key);
-        }
-        if (hasQueueOnlyFilter) return false;
-        if (owner && finding.owner !== owner) return false;
-        if (status && finding.status !== status) return false;
-        if (dirFilter) {
-            const matchedDir =
-                scopeMatchesPaths(dirFilter, finding.targetFiles) ||
-                scopeMatchesPaths(
-                    dirLower,
-                    finding.targetFiles.map((file) => file.toLowerCase()),
-                ) ||
-                (normalizedDirLower !== '' &&
-                    normalizedDirLower !== '.' &&
-                    finding.module.trim().toLowerCase() === normalizedDirLower);
-            if (!matchedDir) return false;
-        }
-        if (
-            q &&
-            !`${finding.title} ${finding.findingId} ${finding.id} ${finding.module} ${finding.owner}`
-                .toLowerCase()
-                .includes(q)
-        ) {
-            return false;
-        }
-        return true;
+        if (allItemKeys.has(key)) return matchedItemKeys.has(key);
+        return matchedOrphanSet.has(finding);
     });
 
     return (
@@ -134,85 +127,30 @@ export function Queue() {
                 从问题出发，逐项查看方案、代码与人工判断。
             </Heading>
             <ErrorBox error={projects.error ?? leaseAction.error} />
-            {leaseViews.map((view) => {
-                const lease = view.snapshot!.auditLease!;
-                const active = lease.state === 'active' && !lease.commitOutcomeUnknown;
-                const leaseKey = `${view.project.projectId}:${lease.auditId}`;
-                return (
-                    <div key={leaseKey} className={s.notice} role="status">
-                        <strong>
-                            {view.project.name} ·{' '}
-                            {lease.commitOutcomeUnknown
-                                ? '审查提交待核验'
-                                : active
-                                  ? '审查执行中（写操作互斥）'
-                                  : '审查租约待确认（写操作已阻塞）'}
-                        </strong>
-                        <span>
-                            {lease.auditId} · 始于 {time(lease.createdAt)} · 基线{' '}
-                            {lease.baseRevision.slice(0, 12)}
-                            {lease.sessionId ? ` · 会话 ${lease.sessionId.slice(0, 12)}` : ''}
-                        </span>
-                        <div className={s.actions}>
-                            {!lease.commitOutcomeUnknown && (
-                                <button
-                                    type="button"
-                                    className={s.primary}
-                                    disabled={
-                                        !view.online ||
-                                        !view.project.enabled ||
-                                        leaseAction.isPending
-                                    }
-                                    onClick={() => {
-                                        if (active && armedFinalize !== leaseKey) {
-                                            setArmedFinalize(leaseKey);
-                                            return;
-                                        }
-                                        leaseAction.mutate({
-                                            targetProjectId: view.project.projectId,
-                                            operation: 'audit-finalize',
-                                            payload: { auditId: lease.auditId },
-                                        });
-                                    }}
-                                >
-                                    {active && armedFinalize === leaseKey
-                                        ? '确认收尾（审查仍在执行）'
-                                        : '收尾并提交候选'}
-                                </button>
-                            )}
-                            {!active && (
-                                <button
-                                    type="button"
-                                    disabled={
-                                        !view.online ||
-                                        !view.project.enabled ||
-                                        leaseAction.isPending
-                                    }
-                                    onClick={() => {
-                                        if (armedRelease !== leaseKey) {
-                                            setArmedRelease(leaseKey);
-                                            return;
-                                        }
-                                        leaseAction.mutate({
-                                            targetProjectId: view.project.projectId,
-                                            operation: 'audit-release',
-                                            payload: {
-                                                auditId: lease.auditId,
-                                                confirmStopped: true,
-                                                ...(lease.commitOutcomeUnknown
-                                                    ? { confirmCommitChecked: true }
-                                                    : {}),
-                                            },
-                                        });
-                                    }}
-                                >
-                                    {armedRelease === leaseKey ? '再次确认释放租约' : '释放租约'}
-                                </button>
-                            )}
-                        </div>
-                    </div>
-                );
-            })}
+            {leaseEntries.map(({ view, lease }) => (
+                <AuditLeaseBanner
+                    key={`${view.project.projectId}:${lease.auditId}`}
+                    projectName={view.project.name}
+                    lease={lease}
+                    online={view.online}
+                    projectEnabled={view.project.enabled}
+                    pending={leaseAction.isPending}
+                    onFinalize={(auditId) =>
+                        leaseAction.mutate({
+                            targetProjectId: view.project.projectId,
+                            operation: 'audit-finalize',
+                            payload: { auditId },
+                        })
+                    }
+                    onRelease={(payload) =>
+                        leaseAction.mutate({
+                            targetProjectId: view.project.projectId,
+                            operation: 'audit-release',
+                            payload,
+                        })
+                    }
+                />
+            ))}
             <div className={s.filters}>
                 <label className={s.search}>
                     搜索
@@ -240,7 +178,7 @@ export function Queue() {
                             全部
                         </button>
                         <input
-                            style={{ width: 120 }}
+                            className={s.filterOwnerInput}
                             placeholder="留空=全部"
                             value={owner}
                             onChange={(event) => setOwner(event.target.value)}
@@ -305,7 +243,7 @@ export function Queue() {
                     />
                 </label>
             </div>
-            <div className={s.statusBar} aria-label="状态统计">
+            <section className={s.statusBar} aria-label="状态统计">
                 {REVIEW_STATUSES.map((statusKey) => (
                     <button
                         key={statusKey}
@@ -316,7 +254,7 @@ export function Queue() {
                         {label(statusKey)} {counts[statusKey] ?? 0}
                     </button>
                 ))}
-            </div>
+            </section>
             {filteredFindings.map((entry) => (
                 <FindingCard
                     key={`${entry.projectId}/${entry.finding.id}/${entry.finding.recordRevision}`}

@@ -12,27 +12,27 @@ import {
     validateCommand,
     validateSnapshot,
 } from '../packages/protocol/dist/index.js';
-import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
+import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import {
     auditInvariantErrors,
     parseAuditMarkdown,
-} from '../packages/dsh-plugin/dist/host/audit-archive.js';
-import { hasSymlinkEscape } from '../packages/dsh-plugin/dist/host/approval-preconditions.js';
+} from '../packages/dsh-plugin/dist/host/store/audit-archive.js';
+import { hasSymlinkEscape } from '../packages/dsh-plugin/dist/host/approval/preconditions.js';
 import {
     buildCommitDetails,
     composeCommitMessage,
     DETAILED_BODY_MAX_CHARS,
-} from '../packages/dsh-plugin/dist/host/commit-message.js';
-import { commitWithThreeBranchRecovery } from '../packages/dsh-plugin/dist/host/commit-recovery.js';
-import { parseReviewMarkdown } from '../packages/dsh-plugin/dist/host/frontmatter.js';
-import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invariants.js';
-import { isAiReviewPath, parsePatch } from '../packages/dsh-plugin/dist/host/patch.js';
-import { validateReviewData } from '../packages/dsh-plugin/dist/host/review-data-validation.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
-import { runGateChecks } from '../packages/dsh-plugin/dist/host/validator.js';
-import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs-git.js';
+} from '../packages/dsh-plugin/dist/host/domain/commit-message.js';
+import { commitWithThreeBranchRecovery } from '../packages/dsh-plugin/dist/host/domain/commit-recovery.js';
+import { parseReviewMarkdown } from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
+import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/domain/invariants.js';
+import { isAiReviewPath, parsePatch } from '../packages/dsh-plugin/dist/host/domain/patch.js';
+import { validateReviewData } from '../packages/dsh-plugin/dist/host/domain/review-data-validation.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
+import { runGateChecks } from '../packages/dsh-plugin/dist/host/domain/validator.js';
+import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs/git.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
-import { patchFixture, reviewFixture, sha256Hex, writeCandidate } from './fixtures/contract.mjs';
+import { patchFixture, reviewFixture, writeCandidate } from './fixtures/contract.mjs';
 
 test('Phase1 P0-7: GIT binary patch 空行后非 diff --git 块不得绕过禁止路径与模式校验', () => {
     const crafted = [

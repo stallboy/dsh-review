@@ -1,7 +1,7 @@
 /**
  * 中央连接所有权锁与切换阻塞校验：
- * 持有数据目录排他 SQLite 连接锁（兼容旧版 connection.lock 进程探测），
- * 并汇总本机未决执行日志与中央未决指令以阻止不安全的切换/停止/删除。
+ * - 仅使用数据目录排他 SQLite 连接锁（`connection-owner.sqlite` `BEGIN EXCLUSIVE`），移除旧版 `connection.lock` 历史兼容；
+ * - 汇总本机未决执行日志与中央未决指令以阻止不安全的切换/停止/删除。
  */
 
 import { existsSync } from 'node:fs';
@@ -11,8 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { PendingCommandSummary, ProjectRecord } from '@dsh-review/protocol';
 import type { ManagedHandle } from '../managed/managed-config.js';
 import { ManagedJournal, type UnconfirmedEvents } from '../managed/managed-journal.js';
-import { NodeRegistrationError } from '../managed/managed-node.js';
-import { readJson } from './config.js';
+import type { NodeRegistrationError } from '../managed/managed-node.js';
 
 export interface NodeStatus {
     centralId: string;
@@ -128,26 +127,13 @@ export class ConnectionOwnershipLock {
         try {
             ownership = new DatabaseSync(path.join(this.directory, 'connection-owner.sqlite'));
             ownership.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE');
-            const previous = await readJson<{ pid: number }>(
-                path.join(this.directory, 'connection.lock'),
-            );
-            if (previous) {
-                if (!Number.isSafeInteger(previous.pid) || previous.pid <= 0)
-                    throw new Error('旧中央连接锁损坏，请核对旧插件进程');
-                let active = true;
-                try {
-                    process.kill(previous.pid, 0);
-                } catch (probe) {
-                    if ((probe as NodeJS.ErrnoException).code === 'ESRCH') active = false;
-                }
-                if (active) throw new Error('此 DSH 数据目录已有活动中央连接，请先停止旧插件实例');
-            }
             this.ownership = ownership;
             this.locked = true;
         } catch (error) {
             ownership?.close();
-            if ((Number((error as { errcode?: number }).errcode) & 255) === 5)
+            if ((Number((error as { errcode?: number }).errcode) & 255) === 5) {
                 throw new Error('此 DSH 数据目录已有活动中央连接，请先停止旧插件实例');
+            }
             throw error;
         }
     }

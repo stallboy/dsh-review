@@ -4,9 +4,9 @@ import { createServer } from 'node:http';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
-import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
+import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
 import { commitCandidate, guardFixture } from './fixtures/contract.mjs';
 
@@ -175,7 +175,7 @@ test('§5.7：业务代码确有变化时 /rebase 正常进入 Mode B（不是 B
 
 test('§5.5/§5.6：ai_fix 的 ABORTED reason 与审批原因表相互独立（类型边界）', async () => {
     const types = await readFile(
-        new URL('../packages/dsh-plugin/src/host/types.ts', import.meta.url),
+        new URL('../packages/dsh-plugin/src/host/domain/types.ts', import.meta.url),
         'utf8',
     );
     const approvalBlock = /export type ApprovalAbortReason =([\s\S]*?);/.exec(types)?.[1] ?? '';

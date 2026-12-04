@@ -5,25 +5,24 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
 import { validateManagedResult } from '../packages/protocol/dist/index.js';
-import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
+import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import {
     AuditStopUnknown,
     executeAuditCli,
-} from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
-import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
-import { runHeadlessPhasedAudit } from '../packages/dsh-plugin/dist/host/auditor.js';
-import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/dsh-stream.js';
+} from '../packages/dsh-plugin/dist/host/audit/stage-runner.js';
+import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit/stage-session.js';
+import { runHeadlessPhasedAudit } from '../packages/dsh-plugin/dist/host/audit/auditor.js';
+import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/dsh/stream.js';
 import {
     parseReviewMarkdown,
     serializeReviewMarkdown,
-} from '../packages/dsh-plugin/dist/host/frontmatter.js';
-import { buildIssuePublication } from '../packages/dsh-plugin/dist/host/issue-publication.js';
-import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/recovery-store.js';
-import { loadReviewers } from '../packages/dsh-plugin/dist/host/reviewers.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
-import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { GitAdapter, gitBlobHash } from '../packages/dsh-plugin/dist/host/vcs.js';
+} from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
+import { buildIssuePublication } from '../packages/dsh-plugin/dist/host/domain/issue-publication.js';
+import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/store/recovery-store.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
+import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
+import { GitAdapter, gitBlobHash } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
 import { commitCandidate, guardFixture, patchFixture, sha256Hex } from './fixtures/contract.mjs';
 
@@ -872,7 +871,7 @@ test('P2-05a / I18 / AC-RECOVERY-01：runModeBJob 失败与取消两处还原异
 // P2-05b & P2-05c：verifyOnProbeChange 同步核验 relPatch + probeExpectation + 分支 3 自动清理
 // ============================================================================
 
-async function writeValidModeBDraft(root, candidate, baseRev, commentId = 'c1') {
+async function writeValidModeBDraft(_root, candidate, baseRev, commentId = 'c1') {
     const raw = await readFile(candidate.reviewPath, 'utf8');
     const parsed = parseReviewMarkdown(raw);
     const p2Text = patchFixture({ to: 'export const add = (a, b) => a + b; // modeb-v2' });

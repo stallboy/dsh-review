@@ -1,58 +1,52 @@
 import type {
+    AuditPlan,
+    AuditPlanRun,
     AuditPlanSettings,
-    CandidateSummary,
+    AuditReportDetail,
+    CandidateView,
     CommandRecord,
     IssueFindingView,
     NodeRecord,
-    ProjectRecord,
-    ProjectSnapshot,
+    ProjectDetail,
+    ProjectView,
+    QueueItem,
+    ReviewUser,
+    Session,
+    TaskLogsResponse,
 } from '@dsh-review/protocol';
 import type { QueryClient } from '@tanstack/react-query';
 
-export interface Session {
-    user: { userId: string; username: string; reviewIdentity: string };
-    csrfToken: string;
-    localAccess?: true;
-}
-export interface ReviewUser {
-    reviewIdentity: string;
-}
-export interface ProjectView {
-    project: ProjectRecord;
-    online: boolean;
-    compatible: boolean;
-    freshness: 'not_synced' | 'synced' | 'offline' | 'stale';
-    writable: boolean;
-    workspaceIssue?: string;
-    syncError?: string;
-    recoveryCommand?: { commandId: string; operation: string };
-    lastSyncedAt: string | null;
-    vcsSnapshot: string | null;
-    snapshot?: ProjectSnapshot;
-}
-export interface AuditPlanRun {
-    scheduledAt: string;
-    state: CommandRecord['state'] | 'waiting' | 'skipped';
-    reason: string | null;
-    commandId: string | null;
-}
-export interface AuditPlan extends AuditPlanSettings {
-    planId: string;
-    version: number;
-    nextRunAt: string | null;
-    lastRun: AuditPlanRun | null;
-}
-export interface ProjectDetail extends ProjectView {
-    auditPlans: AuditPlan[];
-}
-export type QueueItem = CandidateSummary & { projectId: string; projectName: string };
+export type {
+    AuditPlan,
+    AuditPlanRun,
+    AuditReportDetail,
+    CandidateView,
+    CommandRecord,
+    NodeRecord,
+    ProjectDetail,
+    ProjectView,
+    QueueItem,
+    ReviewUser,
+    Session,
+    TaskLogsResponse,
+};
 export type FindingView = IssueFindingView;
-export type { CommandRecord, NodeRecord };
+
+const INTENT_TTL_MS = 5 * 60_000;
+const INTENT_MAX_SIZE = 128;
+const DETAIL_POLL_BACKOFF_MS = [300, 500, 800, 1000, 1500] as const;
+const DETAIL_POLL_MAX_ATTEMPTS = 75;
 
 let csrfToken = '';
-const intents = new Map<string, string>();
-export function setSession(value: Session | null) {
+let unauthorizedHandler: (() => void) | null = null;
+const intents = new Map<string, { key: string; createdAt: number }>();
+
+export function setSession(value: Session | null): void {
     csrfToken = value?.csrfToken ?? '';
+}
+
+export function registerUnauthorizedHandler(handler: (() => void) | null): void {
+    unauthorizedHandler = handler;
 }
 
 export function clearSession(client: QueryClient): void {
@@ -72,6 +66,52 @@ export class ApiError extends Error {
         this.status = status;
         this.code = code;
     }
+}
+
+export function encodePathSegment(segment: string): string {
+    return encodeURIComponent(segment);
+}
+
+function getOrCreateIntentKey(intent: string, generator: () => string): string {
+    const now = Date.now();
+    const existing = intents.get(intent);
+    if (existing && now - existing.createdAt < INTENT_TTL_MS) {
+        return existing.key;
+    }
+    if (intents.size >= INTENT_MAX_SIZE) {
+        for (const [k, entry] of intents) {
+            if (now - entry.createdAt >= INTENT_TTL_MS) intents.delete(k);
+        }
+        while (intents.size >= INTENT_MAX_SIZE) {
+            const oldest = intents.keys().next().value;
+            if (oldest === undefined) break;
+            intents.delete(oldest);
+        }
+    }
+    const key = generator();
+    intents.set(intent, { key, createdAt: now });
+    return key;
+}
+
+function randomHexKey(): string {
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+        byte.toString(16).padStart(2, '0'),
+    ).join('');
+}
+
+function waitWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+        const abort = () => {
+            clearTimeout(timer);
+            reject(new DOMException('已取消', 'AbortError'));
+        };
+        const timer = setTimeout(() => {
+            signal.removeEventListener('abort', abort);
+            resolve();
+        }, ms);
+        if (signal.aborted) abort();
+        else signal.addEventListener('abort', abort, { once: true });
+    });
 }
 
 export async function request<T>(
@@ -115,6 +155,9 @@ export async function request<T>(
         }
     }
     if (!response.ok) {
+        if (response.status === 401 && !path.startsWith('/auth/')) {
+            unauthorizedHandler?.();
+        }
         const fallback =
             raw.trim().replace(/\s+/g, ' ').slice(0, 200) || `请求失败（${response.status}）`;
         throw new ApiError(
@@ -129,8 +172,8 @@ export async function request<T>(
     return value;
 }
 
-export function listReviewUsers() {
-    return request<{ users: ReviewUser[] }>('/users');
+export function listReviewUsers(signal?: AbortSignal) {
+    return request<{ users: ReviewUser[] }>('/users', 'GET', undefined, signal);
 }
 
 export async function saveAuditPlan(
@@ -138,19 +181,19 @@ export async function saveAuditPlan(
     settings: AuditPlanSettings,
     plan?: Pick<AuditPlan, 'planId' | 'version'>,
 ) {
-    const base = `/projects/${projectId}/audit-plans`;
-    if (plan)
-        return request<{ auditPlan: AuditPlan }>(`${base}/${plan.planId}`, 'PUT', {
-            ...settings,
-            expectedVersion: plan.version,
-        });
+    const base = `/projects/${encodePathSegment(projectId)}/audit-plans`;
+    if (plan) {
+        return request<{ auditPlan: AuditPlan }>(
+            `${base}/${encodePathSegment(plan.planId)}`,
+            'PUT',
+            {
+                ...settings,
+                expectedVersion: plan.version,
+            },
+        );
+    }
     const intent = JSON.stringify(['audit-plan', projectId, settings]);
-    const key =
-        intents.get(intent) ??
-        Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-            byte.toString(16).padStart(2, '0'),
-        ).join('');
-    intents.set(intent, key);
+    const key = getOrCreateIntentKey(intent, randomHexKey);
     try {
         const result = await request<{ auditPlan: AuditPlan }>(base, 'POST', settings, undefined, {
             'idempotency-key': key,
@@ -165,14 +208,17 @@ export async function saveAuditPlan(
 
 export function setAuditPlanEnabled(projectId: string, planId: string, enabled: boolean) {
     return request<{ auditPlan: AuditPlan }>(
-        `/projects/${projectId}/audit-plans/${planId}`,
+        `/projects/${encodePathSegment(projectId)}/audit-plans/${encodePathSegment(planId)}`,
         'PATCH',
         { enabled },
     );
 }
 
 export function deleteAuditPlan(projectId: string, planId: string) {
-    return request<{ deleted: true }>(`/projects/${projectId}/audit-plans/${planId}`, 'DELETE');
+    return request<{ deleted: true }>(
+        `/projects/${encodePathSegment(projectId)}/audit-plans/${encodePathSegment(planId)}`,
+        'DELETE',
+    );
 }
 
 export async function detail<T>(
@@ -187,37 +233,35 @@ export async function detail<T>(
             ? request<T>(`/artifacts/${value.hash}`, 'GET', undefined, signal)
             : (data as T);
     };
+    const queryPath = `/projects/${encodePathSegment(projectId)}/${encodePathSegment(kind)}?${new URLSearchParams(params)}`;
     const value = await request<{ data?: T; queryId?: string }>(
-        `/projects/${projectId}/${kind}?${new URLSearchParams(params)}`,
+        queryPath,
         'GET',
         undefined,
         signal,
     );
     if (value.data !== undefined) return unpack(value.data);
-    for (let attempt = 0; attempt < 90; attempt++) {
-        await new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(() => {
-                signal.removeEventListener('abort', abort);
-                resolve();
-            }, 1000);
-            const abort = () => {
-                clearTimeout(timer);
-                reject(new DOMException('已取消', 'AbortError'));
-            };
-            if (signal.aborted) abort();
-            else signal.addEventListener('abort', abort, { once: true });
-        });
+    if (!value.queryId) {
+        throw new ApiError(502, 'invalid_query_response', '服务端未返回有效查询标识');
+    }
+    const pollPath = `/queries/${encodePathSegment(value.queryId)}`;
+    for (let attempt = 0; attempt < DETAIL_POLL_MAX_ATTEMPTS; attempt++) {
+        const delayMs =
+            DETAIL_POLL_BACKOFF_MS[Math.min(attempt, DETAIL_POLL_BACKOFF_MS.length - 1)] ?? 1000;
+        await waitWithSignal(delayMs, signal);
         const result = await request<{ state: string; data?: T & { error?: string } }>(
-            `/queries/${value.queryId}`,
+            pollPath,
             'GET',
             undefined,
             signal,
         );
         if (result.state === 'ready') return unpack(result.data);
-        if (result.state === 'snapshot_moved')
+        if (result.state === 'snapshot_moved') {
             throw new ApiError(409, 'snapshot_moved', '仓库版本已变化，请刷新后查看');
-        if (result.state === 'error' || result.state === 'retired')
+        }
+        if (result.state === 'error' || result.state === 'retired') {
             throw new ApiError(502, 'query_failed', result.data?.error ?? '节点读取失败，请重试');
+        }
     }
     throw new ApiError(504, 'query_timeout', '节点读取尚未完成，请稍后重试');
 }
@@ -229,11 +273,10 @@ export async function command(
     guard?: unknown,
 ) {
     const intent = JSON.stringify({ projectId, operation, payload, guard });
-    const idempotencyKey = intents.get(intent) ?? crypto.randomUUID();
-    intents.set(intent, idempotencyKey);
+    const idempotencyKey = getOrCreateIntentKey(intent, () => crypto.randomUUID());
     try {
         const result = await request<{ command: CommandRecord }>(
-            `/projects/${projectId}/commands`,
+            `/projects/${encodePathSegment(projectId)}/commands`,
             'POST',
             { operation, payload, guard, idempotencyKey },
         );
@@ -247,8 +290,7 @@ export async function command(
 
 export async function triggerSelfTest(projectId: string) {
     const intent = JSON.stringify(['audit-self-test', projectId]);
-    const idempotencyKey = intents.get(intent) ?? crypto.randomUUID();
-    intents.set(intent, idempotencyKey);
+    const idempotencyKey = getOrCreateIntentKey(intent, () => crypto.randomUUID());
     try {
         const result = await request<{ command: CommandRecord }>('/test', 'POST', {
             projectId,

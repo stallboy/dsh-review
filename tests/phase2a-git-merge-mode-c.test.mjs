@@ -3,16 +3,16 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
-import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
-import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
+import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
+import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval/transaction.js';
 import {
     detectPatchStrip,
     hasConflictMarkers,
-} from '../packages/dsh-plugin/dist/host/approval-merge.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
-import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { GitAdapter, parseSvnStatusEntries } from '../packages/dsh-plugin/dist/host/vcs.js';
+} from '../packages/dsh-plugin/dist/host/approval/merge.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
+import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
+import { GitAdapter, parseSvnStatusEntries } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 import { commitCandidate, reviewFixture, sha256Hex } from './fixtures/contract.mjs';
 

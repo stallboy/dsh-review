@@ -11,11 +11,11 @@ import {
     relocateInlineComments,
     safeExternalHref,
 } from '../packages/protocol/dist/index.js';
-import { executeAuditCli } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
-import { finalizeIssueAudit } from '../packages/dsh-plugin/dist/host/issue-finalize.js';
-import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
+import { executeAuditCli } from '../packages/dsh-plugin/dist/host/audit/stage-runner.js';
+import { finalizeIssueAudit } from '../packages/dsh-plugin/dist/host/domain/issue-finalize.js';
+import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
+import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { bindProject, registerNode, setupCentral } from './central-helpers.mjs';
 import { commitCandidate } from './fixtures/contract.mjs';
 import { createGitFixture, runCommand } from './helpers.mjs';

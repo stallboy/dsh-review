@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -9,59 +9,6 @@ import ts from 'typescript';
 import * as protocol from '../packages/protocol/dist/index.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const clientDir = path.join(root, 'packages/dsh-plugin/src/client');
-
-/** 透明加载 packages/dsh-plugin/src/client/*.ts（CommonJS + 共享上下文），无需依赖预编译 IIFE 产物。 */
-function loadClientSuite(globals = {}) {
-    const cache = new Map();
-    const ctx = vm.createContext({
-        URL,
-        URLSearchParams,
-        AbortController,
-        setTimeout,
-        clearTimeout,
-        setInterval,
-        clearInterval,
-        console,
-        structuredClone,
-        document: { baseURI: 'http://127.0.0.1:13889/' },
-        window: { addEventListener() {}, removeEventListener() {} },
-        navigator: { clipboard: { writeText: async () => undefined } },
-        ...globals,
-    });
-
-    function loadModule(moduleName) {
-        const clean = moduleName.replace(/^\.\//, '').replace(/\.js$/, '');
-        if (cache.has(clean)) return cache.get(clean);
-        const filePath = path.join(clientDir, `${clean}.ts`);
-        const source = readFileSync(filePath, 'utf8');
-        const js = ts.transpileModule(source, {
-            compilerOptions: {
-                module: ts.ModuleKind.CommonJS,
-                target: ts.ScriptTarget.ES2022,
-                esModuleInterop: true,
-            },
-        }).outputText;
-        const mod = { exports: {} };
-        cache.set(clean, mod.exports);
-        const fn = vm.runInContext(`(function(exports, require, module) {\n${js}\n})`, ctx, {
-            filename: filePath,
-        });
-        fn(
-            mod.exports,
-            (spec) => {
-                if (spec === '@dsh-review/protocol') return protocol;
-                if (spec.startsWith('./')) return loadModule(spec);
-                throw new Error(`Unexpected import in client module: ${spec}`);
-            },
-            mod,
-        );
-        cache.set(clean, mod.exports);
-        return mod.exports;
-    }
-
-    return { loadModule };
-}
 
 function createMiniReact() {
     let current = null;
@@ -254,24 +201,6 @@ async function flushMicrotasks(rounds = 8) {
     for (let i = 0; i < rounds; i++) {
         await new Promise((resolve) => setImmediate(resolve));
     }
-}
-
-function makeSettings(overrides = {}) {
-    return {
-        repoRoot: '/repo',
-        owner: 'alice',
-        vcsType: 'git',
-        shadowGitRoot: '',
-        baseBranch: 'master',
-        runner: 'dsh',
-        dshCommand: '',
-        externalCommand: '',
-        autoFixOnFailure: true,
-        gateTimeoutMs: 600_000,
-        syncBeforeApprove: true,
-        stageExecutors: ['codex', 'claude'],
-        ...overrides,
-    };
 }
 
 function makeCandidateDetail(overrides = {}) {
@@ -492,110 +421,73 @@ function makeFinding(overrides = {}) {
     };
 }
 
-function createLocalAppFixture(fetchHandler) {
-    const intervals = [];
-    const requests = [];
-    const fetch = async (rawUrl, init = {}) => {
-        const url = new URL(String(rawUrl));
-        const method = (init.method ?? 'GET').toUpperCase();
-        const body = init.body ? JSON.parse(String(init.body)) : undefined;
-        const pathOnly = url.pathname.replace(/^\/dsh-code-review\/api/, '');
-        const entry = { method, path: pathOnly, search: url.search, url, body };
-        requests.push(entry);
-        const result = await fetchHandler(entry);
-        const status = result?.status ?? 200;
-        const payload = result?.body !== undefined ? result.body : result;
-        return {
-            ok: status >= 200 && status < 300,
-            status,
-            text: async () => (payload === undefined ? '' : JSON.stringify(payload)),
-        };
-    };
-
-    const suite = loadClientSuite({
-        fetch,
-        setInterval: (fn, ms) => {
-            const handle = { fn, ms, cleared: false };
-            intervals.push(handle);
-            return handle;
-        },
-        clearInterval: (handle) => {
-            if (handle) handle.cleared = true;
-        },
-    });
-
-    const { React, mount } = createMiniReact();
-    const RichText = suite.loadModule('./rich-text.js').createRichText(React);
-    const FindingCard = suite.loadModule('./finding-card.js').createFindingCard(React, RichText);
-    const DiffView = suite.loadModule('./diff-view.js').createDiffView(React, RichText);
-    const SettingsView = suite.loadModule('./settings-view.js').createSettingsView(React);
-    const QueueView = suite.loadModule('./queue-view.js').createQueueView(React, FindingCard);
-    const DetailView = suite
-        .loadModule('./detail-view.js')
-        .createDetailView(React, RichText, FindingCard, DiffView);
-    const App = suite.loadModule('./app.js').createApp(React, SettingsView, QueueView, DetailView);
-
-    const mounted = mount(() => React.createElement(App, { onRepoChange: () => {} }));
-    const settle = async (rounds = 8) => {
-        for (let i = 0; i < rounds; i++) {
-            mounted.commit();
-            await flushMicrotasks(2);
-            mounted.commit();
-        }
-    };
-
-    return {
-        mounted,
-        settle,
-        requests,
-        intervals,
-        nodes: () => collectNodes(mounted.tree()),
-        text: () => textOf(mounted.tree()),
-        button: (label) =>
-            collectNodes(mounted.tree()).find(
-                (n) => n.type === 'button' && textOf(n).includes(label),
-            ),
-        unmount: () => mounted.unmount(),
-    };
-}
-
 function loadWebView(relPath, mocks) {
-    const filePath = path.join(root, relPath);
-    const source = readFileSync(filePath, 'utf8');
-    const js = ts.transpileModule(source, {
-        compilerOptions: {
-            module: ts.ModuleKind.CommonJS,
-            target: ts.ScriptTarget.ES2022,
-            jsx: ts.JsxEmit.ReactJSX,
-            esModuleInterop: true,
-        },
-    }).outputText;
-    const mod = { exports: {} };
-    const ctx = vm.createContext({
-        exports: mod.exports,
-        module: mod,
-        URL,
-        URLSearchParams,
-        structuredClone,
-        console,
-        setInterval: mocks.setInterval ?? setInterval,
-        clearInterval: mocks.clearInterval ?? clearInterval,
-        sessionStorage: mocks.sessionStorage ?? {
-            getItem: () => null,
-            setItem() {},
-            removeItem() {},
-        },
-        window: mocks.window ?? { confirm: () => true },
-        require: (spec) => {
-            if (spec === 'react') return mocks.React;
-            if (spec === 'react/jsx-runtime') return jsx;
-            if (spec === '@dsh-review/protocol') return protocol;
-            if (spec in mocks.modules) return mocks.modules[spec];
-            throw new Error(`Unexpected web module import: ${spec}`);
-        },
-    });
-    vm.runInContext(js, ctx, { filename: filePath });
-    return mod.exports;
+    const entryFile = path.join(root, relPath);
+    const entryDir = path.dirname(entryFile);
+    const cache = new Map();
+    const resolveLocal = (fromFile, spec) => {
+        const base = path.resolve(path.dirname(fromFile), spec.replace(/\.js$/, ''));
+        for (const ext of ['.tsx', '.ts']) {
+            if (existsSync(`${base}${ext}`)) return `${base}${ext}`;
+        }
+        return null;
+    };
+    const loadFile = (filePath) => {
+        if (cache.has(filePath)) return cache.get(filePath).exports;
+        const source = readFileSync(filePath, 'utf8');
+        const js = ts.transpileModule(source, {
+            compilerOptions: {
+                module: ts.ModuleKind.CommonJS,
+                target: ts.ScriptTarget.ES2022,
+                jsx: ts.JsxEmit.ReactJSX,
+                esModuleInterop: true,
+            },
+        }).outputText;
+        const mod = { exports: {} };
+        cache.set(filePath, mod);
+        const ctx = vm.createContext({
+            exports: mod.exports,
+            module: mod,
+            URL,
+            URLSearchParams,
+            AbortController,
+            DOMException,
+            structuredClone,
+            console,
+            setInterval: mocks.setInterval ?? setInterval,
+            clearInterval: mocks.clearInterval ?? clearInterval,
+            sessionStorage: mocks.sessionStorage ?? {
+                getItem: () => null,
+                setItem() {},
+                removeItem() {},
+            },
+            window: mocks.window ?? { confirm: () => true },
+            require: (spec) => {
+                if (spec === 'react') return mocks.React;
+                if (spec === 'react/jsx-runtime') return jsx;
+                if (spec === '@dsh-review/protocol') return protocol;
+                if (spec.endsWith('.css')) return { default: {} };
+                if (spec in mocks.modules) return mocks.modules[spec];
+                if (spec.startsWith('./') || spec.startsWith('../')) {
+                    const resolved = resolveLocal(filePath, spec);
+                    if (resolved) {
+                        const relFromEntry = path
+                            .relative(entryDir, resolved)
+                            .replaceAll('\\', '/');
+                        const normalizedKey = (
+                            relFromEntry.startsWith('.') ? relFromEntry : `./${relFromEntry}`
+                        ).replace(/\.(tsx|ts)$/, '.js');
+                        if (normalizedKey in mocks.modules) return mocks.modules[normalizedKey];
+                        return loadFile(resolved);
+                    }
+                }
+                throw new Error(`Unexpected web module import: ${spec} (from ${filePath})`);
+            },
+        });
+        vm.runInContext(js, ctx, { filename: filePath });
+        return mod.exports;
+    };
+    return loadFile(entryFile);
 }
 
 test('P2-15A：中央 Web Tasks.tsx 增量日志轮询具备在途互斥锁，慢响应不重复追加日志', async () => {
@@ -645,6 +537,7 @@ test('P2-15A：中央 Web Tasks.tsx 增量日志轮询具备在途互斥锁，�
             },
             '../api.js': {
                 command: async () => ({}),
+                encodePathSegment: encodeURIComponent,
                 request: async (url) => {
                     logRequests.push(url);
                     if (logRequests.length === 1) return firstLog.promise;
@@ -872,6 +765,7 @@ test('P2-23B：中央 Web 勾选人工判断或展开审批面板期间版本更
             '../api.js': {
                 command: async () => ({}),
                 detail: async () => ({}),
+                encodePathSegment: encodeURIComponent,
                 listReviewUsers: async () => ({ users: [] }),
                 request: async () => ({}),
             },
@@ -1039,6 +933,7 @@ test('AC-ROUTING-01 / G8：中央 Web 支持 Owner 主动派发负责人，非 O
                 '../api.js': {
                     command: async () => ({ command: { commandId: 'cmd-1', state: 'completed' } }),
                     detail: async () => ({}),
+                    encodePathSegment: encodeURIComponent,
                     listReviewUsers: async () => ({
                         users: [{ reviewIdentity: 'alice' }, { reviewIdentity: 'bob' }],
                     }),

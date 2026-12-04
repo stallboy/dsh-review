@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import * as jsx from 'react/jsx-runtime';
 import Markdown from 'react-markdown';
@@ -8,35 +10,90 @@ import ts from 'typescript';
 import * as protocol from '../packages/protocol/dist/index.js';
 import { parseDiff } from '../apps/web/src/diff-parser.ts';
 
+const webSrcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../apps/web/src');
+
 function loadComponent(source, globals = {}) {
     const javascript = ts.transpileModule(source, {
-        compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+        compilerOptions: {
+            module: ts.ModuleKind.CommonJS,
+            jsx: ts.JsxEmit.ReactJSX,
+            esModuleInterop: true,
+        },
     }).outputText;
     const module = { exports: {} };
     const context = vm.createContext({
         exports: module.exports,
         require: (name) =>
-            name === 'react/jsx-runtime'
-                ? jsx
-                : name === '@dsh-review/protocol'
-                  ? protocol
-                  : name.endsWith('diff-parser.js')
-                    ? { parseDiff }
-                    : { default: {} },
+            name === 'react'
+                ? { useMemo: (fn) => fn(), useCallback: (fn) => fn }
+                : name === 'react/jsx-runtime'
+                  ? jsx
+                  : name === '@dsh-review/protocol'
+                    ? protocol
+                    : name.endsWith('diff-parser.js')
+                      ? { parseDiff }
+                      : { default: {} },
         ...globals,
     });
     vm.runInContext(javascript, context);
     return context;
 }
 
+function loadCandidateModule(modules, globals) {
+    const cache = new Map();
+    const resolveLocal = (fromFile, spec) => {
+        const base = path.resolve(path.dirname(fromFile), spec.replace(/\.js$/, ''));
+        for (const ext of ['.tsx', '.ts']) {
+            if (existsSync(`${base}${ext}`)) return `${base}${ext}`;
+        }
+        return null;
+    };
+    const loadFile = (filePath) => {
+        if (cache.has(filePath)) return cache.get(filePath).exports;
+        const js = ts.transpileModule(readFileSync(filePath, 'utf8'), {
+            compilerOptions: {
+                module: ts.ModuleKind.CommonJS,
+                jsx: ts.JsxEmit.ReactJSX,
+                esModuleInterop: true,
+            },
+        }).outputText;
+        const mod = { exports: {} };
+        cache.set(filePath, mod);
+        const context = vm.createContext({
+            exports: mod.exports,
+            module: mod,
+            URLSearchParams,
+            ...globals,
+            require: (spec) => {
+                if (spec === 'react/jsx-runtime') return jsx;
+                if (spec === '@dsh-review/protocol') return protocol;
+                if (spec.endsWith('.css')) return { default: {} };
+                if (spec in modules) return modules[spec];
+                if (spec.startsWith('./') || spec.startsWith('../')) {
+                    const resolved = resolveLocal(filePath, spec);
+                    if (resolved) {
+                        const relFromViews = path
+                            .relative(path.join(webSrcRoot, 'views'), resolved)
+                            .replaceAll('\\', '/');
+                        const relKey = relFromViews.startsWith('.')
+                            ? relFromViews.replace(/\.(tsx|ts)$/, '.js')
+                            : `./${relFromViews.replace(/\.(tsx|ts)$/, '.js')}`;
+                        if (relKey in modules) return modules[relKey];
+                        return loadFile(resolved);
+                    }
+                }
+                return { default: {} };
+            },
+        });
+        vm.runInContext(js, context, { filename: filePath });
+        return mod.exports;
+    };
+    return loadFile(path.join(webSrcRoot, 'views/CandidatePage.tsx'));
+}
+
 const {
     exports: { Diff },
-} = loadComponent(readFileSync(new URL('../apps/web/src/Diff.tsx', import.meta.url), 'utf8'));
-const appSource = readFileSync(
-    new URL('../apps/web/src/views/CandidatePage.tsx', import.meta.url),
-    'utf8',
-);
-const candidateSource = `${appSource.slice(appSource.indexOf('function CandidatePage()'))}\nglobalThis.Page = CandidatePage;`;
+} = loadComponent(readFileSync(path.join(webSrcRoot, 'Diff.tsx'), 'utf8'));
 const patch = String.raw`diff --git "a/src/\344\270\255\346\226\207.ts" "b/src/\344\270\255\346\226\207.ts"
 --- "a/src/\344\270\255\346\226\207.ts"
 +++ "b/src/\344\270\255\346\226\207.ts"
@@ -134,9 +191,29 @@ function candidateFixture(extra = {}) {
             },
         ];
     };
-    const context = loadComponent(candidateSource, {
+    const Link = () => null;
+    const Heading = () => null;
+    const Panel = () => null;
+    const ErrorBox = () => null;
+    const Empty = () => null;
+    const Badge = () => null;
+    const FindingCard = () => null;
+    const leafComponents = new Set([
+        Diff,
+        Markdown,
+        Link,
+        Heading,
+        Panel,
+        ErrorBox,
+        Empty,
+        Badge,
+        FindingCard,
+    ]);
+    const reactMock = {
         useState,
         useRef: (initial) => useState({ current: initial })[0],
+        useMemo: (fn) => fn(),
+        useCallback: (fn) => fn,
         useEffect(effect, deps) {
             const slot = index++;
             if (!hooks[slot] || deps.some((item, i) => !Object.is(item, hooks[slot][i]))) {
@@ -144,55 +221,87 @@ function candidateFixture(extra = {}) {
                 effects.push(effect);
             }
         },
-        useSearchParams: () => [new URLSearchParams()],
-        URLSearchParams,
-        useParams: () => ({ projectId: 'p', '*': 'candidate-a' }),
         useContext: () => ({ userId: 'u', reviewIdentity: '张三' }),
-        UserContext: {},
-        useQueryClient: () => ({ invalidateQueries: () => {} }),
-        useNavigate: () => () => {},
-        useMutation: (options) => ({ mutate: (variables) => options.mutationFn(variables) }),
-        useQuery: (options) =>
-            options.queryKey[0] === 'project'
-                ? {
-                      data: {
-                          project: { name: 'test' },
-                          writable: true,
-                          vcsSnapshot: 'snapshot',
-                          freshness: 'synced',
-                      },
-                  }
-                : options.queryKey[0] === 'candidate'
-                  ? { data: value }
-                  : {},
-        command: (...args) => {
-            commands.push(args);
-            return Promise.resolve({});
+    };
+    const { CandidatePage } = loadCandidateModule(
+        {
+            react: reactMock,
+            'react-markdown': { default: Markdown },
+            'react-router-dom': {
+                Link,
+                useSearchParams: () => [new URLSearchParams()],
+                useParams: () => ({ projectId: 'p', '*': 'candidate-a' }),
+                useNavigate: () => () => {},
+            },
+            '@tanstack/react-query': {
+                useQueryClient: () => ({ invalidateQueries: () => {} }),
+                useMutation: (options) => ({
+                    mutate: (variables) => options.mutationFn(variables),
+                }),
+                useQuery: (options) =>
+                    options.queryKey[0] === 'project'
+                        ? {
+                              data: {
+                                  project: { name: 'test' },
+                                  writable: true,
+                                  vcsSnapshot: 'snapshot',
+                                  freshness: 'synced',
+                              },
+                          }
+                        : options.queryKey[0] === 'candidate'
+                          ? { data: value }
+                          : {},
+            },
+            '../api.js': {
+                command: (...args) => {
+                    commands.push(args);
+                    return Promise.resolve({});
+                },
+                detail: async () => ({}),
+                encodePathSegment: encodeURIComponent,
+                listReviewUsers: async () => ({ users: [] }),
+                request: async () => ({}),
+            },
+            '../components/Common.js': {
+                UserContext: {},
+                Heading,
+                Panel,
+                ErrorBox,
+                Empty,
+                Badge,
+                label: (item) => item,
+                time: (item) => item,
+            },
+            '../components/FindingCard.js': { FindingCard },
+            '../Diff.js': { Diff },
         },
-        listReviewUsers: async () => ({ users: [] }),
-        sessionStorage: {
-            getItem: (key) => saved.get(key) ?? null,
-            setItem: (key, item) => saved.set(key, item),
-            removeItem: (key) => saved.delete(key),
+        {
+            sessionStorage: {
+                getItem: (key) => saved.get(key) ?? null,
+                setItem: (key, item) => saved.set(key, item),
+                removeItem: (key) => saved.delete(key),
+            },
         },
-        Diff,
-        Markdown,
-        Link: () => null,
-        Heading: () => null,
-        Panel: () => null,
-        ErrorBox: () => null,
-        Empty: () => null,
-        Badge: () => null,
-        label: (item) => item,
-        time: (item) => item,
-        s: {},
-        evaluateHumanDecisions: protocol.evaluateHumanDecisions,
-        blockingUnresolvedCommentsForOption: protocol.blockingUnresolvedCommentsForOption,
-    });
+    );
+    const expand = (node) => {
+        if (Array.isArray(node)) return node.map(expand);
+        if (node && typeof node === 'object') {
+            if (typeof node.type === 'function' && !leafComponents.has(node.type)) {
+                return expand(node.type(node.props ?? {}));
+            }
+            if (node.props && 'children' in node.props) {
+                return {
+                    ...node,
+                    props: { ...node.props, children: expand(node.props.children) },
+                };
+            }
+        }
+        return node;
+    };
     const render = () => {
         for (let turn = 0; turn < 2; turn++) {
             index = 0;
-            tree = context.Page();
+            tree = expand(CandidatePage());
             while (effects.length) effects.shift()();
         }
     };
@@ -449,6 +558,7 @@ function reportsFixture({
                 return {
                     ApiError: FakeApiError,
                     detail: async () => ({}),
+                    encodePathSegment: encodeURIComponent,
                     request: async () => ({ tasks: [] }),
                 };
             }

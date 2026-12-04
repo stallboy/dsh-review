@@ -5,13 +5,13 @@ import path from 'node:path';
 import {
     parseReviewMarkdown,
     serializeReviewMarkdown,
-} from '../packages/dsh-plugin/dist/host/frontmatter.js';
-import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invariants.js';
+} from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
+import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/domain/invariants.js';
 import {
     requireExplicitSelection,
     resolveOptionSelection,
-} from '../packages/dsh-plugin/dist/host/issue-review.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
+} from '../packages/dsh-plugin/dist/host/domain/issue-review.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { createGitFixture } from './helpers.mjs';
 
 function meta() {

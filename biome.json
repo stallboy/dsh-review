@@ -10,11 +10,11 @@
         "includes": [
             "**",
             "!**/package-lock.json",
-            "!packages/dsh-plugin/src/host/vendor/**",
-            "!.ai-review/**",
-            "!.claude/**",
-            "!.kimi/**",
-            "!.worktrees/**"
+            "!packages/dsh-plugin/src/host/vendor",
+            "!.ai-review",
+            "!.claude",
+            "!.kimi",
+            "!.worktrees"
         ]
     },
     "formatter": {
@@ -25,8 +25,65 @@
         "lineEnding": "lf"
     },
     "linter": {
-        "enabled": false
+        "enabled": true,
+        "rules": {
+            "correctness": {
+                "noConstAssign": "error",
+                "noGlobalObjectCalls": "error",
+                "noInvalidBuiltinInstantiation": "error",
+                "noInvalidConstructorSuper": "error",
+                "noSelfAssign": "error",
+                "noUnreachable": "error",
+                "noUnreachableSuper": "error",
+                "noUnsafeFinally": "error",
+                "noUnusedImports": "error",
+                "noUnusedVariables": "error",
+                "useExhaustiveDependencies": "error",
+                "useHookAtTopLevel": "error",
+                "useValidForDirection": "error"
+            },
+            "suspicious": {
+                "noConfusingVoidType": "off",
+                "noDoubleEquals": "error",
+                "noDuplicateCase": "error",
+                "noDuplicateClassMembers": "error",
+                "noDuplicateObjectKeys": "error",
+                "noDuplicateParameters": "error",
+                "noEmptyBlockStatements": "error",
+                "noExplicitAny": "error",
+                "noFallthroughSwitchClause": "error",
+                "noGlobalAssign": "error",
+                "noRedeclare": "error",
+                "noShadowRestrictedNames": "error",
+                "noUnsafeNegation": "error",
+                "noControlCharactersInRegex": "off"
+            },
+            "style": {
+                "useImportType": "error"
+            },
+            "a11y": {
+                "useButtonType": "error",
+                "noSvgWithoutTitle": "off",
+                "noAutofocus": "off",
+                "useAriaPropsSupportedByRole": "error"
+            },
+            "complexity": {
+                "useLiteralKeys": "off"
+            }
+        }
     },
+    "overrides": [
+        {
+            "includes": ["tests/**"],
+            "linter": {
+                "rules": {
+                    "suspicious": {
+                        "noEmptyBlockStatements": "off"
+                    }
+                }
+            }
+        }
+    ],
     "assist": {
         "enabled": false
     },

@@ -1,0 +1,54 @@
+.badge {
+    display: inline-flex;
+    border-radius: 4px;
+    background: var(--bg-sidebar);
+    color: #657184;
+    padding: 3px 7px;
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+}
+.neutral {
+    background: var(--bg-sidebar);
+    color: #657184;
+}
+.warning {
+    color: var(--warn);
+    background: var(--warn-bg);
+}
+.caution {
+    color: var(--caution);
+    background: var(--caution-bg);
+}
+.danger {
+    color: var(--danger);
+    background: var(--danger-bg);
+}
+.purple {
+    color: #5925dc;
+    background: #f4f3ff;
+}
+.info {
+    color: var(--info);
+    background: var(--info-bg);
+}
+.success {
+    color: var(--success);
+    background: var(--success-bg);
+}
+.verified {
+    color: #027a48;
+    background: #ecfdf3;
+}
+.muted {
+    color: #475467;
+    background: #f2f4f7;
+}
+.paused {
+    color: #7a2e0e;
+    background: #fff6ed;
+}
+.active {
+    color: var(--accent);
+    background: #e6f4f2;
+}

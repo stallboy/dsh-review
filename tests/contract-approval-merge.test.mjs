@@ -1,19 +1,18 @@
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
-import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
-import { readSvnApprovalBinding } from '../packages/dsh-plugin/dist/host/approval-merge-snapshots.js';
+import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval/transaction.js';
+import { readSvnApprovalBinding } from '../packages/dsh-plugin/dist/host/approval/merge-snapshots.js';
 import {
     GitHeadCandidateSource,
     SvnBaseCandidateSource,
-} from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { createVcs } from '../packages/dsh-plugin/dist/host/vcs.js';
+} from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
+import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { runCommand } from './helpers.mjs';
 import { reviewFixture, sha256Hex } from './fixtures/contract.mjs';
 

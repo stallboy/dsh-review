@@ -1,12 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import {
-    createDshAuditSession,
-    runDshHostSubagent,
-} from '../packages/dsh-plugin/dist/index.js';
-import { isExternalAuthFailure } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
-import { canonicalRepoKey } from '../packages/dsh-plugin/dist/host/recovery-store.js';
+import { createDshAuditSession, runDshHostSubagent } from '../packages/dsh-plugin/dist/index.js';
+import { isExternalAuthFailure } from '../packages/dsh-plugin/dist/host/audit/stage-runner.js';
+import { canonicalRepoKey } from '../packages/dsh-plugin/dist/host/store/recovery-store.js';
 
 const CWD = process.cwd();
 
@@ -208,7 +205,7 @@ test('审查不继承所有者完整权限预设，按 SPEC 软引导 + Host 强
                     inherited.push('current');
                     return session === ownerSession ? 'danger-full-access' : 'workspace-write';
                 },
-                set(session, name) {
+                set(_session, name) {
                     inherited.push(`set:${name}`);
                 },
             },
@@ -513,10 +510,7 @@ test('runDshHostSubagent：controller.wait 持续微任务立即返回 idle 且�
         assert.equal(outcome.ok, false);
         assert.equal(outcome.reason, 'timeout');
         assert.equal(macrotaskRan, true, '必须通过宏任务让出事件循环，避免微任务饿死定时器');
-        assert.ok(
-            waitCalls <= 10,
-            `预期节流后轮询次数极少，实际调用了 ${String(waitCalls)} 次`,
-        );
+        assert.ok(waitCalls <= 10, `预期节流后轮询次数极少，实际调用了 ${String(waitCalls)} 次`);
     } finally {
         clearTimeout(probeTimer);
     }
@@ -610,8 +604,5 @@ test('canonicalRepoKey：对尚不存在的子路径仍沿最近存在祖先做 
     const missingState = path.join(CWD, '.tmp', 'non-existent-sub', 'mem-state.json');
     const stateKey = canonicalRepoKey(missingState);
     assert.equal(stateKey.startsWith(`${repoKey}${path.sep}`), true);
-    assert.equal(
-        stateKey,
-        path.join(repoKey, '.tmp', 'non-existent-sub', 'mem-state.json'),
-    );
+    assert.equal(stateKey, path.join(repoKey, '.tmp', 'non-existent-sub', 'mem-state.json'));
 });

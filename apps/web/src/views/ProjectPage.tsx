@@ -1,12 +1,20 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { DEFAULT_AUDIT_MODE, REVIEW_STATUSES, type AuditMode } from '@dsh-review/protocol';
-import { command, request, triggerSelfTest, type ProjectDetail, type QueueItem } from '../api.js';
-import s from '../App.module.css';
+import {
+    command,
+    encodePathSegment,
+    request,
+    triggerSelfTest,
+    type ProjectDetail,
+    type QueueItem,
+} from '../api.js';
 import { AuditPlansPanel } from '../components/AuditPlansPanel.js';
 import { CandidateList } from '../components/CandidateList.js';
 import { Badge, ErrorBox, Heading, label, Panel, time } from '../components/Common.js';
+import { AuditLeaseBanner, AuditModeSelect } from '../components/SharedControls.js';
+import s from '../styles/Common.module.css';
 
 export function ProjectPage() {
     const { projectId = '' } = useParams();
@@ -15,17 +23,32 @@ export function ProjectPage() {
     const project = useQuery({
         queryKey: ['project', projectId],
         queryFn: ({ signal }) =>
-            request<ProjectDetail>(`/projects/${projectId}`, 'GET', undefined, signal),
+            request<ProjectDetail>(
+                `/projects/${encodePathSegment(projectId)}`,
+                'GET',
+                undefined,
+                signal,
+            ),
         refetchInterval: 4000,
     });
     const [name, setName] = useState('');
     const [note, setNote] = useState('');
     const [auditMode, setAuditMode] = useState<AuditMode>(DEFAULT_AUDIT_MODE);
-    const [armedFinalize, setArmedFinalize] = useState(false);
-    const [armedRelease, setArmedRelease] = useState(false);
+
+    useEffect(() => {
+        if (!projectId) return;
+        setName('');
+        setNote('');
+        setAuditMode(DEFAULT_AUDIT_MODE);
+    }, [projectId]);
+
     const update = useMutation({
-        mutationFn: (value: unknown) => request(`/projects/${projectId}`, 'PUT', value),
-        onSuccess: () => {
+        mutationFn: (value: unknown) =>
+            request(`/projects/${encodePathSegment(projectId)}`, 'PUT', value),
+        onSuccess: (_data, variables) => {
+            if (variables && typeof variables === 'object' && 'name' in variables) {
+                setName('');
+            }
             void client.invalidateQueries({ queryKey: ['project', projectId] });
             void client.invalidateQueries({ queryKey: ['projects'] });
         },
@@ -47,9 +70,7 @@ export function ProjectPage() {
                           (operation === 'audit' ? { targetPath: '.', note, auditMode } : {}),
                   ),
         onSuccess: () => {
-            setArmedFinalize(false);
-            setArmedRelease(false);
-            navigate(`/tasks?projectId=${projectId}`);
+            navigate(`/tasks?projectId=${encodePathSegment(projectId)}`);
         },
     });
 
@@ -68,7 +89,10 @@ export function ProjectPage() {
                 eyebrow="PROJECT"
                 title={view?.project.name ?? '项目详情'}
                 actions={
-                    <Link className={s.button} to={`/tasks?projectId=${projectId}`}>
+                    <Link
+                        className={s.button}
+                        to={`/tasks?projectId=${encodePathSegment(projectId)}`}
+                    >
                         任务记录 ↗
                     </Link>
                 }
@@ -123,7 +147,7 @@ export function ProjectPage() {
                                     )}
                                 <Link
                                     className={s.button}
-                                    to={`/tasks?projectId=${encodeURIComponent(projectId)}&commandId=${encodeURIComponent(view.recoveryCommand.commandId)}`}
+                                    to={`/tasks?projectId=${encodePathSegment(projectId)}&commandId=${encodeURIComponent(view.recoveryCommand.commandId)}`}
                                 >
                                     前往任务页恢复 →
                                 </Link>
@@ -131,108 +155,32 @@ export function ProjectPage() {
                         </div>
                     )}
                     {auditLease && (
-                        <div className={s.notice} role="status">
-                            <strong>
-                                {auditLease.commitOutcomeUnknown
-                                    ? '审查提交待核验'
-                                    : auditLease.state === 'active'
-                                      ? '审查执行中（共享写互斥）'
-                                      : '审查租约待确认（共享写已阻塞）'}
-                            </strong>
-                            <span>
-                                {auditLease.auditId} · 始于 {time(auditLease.createdAt)} · 基线{' '}
-                                {auditLease.baseRevision.slice(0, 12)}
-                                {auditLease.sessionId
-                                    ? ` · 会话 ${auditLease.sessionId.slice(0, 12)}`
-                                    : ''}
-                            </span>
-                            <div className={s.actions}>
-                                {!auditLease.commitOutcomeUnknown && (
-                                    <button
-                                        type="button"
-                                        className={s.primary}
-                                        disabled={
-                                            !view.online || !view.project.enabled || run.isPending
-                                        }
-                                        onClick={() => {
-                                            if (auditLease.state === 'active' && !armedFinalize) {
-                                                setArmedFinalize(true);
-                                                return;
-                                            }
-                                            run.mutate({
-                                                operation: 'audit-finalize',
-                                                payload: { auditId: auditLease.auditId },
-                                            });
-                                        }}
-                                    >
-                                        {auditLease.state === 'active' && armedFinalize
-                                            ? '确认收尾（审查仍在执行）'
-                                            : '收尾并提交候选'}
-                                    </button>
-                                )}
-                                {!(
-                                    auditLease.state === 'active' &&
-                                    !auditLease.commitOutcomeUnknown
-                                ) && (
-                                    <button
-                                        type="button"
-                                        disabled={
-                                            !view.online || !view.project.enabled || run.isPending
-                                        }
-                                        onClick={() => {
-                                            if (!armedRelease) {
-                                                setArmedRelease(true);
-                                                return;
-                                            }
-                                            run.mutate({
-                                                operation: 'audit-release',
-                                                payload: {
-                                                    auditId: auditLease.auditId,
-                                                    confirmStopped: true,
-                                                    ...(auditLease.commitOutcomeUnknown
-                                                        ? { confirmCommitChecked: true }
-                                                        : {}),
-                                                },
-                                            });
-                                        }}
-                                    >
-                                        {armedRelease ? '再次确认释放租约' : '释放租约'}
-                                    </button>
-                                )}
-                            </div>
-                        </div>
+                        <AuditLeaseBanner
+                            lease={auditLease}
+                            online={view.online}
+                            projectEnabled={view.project.enabled}
+                            pending={run.isPending}
+                            onFinalize={(auditId) =>
+                                run.mutate({ operation: 'audit-finalize', payload: { auditId } })
+                            }
+                            onRelease={(payload) =>
+                                run.mutate({ operation: 'audit-release', payload })
+                            }
+                        />
                     )}
                     {counts && (
-                        <div className={s.actions} style={{ marginBottom: 18 }}>
+                        <div className={`${s.actions} ${s.mbMd}`}>
                             {REVIEW_STATUSES.map((statusKey) => (
-                                <span
-                                    key={statusKey}
-                                    className={`${s.badge} ${s[statusKey] ?? ''}`}
-                                >
+                                <Badge key={statusKey} value={statusKey} domain="status">
                                     {label(statusKey)} {counts[statusKey] ?? 0}
-                                </span>
+                                </Badge>
                             ))}
                         </div>
                     )}
                     <div className={s.twoColumns}>
                         <Panel title="执行与同步">
                             <div className={s.form}>
-                                <label>
-                                    审查模式
-                                    <select
-                                        value={auditMode}
-                                        onChange={(event) =>
-                                            setAuditMode(event.target.value as AuditMode)
-                                        }
-                                    >
-                                        <option value="economy">
-                                            经济模式（批量复核与批量补丁）
-                                        </option>
-                                        <option value="deep">
-                                            重度模式（逐条独立复核与逐条补丁）
-                                        </option>
-                                    </select>
-                                </label>
+                                <AuditModeSelect value={auditMode} onChange={setAuditMode} />
                                 <label>
                                     本次审查补充说明
                                     <textarea
@@ -243,6 +191,7 @@ export function ProjectPage() {
                                 </label>
                                 <div className={s.actions}>
                                     <button
+                                        type="button"
                                         className={s.primary}
                                         disabled={!view.writable || run.isPending}
                                         onClick={() => run.mutate({ operation: 'audit' })}
@@ -250,6 +199,7 @@ export function ProjectPage() {
                                         开始全量审查
                                     </button>
                                     <button
+                                        type="button"
                                         disabled={
                                             !view.online ||
                                             !view.project.enabled ||
@@ -261,6 +211,7 @@ export function ProjectPage() {
                                         同步仓库
                                     </button>
                                     <button
+                                        type="button"
                                         disabled={!view.writable || run.isPending}
                                         onClick={() => run.mutate({ operation: 'audit-self-test' })}
                                     >
@@ -292,9 +243,12 @@ export function ProjectPage() {
                                     />
                                 </label>
                                 <div className={s.actions}>
-                                    <button disabled={update.isPending}>保存名称</button>
+                                    <button type="submit" disabled={update.isPending}>
+                                        保存名称
+                                    </button>
                                     <button
                                         type="button"
+                                        disabled={update.isPending}
                                         onClick={() =>
                                             update.mutate({ enabled: !view.project.enabled })
                                         }

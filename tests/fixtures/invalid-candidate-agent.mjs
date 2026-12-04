@@ -3,8 +3,9 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
-let prompt = '';
-for await (const chunk of process.stdin) prompt += chunk;
+for await (const _chunk of process.stdin) {
+    // consume stdin
+}
 const base = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
 const source = path.join(process.cwd(), 'src', 'math.js');

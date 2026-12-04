@@ -7,8 +7,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { auditSnapshot, PROMPT_MARKER, summarizeSession } from '../scripts/verify-audit-session.ts';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { loadReviewers } from '../packages/dsh-plugin/dist/host/reviewers.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
+import { loadReviewers } from '../packages/dsh-plugin/dist/host/domain/reviewers.js';
 
 const REPO_ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const VALIDATOR_CLI = path.join(
@@ -160,7 +160,7 @@ test('Phase 5B：本仓库 .ai-review/ 仅保留合法配置且零遗留旧数�
 
     const reviewers = await loadReviewers(REPO_ROOT);
     assert.ok(
-        reviewers && reviewers.valid,
+        reviewers?.valid,
         `reviewers.yml 必须有效（缺失或合法可选配置）：${JSON.stringify(reviewers?.errors)}`,
     );
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { withDshAuditSessionIdle } from '../packages/dsh-plugin/dist/host/audit-session-idle.js';
+import { withDshAuditSessionIdle } from '../packages/dsh-plugin/dist/host/audit/session-idle.js';
 
 const requestId = 'audit-prompt';
 const userEvent = { type: 'user/message', data: { source: { rpcId: requestId } } };

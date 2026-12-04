@@ -3,7 +3,7 @@ import test from 'node:test';
 import {
     renderAuditTemplate,
     renderPromptText,
-} from '../packages/dsh-plugin/dist/host/audit-prompts.js';
+} from '../packages/dsh-plugin/dist/host/audit/prompts.js';
 
 test('总调度与阶段提示词保留作为数据输入的模板语法且展开生效契约', async () => {
     const note = '变量 {{taskJson}} 与 {{contractText}}\n保留第二行。';

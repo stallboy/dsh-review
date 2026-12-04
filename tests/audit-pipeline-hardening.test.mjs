@@ -5,21 +5,21 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
 import { validateSnapshot } from '../packages/protocol/dist/index.js';
-import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
-import { registerAuditStageTools } from '../packages/dsh-plugin/dist/host/audit-stage-tools.js';
+import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
+import { registerAuditStageTools } from '../packages/dsh-plugin/dist/host/audit/stage-tools.js';
 import {
     executeAuditCli,
     probeStageExecutors,
     toCodexStrictSchema,
-} from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
-import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
-import { runAuditSelfTest } from '../packages/dsh-plugin/dist/host/audit-self-test.js';
+} from '../packages/dsh-plugin/dist/host/audit/stage-runner.js';
+import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit/stage-session.js';
+import { runAuditSelfTest } from '../packages/dsh-plugin/dist/host/audit/self-test.js';
 import {
     DEFAULT_SETTINGS,
     normalizeNodeExecutionSettings,
-} from '../packages/dsh-plugin/dist/host/settings.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
+} from '../packages/dsh-plugin/dist/host/runtime/settings.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
+import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { ConnectionController } from '../packages/dsh-plugin/dist/connection/controller.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedNode } from '../packages/dsh-plugin/dist/managed/managed-node.js';
@@ -44,7 +44,7 @@ async function createSampleRepo(t) {
             '    return Number(raw);',
             '}',
             'export function buildUrl(host, port) {',
-            '    return `http://${host}:${port}`;',
+            ['    return `http://$', '{host}:$', '{port}`;'].join(''),
             '}',
         ].join('\n') + '\n',
         'utf8',
@@ -647,7 +647,9 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
                                     {
                                         path: 'src/app.js',
                                         line: 5,
-                                        excerpt: 'return `http://${host}:${port}`;',
+                                        excerpt: ['return `http://$', '{host}:$', '{port}`;'].join(
+                                            '',
+                                        ),
                                         reason: '仅拼接已校验入参',
                                     },
                                 ],

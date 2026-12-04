@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import * as jsx from 'react/jsx-runtime';
 import Markdown from 'react-markdown';
@@ -8,27 +10,28 @@ import ts from 'typescript';
 import * as protocol from '../packages/protocol/dist/index.js';
 import { parseDiff } from '../apps/web/src/diff-parser.ts';
 
-const javascript = ts.transpileModule(
-    readFileSync(new URL('../apps/web/src/Diff.tsx', import.meta.url), 'utf8'),
-    {
-        compilerOptions: {
-            module: ts.ModuleKind.CommonJS,
-            jsx: ts.JsxEmit.ReactJSX,
-            esModuleInterop: true,
-        },
+const webSrcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../apps/web/src');
+
+const javascript = ts.transpileModule(readFileSync(path.join(webSrcRoot, 'Diff.tsx'), 'utf8'), {
+    compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        jsx: ts.JsxEmit.ReactJSX,
+        esModuleInterop: true,
     },
-).outputText;
+}).outputText;
 const module = { exports: {} };
 vm.runInNewContext(javascript, {
     exports: module.exports,
     require: (name) =>
-        name === 'react/jsx-runtime'
-            ? jsx
-            : name === '@dsh-review/protocol'
-              ? protocol
-              : name.endsWith('diff-parser.js')
-                ? { parseDiff }
-                : { default: {} },
+        name === 'react'
+            ? { useMemo: (fn) => fn(), useCallback: (fn) => fn }
+            : name === 'react/jsx-runtime'
+              ? jsx
+              : name === '@dsh-review/protocol'
+                ? protocol
+                : name.endsWith('diff-parser.js')
+                  ? { parseDiff }
+                  : { default: {} },
 });
 const { Diff } = module.exports;
 const patch = ['a.ts', 'b.ts']
@@ -157,17 +160,59 @@ test('增量差异仍禁用 LEFT 定位，空比较响应不清除折叠记录',
     assert.ok(view.selected.every((anchor) => anchor.side === 'RIGHT'));
 });
 
+function loadCandidateModule(modules, globals) {
+    const cache = new Map();
+    const resolveLocal = (fromFile, spec) => {
+        const base = path.resolve(path.dirname(fromFile), spec.replace(/\.js$/, ''));
+        for (const ext of ['.tsx', '.ts']) {
+            if (existsSync(`${base}${ext}`)) return `${base}${ext}`;
+        }
+        return null;
+    };
+    const loadFile = (filePath) => {
+        if (cache.has(filePath)) return cache.get(filePath).exports;
+        const js = ts.transpileModule(readFileSync(filePath, 'utf8'), {
+            compilerOptions: {
+                module: ts.ModuleKind.CommonJS,
+                jsx: ts.JsxEmit.ReactJSX,
+                esModuleInterop: true,
+            },
+        }).outputText;
+        const mod = { exports: {} };
+        cache.set(filePath, mod);
+        const context = vm.createContext({
+            exports: mod.exports,
+            module: mod,
+            URLSearchParams,
+            ...globals,
+            require: (spec) => {
+                if (spec === 'react/jsx-runtime') return jsx;
+                if (spec === '@dsh-review/protocol') return protocol;
+                if (spec.endsWith('.css')) return { default: {} };
+                if (spec in modules) return modules[spec];
+                if (spec.startsWith('./') || spec.startsWith('../')) {
+                    const resolved = resolveLocal(filePath, spec);
+                    if (resolved) {
+                        const relFromViews = path
+                            .relative(path.join(webSrcRoot, 'views'), resolved)
+                            .replaceAll('\\', '/');
+                        const relKey = relFromViews.startsWith('.')
+                            ? relFromViews.replace(/\.(tsx|ts)$/, '.js')
+                            : `./${relFromViews.replace(/\.(tsx|ts)$/, '.js')}`;
+                        if (relKey in modules) return modules[relKey];
+                        return loadFile(resolved);
+                    }
+                }
+                return { default: {} };
+            },
+        });
+        vm.runInContext(js, context, { filename: filePath });
+        return mod.exports;
+    };
+    return loadFile(path.join(webSrcRoot, 'views/CandidatePage.tsx'));
+}
+
 function candidateFixture() {
-    const source = readFileSync(
-        new URL('../apps/web/src/views/CandidatePage.tsx', import.meta.url),
-        'utf8',
-    );
-    const script = ts.transpileModule(
-        `${source.slice(source.indexOf('function CandidatePage()'))}\nglobalThis.Page = CandidatePage;`,
-        {
-            compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
-        },
-    ).outputText;
     let index = 0,
         tree,
         available = true,
@@ -235,12 +280,29 @@ function candidateFixture() {
             },
         ];
     };
-    const context = vm.createContext({
-        require: () => jsx,
-        exports: {},
+    const Link = () => null;
+    const Heading = () => null;
+    const Panel = () => null;
+    const ErrorBox = () => null;
+    const Empty = () => null;
+    const Badge = () => null;
+    const FindingCard = () => null;
+    const leafComponents = new Set([
+        Diff,
+        Markdown,
+        Link,
+        Heading,
+        Panel,
+        ErrorBox,
+        Empty,
+        Badge,
+        FindingCard,
+    ]);
+    const reactMock = {
         useState,
-        URLSearchParams,
         useRef: (initial) => useState({ current: initial })[0],
+        useMemo: (fn) => fn(),
+        useCallback: (fn) => fn,
         useEffect(effect, deps) {
             const slot = index++;
             if (!hooks[slot] || deps.some((item, i) => !Object.is(item, hooks[slot][i]))) {
@@ -248,46 +310,76 @@ function candidateFixture() {
                 effects.push(effect);
             }
         },
-        useSearchParams: () => [new URLSearchParams()],
-        useParams: () => ({ projectId: 'p', '*': id }),
         useContext: () => ({ userId: 'u', reviewIdentity: '张三' }),
-        UserContext: {},
-        useQueryClient: () => ({}),
-        useNavigate: () => () => {},
-        useMutation: () => ({}),
-        listReviewUsers: async () => ({ users: [] }),
-        useQuery: (options) =>
-            options.queryKey[0] === 'project'
-                ? {
-                      data: {
-                          project: { name: 'test' },
-                          writable: true,
-                          vcsSnapshot: 'snapshot',
-                          freshness: 'synced',
-                      },
-                  }
-                : options.queryKey[0] === 'candidate'
-                  ? { data: available ? value : undefined }
-                  : options.queryKey[0] === 'comparison'
-                    ? { data: { unifiedDiff: patch } }
-                    : {},
-        sessionStorage: { getItem: () => null },
-        Diff,
-        Markdown,
-        Link: () => null,
-        Heading: () => null,
-        Panel: () => null,
-        ErrorBox: () => null,
-        Empty: () => null,
-        Badge: () => null,
-        FindingCard: () => null,
-        label: (item) => item,
-        time: (item) => item,
-        s: {},
-        evaluateHumanDecisions: protocol.evaluateHumanDecisions,
-        blockingUnresolvedCommentsForOption: protocol.blockingUnresolvedCommentsForOption,
-    });
-    vm.runInContext(script, context);
+    };
+    const { CandidatePage } = loadCandidateModule(
+        {
+            react: reactMock,
+            'react-markdown': { default: Markdown },
+            'react-router-dom': {
+                Link,
+                useSearchParams: () => [new URLSearchParams()],
+                useParams: () => ({ projectId: 'p', '*': id }),
+                useNavigate: () => () => {},
+            },
+            '@tanstack/react-query': {
+                useQueryClient: () => ({}),
+                useMutation: () => ({}),
+                useQuery: (options) =>
+                    options.queryKey[0] === 'project'
+                        ? {
+                              data: {
+                                  project: { name: 'test' },
+                                  writable: true,
+                                  vcsSnapshot: 'snapshot',
+                                  freshness: 'synced',
+                              },
+                          }
+                        : options.queryKey[0] === 'candidate'
+                          ? { data: available ? value : undefined }
+                          : options.queryKey[0] === 'comparison'
+                            ? { data: { unifiedDiff: patch } }
+                            : {},
+            },
+            '../api.js': {
+                command: async () => ({}),
+                detail: async () => ({}),
+                encodePathSegment: encodeURIComponent,
+                listReviewUsers: async () => ({ users: [] }),
+                request: async () => ({}),
+            },
+            '../components/Common.js': {
+                UserContext: {},
+                Heading,
+                Panel,
+                ErrorBox,
+                Empty,
+                Badge,
+                label: (item) => item,
+                time: (item) => item,
+            },
+            '../components/FindingCard.js': { FindingCard },
+            '../Diff.js': { Diff },
+        },
+        {
+            sessionStorage: { getItem: () => null },
+        },
+    );
+    const expand = (node) => {
+        if (Array.isArray(node)) return node.map(expand);
+        if (node && typeof node === 'object') {
+            if (typeof node.type === 'function' && !leafComponents.has(node.type)) {
+                return expand(node.type(node.props ?? {}));
+            }
+            if (node.props && 'children' in node.props) {
+                return {
+                    ...node,
+                    props: { ...node.props, children: expand(node.props.children) },
+                };
+            }
+        }
+        return node;
+    };
     const nodes = (node) =>
         Array.isArray(node)
             ? node.flatMap(nodes)
@@ -297,7 +389,7 @@ function candidateFixture() {
     const render = () => {
         for (let turn = 0; turn < 2; turn++) {
             index = 0;
-            tree = context.Page();
+            tree = expand(CandidatePage());
             while (effects.length) effects.shift()();
         }
     };

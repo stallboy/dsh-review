@@ -5,19 +5,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test, { describe } from 'node:test';
-import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval.js';
-import { readSvnApprovalBinding } from '../packages/dsh-plugin/dist/host/approval-merge-snapshots.js';
-import { parsePatch } from '../packages/dsh-plugin/dist/host/patch.js';
-import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/recovery-store.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
-import { SvnBaseCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
+import { runApprovalTransaction } from '../packages/dsh-plugin/dist/host/approval/transaction.js';
+import { readSvnApprovalBinding } from '../packages/dsh-plugin/dist/host/approval/merge-snapshots.js';
+import { parsePatch } from '../packages/dsh-plugin/dist/host/domain/patch.js';
+import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/store/recovery-store.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
+import { SvnBaseCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import {
     ensureSvnShadowBaseline,
     mergeSvnPatchWithShadowGit,
     resolveShadowGitDir,
-} from '../packages/dsh-plugin/dist/host/svn-shadow-git.js';
-import { createVcs, gitBlobHash, svnLocaleEnv } from '../packages/dsh-plugin/dist/host/vcs.js';
+} from '../packages/dsh-plugin/dist/host/vcs/index.js';
+import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { reviewFixture, sha256Hex } from './fixtures/contract.mjs';
 import { cloneEmptySvnRepo, createEmptyGitRepo, runCommand, testConcurrency } from './helpers.mjs';
 
@@ -124,6 +124,13 @@ describe('P1 SVN 还原与影子 Git 导出闭环', { concurrency: testConcurren
             svnRoot: wc,
             currentSvnRev: baseRev,
             shadowGitRoot: shadowRoot,
+            config: {
+                includePaths: ['src'],
+                excludePaths: [],
+                maxFileBytes: 5 * 1024 * 1024,
+                maxTotalFiles: 50_000,
+                maxTotalBytes: 512 * 1024 * 1024,
+            },
         });
         assert.equal(baseline.ok, true, JSON.stringify(baseline));
         const shadowInfo = await resolveShadowGitDir(wc, shadowRoot);

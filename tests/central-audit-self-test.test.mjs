@@ -3,9 +3,9 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { openAuditStageChannel } from '../packages/dsh-plugin/dist/host/audit-stage-channel.js';
-import { AuditStopUnknown } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
-import { runAuditSelfTest } from '../packages/dsh-plugin/dist/host/audit-self-test.js';
+import { openAuditStageChannel } from '../packages/dsh-plugin/dist/host/audit/stage-channel.js';
+import { AuditStopUnknown } from '../packages/dsh-plugin/dist/host/audit/stage-runner.js';
+import { runAuditSelfTest } from '../packages/dsh-plugin/dist/host/audit/self-test.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedNode } from '../packages/dsh-plugin/dist/managed/managed-node.js';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';

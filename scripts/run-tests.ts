@@ -131,6 +131,7 @@ const CENTRAL_SUITE_FILES = new Set<string>([
     'central-audit-schedule.test.mjs',
     'central-audit-self-test.test.mjs',
     'central-commands.test.mjs',
+    'central-database-migration.test.mjs',
     'central-delivery.test.mjs',
     'central-node.test.mjs',
     'central-operations.test.mjs',

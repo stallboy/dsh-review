@@ -1,14 +1,15 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { request, type NodeRecord } from '../api.js';
-import s from '../App.module.css';
+import { encodePathSegment, request, type NodeRecord } from '../api.js';
 import { Badge, Empty, ErrorBox, Heading, Panel, time } from '../components/Common.js';
+import s from '../styles/Common.module.css';
 
 export function Nodes() {
     const client = useQueryClient();
     const nodes = useQuery({
         queryKey: ['nodes'],
-        queryFn: () => request<{ nodes: NodeRecord[] }>('/nodes'),
+        queryFn: ({ signal }) =>
+            request<{ nodes: NodeRecord[] }>('/nodes', 'GET', undefined, signal),
         refetchInterval: 5000,
     });
     const [name, setName] = useState('');
@@ -22,7 +23,7 @@ export function Nodes() {
         },
     });
     const revoke = useMutation({
-        mutationFn: (id: string) => request(`/nodes/${id}/revoke`, 'POST'),
+        mutationFn: (id: string) => request(`/nodes/${encodePathSegment(id)}/revoke`, 'POST'),
         onSuccess: () => {
             void client.invalidateQueries({ queryKey: ['nodes'] });
         },
@@ -50,7 +51,9 @@ export function Nodes() {
                                 onFocus={(event) => event.target.select()}
                             />
                         </label>
-                        <button onClick={() => setCredential(null)}>已保存，关闭凭据</button>
+                        <button type="button" onClick={() => setCredential(null)}>
+                            已保存，关闭凭据
+                        </button>
                     </div>
                 </Panel>
             )}
@@ -71,7 +74,11 @@ export function Nodes() {
                             onChange={(event) => setName(event.target.value)}
                         />
                     </label>
-                    <button className={s.primary} disabled={add.isPending || Boolean(credential)}>
+                    <button
+                        type="submit"
+                        className={s.primary}
+                        disabled={add.isPending || Boolean(credential)}
+                    >
                         创建节点凭据
                     </button>
                 </form>
@@ -102,6 +109,7 @@ export function Nodes() {
                         <footer>
                             <span>{node.enabled ? time(node.lastSeenAt) : '凭据已吊销'}</span>
                             <button
+                                type="button"
                                 className={s.textButton}
                                 disabled={!node.enabled || revoke.isPending}
                                 onClick={() => {
@@ -109,8 +117,9 @@ export function Nodes() {
                                         window.confirm(
                                             `吊销“${node.name}”的凭据后，该节点将无法连接。确认吊销？`,
                                         )
-                                    )
+                                    ) {
                                         revoke.mutate(node.nodeId);
+                                    }
                                 }}
                             >
                                 吊销

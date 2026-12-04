@@ -5,7 +5,7 @@ import path from 'node:path';
 import test, { describe } from 'node:test';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 import { reviewFixture, patchFixture } from './fixtures/contract.mjs';
-import { registerAuditStageTools } from '../packages/dsh-plugin/dist/host/audit-stage-tools.js';
+import { registerAuditStageTools } from '../packages/dsh-plugin/dist/host/audit/stage-tools.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';
 

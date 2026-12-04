@@ -7,10 +7,10 @@ import test, { describe } from 'node:test';
 import {
     AuditArchive,
     parseAuditMarkdown,
-} from '../packages/dsh-plugin/dist/host/audit-archive.js';
-import { loadAuditHistory } from '../packages/dsh-plugin/dist/host/audit-history.js';
-import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
+} from '../packages/dsh-plugin/dist/host/store/audit-archive.js';
+import { loadAuditHistory } from '../packages/dsh-plugin/dist/host/domain/audit-history.js';
+import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';
 import { createGitFixture, fakeAuditAgentPath, runCommand, testConcurrency } from './helpers.mjs';

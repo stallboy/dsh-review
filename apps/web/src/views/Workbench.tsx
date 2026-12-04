@@ -1,8 +1,8 @@
 import { Link } from 'react-router-dom';
-import type { QueueItem } from '../api.js';
-import s from '../App.module.css';
+import { encodePathSegment, type ProjectView, type QueueItem } from '../api.js';
 import { CandidateList } from '../components/CandidateList.js';
 import { Badge, Empty, ErrorBox, Heading, Panel, useProjects } from '../components/Common.js';
+import s from '../styles/Common.module.css';
 
 export function Workbench() {
     const projects = useProjects();
@@ -20,6 +20,15 @@ export function Workbench() {
             item.health === 'ok' &&
             (item.status === 'open' || item.status === 'human_takeover'),
     );
+    const recoveryEntries: Array<{
+        view: ProjectView;
+        recovery: NonNullable<ProjectView['recoveryCommand']>;
+    }> = [];
+    for (const view of views) {
+        if (view.recoveryCommand) {
+            recoveryEntries.push({ view, recovery: view.recoveryCommand });
+        }
+    }
 
     return (
         <>
@@ -35,36 +44,40 @@ export function Workbench() {
                 先看需要决策的事，再进入具体代码。
             </Heading>
             <ErrorBox error={projects.error} />
-            {views.some((view) => view.recoveryCommand) && (
+            {recoveryEntries.length > 0 && (
                 <div className={s.notice} role="status">
                     <strong>存在待恢复任务（项目写操作已阻塞）</strong>
                     <div className={s.actions}>
-                        {views
-                            .filter((view) => view.recoveryCommand)
-                            .map((view) => (
-                                <Link
-                                    key={view.project.projectId}
-                                    className={s.button}
-                                    to={`/tasks?projectId=${encodeURIComponent(view.project.projectId)}&commandId=${encodeURIComponent(view.recoveryCommand!.commandId)}`}
-                                >
-                                    恢复 {view.project.name}（{view.recoveryCommand!.operation}）→
-                                </Link>
-                            ))}
+                        {recoveryEntries.map(({ view, recovery }) => (
+                            <Link
+                                key={view.project.projectId}
+                                className={s.button}
+                                to={`/tasks?projectId=${encodePathSegment(view.project.projectId)}&commandId=${encodeURIComponent(recovery.commandId)}`}
+                            >
+                                恢复 {view.project.name}（{recovery.operation}）→
+                            </Link>
+                        ))}
                     </div>
                 </div>
             )}
             <div className={s.metrics}>
-                {[
-                    ['待处理问题', actionable.length, '待审核、修订、修复失败或人工跟进'],
-                    ['接入项目', views.length, '统一查看项目进展'],
-                    ['在线项目', views.filter((view) => view.online).length, '执行节点保持连接'],
+                {(
                     [
-                        '未同步 / 延迟',
-                        views.filter((view) => view.freshness !== 'synced').length,
-                        '保留最后已知结果',
-                    ],
-                ].map(([title, value, note]) => (
-                    <div key={String(title)} className={s.metric}>
+                        ['待处理问题', actionable.length, '待审核、修订、修复失败或人工跟进'],
+                        ['接入项目', views.length, '统一查看项目进展'],
+                        [
+                            '在线项目',
+                            views.filter((view) => view.online).length,
+                            '执行节点保持连接',
+                        ],
+                        [
+                            '未同步 / 延迟',
+                            views.filter((view) => view.freshness !== 'synced').length,
+                            '保留最后已知结果',
+                        ],
+                    ] as const
+                ).map(([title, value, note]) => (
+                    <div key={title} className={s.metric}>
                         <span>{title}</span>
                         <strong>{value}</strong>
                         <small>{note}</small>
@@ -81,7 +94,7 @@ export function Workbench() {
                             views.map((view) => (
                                 <Link
                                     className={s.projectRow}
-                                    to={`/projects/${view.project.projectId}`}
+                                    to={`/projects/${encodePathSegment(view.project.projectId)}`}
                                     key={view.project.projectId}
                                 >
                                     <span className={s.projectIcon}>

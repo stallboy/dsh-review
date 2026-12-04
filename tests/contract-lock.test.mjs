@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { nextUpdatedAt } from '../packages/dsh-plugin/dist/host/issue-review.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
+import { nextUpdatedAt } from '../packages/dsh-plugin/dist/host/domain/issue-review.js';
 import { writeCandidate } from './fixtures/contract.mjs';
 
 async function fixture(updatedAt) {

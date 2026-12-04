@@ -14,31 +14,31 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit-stages.js';
+import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit/stage-session.js';
 import {
     auditFiles,
     AuditFilesRollbackError,
-} from '../packages/dsh-plugin/dist/host/audit-files.js';
+} from '../packages/dsh-plugin/dist/host/store/audit-files.js';
 import {
     assertStageArtifacts,
     cleanAuditRootFiles,
     createArtifactDirectory,
     publishStageArtifacts,
-} from '../packages/dsh-plugin/dist/host/audit-stage-artifacts.js';
-import { AuditStopUnknown } from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
+} from '../packages/dsh-plugin/dist/host/audit/stage-artifacts.js';
+import { AuditStopUnknown } from '../packages/dsh-plugin/dist/host/audit/stage-runner.js';
 import {
     GitAdapter,
     classifySvnApprovalPatch,
     git,
     svn,
-} from '../packages/dsh-plugin/dist/host/vcs.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
+} from '../packages/dsh-plugin/dist/host/vcs/index.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
+import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
 import {
     commandExists,
     runProcess,
     runProcessBuffer,
-} from '../packages/dsh-plugin/dist/host/shell.js';
+} from '../packages/dsh-plugin/dist/host/runtime/shell.js';
 import { ManagedDelivery } from '../packages/dsh-plugin/dist/managed/managed-delivery.js';
 import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 import { reviewFixture } from './fixtures/contract.mjs';
@@ -191,7 +191,7 @@ describe('harness-review-boundaries 前半段并发', { concurrency: testConcurr
 
     for (const failure of [false, true])
         test(`子阶段失败或未完成初审时安全隔离且阻断非法发布（执行器${failure ? '抛异常' : '返回失败'}）`, async (t) => {
-            let stageStates = [];
+            const stageStates = [];
             const root = await createGitFixture();
             t.after(() => rm(root, { recursive: true, force: true }));
             await mkdir(path.join(root, '.ai-review'), { recursive: true });
@@ -1194,7 +1194,10 @@ describe('harness-review-boundaries 后半段并发', { concurrency: testConcurr
     });
 
     test('P0-1 回归: 独立 Node 进程无额外保活句柄时，runProcess 与 runProcessBuffer 轮询等待期间不会提前退出', async () => {
-        const shellUrl = new URL('../packages/dsh-plugin/dist/host/shell.js', import.meta.url).href;
+        const shellUrl = new URL(
+            '../packages/dsh-plugin/dist/host/runtime/shell.js',
+            import.meta.url,
+        ).href;
         // 子进程先关闭 stdout/stderr 再延迟 150ms 退出，确保仅靠轮询定时器保活事件循环
         const standalone = [
             `import { runProcess, runProcessBuffer } from ${JSON.stringify(shellUrl)};`,

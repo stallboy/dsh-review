@@ -118,7 +118,8 @@ export function unquoteGitPath(raw: string, gitPaths = false): string {
         for (let index = 0; index < inner.length; index += 1) {
             const char = inner[index] ?? '';
             if (char !== '\\') {
-                const cp = inner.codePointAt(index)!;
+                const cp = inner.codePointAt(index);
+                if (cp === undefined) break;
                 const symbol = String.fromCodePoint(cp);
                 bytes.push(...encodeUtf8(symbol));
                 if (cp > 0xffff) index += 1;
@@ -137,7 +138,8 @@ export function unquoteGitPath(raw: string, gitPaths = false): string {
                 bytes.push(esc);
                 index += 1;
             } else {
-                const cp = inner.codePointAt(index + 1)!;
+                const cp = inner.codePointAt(index + 1);
+                if (cp === undefined) break;
                 const symbol = String.fromCodePoint(cp);
                 bytes.push(...encodeUtf8(symbol));
                 index += cp > 0xffff ? 2 : 1;
@@ -264,6 +266,43 @@ export function parseHunkHeader(
 /** Git base85 载荷行不含空白，且绝不以 '-' / '+' / '@' 开头，可用于精确界定二进制块边界。 */
 const GIT_BINARY_PAYLOAD_LINE = /^[A-Za-z][0-9A-Za-z!#$%&()*+\-;<=>?@^_`{|}~]+$/;
 
+interface BinaryBlockState {
+    inPayload: boolean;
+    expectBlock: boolean;
+}
+
+/**
+ * 共享 GIT binary patch 状态机推进器（供 parsePatchMetadata 与 parseUnifiedDiff 共用）：
+ * 返回 true 表示当前行已被二进制块消费，返回 false 表示应回落至常规头行解析。
+ */
+function consumeBinaryBlockLine(state: BinaryBlockState, line: string): boolean {
+    if (state.inPayload) {
+        if (line === '') {
+            state.inPayload = false;
+            state.expectBlock = true;
+            return true;
+        }
+        if (GIT_BINARY_PAYLOAD_LINE.test(line)) {
+            return true;
+        }
+        state.inPayload = false;
+        state.expectBlock = false;
+    }
+    if (state.expectBlock) {
+        state.expectBlock = false;
+        if (/^(?:literal|delta) \d+$/.test(line)) {
+            state.inPayload = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+function resetBinaryBlockState(state: BinaryBlockState): void {
+    state.inPayload = false;
+    state.expectBlock = false;
+}
+
 /**
  * 全仓唯一安全补丁元数据解析内核（零 Node 依赖）：
  * - 严格按 `GIT binary patch` → `literal|delta <n>` → 合法 base85 载荷行界定二进制块，遇到空行或非 base85 头行立即退出，杜绝后续补丁绕过禁止路径检查；
@@ -279,8 +318,7 @@ export function parsePatchMetadata(text: string): ParsedPatchMetadata {
     let inHunk = false;
     let oldRemaining = 0;
     let newRemaining = 0;
-    let inBinaryPayload = false;
-    let expectBinaryBlock = false;
+    const binaryState: BinaryBlockState = { inPayload: false, expectBlock: false };
     let inSvnPropertyBlock = false;
     let gitPaths = true;
 
@@ -299,8 +337,7 @@ export function parsePatchMetadata(text: string): ParsedPatchMetadata {
             inHunk = false;
             oldRemaining = 0;
             newRemaining = 0;
-            inBinaryPayload = false;
-            expectBinaryBlock = false;
+            resetBinaryBlockState(binaryState);
             inSvnPropertyBlock = false;
             const paths = diffHeaderPaths(diffHeader[1] ?? '');
             if (!paths) continue;
@@ -317,24 +354,8 @@ export function parsePatchMetadata(text: string): ParsedPatchMetadata {
         }
 
         // GIT binary patch 载荷仅消费合法 base85 行；遇空行或非 base85 行立即退出并落回常规头解析，防止伪 literal/无空行绕过。
-        if (inBinaryPayload) {
-            if (line === '') {
-                inBinaryPayload = false;
-                expectBinaryBlock = true;
-                continue;
-            }
-            if (GIT_BINARY_PAYLOAD_LINE.test(line)) {
-                continue;
-            }
-            inBinaryPayload = false;
-            expectBinaryBlock = false;
-        }
-        if (expectBinaryBlock) {
-            expectBinaryBlock = false;
-            if (/^(?:literal|delta) \d+$/.test(line)) {
-                inBinaryPayload = true;
-                continue;
-            }
+        if (consumeBinaryBlockLine(binaryState, line)) {
+            continue;
         }
 
         const indexHeader = /^Index: (.+)$/.exec(line);
@@ -480,8 +501,8 @@ export function parsePatchMetadata(text: string): ParsedPatchMetadata {
 
         if (line === 'GIT binary patch') {
             binary = true;
-            inBinaryPayload = false;
-            expectBinaryBlock = true;
+            binaryState.inPayload = false;
+            binaryState.expectBlock = true;
             if (current) current.binary = true;
             continue;
         }
@@ -537,8 +558,8 @@ export function parseUnifiedDiff(text: string): UnifiedDiffFile[] {
     let oldRemaining = 0;
     let newRemaining = 0;
     let gitPaths = true;
-    let inBinaryPayload = false;
-    let expectBinaryBlock = false;
+    const binaryState: BinaryBlockState = { inPayload: false, expectBlock: false };
+    let inSvnPropertyBlock = false;
 
     const start = (filePath: string): UnifiedDiffFile => {
         const file: UnifiedDiffFile = { path: filePath, lines: [], binary: false };
@@ -549,8 +570,8 @@ export function parseUnifiedDiff(text: string): UnifiedDiffFile[] {
     for (const raw of text.replace(/\r\n/g, '\n').split('\n')) {
         if (raw.startsWith('diff --git ')) {
             gitPaths = true;
-            inBinaryPayload = false;
-            expectBinaryBlock = false;
+            resetBinaryBlockState(binaryState);
+            inSvnPropertyBlock = false;
             const paths = diffHeaderPaths(raw.slice(11));
             current = start(paths?.newPath ?? unquoteGitPath(raw.slice(11), true));
             oldRemaining = 0;
@@ -558,28 +579,16 @@ export function parseUnifiedDiff(text: string): UnifiedDiffFile[] {
             continue;
         }
 
-        if (inBinaryPayload) {
-            if (raw === '') {
-                inBinaryPayload = false;
-                expectBinaryBlock = true;
-                continue;
-            }
-            if (GIT_BINARY_PAYLOAD_LINE.test(raw)) {
-                continue;
-            }
-            inBinaryPayload = false;
-            expectBinaryBlock = false;
-        }
-        if (expectBinaryBlock) {
-            expectBinaryBlock = false;
-            if (/^(?:literal|delta) \d+$/.test(raw)) {
-                inBinaryPayload = true;
-                continue;
-            }
+        if (consumeBinaryBlockLine(binaryState, raw)) {
+            continue;
         }
 
         const inHunk = oldRemaining > 0 || newRemaining > 0;
         if (inHunk && current) {
+            if (raw.startsWith('\\')) {
+                current.lines.push({ kind: 'meta', oldNo: null, newNo: null, text: raw });
+                continue;
+            }
             if (raw.startsWith('-')) {
                 current.lines.push({
                     kind: 'del',
@@ -587,7 +596,7 @@ export function parseUnifiedDiff(text: string): UnifiedDiffFile[] {
                     newNo: null,
                     text: raw.slice(1),
                 });
-                oldRemaining -= 1;
+                if (oldRemaining > 0) oldRemaining -= 1;
                 continue;
             }
             if (raw.startsWith('+')) {
@@ -597,7 +606,7 @@ export function parseUnifiedDiff(text: string): UnifiedDiffFile[] {
                     newNo: newNo++,
                     text: raw.slice(1),
                 });
-                newRemaining -= 1;
+                if (newRemaining > 0) newRemaining -= 1;
                 continue;
             }
             if (raw.startsWith(' ') || (raw === '' && oldRemaining > 0 && newRemaining > 0)) {
@@ -607,17 +616,32 @@ export function parseUnifiedDiff(text: string): UnifiedDiffFile[] {
                     newNo: newNo++,
                     text: raw.startsWith(' ') ? raw.slice(1) : '',
                 });
-                oldRemaining -= 1;
-                newRemaining -= 1;
+                if (oldRemaining > 0) oldRemaining -= 1;
+                if (newRemaining > 0) newRemaining -= 1;
                 continue;
             }
+            // 非预期行说明当前 hunk 已提前结束，必须重置计数避免污染后续文件头解析（与 parsePatchMetadata 对齐）。
+            oldRemaining = 0;
+            newRemaining = 0;
         }
         if (raw.startsWith('Index: ')) {
             gitPaths = false;
+            inSvnPropertyBlock = false;
             current = start(unquoteGitPath(raw.slice(7), false));
             oldRemaining = 0;
             newRemaining = 0;
             continue;
+        }
+        if (raw.startsWith('Property changes on: ')) {
+            inSvnPropertyBlock = true;
+            continue;
+        }
+        if (inSvnPropertyBlock) {
+            if (raw.startsWith('--- ') || raw.startsWith('+++ ') || raw.startsWith('@@')) {
+                inSvnPropertyBlock = false;
+            } else {
+                continue;
+            }
         }
         if (raw.startsWith('--- ')) {
             const target = raw.slice(4);
@@ -655,8 +679,8 @@ export function parseUnifiedDiff(text: string): UnifiedDiffFile[] {
         if (!current) continue;
         if (raw === 'GIT binary patch') {
             current.binary = true;
-            inBinaryPayload = false;
-            expectBinaryBlock = true;
+            binaryState.inPayload = false;
+            binaryState.expectBlock = true;
             current.lines.push({ kind: 'meta', oldNo: null, newNo: null, text: raw });
             continue;
         }
@@ -757,8 +781,8 @@ export function relocateInlineComments(
                 cursor >= 0 && cursor < file.lines.length;
                 cursor += step
             ) {
-                const probe = file.lines[cursor]!;
-                if (probe.kind === 'meta') break;
+                const probe = file.lines[cursor];
+                if (!probe || probe.kind === 'meta') break;
                 if (side === 'LEFT' ? probe.oldNo !== null : probe.newNo !== null) return probe;
             }
             return undefined;
@@ -767,8 +791,13 @@ export function relocateInlineComments(
         let bestIndex = -1;
         let bestScore = -1;
         for (let idx = 0; idx < file.lines.length; idx += 1) {
-            const candidate = file.lines[idx]!;
-            if (candidate.kind === 'meta' || candidate.text !== comment.anchor.snippet) continue;
+            const candidate = file.lines[idx];
+            if (
+                !candidate ||
+                candidate.kind === 'meta' ||
+                candidate.text !== comment.anchor.snippet
+            )
+                continue;
             const targetSide =
                 comment.side === 'LEFT' && candidate.oldNo !== null ? 'LEFT' : rowSideOf(candidate);
             let score = 1;
@@ -790,8 +819,8 @@ export function relocateInlineComments(
                 bestIndex = idx;
             }
         }
-        if (bestIndex >= 0) {
-            const target = file.lines[bestIndex]!;
+        const target = bestIndex >= 0 ? file.lines[bestIndex] : undefined;
+        if (target) {
             const side =
                 comment.side === 'LEFT' && target.oldNo !== null ? 'LEFT' : rowSideOf(target);
             const lineNo = side === 'LEFT' ? target.oldNo : target.newNo;
@@ -799,24 +828,4 @@ export function relocateInlineComments(
         }
     }
     return relocated;
-}
-
-/** 仅允许安全外链协议（http / https / mailto），阻断 javascript:/data:/vbscript: 注入。 */
-export function safeExternalHref(raw: string | null | undefined): string | null {
-    if (!raw) return null;
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    try {
-        const parsed = new URL(trimmed);
-        if (
-            parsed.protocol === 'http:' ||
-            parsed.protocol === 'https:' ||
-            parsed.protocol === 'mailto:'
-        ) {
-            return trimmed;
-        }
-        return null;
-    } catch {
-        return null;
-    }
 }

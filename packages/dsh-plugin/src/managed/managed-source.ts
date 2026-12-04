@@ -1,16 +1,22 @@
+/**
+ * 托管快照固定源（Git HEAD / SVN 远端固定 revision）：
+ * 全链路透传 `AbortSignal`，支持节点停机或快照超时即时中止 SVN/Git 子进程。
+ */
+
 import { createHash } from 'node:crypto';
+import { runProcess, runProcessBuffer } from '../host/runtime/shell.js';
 import {
     GitHeadCandidateSource,
     SvnBaseCandidateSource,
     type SharedCandidateSource,
-} from '../host/shared-facts.js';
-import { runProcess, runProcessBuffer } from '../host/shell.js';
+} from '../host/store/shared-facts.js';
 
 export class SvnRevisionSource extends SvnBaseCandidateSource {
     constructor(
         private readonly cwd: string,
         private readonly url: string,
         private readonly revision: string,
+        private readonly signal?: AbortSignal,
     ) {
         super(cwd);
     }
@@ -36,10 +42,17 @@ export class SvnRevisionSource extends SvnBaseCandidateSource {
                 '--',
                 url,
             ],
-            { cwd: this.cwd, timeoutMs: 180000, maxBytes: 16 * 1024 * 1024, killTreeOnExit: true },
+            {
+                cwd: this.cwd,
+                timeoutMs: 180000,
+                maxBytes: 16 * 1024 * 1024,
+                killTreeOnExit: true,
+                ...(this.signal ? { signal: this.signal } : {}),
+            },
         );
-        if (result.processTreeStopped === false)
+        if (result.processTreeStopped === false) {
             throw new Error(`读取 SVN 固定版本进程树未确认停止：${relative}`);
+        }
         if (result.code === 0) return result.stdout;
         if (/E160013|W160013|E200009/.test(result.stderr)) return null;
         throw new Error(`读取 SVN 固定版本失败：${result.stderr.trim()}`);
@@ -55,10 +68,12 @@ export class SvnRevisionSource extends SvnBaseCandidateSource {
                 timeoutMs: 180_000,
                 maxBytes: 16 * 1024 * 1024,
                 killTreeOnExit: true,
+                ...(this.signal ? { signal: this.signal } : {}),
             },
         );
-        if (result.processTreeStopped === false)
+        if (result.processTreeStopped === false) {
             throw new Error(`读取 SVN 固定版本字节进程树未确认停止：${relative}`);
+        }
         if (result.timedOut) throw new Error(`读取 SVN 固定版本字节超时：${relative}`);
         if (result.overflowed) throw new Error(`SVN 文件超过大小限制：${relative}`);
         if (result.error) throw new Error(result.error);
@@ -73,7 +88,7 @@ export class SvnRevisionSource extends SvnBaseCandidateSource {
             ...new Set(
                 (listing ?? '').split(/\r?\n/).flatMap((line) => {
                     const match = /^(\d{4}-\d{2}\/[^/]+)\/review\.md$/.exec(line.trim());
-                    return match ? [match[1]!] : [];
+                    return match?.[1] ? [match[1]] : [];
                 }),
             ),
         ];
@@ -130,7 +145,9 @@ export class SvnRevisionSource extends SvnBaseCandidateSource {
 export async function managedSource(
     root: string,
     type: 'git' | 'svn',
+    signal?: AbortSignal,
 ): Promise<{ source: SharedCandidateSource; identity: string }> {
+    signal?.throwIfAborted();
     let source: SharedCandidateSource;
     if (type === 'git') {
         const pinned = await GitHeadCandidateSource.create(root);
@@ -143,19 +160,22 @@ export async function managedSource(
                 timeoutMs: 180000,
                 maxBytes: 16 * 1024 * 1024,
                 killTreeOnExit: true,
+                ...(signal ? { signal } : {}),
             });
         const location = await run(['info', '--show-item', 'url', '.']);
-        if (location.code !== 0 || location.processTreeStopped === false)
+        if (location.code !== 0 || location.processTreeStopped === false) {
             throw new Error('无法读取 SVN 工作副本地址');
+        }
         const url = location.stdout.trim();
         const revision = await run(['info', '--show-item', 'revision', `${url}@HEAD`]);
         if (
             revision.code !== 0 ||
             revision.processTreeStopped === false ||
             !/^\d+$/.test(revision.stdout.trim())
-        )
+        ) {
             throw new Error('无法固定 SVN 远端版本');
-        source = new SvnRevisionSource(root, url, revision.stdout.trim());
+        }
+        source = new SvnRevisionSource(root, url, revision.stdout.trim(), signal);
     }
     const status = await runProcess(
         type,
@@ -169,10 +189,17 @@ export async function managedSource(
                   '.ai-review',
               ]
             : ['status', '--xml', '.ai-review'],
-        { cwd: root, timeoutMs: 180000, maxBytes: 16 * 1024 * 1024, killTreeOnExit: true },
+        {
+            cwd: root,
+            timeoutMs: 180000,
+            maxBytes: 16 * 1024 * 1024,
+            killTreeOnExit: true,
+            ...(signal ? { signal } : {}),
+        },
     );
-    if (status.code !== 0 || status.processTreeStopped === false)
+    if (status.code !== 0 || status.processTreeStopped === false) {
         throw new Error('无法核验评审工作副本状态');
+    }
     const identity = `${await source.snapshotId()}:${createHash('sha256').update(status.stdout).digest('hex')}`;
     return { source, identity };
 }

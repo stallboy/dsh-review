@@ -9,7 +9,9 @@ const client = new QueryClient({
     defaultOptions: { queries: { retry: false, refetchOnWindowFocus: true } },
 });
 const basePath = new URL(document.baseURI).pathname.replace(/\/$/, '');
-createRoot(document.getElementById('root')!).render(
+const rootEl = document.getElementById('root');
+if (!rootEl) throw new Error('Missing #root element');
+createRoot(rootEl).render(
     <React.StrictMode>
         <QueryClientProvider client={client}>
             <BrowserRouter basename={basePath || '/'}>

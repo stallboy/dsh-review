@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import {
     buildLineCommentAnchor,
     commentStatusLabel,
@@ -6,8 +7,9 @@ import {
     removedFileInlineComments,
     type ReviewComment,
 } from '@dsh-review/protocol';
-import s from './App.module.css';
 import { parseDiff } from './diff-parser.js';
+import commonStyles from './styles/Common.module.css';
+import s from './styles/Diff.module.css';
 
 export interface Anchor {
     file: string;
@@ -33,14 +35,25 @@ export function Diff({
     comments?: readonly ReviewComment[];
     optionId?: string;
 }) {
-    const files = parseDiff(text);
-    if (!files.length) return <pre className={s.logs}>{text || '当前没有可显示的文本差异。'}</pre>;
-    const ids = files.map((file, index) => `${index}/${file.name}`);
-    const removedFileComments = removedFileInlineComments(
-        files.map((file) => file.raw),
-        comments,
-        optionId,
+    const files = useMemo(() => parseDiff(text), [text]);
+    const ids = useMemo(() => files.map((file, index) => `${index}/${file.name}`), [files]);
+    const removedFileComments = useMemo(
+        () =>
+            removedFileInlineComments(
+                files.map((file) => file.raw),
+                comments,
+                optionId,
+            ),
+        [files, comments, optionId],
     );
+    const partitions = useMemo(
+        () => files.map((file) => partitionFileInlineComments(file.raw, comments, optionId)),
+        [files, comments, optionId],
+    );
+
+    if (!files.length) {
+        return <pre className={commonStyles.logs}>{text || '当前没有可显示的文本差异。'}</pre>;
+    }
 
     const jumpToFile = (index: number, id: string) => {
         if (collapsedFiles.includes(id)) {
@@ -74,15 +87,18 @@ export function Diff({
             </div>
             {files.length > 1 && (
                 <nav className={s.diffFileTree} aria-label="差异文件列表">
-                    {files.map((file, index) => (
-                        <button
-                            key={ids[index]!}
-                            type="button"
-                            onClick={() => jumpToFile(index, ids[index]!)}
-                        >
-                            {file.name}
-                        </button>
-                    ))}
+                    {files.map((file, index) => {
+                        const fileId = ids[index] ?? `${index}/${file.name}`;
+                        return (
+                            <button
+                                key={fileId}
+                                type="button"
+                                onClick={() => jumpToFile(index, fileId)}
+                            >
+                                {file.name}
+                            </button>
+                        );
+                    })}
                 </nav>
             )}
             {removedFileComments.length > 0 && (
@@ -103,9 +119,10 @@ export function Diff({
                 </div>
             )}
             {files.map((file, index) => {
-                const id = ids[index]!;
+                const id = ids[index] ?? `${index}/${file.name}`;
                 const open = !collapsedFiles.includes(id);
-                const partition = partitionFileInlineComments(file.raw, comments, optionId);
+                const partition =
+                    partitions[index] ?? partitionFileInlineComments(file.raw, comments, optionId);
 
                 return (
                     <details
@@ -124,7 +141,7 @@ export function Diff({
                     >
                         <summary>
                             <span>{file.name}</span>
-                            <span className={s.diffStat}>
+                            <span className={commonStyles.diffStat}>
                                 +{file.lines.filter((line) => line.kind === 'added').length}
                                 <em>
                                     −{file.lines.filter((line) => line.kind === 'removed').length}
@@ -170,14 +187,21 @@ export function Diff({
                                             line.left,
                                             line.right,
                                         );
+                                        const rowClass =
+                                            line.kind === 'added'
+                                                ? s.added
+                                                : line.kind === 'removed'
+                                                  ? s.removed
+                                                  : undefined;
                                         const row = (
-                                            <tr key={lineIndex} className={s[line.kind]}>
+                                            <tr key={lineIndex} className={rowClass}>
                                                 {(['LEFT', 'RIGHT'] as const).map((side) => {
                                                     const number =
                                                         side === 'LEFT' ? line.left : line.right;
                                                     return (
                                                         <td colSpan={2} key={side}>
                                                             <button
+                                                                type="button"
                                                                 disabled={
                                                                     number === undefined ||
                                                                     (side === 'LEFT' && !allowLeft)

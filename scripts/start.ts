@@ -44,7 +44,7 @@ async function main(): Promise<void> {
     let locked = true;
     try {
         const config = await readJson<DeploymentConfig>(path.join(target, 'deployment.json'));
-        if (!config || config.schemaVersion !== 1 || !['central', 'node'].includes(config.role))
+        if (config?.schemaVersion !== 1 || !['central', 'node'].includes(config.role))
             throw new Error('尚未找到有效部署，请先执行 deploy 脚本');
         if (values.role && values.role !== config.role) throw new Error('指定角色与部署配置不一致');
         await assertStopped(target);
@@ -89,7 +89,9 @@ async function main(): Promise<void> {
             child.once('error', reject);
             child.once('exit', (code, signal) => resolve(code ?? (signal === 'SIGINT' ? 130 : 1)));
         });
-        finished.catch(() => {});
+        finished.catch(() => {
+            // 子进程启动失败由下方 spawn 异常处理路径统一接管
+        });
         try {
             if (!child.pid) {
                 await finished;

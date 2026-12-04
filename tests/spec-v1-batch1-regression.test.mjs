@@ -8,18 +8,18 @@ import {
     parseAuditMarkdown,
     serializeAuditMarkdown,
     upsertAuditVerificationBlock,
-} from '../packages/dsh-plugin/dist/host/audit-archive.js';
-import { parseReviewMarkdown } from '../packages/dsh-plugin/dist/host/frontmatter.js';
-import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/invariants.js';
-import { JobManager } from '../packages/dsh-plugin/dist/host/jobs.js';
+} from '../packages/dsh-plugin/dist/host/store/audit-archive.js';
+import { parseReviewMarkdown } from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
+import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/domain/invariants.js';
+import { JobManager } from '../packages/dsh-plugin/dist/host/runtime/jobs.js';
 import {
     anchorFromPatch,
     isAiReviewPath,
     isRepoRelativePath,
     parsePatch,
-} from '../packages/dsh-plugin/dist/host/patch.js';
-import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/shared-facts.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
+} from '../packages/dsh-plugin/dist/host/domain/patch.js';
+import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { reviewFixture, writeCandidate } from './fixtures/contract.mjs';
 
 test('Batch 1: parsePatch 按 hunk 行数追踪多文件纯 Unified Diff，禁止将第二个文件藏入第一个 hunk', () => {

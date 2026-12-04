@@ -5,19 +5,19 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { ReviewApi } from '../packages/dsh-plugin/dist/host/api.js';
-import { registerAuditStageTools } from '../packages/dsh-plugin/dist/host/audit-stage-tools.js';
+import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
+import { registerAuditStageTools } from '../packages/dsh-plugin/dist/host/audit/stage-tools.js';
 import {
     executeAuditCli,
     normalizeExecutorName,
     probeStageExecutors,
-} from '../packages/dsh-plugin/dist/host/audit-stage-runner.js';
+} from '../packages/dsh-plugin/dist/host/audit/stage-runner.js';
 import { fullPatch, taskData } from './fixtures/proposal-patch.mjs';
-import { parseReviewMarkdown } from '../packages/dsh-plugin/dist/host/frontmatter.js';
-import { compatibleAuditBase } from '../packages/dsh-plugin/dist/host/audit-stage-artifacts.js';
-import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs.js';
-import { ReviewStore } from '../packages/dsh-plugin/dist/host/store.js';
-import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/settings.js';
+import { parseReviewMarkdown } from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
+import { compatibleAuditBase } from '../packages/dsh-plugin/dist/host/audit/stage-artifacts.js';
+import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs/index.js';
+import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
+import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
 
 const sourcePath = 'src/retry.cjs';
@@ -67,7 +67,7 @@ async function retryFixture(t) {
     return root;
 }
 
-async function fakeStageExecutor({ stage, runner, cwd, artifactDir, prompt }) {
+async function fakeStageExecutor({ stage, runner, artifactDir, prompt }) {
     if (stage === 'scan') {
         return {
             ok: true,
@@ -284,7 +284,7 @@ async function runRetryAudit(t, tamper, twoOptions = false) {
                     findingId: 'retry-job',
                     title: '后台重试重复写入',
                     priority: 'P2',
-                    kind: 'A',
+                    kind: 'repair',
                     repairPlan: '检查已存在记录再写入',
                 },
                 {
@@ -292,7 +292,7 @@ async function runRetryAudit(t, tamper, twoOptions = false) {
                     findingId: 'needs-decision',
                     title: '数据语义需要人工决定',
                     priority: 'P0',
-                    kind: 'B',
+                    kind: 'confirm',
                     repairPlan: '明确同 ID 不同载荷规则',
                 },
             ],
@@ -376,7 +376,8 @@ test('阶段业务基线允许仅评审元数据推进，拒绝业务文件推�
 });
 
 test('执行器提前退出、取消或超时时，输入管道错误不会终止宿主', () => {
-    const shell = new URL('../packages/dsh-plugin/dist/host/shell.js', import.meta.url).href;
+    const shell = new URL('../packages/dsh-plugin/dist/host/runtime/shell.js', import.meta.url)
+        .href;
     const script = [
         'import { runProcess } from ' + JSON.stringify(shell),
         "const options = { cwd: process.cwd(), input: 'x'.repeat(1024 * 1024) };",
@@ -484,7 +485,9 @@ test('AC-AUDIT-03：外部执行器名称归一化、可用性探测与优雅降
 });
 
 test('AC-AUDIT-04：verify 阶段严格拒绝越权字段并仅传递白名单定位事实', async (t) => {
-    const { AuditStageSession } = await import('../packages/dsh-plugin/dist/host/audit-stages.js');
+    const { AuditStageSession } = await import(
+        '../packages/dsh-plugin/dist/host/audit/stage-session.js'
+    );
     const root = await createGitFixture(t);
     const baseRevision = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
     let capturedVerifyPrompt = '';

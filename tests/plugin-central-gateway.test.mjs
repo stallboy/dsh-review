@@ -58,7 +58,7 @@ test('同源网关固定目标、改写base、隔离浏览器Cookie且禁止节�
         headers: { cookie: 'dsh_secret=private', authorization: 'Bearer dsh-secret' },
     });
     assert.match(await document.text(), /<base href="\/dsh-code-review\/central\/">/);
-    let cookie = document.headers.get('set-cookie').split(';')[0];
+    const cookie = document.headers.get('set-cookie').split(';')[0];
     await fetch(`${local}/dsh-code-review/central/api/v1/auth/login`, {
         method: 'POST',
         headers: { cookie },
