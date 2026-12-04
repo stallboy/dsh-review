@@ -192,7 +192,7 @@ export async function detectSvnSneakyCommit(params: {
             if (sneaky) {
                 return {
                     ok: false,
-                    detail: `${phaseLabel}期间 SVN 远端从 r${preSvnRemoteProbe} 推进至 r${postRemote} 且检测到目标/删除路径违例提交，已保留现场`,
+                    detail: `${phaseLabel}期间 SVN 远端从 r${preSvnRemoteProbe} 推进至 r${postRemote} 且检测到目标/删除路径偷跑提交，已保留现场`,
                 };
             }
         }

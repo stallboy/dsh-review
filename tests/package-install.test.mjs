@@ -73,9 +73,9 @@ describe('独立包离线安装验证', { concurrency: testConcurrency(2) }, () 
         git('add', 'README.md', '.ai-review/reviewers.yml');
         git('-c', 'user.name=offline', '-c', 'user.email=offline@example.com', 'commit', '-qm', 'baseline');
         const host = './node_modules/dsh-code-review/dist/host/';
-        const { ReviewApi } = await import(host + 'api.js');
-        const { DEFAULT_SETTINGS } = await import(host + 'settings.js');
-        const { GitHeadCandidateSource } = await import(host + 'shared-facts.js');
+        const { ReviewApi } = await import(host + 'api/api.js');
+        const { DEFAULT_SETTINGS } = await import(host + 'runtime/settings.js');
+        const { GitHeadCandidateSource } = await import(host + 'store/shared-facts.js');
         const preview = await previewAuditPrompt({
             store: new ReviewStore(repo),
             vcs: createVcs('git', repo),
