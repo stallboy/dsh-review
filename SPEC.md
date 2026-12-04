@@ -1219,10 +1219,11 @@ Host 必须在每次启动及阶段派发时，将本章及 §0–§4 中全部�
 ### 9.12 节点审查流程自检
 
 - 中央接收已登录且通过 CSRF 校验的 `POST /api/v1/test`（`{projectId, idempotencyKey}`），返回 `202 {command}`；仅向声明 `auditSelfTest` 能力的节点派发，沿用幂等、互斥、取消与日志机制，运行预算 5 分钟。自检结果使用独立终态枚举 `SUCCEEDED | ABORTED`（不混入 `ApprovalOutcome` / `AiFixOutcome`）。
-- 节点在新建临时目录中按现行审查「软引导 + Host 强还原」策略与阶段通道启动主代理，放置未预注入提示词的随机大文件样本：
-  - **多执行器优先 + 本 Harness 子代理兜底**：按 §5.4 / §6.4 配置的 `stageExecutors` 依次尝试调用外部专业执行器（如 Codex、Claude Code）的完整 Harness Loop 并如实记录每个执行器的结果（通过 / 不可用 / 降级原因）；**同时**验证本 Harness 独立子代理的完整 Harness Loop。外部执行器不可用或未配置时不作为硬阻断，只要本 Harness 独立子代理链路完整通过即满足可用性底线。
+- 节点在新建临时目录中放置未预注入提示词的随机大文件样本，并**必须通过与正常审查同源的真实总调度主代理**（禁止绕过总调度的直调假闭环）驱动精简闭环 `queryAuditHistory → scan → verify → publishAuditArtifacts`：
+  - **总调度接入方式与生产形态一致**：桌面宿主环境（提供 `createAuditSession` 与 `auditSessionTools`）通过临时无业务租约绑定的生产 `AuditStageSession` 启动真实 DSH 总调度主会话并调用原生阶段工具，结束后确认会话停止并解绑；CLI / 无头节点环境通过 `runAgent` 与生产回环阶段通道（`openProductionAuditStageChannel`）启动总调度主代理；两者均不可用时直接返回 `ABORTED`。
+  - **由总调度统一编排外部执行器与本 Harness 独立子代理**：不再在总调度之外设置独立硬编码外部探测循环；Host 在总调度提示词中明确本次自检目的、样本文件、当前可用外部执行器（如 Codex、Claude Code）与 `dsh-subagent` 要求，由总调度自主安排调用各可用外部执行器读取预设末行令牌验证畅通，并必经 `dsh-subagent` 完成新建独立子会话核验与发布总结。Host 在 `AuditStageSession` 层确定性观测每次 `runAuditStage` 调用结果并如实汇总 `executors[]`（通过 / 不可用 / 降级原因 / 未调度）；外部执行器不可用或失败不阻断整体通过，只要总调度经 `dsh-subagent` 完整通过五项必验且无后代进程树停止不明即满足可用性底线。
   - **必验项目**：① 真实工具读取未预注入的大文件末尾随机内容（仅回显提示词内容或 mock `readFile` 不算通过）；② 成功向临时目录 `.ai-review/` 写入并读回；③ 模拟临时取证文件清理与非 `.ai-review/` 零残留核验；④ 通过发布工具写入并读回合法的 `schema_version: 1` 模拟问题 `review.md` 与 `audit.md` 索引；⑤ 清理临时目录。
-- 自检不产生业务审查租约、仓库提交或远端交付。全部必验项目通过（且外部执行器状态如实报告）返回 `SUCCEEDED`；否则返回 `ABORTED` 并附失败阶段与诊断。
+- 自检不产生业务审查租约、仓库提交或远端交付。全部必验项目通过（且本 Harness 独立子代理经真实调用完成核验、外部执行器状态如实报告）返回 `SUCCEEDED`；否则返回 `ABORTED` 并附失败阶段与诊断。
 
 ### 9.13 中央与插件托管验收标识
 
@@ -1322,7 +1323,7 @@ node scripts/run-tests.ts
 | `AC-RETRY-01` | 非撞车返回 `COMMIT_FAILED`，真实撞车耗尽返回 `MAX_RETRIES_EXCEEDED`，重试前还原，受理后新重复返回 `DUPLICATE_CANDIDATE`，`sync` 与事务互斥。 |
 | `AC-SCHEDULE-01` | 会话/headless/定时审查均有可追踪任务或持久租约；取消/超时不自动释放持久租约；节点重启将原 `active` 持久租约降级为 `releasable` 并继续阻塞，仅确认停止后 `audit-release` 或 `audit-finalize` 释放。 |
 | `AC-SETTINGS-01` | 节点本地执行配置（节点默认值与按工作副本覆盖）的默认值、归一化、`shadowGitRoot`、`stageExecutors`、`dshCommand`/`externalCommand`、`gateTimeoutMs`、`syncBeforeApprove` 与 `autoFixOnFailure` 仅限合并冲突生效均覆盖，且修改后同步更新 `executionConfigHash`。 |
-| `AC-SELF-TEST-01` | `POST /api/v1/test` 验证大文件未预注入读取、`.ai-review/` 写入、临时文件还原与 `schema_version: 1` 模拟读写；外部执行器可用时测通、不可用时降级本 Harness 独立子代理通过并如实报告状态。 |
+| `AC-SELF-TEST-01` | `POST /api/v1/test` 必须经由真实生产总调度主代理（桌面原生会话工具或无头回环通道，禁止直调假闭环）统一编排外部执行器与本 Harness 独立子代理，验证大文件未预注入读取、`.ai-review/` 写入、临时文件还原与 `schema_version: 1` 模拟读写；外部执行器可用时测通、不可用或失败时降级本 Harness 独立子代理通过并由 Host 确定性如实报告状态。 |
 
 ### 10.3 七项设计一致性追踪
 

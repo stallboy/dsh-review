@@ -22,6 +22,7 @@ import {
     STAGE_MAX_TIMEOUT_MS,
     VERIFY_BATCH_LIMIT,
     type AuditStageClock,
+    type AuditStageObservation,
     type AuditStageSessionOptions,
     type PersistedAuditStageState,
     type VerifiedArtifact,
@@ -33,6 +34,7 @@ export {
     STAGE_MAX_TIMEOUT_MS,
     VERIFY_BATCH_LIMIT,
     type AuditStageClock,
+    type AuditStageObservation,
     type AuditStageSessionOptions,
     type PersistedAuditStageState,
     type VerifiedArtifact,
@@ -189,7 +191,8 @@ export class AuditStageSession {
         }
         this.state.activeWork = `stage:${stage}`;
         try {
-            return await dispatchAuditStage({
+            await this.options.onBeforeStage?.(stage, requestedRunner);
+            const res = await dispatchAuditStage({
                 state: this.state,
                 stage,
                 requestedRunner,
@@ -197,6 +200,22 @@ export class AuditStageSession {
                 signal,
                 getHistory: () => this.getHistory(),
             });
+            if (res && typeof res === 'object' && !Array.isArray(res)) {
+                this.options.onStageResult?.({
+                    stage,
+                    requestedRunner,
+                    result: res as Record<string, unknown>,
+                });
+            }
+            return res;
+        } catch (error) {
+            if (error instanceof AuditStopUnknown || this.state.stopUnknownReason) {
+                this.options.onStopUnknown?.(
+                    this.state.stopUnknownReason ??
+                        (error instanceof Error ? error.message : String(error)),
+                );
+            }
+            throw error;
         } finally {
             if (!this.state.stopUnknownReason) {
                 this.state.activeWork = null;

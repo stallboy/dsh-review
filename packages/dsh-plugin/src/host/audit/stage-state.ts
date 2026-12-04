@@ -123,6 +123,12 @@ export const PATCH_BATCH_LIMIT: Readonly<Record<AuditMode, number>> = {
 export const WRAP_UP_THRESHOLD_MS = 25 * 60_000;
 export const PATCH_CUTOFF_MS = 8 * 60_000;
 
+export interface AuditStageObservation {
+    stage: AuditStage;
+    requestedRunner: AuditExecutor;
+    result: Record<string, unknown>;
+}
+
 export interface AuditStageSessionOptions {
     auditId: string;
     root: string;
@@ -147,6 +153,9 @@ export interface AuditStageSessionOptions {
     onLog?: (line: string) => void;
     onSeal?: (manifest: StageSeal, issueIds: string[]) => Promise<void>;
     onStageStateChange?: (active: boolean) => Promise<void>;
+    onBeforeStage?: (stage: AuditStage, requestedRunner: AuditExecutor) => Promise<void> | void;
+    onStageResult?: (observation: AuditStageObservation) => void;
+    onStopUnknown?: (reason: string) => void;
 }
 
 export interface PreparedPatchSpec {

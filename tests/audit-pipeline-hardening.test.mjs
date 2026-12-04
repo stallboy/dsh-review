@@ -1211,12 +1211,45 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
     test('自检样本与 dsh-subagent 状态：末行使用硬编码敏感令牌，运行期核验失败标记为 degraded 而非 unavailable', async () => {
         let observedTailLine = '';
         let observedVerifyPrompt = '';
+        const bound = new Map();
         const res = await runAuditSelfTest({
             stageExecutors: [],
             dshCommand: 'nonexistent-dsh-bin-xyz',
             hasHostSubagent: () => true,
             signal: new AbortController().signal,
             log() {},
+            auditSession: {
+                auditSessionTools: true,
+                bindStageSession: (sid, _aid, session) => bound.set(sid, session),
+                unbindStageSession: (sid) => bound.delete(sid),
+                async createAuditSession({ cwd, signal, onCreated }) {
+                    const sid = 'selftest-hardening-session';
+                    await onCreated?.(sid);
+                    const session = bound.get(sid);
+                    const lines = (await readFile(path.join(cwd, 'large-sample.txt'), 'utf8'))
+                        .trimEnd()
+                        .split('\n');
+                    await session.queryHistory();
+                    const scan = await session.runStage(
+                        'scan',
+                        'dsh-subagent',
+                        { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
+                        signal,
+                    );
+                    await session.runStage(
+                        'verify',
+                        'dsh-subagent',
+                        {
+                            subjectId: scan.leads[0].leadId,
+                            scenario: 'self_test_tail_token',
+                            navigation: { path: 'large-sample.txt', line: lines.length },
+                            expectationIndexes: [0, 1, 2],
+                        },
+                        signal,
+                    );
+                    return { sessionId: sid };
+                },
+            },
             executor: async ({ stage, cwd, prompt }) => {
                 const lines = (await readFile(path.join(cwd, 'large-sample.txt'), 'utf8'))
                     .trimEnd()

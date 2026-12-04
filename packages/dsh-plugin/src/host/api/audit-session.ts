@@ -54,9 +54,11 @@ export function runAuditStageForSession(
 ): Promise<unknown> {
     const bound = host.auditCoordinator.getStageSession(sessionId);
     if (!bound) throw new Error('审查会话未绑定活跃阶段租约');
-    const lease = host.leaseLookup(bound.auditId);
-    if (lease?.state !== 'active' || lease.sessionId !== sessionId) {
-        throw new Error('审查租约已失效，禁止继续执行阶段任务');
+    if (!bound.ephemeral) {
+        const lease = host.leaseLookup(bound.auditId);
+        if (lease?.state !== 'active' || lease.sessionId !== sessionId) {
+            throw new Error('审查租约已失效，禁止继续执行阶段任务');
+        }
     }
     return bound.session.runStage(stage, runner, task, signal);
 }
@@ -69,9 +71,11 @@ export function publishAuditStagesForSession(
 ): Promise<unknown> {
     const bound = host.auditCoordinator.getStageSession(sessionId);
     if (!bound) throw new Error('审查会话未绑定活跃阶段租约');
-    const lease = host.leaseLookup(bound.auditId);
-    if (lease?.state !== 'active' || lease.sessionId !== sessionId) {
-        throw new Error('审查租约已失效，禁止发布审查产物');
+    if (!bound.ephemeral) {
+        const lease = host.leaseLookup(bound.auditId);
+        if (lease?.state !== 'active' || lease.sessionId !== sessionId) {
+            throw new Error('审查租约已失效，禁止发布审查产物');
+        }
     }
     return bound.session.publish(publication, signal);
 }
@@ -83,9 +87,11 @@ export function queryAuditHistoryForSession(
 ): Promise<unknown> {
     const bound = host.auditCoordinator.getStageSession(sessionId);
     if (!bound) throw new Error('审查会话未绑定活跃阶段租约');
-    const lease = host.leaseLookup(bound.auditId);
-    if (!lease || lease.state === 'released' || lease.sessionId !== sessionId) {
-        throw new Error('审查租约已释放，无法查询历史');
+    if (!bound.ephemeral) {
+        const lease = host.leaseLookup(bound.auditId);
+        if (!lease || lease.state === 'released' || lease.sessionId !== sessionId) {
+            throw new Error('审查租约已释放，无法查询历史');
+        }
     }
     return bound.session.queryHistory(query);
 }

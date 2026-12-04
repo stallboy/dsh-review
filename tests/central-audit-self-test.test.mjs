@@ -3,14 +3,39 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { runAuditSelfTest } from '../packages/dsh-plugin/dist/host/audit/self-test.js';
 import { openAuditStageChannel } from '../packages/dsh-plugin/dist/host/audit/stage-channel.js';
 import { AuditStopUnknown } from '../packages/dsh-plugin/dist/host/audit/stage-runner.js';
-import { runAuditSelfTest } from '../packages/dsh-plugin/dist/host/audit/self-test.js';
+import { registerAuditStageTools } from '../packages/dsh-plugin/dist/host/audit/stage-tools.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedNode } from '../packages/dsh-plugin/dist/managed/managed-node.js';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';
 import { bindProject, registerNode, setupCentral } from './central-helpers.mjs';
 import { createGitFixture, runCommand } from './helpers.mjs';
+
+function createDesktopOrchestratorBridge(driveSession) {
+    const bound = new Map();
+    return {
+        auditSessionTools: true,
+        bindStageSession: (sid, _aid, session) => bound.set(sid, session),
+        unbindStageSession: (sid) => bound.delete(sid),
+        async createAuditSession(input) {
+            const sid = `selftest-desktop-${Math.random().toString(16).slice(2, 10)}`;
+            await input.onCreated?.(sid);
+            const session = bound.get(sid);
+            assert.ok(session, 'onCreated 后必须已绑定临时 AuditStageSession');
+            await driveSession({ ...input, sessionId: sid, session });
+            return { sessionId: sid };
+        },
+        async withAuditSessionIdle(_sid, _reqId, _signal, finalize) {
+            await finalize?.(new AbortController().signal);
+            return true;
+        },
+        async stopAuditSession() {
+            return true;
+        },
+    };
+}
 
 test('自检到达五分钟预算时返回超时', async (t) => {
     t.mock.method(AbortSignal, 'timeout', (delay) => {
@@ -57,7 +82,7 @@ test('中央 /api/v1/test 受登录和 CSRF 保护，拒绝旧节点和自带参
     );
 });
 
-test('中央自检通过 /api/v1/test 验证多执行器降级与本 Harness 子代理五项必验并清理临时目录', {
+test('中央自检通过 /api/v1/test 走桌面总调度会话与原生阶段工具，验证多执行器降级与五项必验并清理临时目录', {
     timeout: 60_000,
 }, async (t) => {
     const { app, headers } = await setupCentral(t);
@@ -70,10 +95,34 @@ test('中央自检通过 /api/v1/test 验证多执行器降级与本 Harness 子
     const directory = await mkdtemp(path.join(os.tmpdir(), 'node-self-test-journal-'));
     const journal = new ManagedJournal(path.join(directory, 'journal.sqlite'));
     const calls = [];
+    const registeredTools = new Map();
     let observedTempDir = '';
+    let idleWaitCount = 0;
     let mode = 'all-pass';
 
-    const operations = new ManagedOperations({
+    let operations;
+    const unregisterTools = registerAuditStageTools(
+        {
+            register(def) {
+                registeredTools.set(def.name, def);
+                return () => registeredTools.delete(def.name);
+            },
+        },
+        (sessionId) => operations.auditStageApi(sessionId),
+    );
+    t.after(() => unregisterTools());
+
+    const invokeTool = async (name, args, sessionId, signal) => {
+        const tool = registeredTools.get(name);
+        assert.ok(tool, `缺少已注册阶段工具：${name}`);
+        const res = await tool.execute(args, {
+            agent: { session: { id: sessionId } },
+            signal,
+        });
+        return JSON.parse(res.json);
+    };
+
+    operations = new ManagedOperations({
         dataDir: directory,
         journal,
         workspaces: [
@@ -86,6 +135,97 @@ test('中央自检通过 /api/v1/test 验证多执行器降级与本 Harness 子
             },
         ],
         auditSessions: {
+            auditSessionTools: true,
+            async createAuditSession({ cwd, title, prompt, requireWorkspace, signal, onCreated }) {
+                assert.equal(requireWorkspace, false);
+                assert.match(title, /自检/);
+                assert.notEqual(cwd, root);
+                assert.doesNotMatch(prompt, /SELFTEST-TAIL-[a-f0-9]+/);
+                assert.match(prompt, /codex/);
+                assert.match(prompt, /claude/);
+                const sid = `desktop-selftest-${calls.length}`;
+                await onCreated?.(sid);
+                assert.ok(operations.auditStageApi(sid), '自检临时会话必须可通过原生工具路由找到');
+
+                const history = await invokeTool('queryAuditHistory', {}, sid, signal);
+                assert.equal(typeof history.total, 'number');
+
+                const scanTask = {
+                    taskScope: ['.'],
+                    scenarios: ['读取 large-sample.txt 末行随机令牌'],
+                    questions: ['第 1801 行令牌是什么？'],
+                    constraints: ['单文件自检探针，仅读取末行并立即返回'],
+                };
+                await invokeTool(
+                    'runAuditStage',
+                    { stage: 'scan', runner: 'codex', task: scanTask },
+                    sid,
+                    signal,
+                );
+                await invokeTool(
+                    'runAuditStage',
+                    { stage: 'scan', runner: 'claude', task: scanTask },
+                    sid,
+                    signal,
+                );
+                const subScan = await invokeTool(
+                    'runAuditStage',
+                    { stage: 'scan', runner: 'dsh-subagent', task: scanTask },
+                    sid,
+                    signal,
+                );
+                const leadId = subScan.leads[0].leadId;
+                const verifyRes = await invokeTool(
+                    'runAuditStage',
+                    {
+                        stage: 'verify',
+                        runner: 'dsh-subagent',
+                        task: {
+                            subjectId: leadId,
+                            scenario: 'self_test_tail_token',
+                            navigation: { path: 'large-sample.txt', line: 1801 },
+                            expectationIndexes: [0, 1, 2],
+                        },
+                    },
+                    sid,
+                    signal,
+                );
+                if (verifyRes.ok && verifyRes.verdict === 'confirmed') {
+                    await invokeTool(
+                        'publishAuditArtifacts',
+                        {
+                            publication: {
+                                findings: [
+                                    {
+                                        subjectId: leadId,
+                                        findingId: 'selftest-tail-check',
+                                        title: 'core: 自检全链路验证项',
+                                        module: 'core',
+                                        auditType: 'bugfix',
+                                        priority: 'P3',
+                                        kind: 'confirm',
+                                        repairPlan: '自检确认链路闭环（不产生业务提交）',
+                                    },
+                                ],
+                                coverage: ['codex/claude/dsh-subagent 自检完成'],
+                                requirements: ['REQ-1', 'REQ-2', 'REQ-3'],
+                                history: [],
+                            },
+                        },
+                        sid,
+                        signal,
+                    );
+                }
+                return { sessionId: sid };
+            },
+            async withAuditSessionIdle(_sid, _reqId, _signal, finalize) {
+                idleWaitCount += 1;
+                await finalize?.(new AbortController().signal);
+                return true;
+            },
+            async stopAuditSession() {
+                return true;
+            },
             async auditStageExecutor({ stage, runner, cwd, prompt, signal }) {
                 signal.throwIfAborted();
                 observedTempDir = cwd;
@@ -143,7 +283,6 @@ test('中央自检通过 /api/v1/test 验证多执行器降级与本 Harness 子
                     };
                 }
 
-                // 模拟子代理写入 .ai-review/ 探针以及项目内/临时目录取证文件，由生产 AuditStageSession.cleanupAfterSubStage() 强还原
                 if (runner === 'dsh-subagent') {
                     await writeFile(
                         path.join(cwd, '.ai-review', 'self-test-probe.txt'),
@@ -245,6 +384,7 @@ test('中央自检通过 /api/v1/test 验证多执行器降级与本 Harness 子
 
     const full = await run('all-pass');
     assert.equal(full.status, 'SUCCEEDED', JSON.stringify(full));
+    assert.equal(idleWaitCount, 1);
     assert.deepEqual(full.checks, {
         largeFileTailRead: true,
         aiReviewWriteReadback: true,
@@ -258,12 +398,17 @@ test('中央自检通过 /api/v1/test 验证多执行器降级与本 Harness 子
         'scan:dsh-subagent',
         'verify:dsh-subagent',
     ]);
+    assert.equal(full.executors.find((e) => e.name === 'codex')?.passed, true);
+    assert.equal(full.executors.find((e) => e.name === 'claude')?.passed, true);
+    assert.equal(full.executors.find((e) => e.name === 'dsh-subagent')?.passed, true);
 
     // 外部执行器全部不可用时，不作为硬阻断：只要 dsh-subagent 五项必验通过仍返回 SUCCEEDED 且如实记录降级
     mode = 'external-degraded';
     const degraded = await run('external-degraded');
     assert.equal(degraded.status, 'SUCCEEDED', JSON.stringify(degraded));
     assert.equal(degraded.executors.find((e) => e.name === 'codex').passed, false);
+    assert.equal(degraded.executors.find((e) => e.name === 'codex').status, 'degraded');
+    assert.equal(degraded.executors.find((e) => e.name === 'claude').passed, false);
     assert.equal(degraded.executors.find((e) => e.name === 'dsh-subagent').passed, true);
 
     // 本 Harness 子代理伪造或未读到未预注入大文件尾部令牌时，生产 AuditStageSession 证据核验失败并返回 ABORTED
@@ -274,7 +419,7 @@ test('中央自检通过 /api/v1/test 验证多执行器降级与本 Harness 子
     assert.equal(journal.hasUnsettled(), false);
 });
 
-test('R09 回归 (SPEC §9.12 / AC-SELF-TEST-01): 自检经生产总调度与 openProductionAuditStageChannel 闭环运行，通道或证据核验故障时返回 ABORTED', {
+test('R09 回归 (AC-SELF-TEST-01): 自检强制经生产总调度（无头/桌面双轨）闭环运行，故障/漏调/停止不明均返回 ABORTED', {
     timeout: 60_000,
 }, async (t) => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'dcr-r09-selftest-'));
@@ -291,7 +436,7 @@ test('R09 回归 (SPEC §9.12 / AC-SELF-TEST-01): 自检经生产总调度与 op
             "const sample = readFileSync('large-sample.txt', 'utf8').trimEnd().split('\\n');",
             'const tailLine = sample.length;',
             'const tailToken = sample.at(-1);',
-            "if (prompt.includes('本机 Host 阶段入口')) {",
+            "if (prompt.includes('本机 Host 阶段')) {",
             '  const url = /http:\\/\\/127\\.0\\.0\\.1:\\d+\\//.exec(prompt)?.[0];',
             '  const token = /Authorization: Bearer ([\\w-]+)/.exec(prompt)?.[1];',
             '  const post = async (body) => {',
@@ -301,12 +446,11 @@ test('R09 回归 (SPEC §9.12 / AC-SELF-TEST-01): 自检经生产总调度与 op
             '      body: JSON.stringify(body),',
             '    });',
             '    const json = await res.json();',
-            '    if (!res.ok) throw new Error(json.error || String(res.status));',
-            '    return json.result;',
+            '    return { ok: res.ok, status: res.status, result: json.result, error: json.error };',
             '  };',
             "  await post({ operation: 'queryAuditHistory' });",
             "  const scan = await post({ operation: 'runAuditStage', stage: 'scan', runner: 'dsh-subagent', task: { taskScope: ['.'], scenarios: [], questions: [], constraints: [] } });",
-            '  const leadId = scan.leads[0].leadId;',
+            '  const leadId = scan.result.leads[0].leadId;',
             "  await post({ operation: 'runAuditStage', stage: 'verify', runner: 'dsh-subagent', task: { subjectId: leadId, scenario: 'self_test_tail_token', navigation: { path: 'large-sample.txt', line: tailLine }, expectationIndexes: [0, 1, 2] } });",
             "  await post({ operation: 'publishAuditArtifacts', publication: { findings: [{ subjectId: leadId, findingId: 'selftest-tail-check', title: 'core: 自检总调度验证项', module: 'core', auditType: 'bugfix', priority: 'P3', kind: 'confirm', repairPlan: '自检确认闭环' }], coverage: ['全仓'], requirements: [], history: [] } });",
             "  console.log(JSON.stringify({ type: 'result', text: 'orchestrator ok' }));",
@@ -322,11 +466,12 @@ test('R09 回归 (SPEC §9.12 / AC-SELF-TEST-01): 自检经生产总调度与 op
         ].join('\n'),
         'utf8',
     );
+    const dshCommand = `"${process.execPath}" "${mockDsh}"`;
 
     const orchestratorLogs = [];
     const e2e = await runAuditSelfTest({
         stageExecutors: [],
-        dshCommand: `"${process.execPath}" "${mockDsh}"`,
+        dshCommand,
         signal: new AbortController().signal,
         log: (line) => orchestratorLogs.push(line),
     });
@@ -346,57 +491,9 @@ test('R09 回归 (SPEC §9.12 / AC-SELF-TEST-01): 自检经生产总调度与 op
     // 2) 生产阶段通道故障（publishAuditArtifacts 路由失效）时，自检必须返回 ABORTED，不再假绿
     const brokenPublish = await runAuditSelfTest({
         stageExecutors: [],
+        dshCommand,
         signal: new AbortController().signal,
         log() {},
-        executor: async ({ stage, cwd }) => {
-            const lines = (await readFile(path.join(cwd, 'large-sample.txt'), 'utf8'))
-                .trimEnd()
-                .split('\n');
-            const tailLine = lines.length;
-            const tailToken = lines.at(-1);
-            if (stage === 'scan') {
-                return {
-                    ok: true,
-                    executorUsed: 'dsh-subagent',
-                    output: {
-                        leads: [
-                            {
-                                leadId: 'selftest-tail',
-                                entry: 'large-sample.txt',
-                                path: 'large-sample.txt',
-                                line: tailLine,
-                                precondition: 'tail',
-                                expected: tailToken,
-                                impact: tailToken,
-                            },
-                        ],
-                        coverage: ['large-sample.txt'],
-                        limits: [],
-                    },
-                };
-            }
-            await writeFile(
-                path.join(cwd, '.ai-review', 'self-test-probe.txt'),
-                `${tailToken}\n`,
-                'utf8',
-            );
-            return {
-                ok: true,
-                executorUsed: 'dsh-subagent',
-                output: {
-                    verdict: 'confirmed',
-                    reason: '确认读到末行令牌',
-                    evidence: [
-                        {
-                            path: 'large-sample.txt',
-                            line: tailLine,
-                            excerpt: tailToken,
-                            reason: '末行令牌',
-                        },
-                    ],
-                },
-            };
-        },
         channelFactory: async (session) =>
             openAuditStageChannel(async (input, reqSignal) => {
                 if (input.operation === 'queryAuditHistory') return session.queryHistory();
@@ -421,6 +518,26 @@ test('R09 回归 (SPEC §9.12 / AC-SELF-TEST-01): 自检经生产总调度与 op
         stageExecutors: [],
         signal: new AbortController().signal,
         log() {},
+        auditSession: createDesktopOrchestratorBridge(async ({ session, signal }) => {
+            await session.queryHistory();
+            const scan = await session.runStage(
+                'scan',
+                'dsh-subagent',
+                { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
+                signal,
+            );
+            await session.runStage(
+                'verify',
+                'dsh-subagent',
+                {
+                    subjectId: scan.leads[0].leadId,
+                    scenario: 'self_test_tail_token',
+                    navigation: { path: 'large-sample.txt', line: 1801 },
+                    expectationIndexes: [0, 1, 2],
+                },
+                signal,
+            );
+        }),
         executor: async ({ stage, cwd }) => {
             const lines = (await readFile(path.join(cwd, 'large-sample.txt'), 'utf8'))
                 .trimEnd()
@@ -477,12 +594,60 @@ test('R09 回归 (SPEC §9.12 / AC-SELF-TEST-01): 自检经生产总调度与 op
     assert.equal(badEvidence.checks.schemaV1PublishReadback, false);
     assert.equal(badEvidence.checks.tempDirCleaned, true);
 
-    // 4) P2-1 回归：stageExecutors 含同义别名 ['claude', 'claude-code'] 时去重仅探测一次 claude
+    // 4) P2-1 回归：stageExecutors 含同义别名 ['claude', 'claude-code'] 时去重仅提示与观测一次 claude
     const dedupCalls = [];
     const dedupResult = await runAuditSelfTest({
         stageExecutors: ['claude', 'claude-code'],
         signal: new AbortController().signal,
         log() {},
+        auditSession: createDesktopOrchestratorBridge(async ({ prompt, session, signal }) => {
+            assert.doesNotMatch(prompt, /claude-code/);
+            await session.queryHistory();
+            await session.runStage(
+                'scan',
+                'claude',
+                { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
+                signal,
+            );
+            const scan = await session.runStage(
+                'scan',
+                'dsh-subagent',
+                { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
+                signal,
+            );
+            const leadId = scan.leads[0].leadId;
+            await session.runStage(
+                'verify',
+                'dsh-subagent',
+                {
+                    subjectId: leadId,
+                    scenario: 'self_test_tail_token',
+                    navigation: { path: 'large-sample.txt', line: 1801 },
+                    expectationIndexes: [0, 1, 2],
+                },
+                signal,
+            );
+            await session.publish(
+                {
+                    findings: [
+                        {
+                            subjectId: leadId,
+                            findingId: 'selftest-tail-check',
+                            title: 'core: 自检去重验证',
+                            module: 'core',
+                            auditType: 'bugfix',
+                            priority: 'P3',
+                            kind: 'confirm',
+                            repairPlan: '自检确认闭环',
+                        },
+                    ],
+                    coverage: ['claude / dsh-subagent 验证通过'],
+                    requirements: [],
+                    history: [],
+                },
+                signal,
+            );
+        }),
         executor: async ({ stage, runner, cwd }) => {
             dedupCalls.push(`${stage}:${runner}`);
             const lines = (await readFile(path.join(cwd, 'large-sample.txt'), 'utf8'))
@@ -497,7 +662,7 @@ test('R09 回归 (SPEC §9.12 / AC-SELF-TEST-01): 自检经生产总调度与 op
                     output: {
                         leads: [
                             {
-                                leadId: 'selftest-tail',
+                                leadId: `selftest-${runner}`,
                                 entry: 'large-sample.txt',
                                 path: 'large-sample.txt',
                                 line: tailLine,
@@ -536,13 +701,41 @@ test('R09 回归 (SPEC §9.12 / AC-SELF-TEST-01): 自检经生产总调度与 op
     });
     assert.equal(dedupResult.status, 'SUCCEEDED', JSON.stringify(dedupResult));
     assert.deepEqual(dedupCalls, ['scan:claude', 'scan:dsh-subagent', 'verify:dsh-subagent']);
+    assert.equal(
+        dedupResult.executors.filter((e) => e.name === 'claude').length,
+        1,
+        '同义别名去重后仅保留一条 claude 报告',
+    );
 
-    // 5) P2-2 回归：外部执行器探测遇到 AuditStopUnknown（子进程树未确认停止）时立即中止自检，不再继续启动后续执行器
+    // 5) P2-2 回归：阶段执行遇到 AuditStopUnknown（子进程树未确认停止）时立即中止自检并阻断后续执行器调用
     const stopUnknownCalls = [];
     const stopUnknownResult = await runAuditSelfTest({
         stageExecutors: ['codex', 'claude'],
         signal: new AbortController().signal,
         log() {},
+        auditSession: createDesktopOrchestratorBridge(async ({ session, signal }) => {
+            await session.queryHistory();
+            try {
+                await session.runStage(
+                    'scan',
+                    'codex',
+                    { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
+                    signal,
+                );
+            } catch {
+                // 即使总调度捕获异常后试图继续派发后续执行器，生产 AuditStageSession 与中止信号必须拦截
+            }
+            try {
+                await session.runStage(
+                    'scan',
+                    'claude',
+                    { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
+                    signal,
+                );
+            } catch {
+                // 预期被 stopUnknownReason 拦截
+            }
+        }),
         executor: async ({ runner }) => {
             stopUnknownCalls.push(runner);
             if (runner === 'codex') {
@@ -559,4 +752,121 @@ test('R09 回归 (SPEC §9.12 / AC-SELF-TEST-01): 自检经生产总调度与 op
         ['codex'],
         '遇 AuditStopUnknown 后不得在同临时目录继续探测 claude 或 dsh-subagent',
     );
+
+    // 6) 既无桌面总调度能力也无可用总调度 CLI 时，不再退化为直调假闭环，必须诚实返回 ABORTED
+    const noOrchestrator = await runAuditSelfTest({
+        stageExecutors: [],
+        dshCommand: 'nonexistent-dsh-cli-selftest-xyz',
+        signal: new AbortController().signal,
+        log() {},
+        executor: async () => {
+            throw new Error('无总调度入口时不应进入执行器');
+        },
+    });
+    assert.equal(noOrchestrator.status, 'ABORTED', JSON.stringify(noOrchestrator));
+    assert.equal(noOrchestrator.step, 'coordinator');
+    assert.match(noOrchestrator.message, /桌面审查会话|总调度 CLI/);
+
+    // 7) 总调度只调外部执行器而漏调 dsh-subagent 时必须 ABORTED；漏调某个已配置外部执行器时 Host 诚实记录 degraded
+    const skippedSubagent = await runAuditSelfTest({
+        stageExecutors: ['codex', 'claude'],
+        signal: new AbortController().signal,
+        log() {},
+        auditSession: createDesktopOrchestratorBridge(async ({ session, signal }) => {
+            await session.queryHistory();
+            const scan = await session.runStage(
+                'scan',
+                'codex',
+                { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
+                signal,
+            );
+            const leadId = scan.leads[0].leadId;
+            await session.runStage(
+                'verify',
+                'codex',
+                {
+                    subjectId: leadId,
+                    scenario: 'self_test_tail_token',
+                    navigation: { path: 'large-sample.txt', line: 1801 },
+                    expectationIndexes: [0, 1, 2],
+                },
+                signal,
+            );
+            await session.publish(
+                {
+                    findings: [
+                        {
+                            subjectId: leadId,
+                            findingId: 'selftest-tail-check',
+                            title: 'core: 漏调子代理测试',
+                            module: 'core',
+                            auditType: 'bugfix',
+                            priority: 'P3',
+                            kind: 'confirm',
+                            repairPlan: '自检',
+                        },
+                    ],
+                    coverage: ['仅调 codex'],
+                    requirements: [],
+                    history: [],
+                },
+                signal,
+            );
+        }),
+        executor: async ({ stage, runner, cwd }) => {
+            const lines = (await readFile(path.join(cwd, 'large-sample.txt'), 'utf8'))
+                .trimEnd()
+                .split('\n');
+            const tailLine = lines.length;
+            const tailToken = lines.at(-1);
+            if (stage === 'scan') {
+                return {
+                    ok: true,
+                    executorUsed: runner,
+                    output: {
+                        leads: [
+                            {
+                                leadId: 'selftest-codex',
+                                entry: 'large-sample.txt',
+                                path: 'large-sample.txt',
+                                line: tailLine,
+                                precondition: 'tail',
+                                expected: tailToken,
+                                impact: tailToken,
+                            },
+                        ],
+                        coverage: ['large-sample.txt'],
+                        limits: [],
+                    },
+                };
+            }
+            await writeFile(
+                path.join(cwd, '.ai-review', 'self-test-probe.txt'),
+                `${tailToken}\n`,
+                'utf8',
+            );
+            return {
+                ok: true,
+                executorUsed: runner,
+                output: {
+                    verdict: 'confirmed',
+                    reason: 'codex 核验通过',
+                    evidence: [
+                        {
+                            path: 'large-sample.txt',
+                            line: tailLine,
+                            excerpt: tailToken,
+                            reason: '末行令牌',
+                        },
+                    ],
+                },
+            };
+        },
+    });
+    assert.equal(skippedSubagent.status, 'ABORTED', JSON.stringify(skippedSubagent));
+    assert.equal(skippedSubagent.step, 'largeFileTailRead');
+    assert.equal(skippedSubagent.executors.find((e) => e.name === 'codex')?.passed, true);
+    assert.equal(skippedSubagent.executors.find((e) => e.name === 'claude')?.tested, false);
+    assert.equal(skippedSubagent.executors.find((e) => e.name === 'claude')?.status, 'degraded');
+    assert.equal(skippedSubagent.executors.find((e) => e.name === 'dsh-subagent')?.passed, false);
 });

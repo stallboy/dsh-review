@@ -8,6 +8,8 @@ import type { AuditStageSession } from './stage-session.js';
 export interface BoundStageSession {
     auditId: string;
     session: AuditStageSession;
+    /** 临时无业务租约会话（用于节点流程自检），跳过 auditLifecycle 业务租约门禁。 */
+    ephemeral?: boolean;
 }
 
 export class DesktopAuditSessionCoordinator {
@@ -16,8 +18,17 @@ export class DesktopAuditSessionCoordinator {
     private readonly stoppingAudits = new Set<string>();
     private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
 
-    bindStageSession(sessionId: string, auditId: string, session: AuditStageSession): void {
-        this.stageSessions.set(sessionId, { auditId, session });
+    bindStageSession(
+        sessionId: string,
+        auditId: string,
+        session: AuditStageSession,
+        options?: { ephemeral?: boolean },
+    ): void {
+        this.stageSessions.set(sessionId, {
+            auditId,
+            session,
+            ...(options?.ephemeral ? { ephemeral: true } : {}),
+        });
     }
 
     getStageSession(sessionId: string): BoundStageSession | undefined {

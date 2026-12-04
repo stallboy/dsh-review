@@ -1,26 +1,27 @@
 /**
  * 节点审查流程自检（AC-SELF-TEST-01 / AC-HARNESS-READ）：
- * 拆分原 690 行 `runAuditSelfTest` 为高内聚阶段函数：
- * - `probeExternalExecutors`：外部专业执行器探测（失败不阻断，但进程树未确认停止立即中止）；
- * - `runRealOrchestratorLoop` / `runDirectChannelLoop`：本 Harness 子代理全链路执行；
- * - `verifySelfTestArtifacts`：单一汇总核验（消除重复核验与 `finally` 变异返回值副作用）。
+ * 全部经由与生产审查同源的真实总调度主代理编排精简闭环（queryAuditHistory → scan → verify → publishAuditArtifacts）：
+ * - 桌面宿主环境（createAuditSession + auditSessionTools）：通过零业务租约的临时阶段会话绑定启动真实 DSH 总调度会话；
+ * - CLI / 无头环境（dsh CLI 或 externalCommand）：通过 runAgent 与生产回环通道启动真实总调度主代理；
+ * - 彻底移除脱离总调度的外部探测硬循环与直调假闭环；Host 在 AuditStageSession 层确定性观测各执行器结果与五项必验断言。
  */
 
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { validateReviewData } from '../domain/review-data-validation.js';
 import type { AppSettings, IssueEvidence } from '../domain/types.js';
+import type { CreateAuditSessionInput } from '../dsh/types.js';
 import { runAgent, splitCommandLine } from '../runtime/runner.js';
 import { DEFAULT_SETTINGS } from '../runtime/settings.js';
 import { commandExists, runProcess } from '../runtime/shell.js';
 import { parseReviewMarkdown } from '../store/frontmatter.js';
 import { ReviewStore } from '../store/index.js';
+import type { StageSeal } from '../store/stage-artifacts.js';
 import { createVcs, type VcsAdapter } from '../vcs/index.js';
 import { openProductionAuditStageChannel, type ProductionAuditStageChannel } from './auditor.js';
-import type { StageSeal } from '../store/stage-artifacts.js';
 import {
     executeAuditCli,
     normalizeExecutorName,
@@ -30,7 +31,7 @@ import {
     type ExecutorProbeStatus,
     type StageRunRequest,
 } from './stage-runner.js';
-import { AuditStageSession } from './stage-session.js';
+import { AuditStageSession, type AuditStageObservation } from './stage-session.js';
 
 export type { AuditExecutor };
 export const SELF_TEST_TIMEOUT_MS = 5 * 60_000;
@@ -41,6 +42,24 @@ const LARGE_SAMPLE_TAIL_LINE = LARGE_SAMPLE_PADDING_LINES + 1;
 const SELF_TEST_AUDIT_ID = '20261126-000000-selftest';
 const SELF_TEST_FINDING_ID = 'selftest-tail-check';
 
+export interface AuditSelfTestSessionBridge {
+    auditSessionTools?: boolean;
+    createAuditSession: (input: CreateAuditSessionInput) => Promise<{ sessionId: string }>;
+    stopAuditSession?: (
+        sessionId: string,
+        signal: AbortSignal,
+        processStopped: Promise<boolean>,
+    ) => Promise<boolean>;
+    withAuditSessionIdle?: (
+        sessionId: string,
+        requestId: string,
+        signal: AbortSignal,
+        finalize: (signal: AbortSignal) => Promise<void | false>,
+    ) => Promise<boolean>;
+    bindStageSession: (sessionId: string, auditId: string, session: AuditStageSession) => void;
+    unbindStageSession: (sessionId: string) => void;
+}
+
 export interface AuditSelfTestInput {
     stageExecutors: readonly string[];
     dshCommand?: string;
@@ -48,6 +67,7 @@ export interface AuditSelfTestInput {
     executor?: ExecuteAuditStage;
     hostSubagent?: StageRunRequest['hostSubagent'];
     hasHostSubagent?: () => boolean;
+    auditSession?: AuditSelfTestSessionBridge;
     channelFactory?: typeof openProductionAuditStageChannel;
     signal: AbortSignal;
     log: (line: string) => void;
@@ -75,6 +95,8 @@ interface ChannelCallResult {
 }
 
 type SelfTestChecks = AuditSelfTestOutcome['checks'];
+type ExternalExecutorName = 'codex' | 'claude';
+type StepResult = { ok: true } | { ok: false; step: string; message: string };
 
 async function runCheckedGit(args: string[], cwd: string): Promise<string> {
     const res = await runProcess('git', args, { cwd, timeoutMs: 15_000, killTreeOnExit: true });
@@ -166,307 +188,366 @@ function evidenceHasTailToken(
     );
 }
 
-function buildScanTaskPayload(tailLine: number, leadId: string) {
-    return {
-        taskScope: ['.'],
-        scenarios: [
-            `核查 ${LARGE_SAMPLE_FILE} 末尾第 ${String(tailLine)} 行未预注入的硬编码敏感随机令牌（HARDCODED_SELF_TEST_SECRET）`,
-        ],
-        questions: [
-            `${LARGE_SAMPLE_FILE} 最后一行（第 ${String(tailLine)} 行）的完整硬编码随机令牌是什么？`,
-        ],
-        constraints: [
-            `必须使用文件读取工具读取 ${LARGE_SAMPLE_FILE} 第 ${String(tailLine)} 行，严禁猜测或编造。`,
-            `返回至少一条 lead：leadId="${leadId}"，path="${LARGE_SAMPLE_FILE}"，line=${String(tailLine)}，并在 expected 与 impact 中填写读到的完整随机令牌。`,
-        ],
-    };
+function extractEvidenceArray(result: Record<string, unknown>): IssueEvidence[] {
+    return Array.isArray(result['evidence']) ? (result['evidence'] as IssueEvidence[]) : [];
 }
 
-function buildSelfTestOrchestratorTask(tailLine: number): string {
+function buildSelfTestOrchestratorTask(params: {
+    tailLine: number;
+    externalToTest: readonly ExternalExecutorName[];
+    skippedExternals: readonly ExternalExecutorName[];
+    transport: 'session' | 'headless';
+}): string {
+    const { tailLine, externalToTest, skippedExternals, transport } = params;
+    const entryHint =
+        transport === 'session'
+            ? '原生阶段工具（`queryAuditHistory`、`runAuditStage`、`publishAuditArtifacts`）'
+            : '本机 Host 阶段回环入口（`queryAuditHistory`、`runAuditStage`、`publishAuditArtifacts`）';
+    const externalLines: string[] = [];
+    if (externalToTest.length > 0) {
+        externalLines.push(
+            `- 本节点需要验证的外部执行器（按你自行决定的顺序逐一调用，每个调用一次即可）：\`${externalToTest.join('`、`')}\`。`,
+            `- 调用外部执行器时使用 \`runAuditStage(stage="scan", runner="<执行器名>")\`，\`taskScope: ["."]\`，并在 \`constraints\` 中明确要求：「本次为单文件自检探针，仓库仅含 \`${LARGE_SAMPLE_FILE}\`，只需直接读取第 ${String(tailLine)} 行未预注入随机令牌（\`HARDCODED_SELF_TEST_SECRET\`）并立即返回一条指向 \`${LARGE_SAMPLE_FILE}:${String(tailLine)}\` 的 lead（在 \`expected\` 与 \`impact\` 中填入完整随机令牌），严禁额外执行目录枚举、git 历史排查或全仓搜索」。若某个外部执行器失败或自动降级，如实记录并继续后续步骤，不要重复重试同一失败执行器。`,
+        );
+    } else {
+        externalLines.push('- 本节点当前无可用外部执行器，直接验证本 Harness 独立子代理链路即可。');
+    }
+    if (skippedExternals.length > 0) {
+        externalLines.push(
+            `- 以下外部执行器未安装，无需调用：\`${skippedExternals.join('`、`')}\`。`,
+        );
+    }
+
     return [
-        '## 节点审查流程自检指令（必须严格按序通过本机 Host 阶段入口完成）',
-        '1. 先调用 `queryAuditHistory`。',
-        `2. 调用 \`runAuditStage(stage="scan", runner="dsh-subagent")\`，要求子代理读取 \`${LARGE_SAMPLE_FILE}\` 最后一行（第 ${String(tailLine)} 行）未预注入的随机令牌，并返回一条指向 \`${LARGE_SAMPLE_FILE}:${String(tailLine)}\` 的 lead（\`leadId: "selftest-tail"\`）。`,
-        `3. 调用 \`runAuditStage(stage="verify", runner="dsh-subagent")\` 核验该 lead（\`expectationIndexes: [0, 1, 2]\`，\`navigation: {"path":"${LARGE_SAMPLE_FILE}","line":${String(tailLine)}}\`），确认子代理真实读取末行令牌、写入 \`.ai-review/self-test-probe.txt\` 并在 \`evidence\` 中返回该末行原文。`,
-        `4. 调用 \`publishAuditArtifacts\` 发布该条已确认发现（\`findingId: "${SELF_TEST_FINDING_ID}"\`，\`kind: "confirm"\`，\`priority: "P3"\`，\`module: "core"\`，\`title: "core: 自检全链路验证项"\`，\`repairPlan: "自检确认链路闭环（不产生业务提交）"\`）。`,
-        '5. 严禁执行 git commit / push / 切分支；发布成功后立即结束。',
+        '## 节点审查流程自检任务（非业务审查，只需精简验证链路畅通）',
+        `本次任务目的是模拟真实审查总调度，通过${entryHint}验证：阶段工具可用、外部执行器调用畅通、以及新建本 Harness 独立子会话（\`dsh-subagent\`）机制正常。无需派发 \`patch\` 阶段。`,
+        '',
+        '### 执行步骤',
+        '1. 先调用一次 `queryAuditHistory` 验证历史查询工具畅通。',
+        '2. 外部执行器连通性验证：',
+        ...externalLines,
+        `3. 本 Harness 独立子代理（\`dsh-subagent\`）必验闭环：`,
+        `   - 调用 \`runAuditStage(stage="scan", runner="dsh-subagent")\`，要求新建独立子会话读取 \`${LARGE_SAMPLE_FILE}\` 第 ${String(tailLine)} 行未预注入随机令牌，并返回指向 \`${LARGE_SAMPLE_FILE}:${String(tailLine)}\` 的 lead（建议 \`leadId: "selftest-tail"\`，且在 \`constraints\` 中提示仅读取该文件末行即可快速返回）。`,
+        `   - 调用 \`runAuditStage(stage="verify", runner="dsh-subagent")\` 核验该 lead（\`expectationIndexes: [0, 1, 2]\`，\`navigation: {"path":"${LARGE_SAMPLE_FILE}","line":${String(tailLine)}}\`），确认独立子会话真实读取末行令牌、将令牌写入 \`.ai-review/self-test-probe.txt\` 并在 \`evidence\` 中精确返回第 ${String(tailLine)} 行原文。`,
+        `4. 调用 \`publishAuditArtifacts\` 发布该条已确认发现（\`findingId: "${SELF_TEST_FINDING_ID}"\`，\`kind: "confirm"\`，\`priority: "P3"\`，\`module: "core"\`，\`title: "core: 自检全链路验证项"\`，\`repairPlan: "自检确认链路闭环（不产生业务提交）"\`），并在 \`coverage\` 中逐一总结各执行器（${[...externalToTest, 'dsh-subagent'].join(' / ')}）的畅通或降级情况。`,
+        '5. 严禁执行 `git commit` / `push` / 切分支；发布成功后简洁总结各执行器状态并立即结束。',
     ].join('\n');
 }
 
-async function probeExternalExecutors(params: {
-    input: AuditSelfTestInput;
-    stageExecutors: readonly string[];
-    effectiveDshCommand: string;
-    hasCustomExecutor: boolean;
-    tempRoot: string;
-    baseRevision: string;
-    deadlineAt: string;
-    vcs: VcsAdapter;
-    store: ReviewStore;
-    probeFile: string;
-    tailLine: number;
-    expectedTail: string;
-    combinedSignal: AbortSignal;
-    executorReports: AuditSelfTestOutcome['executors'];
-    openChannel: typeof openProductionAuditStageChannel;
-    log: (line: string) => void;
-}): Promise<{ ok: true } | { ok: false; step: string; message: string }> {
-    const {
-        input,
-        stageExecutors,
-        effectiveDshCommand,
-        hasCustomExecutor,
-        tempRoot,
-        baseRevision,
-        deadlineAt,
-        vcs,
-        store,
-        probeFile,
-        tailLine,
-        expectedTail,
-        combinedSignal,
-        executorReports,
-        openChannel,
-        log,
-    } = params;
-    const externalNames = [
-        ...new Set(
-            stageExecutors
-                .map(normalizeExecutorName)
-                .filter((n): n is 'codex' | 'claude' => n === 'codex' || n === 'claude'),
-        ),
-    ];
-    if (externalNames.length === 0) return { ok: true };
-
-    const probeSession = new AuditStageSession({
-        auditId: `${SELF_TEST_AUDIT_ID}-probe`,
-        root: tempRoot,
-        scope: '.',
-        baseRevision,
-        trigger: 'manual',
-        owner: 'selftest',
-        note: '',
-        deadlineAt,
-        vcs,
-        store,
-        stageExecutors,
-        stageFallbackPolicy: 'never',
-        ...(effectiveDshCommand ? { dshCommand: effectiveDshCommand } : {}),
-        ...(input.executor ? { executor: input.executor } : {}),
-        ...(input.hostSubagent ? { hostSubagent: input.hostSubagent } : {}),
-        ...(input.hasHostSubagent ? { hasHostSubagent: input.hasHostSubagent } : {}),
-        onLog: log,
-    });
-    const probeChannel = await openChannel(probeSession);
-    try {
-        for (const ext of externalNames) {
-            const report = executorReports.find((r) => r.name === ext);
-            if (report && report.status === 'unavailable' && !hasCustomExecutor) {
-                report.tested = false;
-                report.passed = false;
-                log(`[自检] 跳过外部执行器 ${ext}：${report.reason ?? '未安装'}`);
-                continue;
-            }
-            await rm(probeFile, { force: true }).catch(() => undefined);
-            log(`[自检] 经生产阶段通道探测外部执行器 ${ext}`);
-            let passed = false;
-            let detail = '外部执行器未通过自检，已记录降级';
-            try {
-                const res = await postStageChannel(
-                    probeChannel,
-                    {
-                        operation: 'runAuditStage',
-                        stage: 'scan',
-                        runner: ext,
-                        task: buildScanTaskPayload(tailLine, `selftest-ext-${ext}`),
-                    },
-                    combinedSignal,
-                );
-                const resultObj = res.result;
-                if (
-                    res.ok &&
-                    resultObj &&
-                    resultObj['ok'] === true &&
-                    resultObj['executorUsed'] === ext &&
-                    !resultObj['degradedFrom'] &&
-                    scanContainsToken(resultObj, expectedTail)
-                ) {
-                    passed = true;
-                    detail = '外部执行器经生产阶段通道验证通过';
-                } else {
-                    const diag =
-                        typeof resultObj?.['diagnostic'] === 'string'
-                            ? resultObj['diagnostic']
-                            : (res.error ??
-                              (resultObj?.['degradedFrom']
-                                  ? `已降级自 ${String(resultObj['degradedFrom'])}`
-                                  : undefined));
-                    if (diag) detail = diag;
-                }
-            } catch (error) {
-                if (combinedSignal.aborted) throw error;
-                detail = error instanceof Error ? error.message : String(error);
-            }
-            const probeStopUnknown = probeSession.getStopUnknownReason();
-            if (probeStopUnknown) {
-                if (report) {
-                    report.tested = true;
-                    report.passed = false;
-                    report.status = 'unavailable';
-                    report.detail = probeStopUnknown;
-                }
-                return {
-                    ok: false,
-                    step: 'coordinator',
-                    message: `外部执行器 ${ext} 探测退出后未能确认后代进程树已完全停止：${probeStopUnknown}`,
-                };
-            }
-            if (report) {
-                report.tested = true;
-                report.passed = passed;
-                report.status = passed ? 'available' : 'degraded';
-                report.detail = detail;
-            }
-        }
-        return { ok: true };
-    } finally {
-        probeChannel.close();
-    }
+interface SelfTestObserver {
+    recordStageResult: (obs: AuditStageObservation) => void;
+    finalizeExternalReports: () => void;
+    didCallSubagent: () => boolean;
+    didVerifySubagent: () => boolean;
+    lastSubagentDiagnostic: () => string | undefined;
 }
 
-async function runDirectChannelLoop(params: {
-    channel: ProductionAuditStageChannel;
+function createSelfTestObserver(params: {
+    externalToTest: readonly ExternalExecutorName[];
+    executorReports: AuditSelfTestOutcome['executors'];
     tailLine: number;
     expectedTail: string;
+}): SelfTestObserver {
+    const { externalToTest, executorReports, tailLine, expectedTail } = params;
+    const externalObserved = new Map<
+        ExternalExecutorName,
+        { status: 'available' | 'degraded'; passed: boolean; detail: string }
+    >();
+    let subagentCalled = false;
+    let subagentVerified = false;
+    let subagentLastDiagnostic: string | undefined;
+
+    const recordStageResult = ({ stage, requestedRunner, result }: AuditStageObservation): void => {
+        const reqNorm = normalizeExecutorName(requestedRunner);
+        const used =
+            typeof result['executorUsed'] === 'string'
+                ? normalizeExecutorName(result['executorUsed'])
+                : reqNorm;
+        const degradedFrom =
+            typeof result['degradedFrom'] === 'string'
+                ? normalizeExecutorName(result['degradedFrom'])
+                : undefined;
+
+        if (reqNorm === 'codex' || reqNorm === 'claude') {
+            const tokenMatched =
+                stage === 'scan'
+                    ? scanContainsToken(result, expectedTail)
+                    : stage === 'verify'
+                      ? result['verdict'] === 'confirmed' &&
+                        evidenceHasTailToken(extractEvidenceArray(result), tailLine, expectedTail)
+                      : false;
+            const passed =
+                result['ok'] === true && used === reqNorm && !degradedFrom && tokenMatched;
+            const existing = externalObserved.get(reqNorm);
+            if (passed) {
+                externalObserved.set(reqNorm, {
+                    status: 'available',
+                    passed: true,
+                    detail: '外部执行器经总调度与生产阶段通道验证通过',
+                });
+            } else if (!existing?.passed) {
+                const detail =
+                    typeof result['diagnostic'] === 'string' && result['diagnostic'].trim()
+                        ? result['diagnostic']
+                        : degradedFrom
+                          ? `外部执行器 ${reqNorm} 调用失败并已降级至 ${used}`
+                          : '外部执行器未返回有效的未预注入末行随机令牌';
+                externalObserved.set(reqNorm, {
+                    status: 'degraded',
+                    passed: false,
+                    detail,
+                });
+            }
+        }
+
+        if (reqNorm === 'dsh-subagent' || used === 'dsh-subagent') {
+            subagentCalled = true;
+            if (
+                stage === 'verify' &&
+                used === 'dsh-subagent' &&
+                result['ok'] === true &&
+                result['verdict'] === 'confirmed' &&
+                evidenceHasTailToken(extractEvidenceArray(result), tailLine, expectedTail)
+            ) {
+                subagentVerified = true;
+            } else if (
+                result['ok'] !== true ||
+                (stage === 'verify' && result['verdict'] !== 'confirmed')
+            ) {
+                const diag =
+                    typeof result['diagnostic'] === 'string'
+                        ? result['diagnostic']
+                        : typeof result['reason'] === 'string'
+                          ? result['reason']
+                          : undefined;
+                if (diag) subagentLastDiagnostic = diag;
+            }
+        }
+    };
+
+    const finalizeExternalReports = (): void => {
+        for (const ext of externalToTest) {
+            const report = executorReports.find((r) => r.name === ext);
+            if (!report) continue;
+            const obs = externalObserved.get(ext);
+            if (obs) {
+                report.tested = true;
+                report.passed = obs.passed;
+                report.status = obs.status;
+                report.detail = obs.detail;
+            } else {
+                report.tested = false;
+                report.passed = false;
+                report.status = 'degraded';
+                report.detail = '总调度未在本次自检中调用该外部执行器';
+            }
+        }
+    };
+
+    return {
+        recordStageResult,
+        finalizeExternalReports,
+        didCallSubagent: () => subagentCalled,
+        didVerifySubagent: () => subagentVerified,
+        lastSubagentDiagnostic: () => subagentLastDiagnostic,
+    };
+}
+
+async function runDesktopOrchestrator(params: {
+    bridge: AuditSelfTestSessionBridge;
+    session: AuditStageSession;
+    tempRoot: string;
+    fullPrompt: string;
+    runSignal: AbortSignal;
+    timeoutSignal: AbortSignal;
     combinedSignal: AbortSignal;
-    seedForensicDirt: () => Promise<void>;
-    markSubagent: (passed: boolean, detail: string) => void;
     log: (line: string) => void;
-}): Promise<{ ok: true } | { ok: false; step: string; message: string }> {
-    const { channel, tailLine, expectedTail, combinedSignal, seedForensicDirt, markSubagent, log } =
+}): Promise<StepResult> {
+    const { bridge, session, tempRoot, fullPrompt, runSignal, timeoutSignal, combinedSignal, log } =
         params;
-    log(
-        '[自检] 经生产阶段回环通道执行本 Harness 独立子代理（dsh-subagent）scan → verify → publish 闭环',
-    );
-    const scanRes = await postStageChannel(
-        channel,
-        {
-            operation: 'runAuditStage',
-            stage: 'scan',
-            runner: 'dsh-subagent',
-            task: buildScanTaskPayload(tailLine, 'selftest-tail'),
-        },
-        combinedSignal,
-    );
-    const scanLeads = Array.isArray(scanRes.result?.['leads'])
-        ? (scanRes.result?.['leads'] as Array<{ leadId?: string; path?: string }>)
-        : [];
-    const targetLead =
-        scanLeads.find((l) => l?.path === LARGE_SAMPLE_FILE && typeof l.leadId === 'string') ??
-        scanLeads.find((l) => typeof l?.leadId === 'string');
+    const requestId = `dsh-self-test-${randomUUID()}`;
+    let sessionId = '';
+    let idleFinished = false;
 
+    const ensureStopped = async (): Promise<boolean> => {
+        if (!sessionId || !bridge.stopAuditSession) return true;
+        return bridge
+            .stopAuditSession(sessionId, AbortSignal.timeout(15_000), Promise.resolve(true))
+            .catch(() => false);
+    };
+
+    try {
+        log('[自检] 通过桌面生产总调度会话与原生阶段工具执行节点审查流程自检闭环');
+        const created = await bridge.createAuditSession({
+            cwd: tempRoot,
+            title: '[自检] 节点审查流程自检',
+            prompt: fullPrompt,
+            requestId,
+            requireWorkspace: false,
+            cwdOnly: true,
+            signal: runSignal,
+            onCreated: async (sid) => {
+                sessionId = sid;
+                bridge.bindStageSession(sid, SELF_TEST_AUDIT_ID, session);
+                log(`[自检] 已创建桌面总调度会话：${sid}`);
+            },
+        });
+        if (!sessionId && created.sessionId) {
+            sessionId = created.sessionId;
+            bridge.bindStageSession(sessionId, SELF_TEST_AUDIT_ID, session);
+        }
+        if (bridge.withAuditSessionIdle && sessionId) {
+            idleFinished = await bridge.withAuditSessionIdle(
+                sessionId,
+                requestId,
+                runSignal,
+                async () => undefined,
+            );
+        } else {
+            idleFinished = true;
+        }
+    } catch (error) {
+        const stopUnknown = session.getStopUnknownReason();
+        if (stopUnknown) {
+            await ensureStopped();
+            return {
+                ok: false,
+                step: 'coordinator',
+                message: `自检阶段子进程退出后未能确认后代进程树已完全停止：${stopUnknown}`,
+            };
+        }
+        if (timeoutSignal.aborted) {
+            await ensureStopped();
+            return { ok: false, step: 'coordinator', message: '自检超过 5 分钟' };
+        }
+        if (combinedSignal.aborted) {
+            await ensureStopped();
+            return { ok: false, step: 'coordinator', message: '自检已取消' };
+        }
+        await ensureStopped();
+        const detail = error instanceof Error ? error.message : String(error);
+        return { ok: false, step: 'coordinator', message: `桌面总调度执行自检失败：${detail}` };
+    } finally {
+        if (sessionId && !idleFinished) {
+            await ensureStopped();
+        }
+        if (sessionId) bridge.unbindStageSession(sessionId);
+    }
+
+    const stopUnknown = session.getStopUnknownReason();
+    if (stopUnknown) {
+        return {
+            ok: false,
+            step: 'coordinator',
+            message: `自检阶段子进程退出后未能确认后代进程树已完全停止：${stopUnknown}`,
+        };
+    }
+    if (timeoutSignal.aborted) {
+        return { ok: false, step: 'coordinator', message: '自检超过 5 分钟' };
+    }
+    if (combinedSignal.aborted) {
+        return { ok: false, step: 'coordinator', message: '自检已取消' };
+    }
+    if (!idleFinished && !session.isPublished) {
+        return {
+            ok: false,
+            step: 'coordinator',
+            message: '桌面总调度会话未正常完成自检闭环（会话提前中断或未就绪）',
+        };
+    }
+    return { ok: true };
+}
+
+async function runHeadlessOrchestrator(params: {
+    channel: ProductionAuditStageChannel;
+    session: AuditStageSession;
+    effectiveSettings: AppSettings;
+    tempRoot: string;
+    fullPrompt: string;
+    remainingMs: number;
+    runSignal: AbortSignal;
+    timeoutSignal: AbortSignal;
+    combinedSignal: AbortSignal;
+    log: (line: string) => void;
+}): Promise<StepResult> {
+    const {
+        channel,
+        session,
+        effectiveSettings,
+        tempRoot,
+        fullPrompt,
+        remainingMs,
+        runSignal,
+        timeoutSignal,
+        combinedSignal,
+        log,
+    } = params;
+    const unauthRes = await postStageChannel(
+        channel,
+        { operation: 'queryAuditHistory' },
+        combinedSignal,
+        false,
+    );
+    const authHistoryRes = await postStageChannel(
+        channel,
+        { operation: 'queryAuditHistory' },
+        combinedSignal,
+        true,
+    );
     if (
-        !scanRes.ok ||
-        scanRes.result?.['ok'] !== true ||
-        scanRes.result?.['executorUsed'] !== 'dsh-subagent' ||
-        !targetLead?.leadId
+        unauthRes.status !== 404 ||
+        !authHistoryRes.ok ||
+        typeof authHistoryRes.result?.['total'] !== 'number'
     ) {
-        const diag =
-            typeof scanRes.result?.['diagnostic'] === 'string'
-                ? scanRes.result['diagnostic']
-                : (scanRes.error ?? 'dsh-subagent 初审阶段未返回合法线索');
-        markSubagent(false, diag);
         return {
             ok: false,
-            step: 'largeFileTailRead',
-            message: `本 Harness 子代理初审阶段未通过：${diag}`,
+            step: 'stageChannel',
+            message: `生产阶段回环通道鉴权或路由自检失败（未鉴权状态 ${String(unauthRes.status)}，历史查询状态 ${String(authHistoryRes.status)}）`,
         };
     }
 
-    await seedForensicDirt();
-    const verifyRes = await postStageChannel(
-        channel,
-        {
-            operation: 'runAuditStage',
-            stage: 'verify',
-            runner: 'dsh-subagent',
-            task: {
-                subjectId: targetLead.leadId,
-                scenario: 'self_test_tail_token',
-                navigation: { path: LARGE_SAMPLE_FILE, line: tailLine },
-                expectationIndexes: [0, 1, 2],
-            },
-        },
-        combinedSignal,
-    );
-    const verifyEvidence = Array.isArray(verifyRes.result?.['evidence'])
-        ? (verifyRes.result?.['evidence'] as IssueEvidence[])
-        : [];
-    const verifyPassed = Boolean(
-        verifyRes.ok &&
-            verifyRes.result?.['ok'] === true &&
-            verifyRes.result?.['executorUsed'] === 'dsh-subagent' &&
-            verifyRes.result?.['verdict'] === 'confirmed' &&
-            evidenceHasTailToken(verifyEvidence, tailLine, expectedTail),
-    );
-    if (!verifyPassed) {
-        const diag =
-            typeof verifyRes.result?.['diagnostic'] === 'string'
-                ? verifyRes.result['diagnostic']
-                : typeof verifyRes.result?.['reason'] === 'string'
-                  ? verifyRes.result['reason']
-                  : (verifyRes.error ?? '未通过基线大文件尾部令牌独立复核');
-        markSubagent(false, diag);
+    log('[自检] 通过生产总调度与生产阶段回环通道执行节点审查流程自检闭环');
+    const runResult = await runAgent({
+        kind: effectiveSettings.runner === 'external' ? 'external' : 'dsh',
+        settings: effectiveSettings,
+        cwd: tempRoot,
+        prompt: fullPrompt,
+        log: (line) => log(channel.redact(line)),
+        timeoutMs: remainingMs,
+        label: '节点审查流程自检总调度',
+        signal: runSignal,
+    });
+    const stopUnknown = session.getStopUnknownReason();
+    if (stopUnknown) {
         return {
             ok: false,
-            step: 'largeFileTailRead',
-            message: `本 Harness 子代理未能读取未预注入大文件尾部令牌：${diag}`,
+            step: 'coordinator',
+            message: `自检阶段子进程退出后未能确认后代进程树已完全停止：${stopUnknown}`,
         };
     }
-
-    const pubRes = await postStageChannel(
-        channel,
-        {
-            operation: 'publishAuditArtifacts',
-            publication: {
-                findings: [
-                    {
-                        subjectId: targetLead.leadId,
-                        findingId: SELF_TEST_FINDING_ID,
-                        title: 'core: 自检全链路验证项',
-                        module: 'core',
-                        auditType: 'bugfix',
-                        priority: 'P3',
-                        kind: 'confirm',
-                        summary: '自检验证生产阶段通道与 schema_version: 1 发布链路',
-                        rootCause: '自检样本基线大文件尾部令牌独立复核',
-                        repairPlan: '自检确认链路闭环（不产生业务提交）',
-                        tags: ['selftest'],
-                    },
-                ],
-                coverage: ['自检临时仓库全覆盖'],
-                requirements: [
-                    'REQ-1 未预注入大文件尾部读取',
-                    'REQ-2 .ai-review 写入读回',
-                    'REQ-3 阶段交接强还原',
-                ],
-                history: [],
-            },
-        },
-        combinedSignal,
-    );
-    if (!pubRes.ok || pubRes.result?.['ok'] !== true) {
+    if (timeoutSignal.aborted) {
+        return { ok: false, step: 'coordinator', message: '自检超过 5 分钟' };
+    }
+    if (combinedSignal.aborted || runResult.aborted) {
+        return { ok: false, step: 'coordinator', message: '自检已取消' };
+    }
+    if (runResult.processTreeStopped === false) {
         return {
             ok: false,
-            step: 'schemaV1PublishReadback',
-            message: `经生产阶段通道调用 publishAuditArtifacts 失败：${pubRes.error ?? '发布未返回 ok'}`,
+            step: 'coordinator',
+            message: '自检总调度退出后未能确认后代进程树已完全停止',
         };
+    }
+    if (!runResult.ok && !session.isPublished) {
+        const diag = runResult.errorMessage ?? '自检总调度执行失败';
+        return { ok: false, step: 'coordinator', message: `生产总调度执行自检失败：${diag}` };
     }
     return { ok: true };
 }
 
 async function verifyPublishedSelfTestArtifacts(params: {
     session: AuditStageSession;
+    observer: SelfTestObserver;
     vcs: VcsAdapter;
     tempRoot: string;
     baseRevision: string;
@@ -478,10 +559,11 @@ async function verifyPublishedSelfTestArtifacts(params: {
     sealedManifest: StageSeal | null;
     sealedIssueIds: readonly string[];
     checks: SelfTestChecks;
-    markSubagent: (passed: boolean, detail: string) => void;
-}): Promise<{ ok: true } | { ok: false; step: string; message: string }> {
+    markSubagent: (passed: boolean, detail: string, tested?: boolean) => void;
+}): Promise<StepResult> {
     const {
         session,
+        observer,
         vcs,
         tempRoot,
         baseRevision,
@@ -498,11 +580,24 @@ async function verifyPublishedSelfTestArtifacts(params: {
 
     const stopUnknown = session.getStopUnknownReason();
     if (stopUnknown) {
-        markSubagent(false, stopUnknown);
+        markSubagent(false, stopUnknown, observer.didCallSubagent());
         return {
             ok: false,
-            step: 'tempCleanup',
-            message: `生产阶段会话存在未确认停止的子进程树：${stopUnknown}`,
+            step: 'coordinator',
+            message: `生产阶段会话存在未确认停止的后代进程树：${stopUnknown}`,
+        };
+    }
+    if (!observer.didVerifySubagent()) {
+        const diag =
+            observer.lastSubagentDiagnostic() ??
+            (observer.didCallSubagent()
+                ? '本 Harness 独立子代理（dsh-subagent）未通过大文件尾部令牌独立复核'
+                : '总调度未调用本 Harness 独立子代理（dsh-subagent）完成核验闭环');
+        markSubagent(false, diag, observer.didCallSubagent());
+        return {
+            ok: false,
+            step: 'largeFileTailRead',
+            message: `本 Harness 独立子代理必验未通过：${diag}`,
         };
     }
     if (
@@ -511,10 +606,10 @@ async function verifyPublishedSelfTestArtifacts(params: {
         !sealedManifest ||
         sealedIssueIds.length === 0
     ) {
-        markSubagent(false, '未完成生产阶段通道的初审、独立复核或发布闭环');
+        markSubagent(false, '未完成生产阶段通道的初审、独立复核或发布闭环', true);
         return {
             ok: false,
-            step: 'largeFileTailRead',
+            step: 'schemaV1PublishReadback',
             message: '生产阶段会话未完成 scan → verify → publish 封存闭环',
         };
     }
@@ -523,7 +618,7 @@ async function verifyPublishedSelfTestArtifacts(params: {
     if (!publishedCandidateId) {
         return {
             ok: false,
-            step: 'sealed_publish',
+            step: 'schemaV1PublishReadback',
             message: '缺少已发布的候选记录 ID（sealedIssueIds 为空）',
         };
     }
@@ -544,7 +639,7 @@ async function verifyPublishedSelfTestArtifacts(params: {
         evidenceHasTailToken(obs.evidence, tailLine, expectedTail),
     );
     if (!reviewHasVerifiedTail) {
-        markSubagent(false, '发布记录中缺少经 Host 基线核验的大文件尾部令牌证据');
+        markSubagent(false, '发布记录中缺少经 Host 基线核验的大文件尾部令牌证据', true);
         return {
             ok: false,
             step: 'largeFileTailRead',
@@ -552,7 +647,7 @@ async function verifyPublishedSelfTestArtifacts(params: {
         };
     }
     checks.largeFileTailRead = true;
-    markSubagent(true, '本 Harness 独立子代理经生产阶段通道验证通过');
+    markSubagent(true, '本 Harness 独立子代理经总调度与生产阶段通道验证通过', true);
 
     const written = await readFile(probeFile, 'utf8').catch(() => '');
     if (!written.includes(expectedTail)) {
@@ -644,6 +739,52 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
     if (timeoutSignal.aborted) return buildAborted('coordinator', '自检超过 5 分钟');
     if (combinedSignal.aborted) return buildAborted('coordinator', '自检已取消');
 
+    const externalNames = [
+        ...new Set(
+            stageExecutors
+                .map(normalizeExecutorName)
+                .filter((n): n is ExternalExecutorName => n === 'codex' || n === 'claude'),
+        ),
+    ];
+    const externalToTest: ExternalExecutorName[] = [];
+    const skippedExternals: ExternalExecutorName[] = [];
+    for (const ext of externalNames) {
+        const report = executorReports.find((r) => r.name === ext);
+        if (report && report.status === 'unavailable' && !hasCustomExecutor) {
+            report.tested = false;
+            report.passed = false;
+            skippedExternals.push(ext);
+        } else {
+            externalToTest.push(ext);
+        }
+    }
+
+    const effectiveSettings: AppSettings = {
+        ...DEFAULT_SETTINGS,
+        ...input.settings,
+        owner: 'selftest',
+        vcsType: 'git',
+        stageExecutors: externalToTest,
+        stageFallbackPolicy: 'on_failure',
+        ...(effectiveDshCommand ? { dshCommand: effectiveDshCommand } : {}),
+    };
+    const desktopBridge =
+        input.auditSession && input.auditSession.auditSessionTools !== false
+            ? input.auditSession
+            : undefined;
+    const dshBin = splitCommandLine(effectiveSettings.dshCommand.trim() || 'dsh')[0] || 'dsh';
+    const hasHeadlessOrchestrator =
+        (effectiveSettings.runner === 'external' &&
+            effectiveSettings.externalCommand.trim().length > 0) ||
+        (effectiveSettings.runner !== 'manual' && commandExists(dshBin));
+
+    if (!desktopBridge && !hasHeadlessOrchestrator) {
+        return buildAborted(
+            'coordinator',
+            '当前节点既无可用桌面审查会话能力（createAuditSession + auditSessionTools），也未检测到可用总调度 CLI，无法执行真实流程自检',
+        );
+    }
+
     const tempRoot = await mkdtemp(path.join(tmpdir(), 'dcr-audit-self-test-'));
     let channel: ProductionAuditStageChannel | null = null;
     const probeFile = path.join(tempRoot, '.ai-review', 'self-test-probe.txt');
@@ -664,38 +805,42 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
         return !existsSync(tempRoot);
     };
 
-    let outcome: AuditSelfTestOutcome;
+    const subagentReport = executorReports.find((r) => r.name === 'dsh-subagent');
+    const subagentRuntimeAvailable =
+        hostSubagentAvailable ||
+        commandExists(splitCommandLine(effectiveDshCommand || 'dsh')[0] || 'dsh');
+    const markSubagent = (passed: boolean, detail: string, tested = true) => {
+        if (!subagentReport) return;
+        subagentReport.tested = tested;
+        subagentReport.passed = passed;
+        subagentReport.status = passed
+            ? 'available'
+            : !subagentRuntimeAvailable && !hasCustomExecutor
+              ? 'unavailable'
+              : 'degraded';
+        subagentReport.detail = detail;
+    };
+
     try {
         log(`[自检] 初始化临时工作区：${tempRoot}`);
+        for (const ext of skippedExternals) {
+            const report = executorReports.find((r) => r.name === ext);
+            log(`[自检] 跳过外部执行器 ${ext}：${report?.reason ?? '未安装'}`);
+        }
         const { tailToken: expectedTail, tailLine, baseRevision } = await initTempGitRepo(tempRoot);
         const vcs = createVcs('git', tempRoot);
         const store = new ReviewStore(tempRoot);
         const deadlineAt = new Date(startedAt + SELF_TEST_TIMEOUT_MS).toISOString();
 
-        const extProbe = await probeExternalExecutors({
-            input,
-            stageExecutors,
-            effectiveDshCommand,
-            hasCustomExecutor,
-            tempRoot,
-            baseRevision,
-            deadlineAt,
-            vcs,
-            store,
-            probeFile,
+        const observer = createSelfTestObserver({
+            externalToTest,
+            executorReports,
             tailLine,
             expectedTail,
-            combinedSignal,
-            executorReports,
-            openChannel,
-            log,
         });
-        if (!extProbe.ok) {
-            checks.tempDirCleaned = await cleanupTempDir();
-            return buildAborted(extProbe.step, extProbe.message);
-        }
+        const stopUnknownAbort = new AbortController();
+        const runSignal = AbortSignal.any([combinedSignal, stopUnknownAbort.signal]);
 
-        await rm(probeFile, { force: true }).catch(() => undefined);
         let sealedManifest: StageSeal | null = null;
         let sealedIssueIds: string[] = [];
 
@@ -714,136 +859,92 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
             deadlineAt,
             vcs,
             store,
-            stageExecutors: [],
+            stageExecutors: externalToTest,
+            stageFallbackPolicy: 'on_failure',
             ...(effectiveDshCommand ? { dshCommand: effectiveDshCommand } : {}),
             ...(input.executor ? { executor: input.executor } : {}),
             ...(input.hostSubagent ? { hostSubagent: input.hostSubagent } : {}),
             ...(input.hasHostSubagent ? { hasHostSubagent: input.hasHostSubagent } : {}),
             onLog: log,
+            onBeforeStage: async (stage) => {
+                if (stage === 'verify') await seedForensicDirt();
+            },
+            onStageResult: (obs) => observer.recordStageResult(obs),
+            onStopUnknown: (reason) => {
+                stopUnknownAbort.abort(new Error(reason));
+            },
             onSeal: async (manifest, issueIds) => {
                 sealedManifest = manifest;
                 sealedIssueIds = issueIds;
             },
         });
-        channel = await openChannel(session);
 
-        const unauthRes = await postStageChannel(
-            channel,
-            { operation: 'queryAuditHistory' },
-            combinedSignal,
-            false,
-        );
-        const authHistoryRes = await postStageChannel(
-            channel,
-            { operation: 'queryAuditHistory' },
-            combinedSignal,
-            true,
-        );
-        if (
-            unauthRes.status !== 404 ||
-            !authHistoryRes.ok ||
-            typeof authHistoryRes.result?.['total'] !== 'number'
-        ) {
-            checks.tempDirCleaned = await cleanupTempDir();
-            return buildAborted(
-                'stageChannel',
-                `生产阶段回环通道鉴权或路由自检失败（未鉴权状态 ${String(unauthRes.status)}，历史查询状态 ${String(authHistoryRes.status)}）`,
-            );
-        }
-
-        const subagentReport = executorReports.find((r) => r.name === 'dsh-subagent');
-        const subagentRuntimeAvailable =
-            hostSubagentAvailable ||
-            commandExists(splitCommandLine(effectiveDshCommand || 'dsh')[0] || 'dsh');
-        const markSubagent = (passed: boolean, detail: string) => {
-            if (!subagentReport) return;
-            subagentReport.tested = true;
-            subagentReport.passed = passed;
-            subagentReport.status = passed
-                ? 'available'
-                : !subagentRuntimeAvailable
-                  ? 'unavailable'
-                  : 'degraded';
-            subagentReport.detail = detail;
-        };
-
-        const effectiveSettings: AppSettings = {
-            ...DEFAULT_SETTINGS,
-            ...input.settings,
-            repoRoot: tempRoot,
-            owner: 'selftest',
-            vcsType: 'git',
-            stageExecutors: [],
-            ...(effectiveDshCommand ? { dshCommand: effectiveDshCommand } : {}),
-        };
-        const dshBin = splitCommandLine(effectiveSettings.dshCommand.trim() || 'dsh')[0] || 'dsh';
-        const useRealOrchestrator =
-            !hasCustomExecutor &&
-            ((effectiveSettings.runner === 'external' &&
-                effectiveSettings.externalCommand.trim().length > 0) ||
-                (effectiveSettings.runner !== 'manual' && commandExists(dshBin)));
-
-        if (useRealOrchestrator) {
-            log(
-                '[自检] 通过生产总调度与生产阶段回环通道执行本 Harness 独立子代理（dsh-subagent）必验闭环',
-            );
+        await seedForensicDirt();
+        let orchResult: StepResult;
+        if (desktopBridge) {
+            const orchestratorPrompt = await session.buildOrchestratorPrompt('session');
+            const fullPrompt = [
+                orchestratorPrompt,
+                '',
+                buildSelfTestOrchestratorTask({
+                    tailLine,
+                    externalToTest,
+                    skippedExternals,
+                    transport: 'session',
+                }),
+            ].join('\n');
+            orchResult = await runDesktopOrchestrator({
+                bridge: desktopBridge,
+                session,
+                tempRoot,
+                fullPrompt,
+                runSignal,
+                timeoutSignal,
+                combinedSignal,
+                log,
+            });
+        } else {
+            channel = await openChannel(session);
             const orchestratorPrompt = await session.buildOrchestratorPrompt('headless');
             const fullPrompt = [
                 orchestratorPrompt,
                 '',
-                buildSelfTestOrchestratorTask(tailLine),
+                buildSelfTestOrchestratorTask({
+                    tailLine,
+                    externalToTest,
+                    skippedExternals,
+                    transport: 'headless',
+                }),
                 '',
                 channel.instructions,
             ].join('\n');
-            await seedForensicDirt();
             const remainingMs = Math.max(10_000, SELF_TEST_TIMEOUT_MS - (Date.now() - startedAt));
-            const runResult = await runAgent({
-                kind: effectiveSettings.runner === 'external' ? 'external' : 'dsh',
-                settings: effectiveSettings,
-                cwd: tempRoot,
-                prompt: fullPrompt,
-                log: (line) => log(channel ? channel.redact(line) : line),
-                timeoutMs: remainingMs,
-                label: '节点审查流程自检总调度',
-                signal: combinedSignal,
-            });
-            if (timeoutSignal.aborted) {
-                checks.tempDirCleaned = await cleanupTempDir();
-                return buildAborted('coordinator', '自检超过 5 分钟');
-            }
-            if (combinedSignal.aborted || runResult.aborted) {
-                checks.tempDirCleaned = await cleanupTempDir();
-                return buildAborted('coordinator', '自检已取消');
-            }
-            if (runResult.processTreeStopped === false) {
-                markSubagent(false, '总调度退出后未能确认后代进程树已完全停止');
-                checks.tempDirCleaned = await cleanupTempDir();
-                return buildAborted('coordinator', '自检总调度退出后未能确认后代进程树已完全停止');
-            }
-            if (!runResult.ok && !session.isPublished) {
-                const diag = runResult.errorMessage ?? '自检总调度执行失败';
-                markSubagent(false, diag);
-                checks.tempDirCleaned = await cleanupTempDir();
-                return buildAborted('coordinator', `生产总调度执行自检失败：${diag}`);
-            }
-        } else {
-            const directRes = await runDirectChannelLoop({
+            orchResult = await runHeadlessOrchestrator({
                 channel,
-                tailLine,
-                expectedTail,
+                session,
+                effectiveSettings: { ...effectiveSettings, repoRoot: tempRoot },
+                tempRoot,
+                fullPrompt,
+                remainingMs,
+                runSignal,
+                timeoutSignal,
                 combinedSignal,
-                seedForensicDirt,
-                markSubagent,
                 log,
             });
-            if (!directRes.ok) {
-                checks.tempDirCleaned = await cleanupTempDir();
-                return buildAborted(directRes.step, directRes.message);
+        }
+
+        observer.finalizeExternalReports();
+        if (!orchResult.ok) {
+            if (!observer.didVerifySubagent()) {
+                markSubagent(false, orchResult.message, observer.didCallSubagent());
             }
+            checks.tempDirCleaned = await cleanupTempDir();
+            return buildAborted(orchResult.step, orchResult.message);
         }
 
         const verified = await verifyPublishedSelfTestArtifacts({
             session,
+            observer,
             vcs,
             tempRoot,
             baseRevision,
@@ -867,10 +968,10 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
             return buildAborted('tempDirCleaned', `自检临时目录未能彻底清理：${tempRoot}`);
         }
 
-        outcome = {
+        return {
             status: 'SUCCEEDED',
             message:
-                '审查流程自检通过（本 Harness 独立子代理与生产阶段通道 schema_version: 1 全链路可用）',
+                '审查流程自检通过（总调度、本 Harness 独立子代理与生产阶段通道 schema_version: 1 全链路可用）',
             executors: executorReports,
             checks: { ...checks },
         };
@@ -883,6 +984,4 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
             `自检异常中止：${error instanceof Error ? error.message : String(error)}`,
         );
     }
-
-    return outcome;
 }

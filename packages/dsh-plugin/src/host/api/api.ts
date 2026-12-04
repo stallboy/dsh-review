@@ -15,6 +15,7 @@ import { AuditLifecycle, type AuditLeaseRecord, type LeaseStore } from '../audit
 import type { AuditStage } from '../audit/prompts.js';
 import { runAuditSelfTest, type AuditSelfTestOutcome } from '../audit/self-test.js';
 import type { AuditExecutor } from '../audit/stage-runner.js';
+import type { AuditStageSession } from '../audit/stage-session.js';
 import type { AuditHistoryQueryParams } from '../domain/audit-history.js';
 import {
     ApiError,
@@ -251,6 +252,7 @@ export class ReviewApi implements ApiHost {
     }
 
     hasAuditStageSession(sessionId: string): boolean {
+        if (this.auditCoordinator.getStageSession(sessionId)) return true;
         return this.auditLifecycle
             .all()
             .some((lease) => lease.state !== 'released' && lease.sessionId === sessionId);
@@ -280,6 +282,29 @@ export class ReviewApi implements ApiHost {
         onProgress?: (step: string, message: string) => void,
     ): Promise<AuditSelfTestOutcome> {
         const settings = this.currentSettings();
+        const auditSession =
+            this.deps.createAuditSession && this.deps.auditSessionTools !== false
+                ? {
+                      auditSessionTools: true,
+                      createAuditSession: this.deps.createAuditSession,
+                      ...(this.deps.stopAuditSession
+                          ? { stopAuditSession: this.deps.stopAuditSession }
+                          : {}),
+                      ...(this.deps.withAuditSessionIdle
+                          ? { withAuditSessionIdle: this.deps.withAuditSessionIdle }
+                          : {}),
+                      bindStageSession: (
+                          sessionId: string,
+                          auditId: string,
+                          session: AuditStageSession,
+                      ) =>
+                          this.auditCoordinator.bindStageSession(sessionId, auditId, session, {
+                              ephemeral: true,
+                          }),
+                      unbindStageSession: (sessionId: string) =>
+                          this.auditCoordinator.unbindStageSession(sessionId),
+                  }
+                : undefined;
         return runAuditSelfTest({
             stageExecutors: settings.stageExecutors,
             ...(settings.dshCommand ? { dshCommand: settings.dshCommand } : {}),
@@ -289,6 +314,7 @@ export class ReviewApi implements ApiHost {
             ...(this.deps.hasAuditHostSubagent
                 ? { hasHostSubagent: this.deps.hasAuditHostSubagent }
                 : {}),
+            ...(auditSession ? { auditSession } : {}),
             signal,
             log: (line) => onProgress?.('self-test', line),
         });
