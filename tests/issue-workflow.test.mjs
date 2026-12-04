@@ -20,7 +20,7 @@ import { finalizeIssueAudit } from '../packages/dsh-plugin/dist/host/domain/issu
 import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import { AuditArchive } from '../packages/dsh-plugin/dist/host/store/audit-archive.js';
 import { fullPatch } from './fixtures/proposal-patch.mjs';
-import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
+import { cloneEmptySvnRepo, createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 
 const id = '2026-11/math';
 const original = 'export const add = (a, b) => a - b;\n';
@@ -605,7 +605,7 @@ describe('issue-workflow', { concurrency: testConcurrency(4) }, () => {
         t.after(() => rm(temp, { recursive: true, force: true, maxRetries: 4 }));
         const repository = path.join(temp, 'repository'),
             root = path.join(temp, 'working-copy');
-        runCommand('svnadmin', ['create', repository], temp);
+        await cloneEmptySvnRepo(repository);
         runCommand('svn', ['checkout', pathToFileURL(repository).href, root], temp);
         const dir = path.join(root, '.ai-review', id);
         await mkdir(dir, { recursive: true });

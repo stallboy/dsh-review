@@ -29,7 +29,7 @@ import {
     validateExternalShadowGitPath,
 } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
-import { cloneEmptySvnRepo, runCommand, testConcurrency } from './helpers.mjs';
+import { cloneEmptySvnRepo, passGatesStub, runCommand, testConcurrency } from './helpers.mjs';
 import { reviewFixture, sha256Hex } from './fixtures/contract.mjs';
 
 const TS = '2026-11-27T10:00:00+08:00';
@@ -310,6 +310,7 @@ describe('Phase 2B SVN 影子 Git 并发用例', { concurrency: testConcurrency(
                     settings: { ...settings, ...(opts.settings ?? {}) },
                     jobId: `svn-shadow-${id}`,
                     log: () => {},
+                    runGates: passGatesStub,
                     sharedSource: async () => new SvnBaseCandidateSource(wc),
                     ...(opts.runModeC ? { runModeC: opts.runModeC } : {}),
                 },

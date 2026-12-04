@@ -74,7 +74,7 @@ async function waitForJob(base, jobId, timeoutMs = 60_000) {
     while (Date.now() < deadline) {
         const job = await (await fetch(`${base}/jobs/${encodeURIComponent(jobId)}`)).json();
         if (job.status === 'succeeded' || job.status === 'failed') return job;
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await new Promise((resolve) => setTimeout(resolve, 20));
     }
     throw new Error('job 超时');
 }

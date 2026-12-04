@@ -40,7 +40,7 @@ import {
     runProcessBuffer,
 } from '../packages/dsh-plugin/dist/host/runtime/shell.js';
 import { ManagedDelivery } from '../packages/dsh-plugin/dist/managed/managed-delivery.js';
-import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
+import { cloneEmptySvnRepo, createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 import { reviewFixture } from './fixtures/contract.mjs';
 import { pathToFileURL } from 'node:url';
 
@@ -270,8 +270,16 @@ describe('harness-review-boundaries 前半段并发', { concurrency: testConcurr
                 const result = await runProcess(process.execPath, ['-e', program], {
                     cwd: process.cwd(),
                     killTreeOnExit: true,
-                    timeoutMs: mode === 'timeout' ? 1500 : 10_000,
+                    timeoutMs: mode === 'timeout' ? 400 : 10_000,
                     signal: controller.signal,
+                    ...(mode === 'cancel'
+                        ? {
+                              onLine: () => {
+                                  clearTimeout(timer);
+                                  controller.abort();
+                              },
+                          }
+                        : {}),
                 });
                 assert.equal(result.processTreeStopped, true, JSON.stringify(result));
                 assert.equal(result.timedOut, mode === 'timeout');
@@ -701,12 +709,12 @@ describe('harness-review-boundaries 后半段并发', { concurrency: testConcurr
                 mode === 'normal' ? '' : 'setInterval(()=>{},1000);',
             ].join('');
             let timer;
-            if (mode === 'cancel') timer = setTimeout(() => controller.abort(), 1200);
+            if (mode === 'cancel') timer = setTimeout(() => controller.abort(), 350);
             try {
                 const result = await runProcessBuffer(process.execPath, ['-e', program], {
                     cwd: process.cwd(),
                     killTreeOnExit: true,
-                    timeoutMs: mode === 'timeout' ? 1200 : 10_000,
+                    timeoutMs: mode === 'timeout' ? 350 : 10_000,
                     signal: controller.signal,
                 });
                 assert.equal(
@@ -775,7 +783,7 @@ describe('harness-review-boundaries 后半段并发', { concurrency: testConcurr
             );
             const svnRepo = path.join(svnBase, 'repo');
             const svnWc = path.join(svnBase, 'wc');
-            runCommand('svnadmin', ['create', svnRepo], svnBase);
+            await cloneEmptySvnRepo(svnRepo);
             runCommand('svn', ['checkout', pathToFileURL(svnRepo).href, svnWc], svnBase);
             const infoRes = await svn(svnWc, ['info', '--show-item', 'revision']);
             assert.equal(infoRes.code, 0, JSON.stringify(infoRes));

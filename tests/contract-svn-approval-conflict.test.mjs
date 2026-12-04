@@ -12,7 +12,7 @@ import {
     classifySvnApprovalPatch,
     SvnAdapter,
 } from '../packages/dsh-plugin/dist/host/vcs/index.js';
-import { runCommand } from './helpers.mjs';
+import { cloneEmptySvnRepo, runCommand } from './helpers.mjs';
 import { reviewFixture, sha256Hex } from './fixtures/contract.mjs';
 
 const file = 'sample.txt';
@@ -29,7 +29,7 @@ async function fixture(t, preset) {
     t.after(() => rm(parent, { recursive: true, force: true }));
     const root = path.join(parent, 'wc');
     await mkdir(root);
-    runCommand('svnadmin', ['create', 'repo'], parent);
+    await cloneEmptySvnRepo(path.join(parent, 'repo'));
     runCommand('svn', ['checkout', '-q', pathToFileURL(path.join(parent, 'repo')).href, '.'], root);
     const svn = (...args) => runCommand('svn', ['--non-interactive', ...args], root).stdout;
     const contents = (lines) => lines.join('\n') + '\n';

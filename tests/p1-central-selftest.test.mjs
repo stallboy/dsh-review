@@ -18,7 +18,7 @@ import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-jour
 import { ManagedNode } from '../packages/dsh-plugin/dist/managed/managed-node.js';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';
 import { bindProject, registerNode, setupCentral } from './central-helpers.mjs';
-import { createGitFixture, runCommand } from './helpers.mjs';
+import { cloneEmptySvnRepo, createGitFixture, runCommand } from './helpers.mjs';
 
 function stripExternalClisFromPath(t) {
     const originalPath = process.env.PATH ?? '';
@@ -287,7 +287,7 @@ test('P1-13 回归 (AC-APPROVE-MERGE-01): 共存 .svn/.git 目录阻断发现与
         await rm(parentGit, { recursive: true, force: true });
         await rm(svnRepoDir, { recursive: true, force: true });
     });
-    runCommand('svnadmin', ['create', svnRepoDir], svnRepoDir);
+    await cloneEmptySvnRepo(svnRepoDir);
     const repoUrl = pathToFileURL(svnRepoDir).href;
     runCommand('svn', ['mkdir', '-m', 'init trunk', `${repoUrl}/trunk`], svnRepoDir);
     const nestedSvn = path.join(parentGit, 'nested-svn');

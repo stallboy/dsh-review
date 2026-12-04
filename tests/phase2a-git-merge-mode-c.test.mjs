@@ -13,7 +13,7 @@ import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/setti
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { GitAdapter, parseSvnStatusEntries } from '../packages/dsh-plugin/dist/host/vcs/index.js';
-import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
+import { createGitFixture, passGatesStub, runCommand, testConcurrency } from './helpers.mjs';
 import { commitCandidate, reviewFixture, sha256Hex } from './fixtures/contract.mjs';
 
 describe('phase2a-git-merge-mode-c', { concurrency: testConcurrency(4) }, () => {
@@ -128,6 +128,7 @@ describe('phase2a-git-merge-mode-c', { concurrency: testConcurrency(4) }, () => 
                 },
                 jobId: 'phase2a-multi',
                 log: () => {},
+                runGates: passGatesStub,
                 onStage: (stage, status) => stages.push(`${stage}:${status}`),
                 sharedSource: () => GitHeadCandidateSource.create(root),
             },
@@ -640,6 +641,7 @@ describe('phase2a-git-merge-mode-c', { concurrency: testConcurrency(4) }, () => 
                 },
                 jobId: 'job-keep-ours',
                 log: () => {},
+                runGates: passGatesStub,
                 sharedSource: () => GitHeadCandidateSource.create(root),
                 runModeC: async ({ cwd }) => {
                     await writeFile(

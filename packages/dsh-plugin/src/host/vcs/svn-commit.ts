@@ -12,6 +12,7 @@ import { runProcessBuffer } from '../runtime/shell.js';
 import {
     isSvnOutOfDateStderr,
     joinSvnUrl,
+    parseSvnInfoXml,
     parseSvnLogXml,
     parseSvnProplistXml,
     parseSvnStatusXml,
@@ -188,6 +189,7 @@ async function svnContentHash(
             maxBytes: Math.max(8 * 1024 * 1024, size + 65_536),
             env: svnLocaleEnv(),
             killTreeOnExit: true,
+            fastLeafProcess: true,
         },
     );
     if (
@@ -384,9 +386,10 @@ async function prepareSvnCommit(
         }
     }
 
-    for (const target of paths) {
-        if (!existsSync(path.join(root, target))) continue;
-        const added = await svn(root, ['add', '--force', '--parents', '--', svnPeg(target)]);
+    const existingAddTargets = paths.filter((target) => existsSync(path.join(root, target)));
+    for (let i = 0; i < existingAddTargets.length; i += PROPLIST_BATCH_SIZE) {
+        const batch = existingAddTargets.slice(i, i + PROPLIST_BATCH_SIZE);
+        const added = await svn(root, ['add', '--force', '--parents', '--', ...batch.map(svnPeg)]);
         if (added.processTreeStopped === false) {
             return {
                 ok: false,
@@ -397,7 +400,7 @@ async function prepareSvnCommit(
             };
         }
         if (added.code !== 0) {
-            return rollbackFail(`无法准备提交路径 ${target}：${describeProcess(added)}`);
+            return rollbackFail(`无法准备提交路径 ${batch[0] ?? ''}：${describeProcess(added)}`);
         }
     }
 
@@ -628,38 +631,78 @@ async function preVerifySvnCommit(
     }
     if (commitPaths.size === 0) return { ok: false, errorOutput: '没有可提交的改动' };
 
+    const uniqueAncestors: string[] = [];
+    const seenAncestors = new Set<string>();
     for (const target of [...commitPaths]) {
         let ancestor = path.posix.dirname(target);
         while (ancestor !== '.') {
+            if (!seenAncestors.has(ancestor)) {
+                seenAncestors.add(ancestor);
+                uniqueAncestors.push(ancestor);
+            }
+            ancestor = path.posix.dirname(ancestor);
+        }
+    }
+    if (uniqueAncestors.length > 0) {
+        const ancestorStatus = new Map<string, { item: string; copied: boolean }>();
+        for (let i = 0; i < uniqueAncestors.length; i += PROPLIST_BATCH_SIZE) {
+            const batch = uniqueAncestors.slice(i, i + PROPLIST_BATCH_SIZE);
             const state = await svn(prep.root, [
                 'status',
                 '--xml',
                 '--depth',
                 'empty',
                 '--',
-                svnPeg(ancestor),
+                ...batch.map(svnPeg),
             ]);
             if (state.code !== 0) {
-                return { ok: false, errorOutput: `无法核对提交祖先：${ancestor}` };
+                return { ok: false, errorOutput: `无法核对提交祖先：${batch[0] ?? ''}` };
             }
-            if (!/item="added"/.test(state.stdout)) break;
-            const props = await svn(prep.root, [
-                'proplist',
-                '--xml',
-                '--verbose',
-                '--depth',
-                'empty',
-                '--',
-                svnPeg(ancestor),
-            ]);
-            const parsedProps = parseSvnProplistXml(props.stdout);
-            const propCount = parsedProps.reduce((sum, item) => sum + item.properties.size, 0);
-            if (props.code !== 0 || propCount > 0 || /copied="true"/.test(state.stdout)) {
+            for (const entry of parseSvnStatusXml(state.stdout)) {
+                ancestorStatus.set(normalizeCommitPath(prep.root, entry.path), {
+                    item: entry.item,
+                    copied: entry.copied === true,
+                });
+            }
+        }
+        const addedAncestors: string[] = [];
+        for (const ancestor of uniqueAncestors) {
+            const info = ancestorStatus.get(ancestor);
+            if (!info || info.item !== 'added') continue;
+            if (info.copied) {
                 return { ok: false, errorOutput: `无法核对新增祖先目录：${ancestor}` };
             }
-            commitPaths.add(ancestor);
-            propertiesBefore.set(ancestor, new Map());
-            ancestor = path.posix.dirname(ancestor);
+            addedAncestors.push(ancestor);
+        }
+        if (addedAncestors.length > 0) {
+            for (let i = 0; i < addedAncestors.length; i += PROPLIST_BATCH_SIZE) {
+                const batch = addedAncestors.slice(i, i + PROPLIST_BATCH_SIZE);
+                const props = await svn(prep.root, [
+                    'proplist',
+                    '--xml',
+                    '--verbose',
+                    '--depth',
+                    'empty',
+                    '--',
+                    ...batch.map(svnPeg),
+                ]);
+                if (props.code !== 0) {
+                    return { ok: false, errorOutput: `无法核对新增祖先目录：${batch[0] ?? ''}` };
+                }
+                const parsedProps = parseSvnProplistXml(props.stdout);
+                for (const item of parsedProps) {
+                    if (item.properties.size > 0) {
+                        return {
+                            ok: false,
+                            errorOutput: `无法核对新增祖先目录：${normalizeCommitPath(prep.root, item.path)}`,
+                        };
+                    }
+                }
+            }
+            for (const ancestor of addedAncestors) {
+                commitPaths.add(ancestor);
+                propertiesBefore.set(ancestor, new Map());
+            }
         }
     }
 
@@ -710,13 +753,33 @@ async function postVerifySvnCommit(
         return verifyFail('SVN 实际提交路径与已核对集合不一致，必须人工恢复');
     }
 
-    for (const [target, entry] of plan.verified) {
-        const url = joinSvnUrl(rootUrl, target);
-        if (
-            (await svnContentHash(root, revision, url, plan.verifiedSizes.get(target) ?? 0)) !==
-            entry.blobHash
-        ) {
-            return verifyFail(`SVN 实际提交内容与已审核内容不一致：${target}`);
+    const verifiedEntries = [...plan.verified.entries()];
+    if (verifiedEntries.length > 0) {
+        let mismatchTarget: string | null = null;
+        let cursor = 0;
+        const workerCount = Math.min(4, verifiedEntries.length);
+        await Promise.all(
+            Array.from({ length: workerCount }, async () => {
+                while (cursor < verifiedEntries.length && mismatchTarget === null) {
+                    const current = verifiedEntries[cursor];
+                    cursor += 1;
+                    if (!current) continue;
+                    const [target, entry] = current;
+                    const url = joinSvnUrl(rootUrl, target);
+                    const actualHash = await svnContentHash(
+                        root,
+                        revision,
+                        url,
+                        plan.verifiedSizes.get(target) ?? 0,
+                    );
+                    if (actualHash !== entry.blobHash && mismatchTarget === null) {
+                        mismatchTarget = target;
+                    }
+                }
+            }),
+        );
+        if (mismatchTarget !== null) {
+            return verifyFail(`SVN 实际提交内容与已审核内容不一致：${mismatchTarget}`);
         }
     }
 
@@ -768,13 +831,13 @@ export async function atomicSvnCommit(root: string, input: CommitInput): Promise
     if (!verified.ok) return failBeforeCommit(verified.errorOutput);
     const { plan } = verified;
 
-    const rootUrlRes = await svn(root, ['info', '--show-item', 'url', '--', '.']);
-    const prefixRes = await svn(root, ['info', '--show-item', 'relative-url', '--', '.']);
-    if (rootUrlRes.code !== 0 || prefixRes.code !== 0) {
+    const infoRes = await svn(root, ['info', '--xml', '--', '.']);
+    const rootInfo = infoRes.code === 0 ? parseSvnInfoXml(infoRes.stdout)[0] : undefined;
+    if (!rootInfo?.url || !rootInfo.relativeUrl) {
         return failBeforeCommit('无法证明 SVN 提交仓库范围');
     }
-    const rootUrl = rootUrlRes.stdout.trim().replace(/\/+$/, '');
-    const prefix = prefixRes.stdout;
+    const rootUrl = rootInfo.url.trim().replace(/\/+$/, '');
+    const prefix = rootInfo.relativeUrl;
 
     const commit = await svn(root, [
         'commit',

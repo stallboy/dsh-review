@@ -112,10 +112,10 @@ async function runJob(base, route, payload) {
     });
     const startBody = await response.json();
     if (response.status !== 202) return { httpStatus: response.status, body: startBody };
-    for (let i = 0; i < 60; i += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 200));
+    for (let i = 0; i < 600; i += 1) {
         const job = await (await fetch(`${base}/jobs/${startBody.jobId}`)).json();
         if (job.status === 'succeeded' || job.status === 'failed') return { httpStatus: 202, job };
+        await new Promise((resolve) => setTimeout(resolve, 20));
     }
     throw new Error('job 超时');
 }

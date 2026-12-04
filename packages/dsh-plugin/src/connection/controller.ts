@@ -71,6 +71,7 @@ interface ControllerOptions {
     resolveCredential?: (reference: string) => Promise<string | undefined>;
     auditSessions?: ManagedConfiguration['auditSessions'];
     localEntry?: URL;
+    pollIntervalMs?: number;
 }
 
 export class ConnectionController {
@@ -522,6 +523,9 @@ export class ConnectionController {
                     : {}),
                 ...(this.options.auditSessions
                     ? { auditSessions: this.options.auditSessions }
+                    : {}),
+                ...(this.options.pollIntervalMs !== undefined
+                    ? { pollIntervalMs: this.options.pollIntervalMs }
                     : {}),
                 isStarting: () => this.phase === 'starting',
                 describe: (error, fallback) => this.describe(error, fallback),

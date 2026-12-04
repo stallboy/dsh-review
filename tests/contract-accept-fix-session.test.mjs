@@ -15,7 +15,7 @@ import {
 } from '../packages/dsh-plugin/dist/host/domain/commit-message.js';
 import { buildModeBPrompt } from '../packages/dsh-plugin/dist/host/runtime/runner.js';
 import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
-import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
+import { cloneEmptySvnRepo, createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 import {
     commitCandidate,
     commentFixture,
@@ -609,7 +609,7 @@ describe('contract-accept-fix-session', { concurrency: testConcurrency(4) }, () 
         const base = await mkdtemp(path.join(os.tmpdir(), 'dcr-svn-stats-'));
         const repo = path.join(base, 'repo');
         const wc = path.join(base, 'wc');
-        runCommand('svnadmin', ['create', repo], base);
+        await cloneEmptySvnRepo(repo);
         runCommand(
             'svn',
             ['--non-interactive', 'checkout', `file:///${repo.replaceAll('\\', '/')}`, wc],

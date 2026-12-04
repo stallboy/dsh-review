@@ -26,6 +26,7 @@ export interface ConnectManagedNodeContext {
     readonly secrets: ConnectionSecrets;
     readonly resolveCredential?: (reference: string) => Promise<string | undefined>;
     readonly auditSessions?: ManagedConfiguration['auditSessions'];
+    readonly pollIntervalMs?: number;
     isStarting(): boolean;
     describe(error: unknown, fallback: string): { message: string; issue?: ConnectionIssue };
     record(message: string, detail?: string): void;
@@ -79,6 +80,7 @@ export async function connectManagedNode(
             })),
             boundProjects: state.projects,
             ...(ctx.auditSessions ? { auditSessions: ctx.auditSessions } : {}),
+            ...(ctx.pollIntervalMs !== undefined ? { pollIntervalMs: ctx.pollIntervalMs } : {}),
         },
         path.join(ctx.directory, 'connections', config.centralId),
         ctx.resolveCredential ?? (async () => undefined),

@@ -69,6 +69,7 @@ export interface ManagedNodeOptions {
     workspaceIssues?: () => { workspaceId: string; message: string }[];
     refreshWorkspaceIssues?: (projects: ProjectRecord[]) => Promise<void>;
     workspaceCheckIntervalMs?: number;
+    pollIntervalMs?: number;
     fetch?: typeof globalThis.fetch;
     clock?: () => Date;
     onError?: (error: Error) => void;
@@ -181,11 +182,12 @@ export class ManagedNode {
     }
 
     async start(): Promise<void> {
+        const intervalMs = Math.max(20, this.options.pollIntervalMs ?? 2000);
         this.timer = setInterval(() => {
             void this.tick().catch((error) =>
                 this.options.onError?.(error instanceof Error ? error : new Error(String(error))),
             );
-        }, 2000);
+        }, intervalMs);
         this.timer.unref?.();
         void this.tick().catch((error) =>
             this.options.onError?.(error instanceof Error ? error : new Error(String(error))),

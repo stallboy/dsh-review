@@ -19,7 +19,13 @@ import {
 } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { reviewFixture, sha256Hex } from './fixtures/contract.mjs';
-import { cloneEmptySvnRepo, createEmptyGitRepo, runCommand, testConcurrency } from './helpers.mjs';
+import {
+    cloneEmptySvnRepo,
+    createEmptyGitRepo,
+    passGatesStub,
+    runCommand,
+    testConcurrency,
+} from './helpers.mjs';
 
 const TS = '2026-12-01T10:00:00+08:00';
 
@@ -468,6 +474,7 @@ describe('P1 SVN 还原与影子 Git 导出闭环', { concurrency: testConcurren
                 },
                 jobId: 'p1-06-approve-patch2',
                 log: () => {},
+                runGates: passGatesStub,
                 sharedSource: async () => new SvnBaseCandidateSource(wc),
             },
             {

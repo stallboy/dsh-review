@@ -324,7 +324,7 @@ async function runRetryAudit(t, tamper, twoOptions = false) {
     while (Date.now() < finalizeDeadline) {
         ({ body: job } = await api.invoke({ method: 'GET', path: '/jobs/' + body.jobId }));
         if (job.status !== 'running') break;
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await new Promise((resolve) => setTimeout(resolve, 20));
     }
     if (tamper) {
         assert.equal(job?.result?.status, 'RECOVERY_REQUIRED', JSON.stringify(job));

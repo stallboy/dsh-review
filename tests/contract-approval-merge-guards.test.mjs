@@ -14,7 +14,7 @@ import {
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
-import { runCommand } from './helpers.mjs';
+import { cloneEmptySvnRepo, runCommand } from './helpers.mjs';
 import { reviewFixture, sha256Hex } from './fixtures/contract.mjs';
 
 const file = 'sample.txt';
@@ -29,7 +29,7 @@ async function fixture(t, type, options = {}) {
     await mkdir(root);
     const call = (...args) => runCommand(type, args, root).stdout;
     if (type === 'svn') {
-        runCommand('svnadmin', ['create', 'repo'], parent);
+        await cloneEmptySvnRepo(path.join(parent, 'repo'));
         call('checkout', '-q', pathToFileURL(path.join(parent, 'repo')).href, '.');
     } else {
         call('init', '-q');

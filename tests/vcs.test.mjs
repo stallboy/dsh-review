@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
-import { createGitFixture, runCommand } from './helpers.mjs';
+import { cloneEmptySvnRepo, createGitFixture, runCommand } from './helpers.mjs';
 
 function canRun(command) {
     const result = spawnSync(command, ['--version'], { encoding: 'utf8' });
@@ -107,7 +107,7 @@ test('svn revertBusinessWorkspace removes files scheduled by a patch', {
     const base = await mkdtemp(path.join(os.tmpdir(), 'dsh-svn-revert-'));
     const repo = path.join(base, 'repo');
     const wc = path.join(base, 'wc');
-    runCommand('svnadmin', ['create', repo], base);
+    await cloneEmptySvnRepo(repo);
     const url = `file:///${repo.replaceAll('\\', '/')}`;
     runCommand('svn', ['--non-interactive', 'checkout', url, wc], base);
     await writeFile(path.join(wc, 'a.txt'), 'base\n', 'utf8');
@@ -180,7 +180,7 @@ test('SVN 审批撤销新增文件时保留并发放入同一目录的文件', {
     t.after(() => rm(sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
     const root = path.join(sandbox, 'wc');
     await mkdir(root);
-    runCommand('svnadmin', ['create', 'repo'], sandbox);
+    await cloneEmptySvnRepo(path.join(sandbox, 'repo'));
     runCommand(
         'svn',
         ['checkout', '-q', pathToFileURL(path.join(sandbox, 'repo')).href, '.'],

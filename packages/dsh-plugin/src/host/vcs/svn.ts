@@ -383,6 +383,7 @@ export class SvnAdapter implements VcsAdapter {
                 maxBytes: SVN_APPROVAL_PATCH_LIMIT,
                 env: svnLocaleEnv(),
                 killTreeOnExit: true,
+                fastLeafProcess: true,
             },
         );
         if (
@@ -413,6 +414,7 @@ export class SvnAdapter implements VcsAdapter {
                 maxBytes: SVN_APPROVAL_PATCH_LIMIT,
                 env: svnLocaleEnv(),
                 killTreeOnExit: true,
+                fastLeafProcess: true,
             },
         );
         if (

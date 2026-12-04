@@ -71,10 +71,10 @@ async function approveAndWait(base, payload) {
     if (response.status !== 202)
         return { httpStatus: response.status, body: await response.json() };
     const { jobId } = await response.json();
-    for (let i = 0; i < 300; i += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 200));
+    for (let i = 0; i < 3000; i += 1) {
         const job = await (await fetch(`${base}/jobs/${jobId}`)).json();
         if (job.status === 'succeeded' || job.status === 'failed') return { httpStatus: 202, job };
+        await new Promise((resolve) => setTimeout(resolve, 20));
     }
     throw new Error('approve job 超时');
 }

@@ -16,7 +16,13 @@ import {
     svnLocaleEnv,
 } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { reviewFixture, sha256Hex } from './fixtures/contract.mjs';
-import { cloneEmptySvnRepo, createEmptyGitRepo, runCommand, testConcurrency } from './helpers.mjs';
+import {
+    cloneEmptySvnRepo,
+    createEmptyGitRepo,
+    passGatesStub,
+    runCommand,
+    testConcurrency,
+} from './helpers.mjs';
 
 const TS = '2026-12-01T10:00:00+08:00';
 
@@ -256,6 +262,7 @@ test('P1-02 (I19 / AC-APPROVE-MERGE-01): SVN applyPatchForApproval 拦截 delta 
                 },
                 jobId: `job-${id}`,
                 log: () => {},
+                runGates: passGatesStub,
                 sharedSource: async () => new SvnBaseCandidateSource(wc),
             },
             {

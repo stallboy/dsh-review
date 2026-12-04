@@ -71,7 +71,7 @@ async function waitForJob(base, jobId) {
     while (Date.now() < deadline) {
         const job = await getJson(`${base}/jobs/${encodeURIComponent(jobId)}`);
         if (job.status !== 'running') return job;
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await new Promise((resolve) => setTimeout(resolve, 20));
     }
     throw new Error('audit job timed out');
 }

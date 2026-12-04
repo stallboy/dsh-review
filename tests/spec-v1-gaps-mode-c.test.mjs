@@ -7,7 +7,7 @@ import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/setti
 import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/shared-facts.js';
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { GitAdapter } from '../packages/dsh-plugin/dist/host/vcs/index.js';
-import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
+import { createGitFixture, passGatesStub, runCommand, testConcurrency } from './helpers.mjs';
 import { commitCandidate } from './fixtures/contract.mjs';
 
 async function setupConflictingCandidate(t, options = {}) {
@@ -64,6 +64,7 @@ describe('spec-v1-gaps-mode-c', { concurrency: testConcurrency(4) }, () => {
                     syncBeforeApprove: false,
                 },
                 sharedSource: () => GitHeadCandidateSource.create(root),
+                runGates: passGatesStub,
                 log: () => {},
                 runModeC: async ({ cwd }) => {
                     await writeFile(
@@ -124,6 +125,7 @@ describe('spec-v1-gaps-mode-c', { concurrency: testConcurrency(4) }, () => {
                     syncBeforeApprove: false,
                 },
                 sharedSource: () => GitHeadCandidateSource.create(root),
+                runGates: passGatesStub,
                 log: () => {},
                 runModeC: async ({ cwd }) => {
                     await writeFile(
@@ -185,6 +187,7 @@ describe('spec-v1-gaps-mode-c', { concurrency: testConcurrency(4) }, () => {
                     syncBeforeApprove: false,
                 },
                 sharedSource: () => GitHeadCandidateSource.create(root),
+                runGates: passGatesStub,
                 log: () => {},
                 runModeC: async ({ cwd }) => {
                     await writeFile(
@@ -522,6 +525,7 @@ describe('spec-v1-gaps-mode-c', { concurrency: testConcurrency(4) }, () => {
                     syncBeforeApprove: false,
                 },
                 sharedSource: () => GitHeadCandidateSource.create(root),
+                runGates: passGatesStub,
                 log: () => {},
                 runModeC: async ({ cwd }) => {
                     // 攻击：在 Mode C 内部中止合并并从 preHead 新建侧分支改写越界文件 evil.js 并合并回主分支

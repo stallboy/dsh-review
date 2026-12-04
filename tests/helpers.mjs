@@ -197,6 +197,19 @@ export async function cloneEmptySvnRepo(targetRepoPath) {
     return targetRepoPath;
 }
 
+/** 零进程门禁 stub：专供不测门禁执行本身的审批/合并/恢复测试注入 `runGates` 或 `auditStageGates`，省去 `cmd /c node --version` 进程税。 */
+export async function passGatesStub(commands) {
+    return commands.map((command) => ({
+        command,
+        exitCode: 0,
+        passed: true,
+        timedOut: false,
+        durationMs: 1,
+        outputTail: 'ok',
+        processTreeStopped: true,
+    }));
+}
+
 /** 创建自动回收的独立 runtime-state.json 路径，避免 ReviewApi 回落共享状态文件。 */
 export async function createIsolatedStatePath(t, prefix = 'dcr-state-') {
     const dir = trackTempDir(await mkdtemp(path.join(os.tmpdir(), prefix)));

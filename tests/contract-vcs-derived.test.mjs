@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
-import { createGitFixture, runCommand } from './helpers.mjs';
+import { cloneEmptySvnRepo, createGitFixture, runCommand } from './helpers.mjs';
 import { patchFixture, reviewFixture, sha256Hex } from './fixtures/contract.mjs';
 
 function canRun(command) {
@@ -79,7 +79,7 @@ async function createSvnFixture() {
     const base = await mkdtemp(path.join(os.tmpdir(), 'dsh-svn-derived-'));
     const repo = path.join(base, 'repo');
     const wc = path.join(base, 'wc');
-    runCommand('svnadmin', ['create', repo], base);
+    await cloneEmptySvnRepo(repo);
     const url = `file:///${repo.replaceAll('\\', '/')}`;
     runCommand('svn', ['--non-interactive', 'checkout', url, wc], base);
     return { base, repo, url, wc };

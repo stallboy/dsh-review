@@ -53,7 +53,7 @@ describe('plugin-central-connection-switch', { concurrency: testConcurrency(4) }
         delete legacy.profiles[original.centralId].centerUrl;
         await writeFile(filename, JSON.stringify(legacy));
 
-        const restored = new ConnectionController({ directory, candidates });
+        const restored = new ConnectionController({ directory, candidates, pollIntervalMs: 100 });
         t.after(() => restored.stop());
         await restored.init();
         const activeTarget = (await controller(t)).value;
@@ -370,7 +370,7 @@ describe('plugin-central-connection-switch', { concurrency: testConcurrency(4) }
         assert.equal(app.database.getProject(project.projectId).enabled, false);
         assert.equal(app.database.getProject(project.projectId).name, '中央已命名项目');
         await value.stop();
-        const restored = new ConnectionController({ directory, candidates });
+        const restored = new ConnectionController({ directory, candidates, pollIntervalMs: 100 });
         runtime = restored;
         await restored.init();
         const after = (await restored.status()).projects.find(
@@ -390,8 +390,8 @@ describe('plugin-central-connection-switch', { concurrency: testConcurrency(4) }
         });
         assert.equal(enabled.statusCode, 200, enabled.body);
         let sequence = previousSequence;
-        for (let attempt = 0; attempt < 30 && sequence <= previousSequence; attempt++) {
-            await new Promise((resolve) => setTimeout(resolve, 200));
+        for (let attempt = 0; attempt < 200 && sequence <= previousSequence; attempt++) {
+            await new Promise((resolve) => setTimeout(resolve, 30));
             sequence =
                 app.database.sql
                     .prepare('SELECT sequence FROM snapshots WHERE project_id=?')

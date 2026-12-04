@@ -11,7 +11,7 @@ import {
 import { SvnAdapter } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
-import { createGitFixture, runCommand } from './helpers.mjs';
+import { cloneEmptySvnRepo, createGitFixture, runCommand } from './helpers.mjs';
 import { fullPatch, taskData } from './fixtures/proposal-patch.mjs';
 import { runAuditChannel } from './fixtures/phased-audit-agent.mjs';
 
@@ -24,7 +24,7 @@ async function workspace(t, vcsType) {
     if (vcsType === 'git') t.after(() => rm(root, { recursive: true, force: true }));
     else {
         const repo = path.join(temp, 'repo');
-        runCommand('svnadmin', ['create', repo], temp);
+        await cloneEmptySvnRepo(repo);
         runCommand('svn', ['checkout', pathToFileURL(repo).href, root], temp);
         await mkdir(path.join(root, 'src'));
         await writeFile(path.join(root, 'src/math@case.js'), source + '\n');

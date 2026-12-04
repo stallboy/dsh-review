@@ -47,12 +47,12 @@ const post = (base, route, body) =>
         body: JSON.stringify(body),
     });
 
-async function waitJob(base, jobId, attempts = 120) {
+async function waitJob(base, jobId, attempts = 900) {
     let job;
     for (let index = 0; index < attempts; index += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 150));
         job = await (await fetch(`${base}/jobs/${encodeURIComponent(jobId)}`)).json();
         if (job.status !== 'running') return job;
+        await new Promise((resolve) => setTimeout(resolve, 20));
     }
     return job;
 }

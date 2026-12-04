@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
-import { runCommand } from './helpers.mjs';
+import { cloneEmptySvnRepo, runCommand } from './helpers.mjs';
 import { reviewFixture, patchFixture } from './fixtures/contract.mjs';
 import { ManagedDelivery } from '../packages/dsh-plugin/dist/managed/managed-delivery.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
@@ -19,7 +19,7 @@ test('托管 SVN 问题记录与档案从同一远端版本读取', async (t) =>
         reader = path.join(directory, 'reader'),
         writer = path.join(directory, 'writer');
     const url = pathToFileURL(repo).href;
-    runCommand('svnadmin', ['create', repo], directory);
+    await cloneEmptySvnRepo(repo);
     runCommand('svn', ['checkout', '-q', url, writer], directory);
     await mkdir(path.join(writer, '.ai-review/2026-11/known-finding'), { recursive: true });
     const record = path.join(writer, '.ai-review/2026-11/known-finding/review.md');
@@ -45,7 +45,7 @@ test('SVN 子路径提交后固定远端版本读取，批准直接交付原远�
     const base = await mkdtemp(path.join(os.tmpdir(), 'central-svn-'));
     const root = path.join(base, 'wc'),
         repo = path.join(base, 'repo');
-    runCommand('svnadmin', ['create', repo], base);
+    await cloneEmptySvnRepo(repo);
     runCommand('svn', ['checkout', '-q', pathToFileURL(repo).href, root], base);
     await mkdir(path.join(root, 'src'));
     await writeFile(path.join(root, 'src/math.js'), 'export const add = (a, b) => a - b;\n');
@@ -175,7 +175,7 @@ test('中央定时 SVN 首轮使用同步后的基线并直接交付审查档案
         root = path.join(directory, 'wc'),
         writer = path.join(directory, 'writer');
     const url = pathToFileURL(repo).href;
-    runCommand('svnadmin', ['create', repo], directory);
+    await cloneEmptySvnRepo(repo);
     runCommand('svn', ['checkout', '-q', url, root], directory);
     runCommand('svn', ['checkout', '-q', url, writer], directory);
     await writeFile(path.join(writer, 'content.md'), '# 审查对象\n');
@@ -266,7 +266,7 @@ test('中央定时审查遇到稀疏 SVN 检出时保留原范围并跳过', asy
     await mkdir(repo);
     await mkdir(root);
     await mkdir(writer);
-    runCommand('svnadmin', ['create', 'repo'], directory);
+    await cloneEmptySvnRepo(repo);
     runCommand('svn', ['checkout', '-q', url, 'writer'], directory);
     await writeFile(path.join(writer, 'content.md'), '# 审查对象\n');
     runCommand('svn', ['add', 'content.md'], writer);

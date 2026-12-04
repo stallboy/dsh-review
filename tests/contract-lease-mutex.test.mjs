@@ -87,10 +87,10 @@ async function writeCandidate(root, slug, owner = 'tester') {
 }
 
 async function waitForJob(base, jobId) {
-    for (let i = 0; i < 120; i += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 150));
+    for (let i = 0; i < 900; i += 1) {
         const job = await (await fetch(`${base}/jobs/${encodeURIComponent(jobId)}`)).json();
         if (job.status === 'succeeded' || job.status === 'failed') return job;
+        await new Promise((resolve) => setTimeout(resolve, 20));
     }
     throw new Error('job 超时');
 }

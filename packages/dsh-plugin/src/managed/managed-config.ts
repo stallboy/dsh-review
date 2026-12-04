@@ -39,6 +39,7 @@ export interface ManagedConfiguration {
     pauseAdmission?: boolean;
     boundProjects?: ProjectRecord[];
     auditSessions?: ManagedAuditSessions;
+    pollIntervalMs?: number;
 }
 
 export async function startManagedNode(
@@ -111,6 +112,7 @@ export async function startManagedNode(
             workspaceIssues: () => operations.workspaceIssues(),
             refreshWorkspaceIssues: (projects) => operations.refreshWorkspaceIssues(projects),
             initializeWorkspaces,
+            ...(input.pollIntervalMs !== undefined ? { pollIntervalMs: input.pollIntervalMs } : {}),
             onError,
         });
         await node.start();

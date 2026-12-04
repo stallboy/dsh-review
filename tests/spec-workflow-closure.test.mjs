@@ -14,7 +14,7 @@ import {
 import { quickReviewInvariants } from '../packages/dsh-plugin/dist/host/domain/invariants.js';
 import { ManagedJournal } from '../packages/dsh-plugin/dist/managed/managed-journal.js';
 import { ManagedOperations } from '../packages/dsh-plugin/dist/managed/managed-operations.js';
-import { createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
+import { cloneEmptySvnRepo, createGitFixture, runCommand, testConcurrency } from './helpers.mjs';
 import {
     commitCandidate,
     guardFixture,
@@ -410,7 +410,7 @@ describe('spec-workflow-closure', { concurrency: testConcurrency(4) }, () => {
         const root = path.join(directory, 'wc');
         await mkdir(repo);
         await mkdir(root);
-        runCommand('svnadmin', ['create', 'repo'], directory);
+        await cloneEmptySvnRepo(repo);
         runCommand('svn', ['checkout', '-q', pathToFileURL(repo).href, 'wc'], directory);
         const svn = (...args) => runCommand('svn', args, root).stdout.trim();
         await mkdir(path.join(root, 'src'));
