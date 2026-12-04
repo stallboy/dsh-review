@@ -26,6 +26,14 @@ import type { RepoRecoveryStore } from '../store/recovery-store.js';
 import type { SharedCandidateSource } from '../store/shared-facts.js';
 import type { VcsAdapter } from '../vcs/index.js';
 
+export interface AutoFixApprovalContext {
+    auditId: string;
+    confidence: number;
+    minConfidence: number;
+    reason: string;
+    vcsCommitMessage: string;
+}
+
 export interface ApproveInput {
     id: string;
     guard: ConcurrencyGuard;
@@ -37,6 +45,8 @@ export interface ApproveInput {
     commitMessage?: string;
     commitDetail?: CommitMessageDetail;
     actor: string;
+    /** 仅阶段二后置自动修复传入：禁 syncBeforeApprove、禁 Mode C、写 resolution=auto_fixed 与 approval.mode=auto。 */
+    autoFixContext?: AutoFixApprovalContext;
 }
 
 export interface ApprovalDeps {

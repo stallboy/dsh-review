@@ -2,11 +2,19 @@
  * 全仓统一的协议消息校验器与查询参数白名单过滤（零 Node 依赖）。
  */
 
-import { ISSUE_RESOLUTIONS, ISSUE_VERIFICATIONS, REVIEW_STATUSES } from './domain.js';
+import {
+    AUDIT_AUTO_FIX_OUTCOMES,
+    ISSUE_RESOLUTIONS,
+    ISSUE_VERIFICATIONS,
+    REVIEW_STATUSES,
+    type AuditAutoFixOutcome,
+    type AuditAutoFixSummary,
+} from './domain.js';
 import {
     AUDIT_MODES,
     OPERATIONS,
     SCHEDULED_AUDIT_WAIT_MS,
+    type AuditLeasePhase,
     type AuditLeaseSummary,
     type AuditMode,
     type ManagedCommand,
@@ -14,7 +22,7 @@ import {
     type Operation,
     type QueryKind,
 } from './execution.js';
-import { APPROVAL_STAGE_ORDER } from './labels.js';
+import { APPROVAL_STAGE_ORDER, AUDIT_STAGE_ORDER } from './labels.js';
 import {
     entityId,
     nonNegativeInteger,
@@ -72,6 +80,12 @@ export function validateRegistration(value: unknown): NodeRegistration {
             throw new ProtocolError('bad_request', '无效协议字段：workspace.scheduledAuditNotes');
         }
         if (
+            entry.supportsAuditAutoFix !== undefined &&
+            typeof entry.supportsAuditAutoFix !== 'boolean'
+        ) {
+            throw new ProtocolError('bad_request', '无效协议字段：workspace.supportsAuditAutoFix');
+        }
+        if (
             entry.stageExecutors !== undefined &&
             (!Array.isArray(entry.stageExecutors) ||
                 entry.stageExecutors.some((e) => typeof e !== 'string'))
@@ -89,6 +103,7 @@ export function validateRegistration(value: unknown): NodeRegistration {
             ...(entry.auditSelfTest ? { auditSelfTest: true } : {}),
             ...(entry.supportsScheduledAudit ? { supportsScheduledAudit: true } : {}),
             ...(entry.scheduledAuditNotes ? { scheduledAuditNotes: true } : {}),
+            ...(entry.supportsAuditAutoFix ? { supportsAuditAutoFix: true } : {}),
             ...(Array.isArray(entry.stageExecutors)
                 ? { stageExecutors: entry.stageExecutors as string[] }
                 : {}),
@@ -101,7 +116,43 @@ const VALID_STATUS_SET = new Set<string>(REVIEW_STATUSES);
 const VALID_VERIFICATION_SET = new Set<string>(ISSUE_VERIFICATIONS);
 const VALID_RESOLUTION_SET = new Set<string>(ISSUE_RESOLUTIONS);
 const APPROVAL_STAGE_SET = new Set<string>(APPROVAL_STAGE_ORDER);
+const AUDIT_STAGE_SET = new Set<string>(AUDIT_STAGE_ORDER);
 const STAGE_STATUS_SET = new Set<string>(['pending', 'running', 'completed', 'skipped', 'failed']);
+const LEASE_PHASE_SET = new Set<string>(['auditing', 'auto_fixing', 'finalizing_report']);
+const AUTO_FIX_OUTCOME_SET = new Set<string>(AUDIT_AUTO_FIX_OUTCOMES);
+
+function validateAutoFixSummary(value: unknown, label: string): AuditAutoFixSummary {
+    const entry = record(value, label);
+    const outcome = entry.outcome;
+    if (typeof outcome !== 'string' || !AUTO_FIX_OUTCOME_SET.has(outcome)) {
+        throw new ProtocolError('bad_request', `无效协议字段：${label}.outcome`);
+    }
+    const commitRevision =
+        entry.commitRevision === null
+            ? null
+            : textValue(entry.commitRevision, `${label}.commitRevision`, 200);
+    if (outcome === 'committed' && !commitRevision) {
+        throw new ProtocolError(
+            'bad_request',
+            `无效协议字段：${label}.commitRevision（committed 必填）`,
+        );
+    }
+    if (outcome !== 'committed' && commitRevision !== null) {
+        throw new ProtocolError(
+            'bad_request',
+            `无效协议字段：${label}.commitRevision（非 committed 必须为 null）`,
+        );
+    }
+    return {
+        id: textValue(entry.id, `${label}.id`, 200),
+        findingId: textValue(entry.findingId, `${label}.findingId`, 120),
+        optionId: textValue(entry.optionId, `${label}.optionId`, 120),
+        patchId: positiveInteger(entry.patchId, `${label}.patchId`),
+        outcome: outcome as AuditAutoFixOutcome,
+        commitRevision,
+        reason: textValue(entry.reason, `${label}.reason`, 1000),
+    };
+}
 
 function validateOptionalStringArray(value: unknown, field: string): void {
     if (value === undefined) return;
@@ -251,6 +302,19 @@ export function validateSnapshot(value: unknown): ProjectSnapshot {
         ) {
             throw new ProtocolError('bad_request', '无效协议字段：auditLease.targetPath');
         }
+        if (
+            auditLeaseInput.autoFix !== undefined &&
+            typeof auditLeaseInput.autoFix !== 'boolean'
+        ) {
+            throw new ProtocolError('bad_request', '无效协议字段：auditLease.autoFix');
+        }
+        if (
+            auditLeaseInput.phase !== undefined &&
+            (typeof auditLeaseInput.phase !== 'string' ||
+                !LEASE_PHASE_SET.has(auditLeaseInput.phase))
+        ) {
+            throw new ProtocolError('bad_request', '无效协议字段：auditLease.phase');
+        }
         auditLease = {
             auditId: textValue(auditLeaseInput.auditId, 'auditLease.auditId', 120),
             state: leaseState,
@@ -264,6 +328,10 @@ export function validateSnapshot(value: unknown): ProjectSnapshot {
                 : {}),
             ...(auditLeaseInput.commitOutcomeUnknown === true
                 ? { commitOutcomeUnknown: true }
+                : {}),
+            ...(auditLeaseInput.autoFix !== undefined ? { autoFix: auditLeaseInput.autoFix } : {}),
+            ...(auditLeaseInput.phase !== undefined
+                ? { phase: auditLeaseInput.phase as AuditLeasePhase }
                 : {}),
         };
     }
@@ -298,6 +366,21 @@ export function validateSnapshot(value: unknown): ProjectSnapshot {
                     `audits[${index}].trigger 必须是 manual 或 scheduled`,
                 );
             }
+            if (entry.autoFix !== undefined && typeof entry.autoFix !== 'boolean') {
+                throw new ProtocolError('bad_request', `audits[${index}].autoFix 必须是布尔值`);
+            }
+            if (entry.autoFixes !== undefined && !Array.isArray(entry.autoFixes)) {
+                throw new ProtocolError('bad_request', `audits[${index}].autoFixes 必须是数组`);
+            }
+            const autoFixes = Array.isArray(entry.autoFixes)
+                ? entry.autoFixes.map((af, afIdx) =>
+                      validateAutoFixSummary(af, `audits[${index}].autoFixes[${afIdx}]`),
+                  )
+                : undefined;
+            const autoFixedCount =
+                entry.autoFixedCount === undefined
+                    ? undefined
+                    : nonNegativeInteger(entry.autoFixedCount, `audits[${index}].autoFixedCount`);
             return {
                 auditId: textValue(entry.auditId, 'auditId', 120),
                 createdAt: auditCreatedAt,
@@ -309,6 +392,9 @@ export function validateSnapshot(value: unknown): ProjectSnapshot {
                         ? issues.length
                         : nonNegativeInteger(entry.issueCount, 'issueCount'),
                 issues,
+                ...(entry.autoFix !== undefined ? { autoFix: entry.autoFix } : {}),
+                ...(autoFixes !== undefined ? { autoFixes } : {}),
+                ...(autoFixedCount !== undefined ? { autoFixedCount } : {}),
             };
         }),
         findings: findings.map(validateFindingItem),
@@ -376,6 +462,9 @@ export function validateCommand(value: unknown): ManagedCommand {
             !AUDIT_MODES.includes(payload.auditMode as AuditMode)
         ) {
             throw new ProtocolError('bad_request', 'payload.auditMode 必须是 economy 或 deep');
+        }
+        if (payload.autoFix !== undefined && typeof payload.autoFix !== 'boolean') {
+            throw new ProtocolError('bad_request', 'payload.autoFix 必须是布尔值');
         }
     }
     if (operation === 'approve') {
@@ -447,43 +536,45 @@ export function validateCommand(value: unknown): ManagedCommand {
     };
 }
 
-/** 校验节点回报的审批流水线阶段进度载荷。 */
-export function validateStageProgress(event: JsonRecord): void {
+/** 校验节点回报的流水线阶段进度载荷（按指令 operation 分流校验 approve 与 audit 阶段枚举）。 */
+export function validateStageProgress(event: JsonRecord, operation?: Operation): void {
+    const allowedStages = operation === 'audit' ? AUDIT_STAGE_SET : APPROVAL_STAGE_SET;
+    const label = operation === 'audit' ? '审查阶段' : '审批阶段';
     if (
         event.stage !== undefined &&
-        (typeof event.stage !== 'string' || !APPROVAL_STAGE_SET.has(event.stage))
+        (typeof event.stage !== 'string' || !allowedStages.has(event.stage))
     ) {
-        throw new ProtocolError('bad_request', '审批阶段标识无效');
+        throw new ProtocolError('bad_request', `${label}标识无效`);
     }
     if (event.stages === undefined) return;
     if (!Array.isArray(event.stages) || event.stages.length > 16) {
-        throw new ProtocolError('bad_request', '审批阶段进度列表无效');
+        throw new ProtocolError('bad_request', `${label}进度列表无效`);
     }
     for (const entry of event.stages) {
         const item = record(entry, 'stage');
-        if (typeof item.stage !== 'string' || !APPROVAL_STAGE_SET.has(item.stage)) {
-            throw new ProtocolError('bad_request', '审批阶段名称无效');
+        if (typeof item.stage !== 'string' || !allowedStages.has(item.stage)) {
+            throw new ProtocolError('bad_request', `${label}名称无效`);
         }
         if (typeof item.status !== 'string' || !STAGE_STATUS_SET.has(item.status)) {
-            throw new ProtocolError('bad_request', '审批阶段状态无效');
+            throw new ProtocolError('bad_request', `${label}状态无效`);
         }
         if (
             item.startedAt !== undefined &&
             (typeof item.startedAt !== 'string' || item.startedAt.length > 64)
         ) {
-            throw new ProtocolError('bad_request', '审批阶段开始时间无效');
+            throw new ProtocolError('bad_request', `${label}开始时间无效`);
         }
         if (
             item.finishedAt !== undefined &&
             (typeof item.finishedAt !== 'string' || item.finishedAt.length > 64)
         ) {
-            throw new ProtocolError('bad_request', '审批阶段结束时间无效');
+            throw new ProtocolError('bad_request', `${label}结束时间无效`);
         }
         if (
             item.detail !== undefined &&
             (typeof item.detail !== 'string' || item.detail.length > 1000)
         ) {
-            throw new ProtocolError('bad_request', '审批阶段详情无效');
+            throw new ProtocolError('bad_request', `${label}详情无效`);
         }
     }
 }

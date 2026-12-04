@@ -624,10 +624,22 @@ export class ReviewApi implements ApiHost {
                             );
                         }
                         const runtime = await this.runtimeFor(url);
+                        const blockingLease = this.auditLifecycle.blockingLeaseFor(runtime.root);
+                        const allowStage2Lease =
+                            blockingLease?.state === 'releasable' &&
+                            Boolean(blockingLease.phase && blockingLease.phase !== 'auditing');
                         const result = await this.recoveryStore.clearIfVerified(
                             runtime.root,
                             runtime.vcs,
+                            {
+                                shadowGitRoot: this.currentSettings().shadowGitRoot,
+                            },
                         );
+                        if (allowStage2Lease && blockingLease?.commitOutcomeUnknown) {
+                            await this.auditLifecycle
+                                .transition(blockingLease.auditId, 'releasable', false)
+                                .catch(() => undefined);
+                        }
                         return sendJson(res, 200, result);
                     }
                     case 'POST /jobs/:id/cancel':

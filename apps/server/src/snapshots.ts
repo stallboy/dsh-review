@@ -350,10 +350,14 @@ export class Snapshots {
               }
             : undefined;
         const syncError = this.syncErrors.get(projectId);
+        const workspaceReg = node.workspaces.find(
+            (workspace) => workspace.workspaceId === project.workspaceId,
+        );
         const view: SnapshotProjectView = {
             project,
             online: node.online,
             compatible: node.compatible,
+            supportsAuditAutoFix: workspaceReg?.supportsAuditAutoFix === true,
             vcsSnapshot: snapshot?.vcsSnapshot ?? null,
             collectedAt: snapshot?.collectedAt ?? null,
             snapshotSequence: snapshot?.snapshotSequence ?? null,

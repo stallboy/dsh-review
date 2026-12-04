@@ -29,6 +29,8 @@ export const SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 export const FINDING_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const OPTION_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const SHA256_PATTERN = /^[a-f0-9]{64}$/;
+export const AUDIT_ID_PATTERN =
+    /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-([a-z0-9][a-z0-9._-]*)$/;
 
 export { isRepoRelativePath };
 
@@ -171,6 +173,10 @@ function validateApprovalSnapshot(
     isCurrent: boolean,
     errors: string[],
 ): void {
+    const mode = approval.mode ?? 'human';
+    if (mode !== 'human' && mode !== 'auto') {
+        errors.push(`${field}.mode 非法：${String(mode)}`);
+    }
     if (!approval.approvedBy.trim()) errors.push(`${field}.approved_by 不能为空`);
     parseTime(approval.approvedAt, `${field}.approved_at`, errors);
     if (!Number.isInteger(approval.recordRevision) || approval.recordRevision < 1) {
@@ -227,6 +233,68 @@ function validateApprovalSnapshot(
                 `${field} 与对应 repair_attempts[${String(attempt.id)}] 的方案或补丁编号不一致`,
             );
         }
+        const attemptTrigger = attempt.trigger ?? 'approval';
+        if (mode === 'auto') {
+            if (attemptTrigger !== 'auto_fix') {
+                errors.push(
+                    `I9: ${field} mode=auto 时对应 repair_attempts[${String(attempt.id)}].trigger 必须为 auto_fix`,
+                );
+            }
+            if (attempt.applyMode === 'agent_assisted') {
+                errors.push(
+                    `I9: ${field} mode=auto 时对应 repair_attempts[${String(attempt.id)}].apply_mode 不得为 agent_assisted`,
+                );
+            }
+        } else if (attemptTrigger !== 'approval') {
+            errors.push(
+                `I9: ${field} mode=human 时对应 repair_attempts[${String(attempt.id)}].trigger 必须为 approval`,
+            );
+        }
+    }
+
+    if (mode === 'auto') {
+        if (!approval.auditId || !AUDIT_ID_PATTERN.test(approval.auditId)) {
+            errors.push(`I9: ${field}.audit_id 在 mode=auto 时必填且符合审查档案 ID 格式`);
+        }
+        if (
+            typeof approval.minConfidence !== 'number' ||
+            !Number.isFinite(approval.minConfidence) ||
+            approval.minConfidence < 0.5 ||
+            approval.minConfidence > 1
+        ) {
+            errors.push(`I9: ${field}.min_confidence 在 mode=auto 时必须在 [0.5, 1] 内`);
+        }
+        if (
+            typeof approval.confidence !== 'number' ||
+            !Number.isFinite(approval.confidence) ||
+            approval.confidence < 0 ||
+            approval.confidence > 1
+        ) {
+            errors.push(`I9: ${field}.confidence 在 mode=auto 时必须在 [0, 1] 内`);
+        } else if (
+            typeof approval.minConfidence === 'number' &&
+            Number.isFinite(approval.minConfidence) &&
+            approval.confidence < approval.minConfidence
+        ) {
+            errors.push(`I9: ${field}.confidence 必须大于等于 min_confidence`);
+        }
+        if (!approval.autoFixReason || !approval.autoFixReason.trim()) {
+            errors.push(`I9: ${field}.auto_fix_reason 在 mode=auto 时不能为空`);
+        }
+        if (approval.confirmedDecisions.length > 0 || approval.waivedDecisions.length > 0) {
+            errors.push(
+                `I10: ${field} mode=auto 时 confirmed_decisions 与 waived_decisions 必须为空`,
+            );
+        }
+    } else if (
+        approval.auditId !== undefined ||
+        approval.confidence !== undefined ||
+        approval.minConfidence !== undefined ||
+        approval.autoFixReason !== undefined
+    ) {
+        errors.push(
+            `I9: ${field} mode=human 时禁止携带 audit_id / confidence / min_confidence / auto_fix_reason`,
+        );
     }
 
     if (approval.gateChecks.length === 0 || approval.gateChecks.some((cmd) => !cmd.trim())) {
@@ -268,6 +336,10 @@ function validateApprovalSnapshot(
             ) {
                 errors.push('当前 approval.gate_checks 必须与所选方案的 gate_checks 完全一致');
             }
+        }
+
+        if (mode === 'auto' && meta.humanDecisions.length > 0) {
+            errors.push(`I10: ${field} mode=auto 时当前 human_decisions 必须为空`);
         }
 
         const coverageError = validateHumanDecisionsCoverage(
@@ -627,6 +699,15 @@ function validateAttemptsHumanDecisionsAndComments(
         if (attempt.result === 'applied' && attempt.restored !== false) {
             errors.push(`repair_attempts[${String(idx)}] result=applied 时 restored 必须为 false`);
         }
+        const trigger = attempt.trigger ?? 'approval';
+        if (trigger !== 'approval' && trigger !== 'auto_fix') {
+            errors.push(`repair_attempts[${String(idx)}].trigger 非法：${String(trigger)}`);
+        }
+        if (trigger === 'auto_fix' && attempt.applyMode === 'agent_assisted') {
+            errors.push(
+                `I19: repair_attempts[${String(idx)}] trigger=auto_fix 时禁止 apply_mode=agent_assisted`,
+            );
+        }
         if (!attempt.evidence.trim()) {
             errors.push(`repair_attempts[${String(idx)}].evidence 不能为空`);
         }
@@ -755,6 +836,18 @@ function validateApprovalRejectionAndCommitMessage(
         if (meta.resolution === 'approved') {
             if (meta.approval === null) {
                 errors.push('I8: status 为 closed 且 resolution 为 approved 时 approval 不能为空');
+            } else if ((meta.approval.mode ?? 'human') !== 'human') {
+                errors.push(
+                    'I8: status 为 closed 且 resolution 为 approved 时 approval.mode 必须为 human',
+                );
+            }
+        } else if (meta.resolution === 'auto_fixed') {
+            if (meta.approval === null) {
+                errors.push('I8: status 为 closed 且 resolution 为 auto_fixed 时 approval 不能为空');
+            } else if (meta.approval.mode !== 'auto') {
+                errors.push(
+                    'I8: status 为 closed 且 resolution 为 auto_fixed 时 approval.mode 必须为 auto',
+                );
             }
         } else if (meta.resolution === 'external_verified') {
             if (meta.approval !== null) {
@@ -768,7 +861,9 @@ function validateApprovalRejectionAndCommitMessage(
                 );
             }
         } else {
-            errors.push('I8: status 为 closed 时 resolution 必须为 approved 或 external_verified');
+            errors.push(
+                'I8: status 为 closed 时 resolution 必须为 approved、auto_fixed 或 external_verified',
+            );
         }
     }
 

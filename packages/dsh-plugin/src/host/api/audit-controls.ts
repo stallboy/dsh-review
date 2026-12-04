@@ -6,6 +6,7 @@
 
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { reconcileStage2AfterRestart } from '../audit/auto-fix.js';
 import { AuditStageSession } from '../audit/stage-session.js';
 import { finalizeIssueAudit } from '../domain/issue-finalize.js';
 import { ApiError } from '../domain/types.js';
@@ -154,6 +155,49 @@ export async function handleAuditFinalize(
             }
 
             const freshSource = await sharedSourceFor(runtime);
+
+            // SPEC §5.6：阶段二中断/重启后绝不重跑阶段一，直接对账共享快照并补写最终 audit.md 收口。
+            if (lease.phase === 'auto_fixing' || lease.phase === 'finalizing_report') {
+                const reconciled = await reconcileStage2AfterRestart({
+                    store: runtime.store,
+                    vcs: runtime.vcs,
+                    settings: host.currentSettings(),
+                    lease,
+                    ...(freshSource ? { source: freshSource } : {}),
+                    recoveryStore: host.recoveryStore,
+                    log: ctx.log,
+                    signal: ctx.signal,
+                });
+                await applyAuditLeaseOutcome(host, runtime, lease, reconciled, {
+                    keepActiveOnAbort: true,
+                });
+                const outcome = {
+                    manual: false,
+                    status: reconciled.status,
+                    auditId,
+                    created: [],
+                    issues: reconciled.issues,
+                    report: {
+                        path: reconciled.reportPath,
+                        text: reconciled.body,
+                        issues: reconciled.issues,
+                    },
+                    commitRevision: reconciled.commitRevision,
+                    baseRevision: lease.baseRevision,
+                    targetPath: lease.targetPath,
+                    warnings: reconciled.warnings,
+                    ...(reconciled.reason ? { reason: reconciled.reason } : {}),
+                    ...(reconciled.detail ? { detail: reconciled.detail } : {}),
+                    message: reconciled.message,
+                };
+                for (const [jid, lid] of host.auditJobLeases) {
+                    if (lid === auditId) {
+                        host.auditJobFinishes.get(jid)?.(outcome);
+                    }
+                }
+                return outcome;
+            }
+
             const reportDiskPath = path.join(
                 runtime.root,
                 '.ai-review',
@@ -220,6 +264,13 @@ export async function handleAuditFinalize(
                         ? { publishedIssueIds: effectiveLease.publishedIssueIds }
                         : {}),
                     ...(effectiveLease.stageSeal ? { stageSeal: effectiveLease.stageSeal } : {}),
+                    ...(effectiveLease.autoFix
+                        ? {
+                              autoFix: true,
+                              stage2SkippedNote:
+                                  '人工或重启收尾仅完成阶段一安全交付，已跳过阶段二后置自动修复',
+                          }
+                        : {}),
                     runError: null,
                 },
             );
@@ -282,6 +333,13 @@ export async function handleAuditRelease(
             409,
             'conflict',
             `仅处于 releasable 状态的租约允许手动释放（当前为 ${lease.state}），请先取消任务或直接收尾`,
+        );
+    }
+    if (lease.phase && lease.phase !== 'auditing') {
+        throw new ApiError(
+            409,
+            'conflict',
+            `审查租约 ${auditId} 已完成阶段一提交并进入阶段二（${lease.phase}），禁止静默释放，请先清理现场后执行 audit-finalize 完成报告回写与远端交付`,
         );
     }
     if (body['confirmStopped'] !== true) {

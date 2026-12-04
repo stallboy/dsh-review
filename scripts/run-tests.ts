@@ -69,6 +69,7 @@ const DEPLOY_SUITE_FILES = new Set<string>([
 
 /** 依赖真实 svn / svnadmin 子进程的重型测试集：由 `--suite svn` 专项执行，`--suite fast` 默认排除。 */
 const SVN_SUITE_FILES = new Set<string>([
+    'audit-auto-fix-svn.test.mjs',
     'audit-unified-flow.test.mjs',
     'central-svn.test.mjs',
     'contract-accept-fix-session.test.mjs',
@@ -89,6 +90,7 @@ const SVN_SUITE_FILES = new Set<string>([
 
 /** 纯内存协议、解析、不变量、UI 逻辑与静态校验测试集：秒级反馈。 */
 const UNIT_SUITE_FILES = new Set<string>([
+    'audit-auto-fix-unit.test.mjs',
     'audit-direct-prompt.test.mjs',
     'audit-lifecycle.test.mjs',
     'audit-session-idle.test.mjs',
@@ -115,6 +117,7 @@ const UNIT_SUITE_FILES = new Set<string>([
 /** 审查引擎、阶段工具、流水线与会话协调测试集（不含已归入 svn/unit 的文件）。 */
 const AUDIT_SUITE_FILES = new Set<string>([
     'audit-api.test.mjs',
+    'audit-auto-fix-git.test.mjs',
     'audit-core.test.mjs',
     'audit-modes-and-batch-patch.test.mjs',
     'audit-pipeline-hardening.test.mjs',
@@ -128,6 +131,7 @@ const AUDIT_SUITE_FILES = new Set<string>([
 
 /** 中央服务、定时调度与插件连接/网关/工作区管理测试集（不含已归入 svn/deploy/upgrade/unit 的文件）。 */
 const CENTRAL_SUITE_FILES = new Set<string>([
+    'audit-auto-fix-central.test.mjs',
     'central-audit-schedule.test.mjs',
     'central-audit-self-test.test.mjs',
     'central-commands.test.mjs',

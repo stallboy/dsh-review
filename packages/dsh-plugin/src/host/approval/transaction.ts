@@ -514,7 +514,7 @@ export async function runApprovalTransaction(
             emitStage('workspace_check', 'completed');
 
             let snapshot = initial;
-            if (settings.syncBeforeApprove) {
+            if (settings.syncBeforeApprove && !input.autoFixContext) {
                 emitStage('sync', 'running');
                 log('步骤 6：同步远端基线并重绑共享快照');
                 const sync = await vcs.syncAndGetLatestBase();
@@ -676,7 +676,8 @@ export async function runApprovalTransaction(
                 emitStage('commit', 'running', '提交撞车，准备重试');
                 continue;
             }
-            if (landed.outcome.status === 'COMMITTED') {
+            if (landed.outcome.status === 'COMMITTED' && !input.autoFixContext) {
+                // 阶段二自动修复在 SVN 下由外层先执行干净 svn update -r <rev> 再同步影子 Git，避免混合版本污染 revMap。
                 await advanceSvnShadowAfterCommit({
                     deps,
                     commitRevision: landed.outcome.commitRevision,

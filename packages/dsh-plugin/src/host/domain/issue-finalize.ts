@@ -71,6 +71,8 @@ export interface IssueFinalizeInput {
     stageSeal?: StageSeal;
     runError: string | null;
     extraWarnings?: string[];
+    autoFix?: boolean;
+    stage2SkippedNote?: string;
     now?: Date;
 }
 
@@ -608,11 +610,19 @@ async function commitFinalizedAudit(params: {
         '- 执行器停止状态：已确认全部阶段及子进程树退出',
         '- 工作区还原状态：业务工作区干净，非 .ai-review/ 零残留，.ai-review/.tmp/ 已清理',
         `- 索引问题数：${String(validIssueIds.length)}（总计检查 ${String(created.length)} 项，失败 ${String(created.filter((c) => c.errors.length > 0).length)} 项）`,
-        '- 门禁声明：审查阶段未应用待审补丁，仅完成格式、哈希与只读预检；实际修复门禁留待人工批准后执行。',
+        input.autoFix
+            ? '- 门禁声明：阶段一审查未应用待审补丁，仅完成格式、哈希与只读预检；已授权开启阶段二后置自动修复。'
+            : '- 门禁声明：审查阶段未应用待审补丁，仅完成格式、哈希与只读预检；实际修复门禁留待人工批准后执行。',
+        ...(input.stage2SkippedNote ? [`- 阶段二说明：${input.stage2SkippedNote}`] : []),
         ...(warnings.length > 0 ? ['', '### 核验提示', ...warnings.map((w) => `- ${w}`)] : []),
     ].join('\n');
 
-    const finalAuditMeta: AuditFrontmatter = { ...auditMeta, issues: validIssueIds };
+    const finalAuditMeta: AuditFrontmatter = {
+        ...auditMeta,
+        issues: validIssueIds,
+        autoFix: input.autoFix === true,
+        autoFixes: [],
+    };
     const finalBody = upsertAuditVerificationBlock(auditBody, verificationBlock);
     const auditErrors = auditInvariantErrors(finalAuditMeta, input.auditId, finalBody);
     if (auditErrors.length > 0) {

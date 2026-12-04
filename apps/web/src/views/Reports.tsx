@@ -1,7 +1,7 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { entityId } from '@dsh-review/protocol';
+import { autoFixOutcomeLabel, entityId } from '@dsh-review/protocol';
 import {
     ApiError,
     detail,
@@ -35,6 +35,7 @@ export function Reports() {
         refetchInterval: 5000,
     });
     const [params, setParams] = useSearchParams();
+    const [copiedRev, setCopiedRev] = useState('');
     const projectId = params.get('projectId') ?? '';
     const auditId = params.get('auditId') ?? '';
     const hasSelection = Boolean(projectId && auditId);
@@ -129,10 +130,17 @@ export function Reports() {
                                             <small>
                                                 {view.project.name} · 范围 {String(audit.scope)}
                                                 {audit.trigger === 'scheduled' && ' · 定时触发'}
+                                                {audit.autoFix && ' · 自动修复'}
                                             </small>
                                             <small>{time(String(audit.createdAt))}</small>
                                         </span>
-                                        <span>{String(audit.issueCount)} 项 →</span>
+                                        <span>
+                                            {String(audit.issueCount)} 项
+                                            {(audit.autoFixedCount ?? 0) > 0
+                                                ? `（AI 自动修 ${String(audit.autoFixedCount)}）`
+                                                : ''}{' '}
+                                            →
+                                        </span>
                                     </button>
                                 );
                             }),
@@ -155,6 +163,140 @@ export function Reports() {
                         <Empty>正在向节点读取该版本报告…</Empty>
                     ) : report.data ? (
                         <div className={s.document}>
+                            {(report.data.meta.autoFix ||
+                                (report.data.meta.autoFixes?.length ?? 0) > 0) &&
+                                (() => {
+                                    const autoFixes = report.data.meta.autoFixes ?? [];
+                                    const committedCount = autoFixes.filter(
+                                        (entry) => entry.outcome === 'committed',
+                                    ).length;
+                                    const pendingHumanCount = Math.max(
+                                        0,
+                                        report.data.meta.issues.length - committedCount,
+                                    );
+                                    return (
+                                        <>
+                                            <div className={s.notice} role="status">
+                                                <strong>
+                                                    本轮发现 {report.data.meta.issues.length} 项 ·
+                                                    AI 自动修复落地 {committedCount} 项 · 待人工审核{' '}
+                                                    {pendingHumanCount} 项
+                                                </strong>
+                                                <small>
+                                                    已自动修复的问题均已实跑门禁并独立原子提交，完整报告与补丁保留供事后只读查阅，无需再次审批。
+                                                </small>
+                                            </div>
+                                            {autoFixes.length > 0 && (
+                                                <article>
+                                                    <h3>
+                                                        AI 自动修复清单（{autoFixes.length}）
+                                                    </h3>
+                                                    <table>
+                                                        <thead>
+                                                            <tr>
+                                                                <th>问题</th>
+                                                                <th>方案</th>
+                                                                <th>结果</th>
+                                                                <th>理由 / 降级说明</th>
+                                                                <th>独立提交</th>
+                                                            </tr>
+                                                        </thead>
+                                                        <tbody>
+                                                            {autoFixes.map((entry) => {
+                                                                const candidate = queue?.find(
+                                                                    (item) => item.id === entry.id,
+                                                                );
+                                                                const title =
+                                                                    typeof candidate?.title ===
+                                                                        'string' && candidate.title
+                                                                        ? candidate.title
+                                                                        : entry.id ||
+                                                                          entry.findingId;
+                                                                return (
+                                                                    <tr key={entry.id}>
+                                                                        <td>
+                                                                            <Link
+                                                                                to={candidateUrl(
+                                                                                    projectId,
+                                                                                    entry.id,
+                                                                                )}
+                                                                            >
+                                                                                {title}
+                                                                            </Link>
+                                                                        </td>
+                                                                        <td>
+                                                                            {entry.optionId}#
+                                                                            {entry.patchId}
+                                                                        </td>
+                                                                        <td>
+                                                                            <Badge
+                                                                                value={
+                                                                                    entry.outcome
+                                                                                }
+                                                                            >
+                                                                                {autoFixOutcomeLabel(
+                                                                                    entry.outcome,
+                                                                                )}
+                                                                            </Badge>
+                                                                        </td>
+                                                                        <td>{entry.reason}</td>
+                                                                        <td>
+                                                                            {entry.commitRevision ? (
+                                                                                <span
+                                                                                    className={
+                                                                                        s.actions
+                                                                                    }
+                                                                                >
+                                                                                    <code>
+                                                                                        {entry.commitRevision.slice(
+                                                                                            0,
+                                                                                            12,
+                                                                                        )}
+                                                                                    </code>
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        className={
+                                                                                            s.textButton
+                                                                                        }
+                                                                                        onClick={() => {
+                                                                                            void navigator.clipboard
+                                                                                                ?.writeText(
+                                                                                                    entry.commitRevision ??
+                                                                                                        '',
+                                                                                                )
+                                                                                                .then(
+                                                                                                    () =>
+                                                                                                        setCopiedRev(
+                                                                                                            entry.commitRevision ??
+                                                                                                                '',
+                                                                                                        ),
+                                                                                                )
+                                                                                                .catch(
+                                                                                                    () =>
+                                                                                                        undefined,
+                                                                                                );
+                                                                                        }}
+                                                                                    >
+                                                                                        {copiedRev ===
+                                                                                        entry.commitRevision
+                                                                                            ? '已复制'
+                                                                                            : '复制'}
+                                                                                    </button>
+                                                                                </span>
+                                                                            ) : (
+                                                                                '—'
+                                                                            )}
+                                                                        </td>
+                                                                    </tr>
+                                                                );
+                                                            })}
+                                                        </tbody>
+                                                    </table>
+                                                </article>
+                                            )}
+                                        </>
+                                    );
+                                })()}
                             {report.data.meta.issues.length > 0 && (
                                 <article>
                                     <h3>本轮索引问题（{report.data.meta.issues.length}）</h3>

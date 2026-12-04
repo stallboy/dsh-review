@@ -52,8 +52,10 @@ export async function landRepairFailureCommit(params: {
             return brief ? `${base}（${brief}）` : base;
         })
         .join('；');
+    const autoFix = input.autoFixContext;
     const failedAttempt: RepairAttempt = {
         id: candidate.meta.repairAttempts.length + 1,
+        trigger: autoFix ? 'auto_fix' : 'approval',
         optionId: option.id,
         patchId: patchEntry.id,
         baseRevision: currentBase,
@@ -66,7 +68,17 @@ export async function landRepairFailureCommit(params: {
     };
 
     const reviewBackup = await readSharedReviewBackup(snapshot);
-    const updatedCandidate = await store.recordRepairFailure(candidate, failedAttempt);
+    const updatedCandidate = await store.recordRepairFailure(
+        candidate,
+        failedAttempt,
+        new Date(failedAttempt.at),
+        autoFix
+            ? [
+                  `自动修复门禁失败（审查 \`${autoFix.auditId}\`，方案 \`${option.id}\` / 补丁 \`#${String(patchEntry.id)}\`）：已完整还原业务改动并永久封禁该补丁，转回人工审核。`,
+                  `门禁摘要：${failedSummary}`,
+              ]
+            : undefined,
+    );
     const relReviewPath = `.ai-review/${candidate.id}/review.md`;
     const expectedReviewBlob = gitBlobHash(await readFile(updatedCandidate.reviewPath));
 
@@ -74,7 +86,9 @@ export async function landRepairFailureCommit(params: {
         vcs,
         probePaths: [relReviewPath],
         commitInput: {
-            message: `review(${candidate.id}): 门禁验证失败已还原，封禁补丁 #${String(patchEntry.id)} [skip ci]`,
+            message: autoFix
+                ? `review(${candidate.id}): 自动修复门禁验证失败已还原，封禁补丁 #${String(patchEntry.id)} [skip ci]`
+                : `review(${candidate.id}): 门禁验证失败已还原，封禁补丁 #${String(patchEntry.id)} [skip ci]`,
             paths: [relReviewPath],
             verifyEntries: [{ path: relReviewPath, blobHash: expectedReviewBlob }],
         },
@@ -155,9 +169,11 @@ export async function landApprovalCommit(params: {
     const { store, vcs, jobId, log } = deps;
     const { candidate, option, patchEntry, patchText } = snapshot;
 
+    const autoFix = input.autoFixContext;
     const approvedAt = nextUpdatedAt(candidate.meta.updatedAt);
     const successAttempt: RepairAttempt = {
         id: candidate.meta.repairAttempts.length + 1,
+        trigger: autoFix ? 'auto_fix' : 'approval',
         optionId: option.id,
         patchId: patchEntry.id,
         baseRevision: currentBase,
@@ -169,6 +185,7 @@ export async function landApprovalCommit(params: {
         evidence: `${applySummary}；全部 ${String(gateResults.length)} 项门禁通过`,
     };
     const approvalInfo: ApprovalInfo = {
+        mode: autoFix ? 'auto' : 'human',
         approvedBy: input.actor,
         approvedAt,
         recordRevision: candidate.meta.recordRevision,
@@ -183,8 +200,18 @@ export async function landApprovalCommit(params: {
             exitCode: r.exitCode ?? 0,
             durationMs: r.durationMs,
         })),
-        confirmedDecisions: [...input.confirmedDecisions],
-        waivedDecisions: input.waivedDecisions.map((w) => ({ id: w.id, reason: w.reason.trim() })),
+        confirmedDecisions: autoFix ? [] : [...input.confirmedDecisions],
+        waivedDecisions: autoFix
+            ? []
+            : input.waivedDecisions.map((w) => ({ id: w.id, reason: w.reason.trim() })),
+        ...(autoFix
+            ? {
+                  auditId: autoFix.auditId,
+                  confidence: autoFix.confidence,
+                  minConfidence: autoFix.minConfidence,
+                  autoFixReason: autoFix.reason,
+              }
+            : {}),
     };
 
     const relReviewPath = `.ai-review/${candidate.id}/review.md`;
@@ -193,18 +220,29 @@ export async function landApprovalCommit(params: {
         approval: approvalInfo,
         attempt: successAttempt,
         commitMessage: snapshot.commitMessage,
+        resolution: autoFix ? 'auto_fixed' : 'approved',
+        ...(autoFix
+            ? {
+                  historyLines: [
+                      `AI 自动修复落地（审查 \`${autoFix.auditId}\`，授权操作者 \`${input.actor}\`，方案 \`${option.id}\` / 补丁 \`#${String(patchEntry.id)}\`，置信度 ${String(autoFix.confidence)} >= ${String(autoFix.minConfidence)}）：${autoFix.reason}`,
+                      `实际门禁：${gateResults.map((r) => `\`${r.command}\`（exit 0，${String(r.durationMs)}ms）`).join('；')}`,
+                  ],
+              }
+            : {}),
         now: new Date(approvedAt),
     });
 
-    const vcsCommitMessage = await assembleFinalCommitMessage({
-        candidate,
-        optionId: option.id,
-        patchId: patchEntry.id,
-        patchText,
-        commitMessage: snapshot.commitMessage,
-        commitDetail: input.commitDetail,
-        vcs,
-    });
+    const vcsCommitMessage = autoFix
+        ? autoFix.vcsCommitMessage
+        : await assembleFinalCommitMessage({
+              candidate,
+              optionId: option.id,
+              patchId: patchEntry.id,
+              patchText,
+              commitMessage: snapshot.commitMessage,
+              commitDetail: input.commitDetail,
+              vcs,
+          });
 
     const updatedReviewBytes = await readFile(updatedCandidate.reviewPath);
     const expectedReviewBlob = gitBlobHash(updatedReviewBytes);

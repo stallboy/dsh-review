@@ -111,6 +111,7 @@ export class ManagedNode {
         executionConfigHash: boolean;
         workspaceIssues: boolean;
         auditSelfTest: boolean;
+        auditAutoFix: boolean;
     };
     private nextCapabilityCheck = 0;
     private nextWorkspaceCheckAt = 0;
@@ -210,13 +211,27 @@ export class ManagedNode {
         }
     }
 
+    private applyCapabilities(
+        caps?: {
+            executionConfigHash?: boolean;
+            workspaceIssues?: boolean;
+            auditSelfTest?: boolean;
+            auditAutoFix?: boolean;
+        },
+    ): void {
+        this.capabilities = {
+            executionConfigHash: caps?.executionConfigHash === true,
+            workspaceIssues: caps?.workspaceIssues === true,
+            auditSelfTest: caps?.auditSelfTest === true,
+            auditAutoFix: caps?.auditAutoFix === true,
+        };
+    }
+
     private async refreshCapabilities(): Promise<void> {
-        if (
-            !this.options.workspaceIssues ||
-            (this.registered && this.clock().getTime() < this.nextCapabilityCheck)
-        ) {
+        if (this.registered && this.clock().getTime() < this.nextCapabilityCheck) {
             return;
         }
+        const strict = Boolean(this.options.workspaceIssues);
         const url = new URL('api/v1/info', this.centerUrl);
         const info = await this.transport(url, { signal: this.transportSignal(3000) })
             .then(async (response) => {
@@ -227,6 +242,7 @@ export class ManagedNode {
                         executionConfigHash?: boolean;
                         workspaceIssues?: boolean;
                         auditSelfTest?: boolean;
+                        auditAutoFix?: boolean;
                     };
                 };
                 if (typeof data?.protocolVersion !== 'number') {
@@ -235,7 +251,8 @@ export class ManagedNode {
                 return data;
             })
             .catch((error) => {
-                if (!this.capabilities) throw error;
+                if (strict && !this.capabilities) throw error;
+                return undefined;
             });
         this.nextCapabilityCheck = this.clock().getTime() + 10000;
         if (!info) return;
@@ -244,11 +261,7 @@ export class ManagedNode {
             this.capabilities = undefined;
             throw new Error('中央协议版本不兼容');
         }
-        this.capabilities = {
-            executionConfigHash: info.registrationCapabilities?.executionConfigHash === true,
-            workspaceIssues: info.registrationCapabilities?.workspaceIssues === true,
-            auditSelfTest: info.registrationCapabilities?.auditSelfTest === true,
-        };
+        this.applyCapabilities(info.registrationCapabilities);
     }
 
     private pruneRemovedProjects(projects: readonly ProjectRecord[]): void {
@@ -341,7 +354,10 @@ export class ManagedNode {
                 workspace.vcsType === project.vcsType &&
                 workspace.target === project.target &&
                 (!command.scheduledAudit || workspace.supportsScheduledAudit) &&
-                (command.operation !== 'audit-self-test' || workspace.auditSelfTest);
+                (command.operation !== 'audit-self-test' || workspace.auditSelfTest) &&
+                (command.operation !== 'audit' ||
+                    command.payload.autoFix !== true ||
+                    workspace.supportsAuditAutoFix === true);
 
             let acknowledged: CommandRecord | undefined;
             try {
@@ -435,6 +451,7 @@ export class ManagedNode {
                     supportsScheduledAudit: _scheduled,
                     executionConfigHash,
                     auditSelfTest,
+                    supportsAuditAutoFix,
                     ...workspace
                 }) => ({
                     ...workspace,
@@ -444,11 +461,21 @@ export class ManagedNode {
                     ...(this.capabilities?.auditSelfTest !== false && auditSelfTest
                         ? { auditSelfTest: true }
                         : {}),
+                    ...(this.capabilities?.auditAutoFix === true && supportsAuditAutoFix
+                        ? { supportsAuditAutoFix: true }
+                        : {}),
                 }),
             );
         const registrationKey = JSON.stringify(declaredWorkspaces);
         if (!this.registered || this.registrationKey !== registrationKey) {
-            await this.request('/node-api/v1/register', {
+            const regRes = await this.request<{
+                registrationCapabilities?: {
+                    executionConfigHash?: boolean;
+                    workspaceIssues?: boolean;
+                    auditSelfTest?: boolean;
+                    auditAutoFix?: boolean;
+                };
+            }>('/node-api/v1/register', {
                 protocolVersion: PROTOCOL_VERSION,
                 instanceId: this.instanceId,
                 pluginVersion: config.pluginVersion ?? '0.3.0',
@@ -459,6 +486,9 @@ export class ManagedNode {
             }).catch((error) => {
                 throw error instanceof NodeRegistrationError ? error : new NodeRegistrationError();
             });
+            if (regRes?.registrationCapabilities) {
+                this.applyCapabilities(regRes.registrationCapabilities);
+            }
             this.registered = true;
             this.registrationKey = registrationKey;
         }
@@ -699,6 +729,19 @@ export class ManagedNode {
         if (cancelled) controller.abort();
         this.options.journal.markExecuting(command.commandId);
         this.options.journal.emit(command.commandId, 'progress');
+        const stripAuditStages =
+            command.operation === 'audit' && this.capabilities?.auditAutoFix !== true;
+        const wrappedExecute: ManagedNodeOptions['execute'] = stripAuditStages
+            ? (cmd, sig, emit, proj, reportStopping, nodeShutdown) =>
+                  this.options.execute(
+                      cmd,
+                      sig,
+                      (line) => emit(line),
+                      proj,
+                      reportStopping,
+                      nodeShutdown,
+                  )
+            : this.options.execute;
         const promise = Promise.resolve()
             .then(async () => {
                 const result = await runManagedCommand({
@@ -707,7 +750,7 @@ export class ManagedNode {
                     signal: controller.signal,
                     shutdownSignal: this.shutdown.signal,
                     journal: this.options.journal,
-                    execute: this.options.execute,
+                    execute: wrappedExecute,
                 });
                 if (!result) return;
                 this.options.journal.emit(command.commandId, 'result', undefined, result);

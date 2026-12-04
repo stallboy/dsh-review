@@ -10,6 +10,7 @@ import {
     ISSUE_VERIFICATIONS,
     REVIEW_STATUSES,
     type ApprovalInfo,
+    type ApprovalMode,
     type AuditType,
     type CommentAnchor,
     type CommentSide,
@@ -30,6 +31,7 @@ import {
     type RepairApplyMode,
     type RepairAttempt,
     type RepairAttemptResult,
+    type RepairAttemptTrigger,
     type RepairOption,
     type ReviewComment,
     type ReviewFrontmatter,
@@ -384,6 +386,14 @@ function parseDecision(value: unknown, index: number): IssueDecision {
 function parseRepairAttempt(value: unknown, index: number): RepairAttempt {
     const field = `repair_attempts[${String(index)}]`;
     if (!isPlainRecord(value)) throw new Error(`字段 ${field} 必须是对象`);
+    const rawTrigger = value['trigger'];
+    let trigger: RepairAttemptTrigger = 'approval';
+    if (rawTrigger !== undefined) {
+        if (rawTrigger !== 'approval' && rawTrigger !== 'auto_fix') {
+            throw new Error(`字段 ${field}.trigger 非法：${String(rawTrigger)}`);
+        }
+        trigger = rawTrigger;
+    }
     const applyMode = asString(value['apply_mode'], `${field}.apply_mode`) as RepairApplyMode;
     if (!APPLY_MODES.includes(applyMode)) {
         throw new Error(`字段 ${field}.apply_mode 非法：${applyMode}`);
@@ -397,6 +407,7 @@ function parseRepairAttempt(value: unknown, index: number): RepairAttempt {
         value,
         new Set([
             'id',
+            'trigger',
             'option_id',
             'patch_id',
             'base_revision',
@@ -410,6 +421,7 @@ function parseRepairAttempt(value: unknown, index: number): RepairAttempt {
     );
     return {
         id: asNumber(value['id'], `${field}.id`),
+        trigger,
         optionId: asString(value['option_id'], `${field}.option_id`),
         patchId: asNumber(value['patch_id'], `${field}.patch_id`),
         baseRevision: asString(value['base_revision'], `${field}.base_revision`),
@@ -536,13 +548,38 @@ function parseGateResult(value: unknown, field: string): GateCheckResult {
 
 function parseApproval(value: unknown, field: string): ApprovalInfo {
     if (!isPlainRecord(value)) throw new Error(`字段 ${field} 必须是对象`);
+    const rawMode = value['mode'];
+    let mode: ApprovalMode = 'human';
+    if (rawMode !== undefined) {
+        if (rawMode !== 'human' && rawMode !== 'auto') {
+            throw new Error(`字段 ${field}.mode 非法：${String(rawMode)}`);
+        }
+        mode = rawMode;
+    }
     const rawGateResults = value['gate_results'];
     if (!Array.isArray(rawGateResults)) throw new Error(`字段 ${field}.gate_results 必须是数组`);
     const rawWaived = value['waived_decisions'];
     if (!Array.isArray(rawWaived)) throw new Error(`字段 ${field}.waived_decisions 必须是数组`);
+    const auditId =
+        value['audit_id'] === undefined
+            ? undefined
+            : asString(value['audit_id'], `${field}.audit_id`);
+    const confidence =
+        value['confidence'] === undefined
+            ? undefined
+            : asNumber(value['confidence'], `${field}.confidence`);
+    const minConfidence =
+        value['min_confidence'] === undefined
+            ? undefined
+            : asNumber(value['min_confidence'], `${field}.min_confidence`);
+    const autoFixReason =
+        value['auto_fix_reason'] === undefined
+            ? undefined
+            : asString(value['auto_fix_reason'], `${field}.auto_fix_reason`);
     const extra = pickExtra(
         value,
         new Set([
+            'mode',
             'approved_by',
             'approved_at',
             'record_revision',
@@ -555,9 +592,14 @@ function parseApproval(value: unknown, field: string): ApprovalInfo {
             'gate_results',
             'confirmed_decisions',
             'waived_decisions',
+            'audit_id',
+            'confidence',
+            'min_confidence',
+            'auto_fix_reason',
         ]),
     );
     return {
+        mode,
         approvedBy: asString(value['approved_by'], `${field}.approved_by`),
         approvedAt: asTimestamp(value['approved_at'], `${field}.approved_at`),
         recordRevision: asNumber(value['record_revision'], `${field}.record_revision`),
@@ -577,6 +619,10 @@ function parseApproval(value: unknown, field: string): ApprovalInfo {
         waivedDecisions: rawWaived.map((item, idx) =>
             parseWaivedDecision(item, `${field}.waived_decisions[${String(idx)}]`),
         ),
+        ...(auditId !== undefined ? { auditId } : {}),
+        ...(confidence !== undefined ? { confidence } : {}),
+        ...(minConfidence !== undefined ? { minConfidence } : {}),
+        ...(autoFixReason !== undefined ? { autoFixReason } : {}),
         ...(extra ? { extra } : {}),
     };
 }

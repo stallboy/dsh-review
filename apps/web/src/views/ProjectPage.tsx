@@ -34,12 +34,14 @@ export function ProjectPage() {
     const [name, setName] = useState('');
     const [note, setNote] = useState('');
     const [auditMode, setAuditMode] = useState<AuditMode>(DEFAULT_AUDIT_MODE);
+    const [autoFix, setAutoFix] = useState(false);
 
     useEffect(() => {
         if (!projectId) return;
         setName('');
         setNote('');
         setAuditMode(DEFAULT_AUDIT_MODE);
+        setAutoFix(false);
     }, [projectId]);
 
     const update = useMutation({
@@ -66,8 +68,17 @@ export function ProjectPage() {
                 : command(
                       projectId,
                       operation,
-                      payload ??
-                          (operation === 'audit' ? { targetPath: '.', note, auditMode } : {}),
+                    payload ??
+                        (operation === 'audit'
+                            ? {
+                                  targetPath: '.',
+                                  note,
+                                  auditMode,
+                                  ...(autoFix && project.data?.supportsAuditAutoFix !== false
+                                      ? { autoFix: true }
+                                      : {}),
+                              }
+                            : {}),
                   ),
         onSuccess: () => {
             navigate(`/tasks?projectId=${encodePathSegment(projectId)}`);
@@ -181,6 +192,29 @@ export function ProjectPage() {
                         <Panel title="执行与同步">
                             <div className={s.form}>
                                 <AuditModeSelect value={auditMode} onChange={setAuditMode} />
+                                <label
+                                    className={s.check}
+                                    title={
+                                        view.supportsAuditAutoFix === false
+                                            ? '当前执行节点尚未声明支持审查后置自动修复（supportsAuditAutoFix），请升级节点'
+                                            : undefined
+                                    }
+                                >
+                                    <input
+                                        type="checkbox"
+                                        checked={autoFix && view.supportsAuditAutoFix !== false}
+                                        disabled={view.supportsAuditAutoFix === false}
+                                        onChange={(event) => setAutoFix(event.target.checked)}
+                                    />
+                                    <span>
+                                        允许 AI 在审查完成后自动修复低级问题
+                                        <small>
+                                            {view.supportsAuditAutoFix === false
+                                                ? '（执行节点暂不支持，请先升级节点）'
+                                                : '（审查落盘后再依硬护栏与只读复判逐条合入、实跑门禁并独立提交；完整保留报告供事后查阅）'}
+                                        </small>
+                                    </span>
+                                </label>
                                 <label>
                                     本次审查补充说明
                                     <textarea
@@ -268,6 +302,7 @@ export function ProjectPage() {
                         key={projectId}
                         projectId={projectId}
                         plans={view.auditPlans}
+                        supportsAuditAutoFix={view.supportsAuditAutoFix}
                     />
                     <Panel title="问题列表">
                         <CandidateList items={items} />

@@ -2,8 +2,19 @@
 
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { isAiReviewPath, isRepoRelativePath } from '@dsh-review/protocol';
-import { MONTH_PATTERN, parseTime, SLUG_PATTERN } from '../domain/invariants.js';
+import {
+    AUDIT_AUTO_FIX_OUTCOMES,
+    isAiReviewPath,
+    isRepoRelativePath,
+    type AuditAutoFixOutcome,
+    type AuditAutoFixSummary,
+} from '@dsh-review/protocol';
+import {
+    AUDIT_ID_PATTERN,
+    MONTH_PATTERN,
+    parseTime,
+    SLUG_PATTERN,
+} from '../domain/invariants.js';
 import { auditFiles } from './audit-files.js';
 import { parseIsoTimestamp } from './frontmatter-parse.js';
 import { dump, readMarkdownFrontmatter } from './yaml.js';
@@ -20,6 +31,10 @@ export interface AuditFrontmatter {
     previousAudit: string | null;
     /** 本轮新建或有效更新的问题目录 ID 列表（YYYY-MM/<slug>）。 */
     issues: string[];
+    /** 本轮审查发起时是否授权阶段二自动修复（既有历史档案缺省 false）。 */
+    autoFix?: boolean;
+    /** 阶段二不可变自动修复结果账本（既有历史档案缺省 []）。 */
+    autoFixes?: AuditAutoFixSummary[];
     extra?: Record<string, unknown>;
 }
 
@@ -37,12 +52,11 @@ export interface AuditSource {
     readAuditText(dirName: string): Promise<string | null>;
 }
 
-export const AUDIT_ID_PATTERN =
-    /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-([a-z0-9][a-z0-9._-]*)$/;
+export { AUDIT_ID_PATTERN };
 const REPORT_MARKER_START = '<!-- ai-review:audit-verification -->';
 const REPORT_MARKER_END = '<!-- /ai-review:audit-verification -->';
 
-const KNOWN_AUDIT_KEYS = new Set([
+const REQUIRED_AUDIT_KEYS = new Set([
     'schema_version',
     'audit_id',
     'created_at',
@@ -52,6 +66,46 @@ const KNOWN_AUDIT_KEYS = new Set([
     'previous_audit',
     'issues',
 ]);
+
+const OPTIONAL_AUDIT_KEYS = new Set(['auto_fix', 'auto_fixes']);
+
+const KNOWN_AUDIT_KEYS = new Set([...REQUIRED_AUDIT_KEYS, ...OPTIONAL_AUDIT_KEYS]);
+
+const VALID_AUTO_FIX_OUTCOME_SET = new Set<string>(AUDIT_AUTO_FIX_OUTCOMES);
+
+function parseAutoFixEntry(value: unknown, index: number): AuditAutoFixSummary {
+    const field = `auto_fixes[${String(index)}]`;
+    if (!isPlainRecord(value)) throw new Error(`字段 ${field} 必须是对象`);
+    const id = value['id'];
+    if (typeof id !== 'string') throw new Error(`字段 ${field}.id 必须是字符串`);
+    const findingId = value['finding_id'];
+    if (typeof findingId !== 'string') throw new Error(`字段 ${field}.finding_id 必须是字符串`);
+    const optionId = value['option_id'];
+    if (typeof optionId !== 'string') throw new Error(`字段 ${field}.option_id 必须是字符串`);
+    const patchId = value['patch_id'];
+    if (typeof patchId !== 'number' || !Number.isInteger(patchId)) {
+        throw new Error(`字段 ${field}.patch_id 必须是整数`);
+    }
+    const outcome = value['outcome'];
+    if (typeof outcome !== 'string' || !VALID_AUTO_FIX_OUTCOME_SET.has(outcome)) {
+        throw new Error(`字段 ${field}.outcome 非法：${String(outcome)}`);
+    }
+    const commitRevision = value['commit_revision'];
+    if (commitRevision !== null && typeof commitRevision !== 'string') {
+        throw new Error(`字段 ${field}.commit_revision 必须是字符串或 null`);
+    }
+    const reason = value['reason'];
+    if (typeof reason !== 'string') throw new Error(`字段 ${field}.reason 必须是字符串`);
+    return {
+        id,
+        findingId,
+        optionId,
+        patchId,
+        outcome: outcome as AuditAutoFixOutcome,
+        commitRevision,
+        reason,
+    };
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
     return (
@@ -114,7 +168,7 @@ export function auditIdTimestampUtc(auditId: string): string | null {
 export function parseAuditMarkdown(text: string): { meta: AuditFrontmatter; body: string } {
     const { doc, body } = readMarkdownFrontmatter(text, 'audit.md');
     if (!isPlainRecord(doc)) throw new Error('audit.md Frontmatter 顶层必须是对象');
-    for (const key of KNOWN_AUDIT_KEYS) {
+    for (const key of REQUIRED_AUDIT_KEYS) {
         if (!Object.hasOwn(doc, key)) throw new Error(`audit.md 缺少必填顶层字段：${key}`);
     }
     if (doc['schema_version'] !== 1) {
@@ -152,6 +206,20 @@ export function parseAuditMarkdown(text: string): { meta: AuditFrontmatter; body
     if (!Array.isArray(rawIssues) || rawIssues.some((item) => typeof item !== 'string')) {
         throw new Error('issues 必须是字符串数组');
     }
+    let autoFix = false;
+    if (doc['auto_fix'] !== undefined) {
+        if (typeof doc['auto_fix'] !== 'boolean') {
+            throw new Error('auto_fix 必须是布尔值');
+        }
+        autoFix = doc['auto_fix'];
+    }
+    let autoFixes: AuditAutoFixSummary[] = [];
+    if (doc['auto_fixes'] !== undefined) {
+        if (!Array.isArray(doc['auto_fixes'])) {
+            throw new Error('auto_fixes 必须是数组');
+        }
+        autoFixes = doc['auto_fixes'].map((item, idx) => parseAutoFixEntry(item, idx));
+    }
     const extra: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(doc)) {
         if (!KNOWN_AUDIT_KEYS.has(k)) extra[k] = v;
@@ -166,6 +234,8 @@ export function parseAuditMarkdown(text: string): { meta: AuditFrontmatter; body
             trigger,
             previousAudit,
             issues: rawIssues as string[],
+            autoFix,
+            autoFixes,
             ...(Object.keys(extra).length > 0 ? { extra } : {}),
         },
         body,
@@ -173,6 +243,15 @@ export function parseAuditMarkdown(text: string): { meta: AuditFrontmatter; body
 }
 
 export function serializeAuditMarkdown(meta: AuditFrontmatter, body: string): string {
+    const autoFixes = (meta.autoFixes ?? []).map((entry) => ({
+        id: entry.id,
+        finding_id: entry.findingId,
+        option_id: entry.optionId,
+        patch_id: entry.patchId,
+        outcome: entry.outcome,
+        commit_revision: entry.commitRevision,
+        reason: entry.reason,
+    }));
     const ordered: Record<string, unknown> = {
         schema_version: 1,
         audit_id: meta.auditId,
@@ -182,6 +261,8 @@ export function serializeAuditMarkdown(meta: AuditFrontmatter, body: string): st
         trigger: meta.trigger,
         previous_audit: meta.previousAudit,
         issues: meta.issues,
+        auto_fix: meta.autoFix === true,
+        auto_fixes: autoFixes,
         ...(meta.extra ?? {}),
     };
     const yamlText = dump(ordered, { lineWidth: -1, noRefs: true, sortKeys: false });
@@ -239,6 +320,39 @@ export function auditInvariantErrors(
         if (seen.has(id)) errors.push(`issues 存在重复问题 ID：${id}`);
         seen.add(id);
     }
+
+    const autoFix = meta.autoFix === true;
+    const autoFixes = meta.autoFixes ?? [];
+    if (!autoFix && autoFixes.length > 0) {
+        errors.push('I15: auto_fix 为 false 时 auto_fixes 必须为空数组');
+    }
+    const seenAutoFixIds = new Set<string>();
+    autoFixes.forEach((entry, idx) => {
+        const prefix = `auto_fixes[${String(idx)}]`;
+        if (!seen.has(entry.id)) {
+            errors.push(`I15: ${prefix}.id（${entry.id}）必须属于本轮 issues[]`);
+        }
+        if (seenAutoFixIds.has(entry.id)) {
+            errors.push(`I15: auto_fixes 存在重复 id：${entry.id}`);
+        }
+        seenAutoFixIds.add(entry.id);
+        if (!entry.findingId.trim()) errors.push(`I15: ${prefix}.finding_id 不能为空`);
+        if (!entry.optionId.trim()) errors.push(`I15: ${prefix}.option_id 不能为空`);
+        if (!Number.isInteger(entry.patchId) || entry.patchId < 1) {
+            errors.push(`I15: ${prefix}.patch_id 必须是正整数`);
+        }
+        if (!VALID_AUTO_FIX_OUTCOME_SET.has(entry.outcome)) {
+            errors.push(`I15: ${prefix}.outcome 非法：${String(entry.outcome)}`);
+        }
+        if (entry.outcome === 'committed') {
+            if (!entry.commitRevision || !entry.commitRevision.trim()) {
+                errors.push(`I15: ${prefix}.outcome 为 committed 时 commit_revision 必填`);
+            }
+        } else if (entry.commitRevision !== null) {
+            errors.push(`I15: ${prefix}.outcome 非 committed 时 commit_revision 必须为 null`);
+        }
+        if (!entry.reason.trim()) errors.push(`I15: ${prefix}.reason 不能为空`);
+    });
 
     if (body !== undefined) {
         const startMatches = body.match(new RegExp(REPORT_MARKER_START, 'g')) ?? [];

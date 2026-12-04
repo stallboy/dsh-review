@@ -7,12 +7,19 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { AUDIT_MODES, DEFAULT_AUDIT_MODE, type AuditMode } from '@dsh-review/protocol';
+import {
+    AUDIT_MODES,
+    DEFAULT_AUDIT_MODE,
+    type AuditMode,
+    type AuditStage as AuditCommandStage,
+    type CommandStageEntry,
+} from '@dsh-review/protocol';
 import {
     openProductionAuditStageChannel,
     resolveAuditTarget,
     runHeadlessPhasedAudit,
 } from '../audit/auditor.js';
+import { executeAutoFixStage } from '../audit/auto-fix.js';
 import { AUDIT_TIMEOUT_MS, type AuditLeaseRecord } from '../audit/lifecycle.js';
 import type { AuditStage } from '../audit/prompts.js';
 import { readSvnAuditUrl } from '../store/stage-artifacts.js';
@@ -38,6 +45,7 @@ import {
     sendJson,
     sharedSourceFor,
     stringField,
+    withTrustedActor,
     type ApiHost,
     type ApiRequest,
     type ApiResponse,
@@ -180,6 +188,139 @@ function parseAuditModeField(body: Record<string, unknown>): AuditMode {
     throw new ApiError(422, 'bad_request', 'auditMode 必须是 economy（经济）或 deep（重度）');
 }
 
+function parseAutoFixField(body: Record<string, unknown>): boolean {
+    const raw = body['autoFix'];
+    if (raw === undefined || raw === null) return false;
+    if (typeof raw === 'boolean') return raw;
+    throw new ApiError(422, 'bad_request', 'autoFix 必须是布尔值');
+}
+
+async function runPostAuditAutoFix(params: {
+    host: ApiHost;
+    runtime: Runtime;
+    auditId: string;
+    jobId: string;
+    stage1Outcome: {
+        manual: boolean;
+        status: string;
+        auditId: string;
+        created: unknown[];
+        issues: string[];
+        report: { path: string; text: string; issues: string[] } | null;
+        commitRevision: string;
+        baseRevision: string;
+        targetPath: string;
+        warnings: string[];
+        dataValidation?: unknown;
+        outputTail?: string;
+    };
+    sessionId?: string;
+    failedRunners?: Map<AuditExecutor, string>;
+    log: (line: string) => void;
+    onStage: (
+        stage: AuditCommandStage,
+        status: CommandStageEntry['status'],
+        detail?: string,
+    ) => void;
+    signal?: AbortSignal;
+    onStage1Committed?: (commitRevision: string) => Promise<void>;
+}): Promise<Record<string, unknown>> {
+    const {
+        host,
+        runtime,
+        auditId,
+        jobId,
+        stage1Outcome,
+        sessionId,
+        failedRunners,
+        log,
+        onStage,
+        signal,
+        onStage1Committed,
+    } = params;
+    let latestLease = host.leaseLookup(auditId);
+    if (!latestLease) {
+        throw new Error(`阶段二启动失败：审查租约 ${auditId} 不存在`);
+    }
+    if (latestLease.phase !== 'auto_fixing') {
+        latestLease = await host.auditLifecycle.patchLease(auditId, {
+            phase: 'auto_fixing',
+            stage1CommitRevision: stage1Outcome.commitRevision,
+        });
+    }
+    onStage('audit_review', 'completed', `阶段一审查已提交（${stage1Outcome.commitRevision.slice(0, 12)}）`);
+
+    if (onStage1Committed) {
+        try {
+            await onStage1Committed(stage1Outcome.commitRevision);
+        } catch (error) {
+            log(
+                `[auto-fix] 阶段一远端交付告警（不阻断阶段二）：${error instanceof Error ? error.message : String(error)}`,
+            );
+        }
+    }
+
+    const stage2 = await executeAutoFixStage({
+        store: runtime.store,
+        vcs: runtime.vcs,
+        settings: host.currentSettings(),
+        jobId,
+        lease: latestLease,
+        stage1CommitRevision: stage1Outcome.commitRevision,
+        stage1Issues: stage1Outcome.issues,
+        stage1Warnings: stage1Outcome.warnings,
+        ...(failedRunners ? { failedRunners } : {}),
+        log,
+        onStage,
+        withWriteLock: (fn) => host.withWriteLock(runtime.root, fn),
+        sharedSource: () => sharedSourceFor(runtime),
+        patchLease: (patch) => host.auditLifecycle.patchLease(auditId, patch),
+        ...(signal ? { signal } : {}),
+        ...(host.deps.resolveCredential ? { resolveCredential: host.deps.resolveCredential } : {}),
+        ...(host.deps.auditStageExecutor ? { stageExecutor: host.deps.auditStageExecutor } : {}),
+        ...(host.deps.auditHostSubagent ? { hostSubagent: host.deps.auditHostSubagent } : {}),
+        ...(host.deps.hasAuditHostSubagent
+            ? { hasHostSubagent: host.deps.hasAuditHostSubagent }
+            : {}),
+        ...(host.deps.auditStageGates ? { runGates: host.deps.auditStageGates } : {}),
+        recoveryStore: host.recoveryStore,
+    });
+
+    const mergedOutcome: Record<string, unknown> = {
+        manual: false,
+        status: stage2.status,
+        auditId,
+        ...(sessionId ? { sessionId } : {}),
+        created: stage1Outcome.created,
+        issues: stage1Outcome.issues,
+        report:
+            stage2.reportBody !== undefined && stage1Outcome.report
+                ? { ...stage1Outcome.report, text: stage2.reportBody }
+                : stage1Outcome.report,
+        commitRevision: stage2.commitRevision,
+        baseRevision: stage1Outcome.baseRevision,
+        targetPath: stage1Outcome.targetPath,
+        warnings: stage2.warnings,
+        ...(stage1Outcome.dataValidation !== undefined
+            ? { dataValidation: stage1Outcome.dataValidation }
+            : {}),
+        ...(stage1Outcome.outputTail ? { outputTail: stage1Outcome.outputTail } : {}),
+        autoFix: true,
+        autoFixes: stage2.autoFixes,
+        ...(stage2.reason ? { reason: stage2.reason } : {}),
+        ...(stage2.detail ? { detail: stage2.detail } : {}),
+        message: stage2.message,
+    };
+
+    const leaseAfter = host.leaseLookup(auditId) ?? latestLease;
+    await applyAuditLeaseOutcome(host, runtime, leaseAfter, {
+        status: stage2.status,
+        commitRevision: stage2.commitRevision,
+        ...(stage2.reason ? { reason: stage2.reason } : {}),
+    });
+    return mergedOutcome;
+}
+
 export function createStageSessionForLease(params: {
     host: ApiHost;
     runtime: Runtime;
@@ -236,6 +377,7 @@ async function prepareAuditRun(params: {
     rawTarget: string;
     trigger: 'manual' | 'scheduled';
     auditMode: AuditMode;
+    autoFix: boolean;
     scheduled?: { target: string; signal: AbortSignal };
     commandId?: string;
 }): Promise<{
@@ -245,7 +387,7 @@ async function prepareAuditRun(params: {
     source: SharedCandidateSource | undefined;
     now: Date;
 }> {
-    const { host, runtime, rawTarget, trigger, auditMode, scheduled, commandId } = params;
+    const { host, runtime, rawTarget, trigger, auditMode, autoFix, scheduled, commandId } = params;
     host.recoveryStore.assertNotBlocked(runtime.root);
     host.ensureNoAuditRunning(runtime.root);
     if (host.jobManager.list().some((j) => j.status === 'running')) {
@@ -297,13 +439,12 @@ async function prepareAuditRun(params: {
     } else {
         source = await sharedSourceFor(runtime);
         const reviewers = await loadReviewers(runtime.root, source);
-        if (!reviewers.exists || !reviewers.valid) {
+        // AC-ROUTING-01：reviewers.yml 为纯可选配置，缺失时回落默认值，仅损坏的 reviewers.yml 返回 412。
+        if (reviewers.exists && !reviewers.valid) {
             throw new ApiError(
                 412,
                 'not_configured',
-                !reviewers.exists
-                    ? '缺少共享 .ai-review/reviewers.yml 配置，无法启动审查'
-                    : `.ai-review/reviewers.yml 配置无效，无法启动审查：${reviewers.errors.join('；')}`,
+                `.ai-review/reviewers.yml 配置无效，无法启动审查：${reviewers.errors.join('；')}`,
                 { reviewersInvalid: true, errors: reviewers.errors },
             );
         }
@@ -346,6 +487,8 @@ async function prepareAuditRun(params: {
         targetPath: target.targetPath,
         trigger,
         auditMode,
+        autoFix,
+        phase: 'auditing',
         baseRevision: base,
         ...(svnUrl ? { svnUrl } : {}),
         owner,
@@ -416,6 +559,7 @@ export async function handleAuditStart(
     const rawTarget = stringField(body, 'targetPath') || '.';
     const note = stringField(body, 'note');
     const auditMode = parseAuditModeField(body);
+    const autoFix = parseAutoFixField(body);
     const runtime = await host.runtimeFor(url);
     const trusted = currentTrustedActor();
     const scheduled = trusted?.scheduledAudit;
@@ -428,6 +572,7 @@ export async function handleAuditStart(
             rawTarget,
             trigger,
             auditMode,
+            autoFix,
             ...(scheduled ? { scheduled } : {}),
             ...(trusted?.commandId ? { commandId: trusted.commandId } : {}),
         });
@@ -474,6 +619,10 @@ export async function handleAuditStart(
             ? AbortSignal.any([ctx.signal, scheduled.signal])
             : ctx.signal;
         try {
+            if (setup.lease.autoFix) {
+                ctx.setStage('audit_review', 'running', '阶段一：执行审查与归档');
+            }
+            let stage1FailedRunners: Map<AuditExecutor, string> | undefined;
             const outcome = await runHeadlessPhasedAudit({
                 store: runtime.store,
                 vcs: runtime.vcs,
@@ -516,8 +665,34 @@ export async function handleAuditStart(
                         stageProcessActive: active ? true : undefined,
                     });
                 },
+                onFailedRunners: (failed) => {
+                    stage1FailedRunners = failed;
+                },
             });
 
+            if (setup.lease.autoFix && outcome.status === 'COMMITTED' && outcome.commitRevision) {
+                return await runPostAuditAutoFix({
+                    host,
+                    runtime,
+                    auditId,
+                    jobId: ctx.id,
+                    stage1Outcome: {
+                        ...outcome,
+                        commitRevision: outcome.commitRevision,
+                    },
+                    ...(stage1FailedRunners ? { failedRunners: stage1FailedRunners } : {}),
+                    log: ctx.log,
+                    onStage: ctx.setStage,
+                    signal: combinedSignal,
+                    ...(trusted?.onStage1Committed
+                        ? { onStage1Committed: trusted.onStage1Committed }
+                        : {}),
+                });
+            }
+
+            if (setup.lease.autoFix) {
+                ctx.setStage('audit_review', 'failed', outcome.message);
+            }
             const latestLease = host.leaseLookup(auditId) ?? setup.lease;
             await applyAuditLeaseOutcome(host, runtime, latestLease, outcome);
             return outcome;
@@ -557,6 +732,7 @@ export async function handleAuditSession(
     const rawTarget = stringField(body, 'targetPath') || '.';
     const note = stringField(body, 'note');
     const auditMode = parseAuditModeField(body);
+    const autoFix = parseAutoFixField(body);
     const runtime = await host.runtimeFor(url);
     const trusted = currentTrustedActor();
 
@@ -568,6 +744,7 @@ export async function handleAuditSession(
             rawTarget,
             trigger: 'manual',
             auditMode,
+            autoFix,
             ...(trusted?.commandId ? { commandId: trusted.commandId } : {}),
         });
         const stageSession = createStageSessionForLease({
@@ -643,9 +820,17 @@ export async function handleAuditSession(
             ? AbortSignal.any([ctx.signal, managedSignal])
             : ctx.signal;
 
+        if (prepared.lease.autoFix) {
+            ctx.setStage('audit_review', 'running', '阶段一：执行可见审查与归档');
+        }
         let stopTriggered = false;
+        let stage2Started = false;
+        let pendingStage2: {
+            stage1Result: Awaited<ReturnType<typeof finalizeIssueAudit>>;
+            latestLease: AuditLeaseRecord;
+        } | null = null;
         const stopAndMarkRecovery = async (kind: 'cancel' | 'timeout'): Promise<void> => {
-            if (stopTriggered || settled) return;
+            if (stopTriggered || settled || stage2Started) return;
             stopTriggered = true;
             host.auditCoordinator.clearTimer(auditId);
 
@@ -833,11 +1018,31 @@ export async function handleAuditSession(
                                 ...(lockedLease.stageSeal
                                     ? { stageSeal: lockedLease.stageSeal }
                                     : {}),
+                                ...(lockedLease.autoFix ? { autoFix: true } : {}),
                                 runError: null,
                             },
                         );
                     });
                     const latestLease = host.leaseLookup(auditId) ?? currentLease;
+                    if (
+                        latestLease.autoFix &&
+                        result.status === 'COMMITTED' &&
+                        result.commitRevision
+                    ) {
+                        const patchedLease = await host.auditLifecycle.patchLease(auditId, {
+                            phase: 'auto_fixing',
+                            stage1CommitRevision: result.commitRevision,
+                            sessionId: undefined,
+                        });
+                        host.auditCoordinator.unbindStageSession(sessionId);
+                        stage2Started = true;
+                        host.auditCoordinator.clearTimer(auditId);
+                        pendingStage2 = { stage1Result: result, latestLease: patchedLease };
+                        return;
+                    }
+                    if (latestLease.autoFix) {
+                        ctx.setStage('audit_review', 'failed', result.message);
+                    }
                     await applyAuditLeaseOutcome(host, runtime, latestLease, result);
                     finishJob({
                         manual: false,
@@ -861,10 +1066,51 @@ export async function handleAuditSession(
                         message: result.message,
                     });
                 })
+                .then(async () => {
+                    if (!pendingStage2 || settled) return;
+                    const { stage1Result, latestLease } = pendingStage2;
+                    if (!stage1Result.commitRevision) return;
+                    const runStage2 = () =>
+                        runPostAuditAutoFix({
+                            host,
+                            runtime,
+                            auditId,
+                            jobId: ctx.id,
+                            stage1Outcome: {
+                                manual: false,
+                                status: stage1Result.status,
+                                auditId: latestLease.auditId,
+                                created: stage1Result.created,
+                                issues: stage1Result.issues,
+                                report: {
+                                    path: stage1Result.reportPath,
+                                    text: stage1Result.body,
+                                    issues: stage1Result.issues,
+                                },
+                                commitRevision: stage1Result.commitRevision!,
+                                baseRevision: latestLease.baseRevision,
+                                targetPath: latestLease.targetPath,
+                                warnings: stage1Result.warnings,
+                                dataValidation: stage1Result.dataValidation,
+                            },
+                            sessionId,
+                            failedRunners: prepared.stageSession.getFailedRunners(),
+                            log: ctx.log,
+                            onStage: ctx.setStage,
+                            signal: watchSignal,
+                            ...(trusted?.onStage1Committed
+                                ? { onStage1Committed: trusted.onStage1Committed }
+                                : {}),
+                        });
+                    const finalOutcome = trusted
+                        ? await withTrustedActor(trusted, runStage2)
+                        : await runStage2();
+                    finishJob(finalOutcome);
+                })
                 .catch(async (error: unknown) => {
-                    // 修复：空闲收尾监听异常时绝不静默吞错导致 waitDone 死等 3 小时，立即降级租约并结算为 RECOVERY_REQUIRED。
+                    // 修复：空闲收尾监听或阶段二编排异常时绝不静默吞错导致 waitDone 死等 3 小时，立即降级租约并结算为 RECOVERY_REQUIRED。
                     if (settled || stopTriggered) return;
-                    const detail = `审查会话空闲收尾监听器异常：${error instanceof Error ? error.message : String(error)}`;
+                    const detail = `${stage2Started ? '阶段二后置自动修复异常' : '审查会话空闲收尾监听器异常'}：${error instanceof Error ? error.message : String(error)}`;
                     ctx.log(`[stage] ${detail}`);
                     await host.auditLifecycle.markReleasable(auditId).catch(() => undefined);
                     host.auditCoordinator.unbindStageSession(sessionId);
@@ -882,7 +1128,9 @@ export async function handleAuditSession(
                         baseRevision: prepared.lease.baseRevision,
                         targetPath: prepared.lease.targetPath,
                         warnings: [detail],
-                        message: '审查会话收尾异常，已保留现场待核验',
+                        message: stage2Started
+                            ? '阶段二自动修复异常，已保留现场待核验'
+                            : '审查会话收尾异常，已保留现场待核验',
                     });
                 });
         }

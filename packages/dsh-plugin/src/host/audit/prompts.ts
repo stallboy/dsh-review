@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 
 export type AuditStage = 'scan' | 'verify' | 'patch';
+export type AuditSubStage = AuditStage | 'auto_fix_triage';
 export type AuditTemplate = AuditStage | 'orchestrator';
 
 const COMMON = ['auditId', 'baseRevision', 'scope', 'vcsType'] as const;
@@ -46,7 +47,7 @@ const CONTRACT: Record<AuditTemplate, string> = {
         '按正确性、安全性、负载下的稳定性、测试、性能和精简的顺序安排覆盖。',
         'P0 为严重数据损坏、关键权限边界失效或核心服务大范围不可用；P1 为典型条件下有实质影响的核心路径错误；P2 为局部或受限缺陷；P3 为有证据的低收益改进。',
         '两阶段历史查阅纪律：当任务上下文显示存在历史问题时，先调用 queryAuditHistory 查阅待跟进项（status=open 开放/暂停项 paused=true、status=human_takeover 含 verification=awaiting）；严禁将历史 accept_as_is 拒绝理由透传给 scan 或 verify 子阶段；待 verify 独立确认发现后，再按 module / pathPrefix 调用 queryAuditHistory(hasRejectionHistory=true) 核对既往拒绝日期、理由、相关符号与阻止窗口。',
-        '定时审查顺序（trigger=="scheduled"）：完全复用总调度与受租约阶段工具，不设独立旁路；若本轮范围内存在开放问题、到期/带条件暂停项（open + pause）或待核验外部完成项（human_takeover + verification=awaiting），必须先调用 queryAuditHistory 查阅并优先对本轮范围内的 verification=awaiting 外部完成项逐条派发独立 verify（及明确开放/到期暂停覆盖计划），完成后再派发全仓 scan。严禁主动复查已程序修复关闭的 closed (approved) 问题（仅在正常全仓扫描发现新代码证据时沿原记录重开）；外部完成项仅凭独立代码证据关闭为 closed (external_verified)。',
+        '定时审查顺序（trigger=="scheduled"）：完全复用总调度与受租约阶段工具，不设独立旁路；若本轮范围内存在开放问题、到期/带条件暂停项（open + pause）或待核验外部完成项（human_takeover + verification=awaiting），必须先调用 queryAuditHistory 查阅并优先对本轮范围内的 verification=awaiting 外部完成项逐条派发独立 verify（及明确开放/到期暂停覆盖计划），完成后再派发全仓 scan。严禁主动复查已程序修复关闭的 closed (approved / auto_fixed) 问题（仅在正常全仓扫描发现新代码证据时沿原记录重开）；外部完成项仅凭独立代码证据关闭为 closed (external_verified)。',
         'A 类（repair）须消除根因、收敛影响、保持公开 API/协议/持久化格式兼容，并推荐置信度最高的 1–2 个互斥完整补丁，审查阶段仅做只读预检、不应用补丁验证修复效果。',
         'B 类（confirm）交付可直接交给外部执行人的完整文字方案；若依赖另一未关闭前置问题，仍归为 confirm 并声明稳定前置 finding_id（depends_on）。',
         '遵循「软引导 + Host 强还原」策略：优先在 .ai-review/ 与 .ai-review/.tmp/ 工作，Agent 退出前将有效证据归档到 evidence/，Host 在子阶段交接及收尾前强制还原所有非 .ai-review/ 改动并清空 .ai-review/.tmp/。',

@@ -5,7 +5,7 @@
  */
 
 import path from 'node:path';
-import { filterFindingViews } from '@dsh-review/protocol';
+import { filterFindingViews, isPatchClosedResolution } from '@dsh-review/protocol';
 import type { BlockingLease } from '../audit/lifecycle.js';
 import { buildFindingView, isPatchBanned, resolveOptionSelection } from '../domain/issue-review.js';
 import { parsePatch } from '../domain/patch.js';
@@ -43,6 +43,8 @@ function formatAuditLeaseSummary(lease: BlockingLease) {
         targetPath: lease.targetPath,
         ...(lease.sessionId ? { sessionId: lease.sessionId } : {}),
         ...(lease.commitOutcomeUnknown ? { commitOutcomeUnknown: true } : {}),
+        ...(lease.autoFix !== undefined ? { autoFix: lease.autoFix } : {}),
+        ...(lease.phase ? { phase: lease.phase } : {}),
     };
 }
 
@@ -179,7 +181,7 @@ export class ReadModelCaches {
     ): Promise<ApprovalCommitLookup | undefined> {
         if (
             candidate.meta.status !== 'closed' ||
-            candidate.meta.resolution !== 'approved' ||
+            !isPatchClosedResolution(candidate.meta.resolution) ||
             !candidate.meta.approval
         ) {
             return undefined;
@@ -189,6 +191,7 @@ export class ReadModelCaches {
             runtime.root,
             candidate.id,
             snapshotKey ?? 'live',
+            approval.mode ?? 'human',
             approval.optionId,
             String(approval.patchId),
             String(approval.recordRevision),
@@ -354,7 +357,7 @@ export async function handleQueue(
 
     for (const item of items) {
         if (item.local || item.health === 'broken') continue;
-        if (item.status === 'closed' && item.resolution === 'approved') {
+        if (item.status === 'closed' && isPatchClosedResolution(item.resolution)) {
             const loaded = candidatesById?.get(item.id) ?? null;
             if (loaded && !loaded.parseError) {
                 const derived = await caches.resolveApprovalCommit(
@@ -669,16 +672,23 @@ export async function handleAudits(
         .map((r) => `${r.auditId}: ${r.parseError}`);
     const audits = records
         .filter((r) => !r.parseError)
-        .map((r) => ({
-            auditId: r.auditId,
-            createdAt: r.meta.createdAt,
-            baseRevision: r.meta.baseRevision,
-            scope: r.meta.scope,
-            trigger: r.meta.trigger,
-            previousAudit: r.meta.previousAudit,
-            issues: r.meta.issues,
-            issueCount: r.meta.issues.length,
-        }));
+        .map((r) => {
+            const autoFixes = r.meta.autoFixes ?? [];
+            const autoFixedCount = autoFixes.filter((item) => item.outcome === 'committed').length;
+            return {
+                auditId: r.auditId,
+                createdAt: r.meta.createdAt,
+                baseRevision: r.meta.baseRevision,
+                scope: r.meta.scope,
+                trigger: r.meta.trigger,
+                previousAudit: r.meta.previousAudit,
+                issues: r.meta.issues,
+                issueCount: r.meta.issues.length,
+                autoFix: r.meta.autoFix === true,
+                autoFixes,
+                autoFixedCount,
+            };
+        });
     sendJson(res, 200, { audits, errors });
 }
 

@@ -89,6 +89,10 @@ export class AuditStageSession {
         return this.state.dirtyWorkspaceReason;
     }
 
+    getFailedRunners(): Map<AuditExecutor, string> {
+        return new Map(this.state.failedRunners);
+    }
+
     private async getHistory(): Promise<AuditHistorySnapshot> {
         if (!this.historyCache) {
             const reviewers = await this.getReviewers().catch(() => null);

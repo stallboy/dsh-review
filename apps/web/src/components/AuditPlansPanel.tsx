@@ -28,6 +28,7 @@ function settingsForPlan({
     recurrence,
     note,
     auditMode,
+    autoFix,
     reviewIdentity,
 }: AuditPlan): AuditPlanSettings {
     return {
@@ -38,11 +39,20 @@ function settingsForPlan({
         recurrence,
         note,
         auditMode: normalizeAuditMode(auditMode),
+        autoFix: Boolean(autoFix),
         ...(reviewIdentity ? { reviewIdentity } : {}),
     };
 }
 
-export function AuditPlansPanel({ projectId, plans }: { projectId: string; plans: AuditPlan[] }) {
+export function AuditPlansPanel({
+    projectId,
+    plans,
+    supportsAuditAutoFix,
+}: {
+    projectId: string;
+    plans: AuditPlan[];
+    supportsAuditAutoFix?: boolean;
+}) {
     const user = useContext(UserContext);
     const client = useQueryClient();
     const usersQuery = useQuery({
@@ -128,6 +138,7 @@ export function AuditPlansPanel({ projectId, plans }: { projectId: string; plans
                                 recurrence: { kind: 'daily' },
                                 note: '',
                                 auditMode: DEFAULT_AUDIT_MODE,
+                                autoFix: false,
                                 ...(user.reviewIdentity
                                     ? { reviewIdentity: user.reviewIdentity }
                                     : {}),
@@ -151,6 +162,7 @@ export function AuditPlansPanel({ projectId, plans }: { projectId: string; plans
                     draft={editing.settings}
                     reviewUsers={reviewUsers}
                     defaultReviewIdentity={user.reviewIdentity}
+                    supportsAuditAutoFix={supportsAuditAutoFix}
                     busy={busy}
                     error={mutate.error}
                     onChange={(values) =>
@@ -189,6 +201,11 @@ export function AuditPlansPanel({ projectId, plans }: { projectId: string; plans
                                         <div>
                                             <h3>{plan.name}</h3>
                                             <p>{describePlan(plan)}</p>
+                                            {plan.autoFixUnsupported && (
+                                                <small className={s.dangerText}>
+                                                    当前执行节点不支持审查后置自动修复，到期轮次将自动跳过，升级节点后生效。
+                                                </small>
+                                            )}
                                         </div>
                                         <small>{plan.enabled ? '已启用' : '已暂停'}</small>
                                     </div>

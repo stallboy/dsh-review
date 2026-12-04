@@ -13,6 +13,7 @@ import type { CandidateSummary, IssueFindingView } from './views.js';
 export interface QueueFilterParams {
     owner?: string;
     statuses?: string | readonly string[];
+    resolution?: IssueResolution | string;
     tag?: string;
     dir?: string;
     text?: string;
@@ -95,6 +96,7 @@ export function filterQueueItems<T extends Partial<CandidateSummary>>(
 ): { items: T[]; counts: Record<ReviewStatus, number> } {
     const owner = (params.owner ?? '').trim();
     const statuses = new Set(parseList(params.statuses));
+    const resolution = (params.resolution ?? '').trim();
     const tag = (params.tag ?? '').trim().toLowerCase();
     const dirRaw = (params.dir ?? '').trim();
     const dirNormalized = normalizeScope(dirRaw).toLowerCase();
@@ -122,8 +124,9 @@ export function filterQueueItems<T extends Partial<CandidateSummary>>(
             counts[status] += 1;
         }
 
-        // 保留 health === 'broken' 诊断条目，避免用户开启状态筛选后丢失损坏记录告警。
+        // 保留 health === 'broken' 诊断条目，避免用户开启状态/关闭原因筛选后丢失损坏记录告警。
         if (statuses.size > 0 && !isBroken && (!status || !statuses.has(status))) continue;
+        if (resolution && !isBroken && item.resolution !== resolution) continue;
         if (tag && !(item.tags ?? []).some((t) => t.toLowerCase() === tag)) continue;
         if (hasDir) {
             const matchedPath =

@@ -39,6 +39,8 @@ export const registrationFields = [
     'workspace.target',
     'workspace.executionConfigHash',
     'workspace.supportsScheduledAudit',
+    'workspace.auditSelfTest',
+    'workspace.supportsAuditAutoFix',
     'workspace.stageExecutors',
 ];
 

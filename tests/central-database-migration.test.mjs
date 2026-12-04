@@ -10,7 +10,7 @@ import { Commands } from '../apps/server/dist/commands.js';
 import { CentralDatabase } from '../apps/server/dist/database.js';
 import { PROTOCOL_VERSION } from '../packages/protocol/dist/index.js';
 
-test('M6 老库 user_version=0 幂等迁移至 user_version=1，补齐缺失列与 5 个二级索引且保留历史数据', async (t) => {
+test('M6 老库 user_version=0 幂等迁移至 user_version=2，补齐缺失列与 5 个二级索引且保留历史数据', async (t) => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'central-legacy-migrate-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -66,7 +66,7 @@ test('M6 老库 user_version=0 幂等迁移至 user_version=1，补齐缺失列�
     try {
         assert.equal(db.centralId, 'legacy-central-001');
         const version = db.sql.prepare('PRAGMA user_version').get();
-        assert.equal(Number(version.user_version), 1);
+        assert.equal(Number(version.user_version), 2);
 
         const commandCols = new Set(
             db.sql
@@ -92,6 +92,7 @@ test('M6 老库 user_version=0 幂等迁移至 user_version=1，补齐缺失列�
                 .map((c) => String(c.name)),
         );
         assert.ok(planCols.has('audit_mode'));
+        assert.ok(planCols.has('auto_fix'));
 
         const indexes = new Set(
             db.sql
@@ -124,9 +125,10 @@ test('M6 老库 user_version=0 幂等迁移至 user_version=1，补齐缺失列�
         assert.equal(db.listProjects().length, 1);
         assert.equal(db.getProject('proj-1').name, 'legacy-proj');
         const planRow = db.sql
-            .prepare("SELECT audit_mode FROM audit_plans WHERE plan_id='plan-1'")
+            .prepare("SELECT audit_mode, auto_fix FROM audit_plans WHERE plan_id='plan-1'")
             .get();
         assert.equal(planRow.audit_mode, 'economy');
+        assert.equal(Number(planRow.auto_fix), 0);
     } finally {
         db.close();
     }
@@ -135,7 +137,7 @@ test('M6 老库 user_version=0 幂等迁移至 user_version=1，补齐缺失列�
     const reopened = new CentralDatabase(dir);
     try {
         assert.equal(reopened.centralId, 'legacy-central-001');
-        assert.equal(Number(reopened.sql.prepare('PRAGMA user_version').get().user_version), 1);
+        assert.equal(Number(reopened.sql.prepare('PRAGMA user_version').get().user_version), 2);
     } finally {
         reopened.close();
     }

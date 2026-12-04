@@ -74,11 +74,24 @@ export function CandidateHistoryTab({
                 <pre>{gateChecks.join('\n') || '未配置'}</pre>
                 {meta.approval && (
                     <>
-                        <h3>当前批准记录</h3>
+                        <h3>
+                            当前批准记录（
+                            {meta.approval.mode === 'auto'
+                                ? 'AI 自动修复 · mode: auto'
+                                : '人工批准 · mode: human'}
+                            ）
+                        </h3>
                         <p>
                             {meta.approval.approvedBy} · {time(meta.approval.approvedAt)} ·{' '}
                             {meta.approval.optionId} / patch {meta.approval.patchId}
+                            {meta.approval.auditId ? ` · 审查 ${meta.approval.auditId}` : ''}
+                            {meta.approval.confidence !== undefined
+                                ? ` · 置信度 ${String(meta.approval.confidence)}（门槛 ${String(meta.approval.minConfidence ?? 0.9)}）`
+                                : ''}
                         </p>
+                        {meta.approval.autoFixReason && (
+                            <p>AI 自动修复理由：{meta.approval.autoFixReason}</p>
+                        )}
                         <pre>{JSON.stringify(meta.approval.gateResults, null, 2)}</pre>
                     </>
                 )}

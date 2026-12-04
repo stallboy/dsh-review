@@ -512,6 +512,10 @@ function reportsFixture({
             if (name === '@dsh-review/protocol') return protocol;
             if (name === 'react') {
                 return {
+                    useState: (initial) => [
+                        typeof initial === 'function' ? initial() : initial,
+                        () => {},
+                    ],
                     useEffect: (effect, deps) => {
                         const slot = hookIndex++;
                         if (

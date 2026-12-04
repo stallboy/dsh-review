@@ -7,7 +7,9 @@ import { normalizeReviewTags } from './frontmatter-parse.js';
 import { dump } from './yaml.js';
 
 function serializeApproval(approval: ApprovalInfo): Record<string, unknown> {
+    const mode = approval.mode ?? 'human';
     return {
+        mode,
         approved_by: approval.approvedBy,
         approved_at: approval.approvedAt,
         record_revision: approval.recordRevision,
@@ -29,6 +31,12 @@ function serializeApproval(approval: ApprovalInfo): Record<string, unknown> {
             reason: waived.reason,
             ...(waived.extra ?? {}),
         })),
+        ...(approval.auditId !== undefined ? { audit_id: approval.auditId } : {}),
+        ...(approval.confidence !== undefined ? { confidence: approval.confidence } : {}),
+        ...(approval.minConfidence !== undefined ? { min_confidence: approval.minConfidence } : {}),
+        ...(approval.autoFixReason !== undefined
+            ? { auto_fix_reason: approval.autoFixReason }
+            : {}),
         ...(approval.extra ?? {}),
     };
 }
@@ -126,6 +134,7 @@ export function serializeReviewMarkdown(meta: ReviewFrontmatter, body: string): 
         })),
         repair_attempts: meta.repairAttempts.map((attempt) => ({
             id: attempt.id,
+            trigger: attempt.trigger ?? 'approval',
             option_id: attempt.optionId,
             patch_id: attempt.patchId,
             base_revision: attempt.baseRevision,

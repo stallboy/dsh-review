@@ -6,8 +6,8 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import type {
-    ApprovalStage,
-    ApprovalStageEntry,
+    CommandStage,
+    CommandStageEntry,
     JsonRecord,
     ManagedResult,
     ProjectSnapshot,
@@ -73,7 +73,7 @@ export type SnapshotPayload = Pick<
 
 export type ProgressEmitter = (
     line: string,
-    stageMeta?: { stage?: ApprovalStage; stages?: ApprovalStageEntry[] },
+    stageMeta?: { stage?: CommandStage; stages?: CommandStageEntry[] },
 ) => void;
 
 export const objectRecord = (value: unknown): JsonRecord =>

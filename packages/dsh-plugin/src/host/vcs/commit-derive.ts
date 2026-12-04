@@ -5,6 +5,7 @@
  * - SVN 在循环外缓存 rootUrl，全面迁移至结构化 `parseSvnLogXml` / `joinSvnUrl` / `isSvnNotFoundStderr`。
  */
 
+import { isPatchClosedResolution } from '@dsh-review/protocol';
 import { parseReviewMarkdown } from '../store/frontmatter.js';
 import type { ApprovalCommitLookup, ApprovalInfo } from '../domain/types.js';
 import { isSvnNotFoundStderr, joinSvnUrl, parseSvnLogXml, svnPeg } from './svn-xml.js';
@@ -24,7 +25,7 @@ export function extractReviewApproval(text: string | null): ApprovalInfo | null 
     if (!text) return null;
     try {
         const parsed = parseReviewMarkdown(text);
-        return parsed.meta.status === 'closed' && parsed.meta.resolution === 'approved'
+        return parsed.meta.status === 'closed' && isPatchClosedResolution(parsed.meta.resolution)
             ? parsed.meta.approval
             : null;
     } catch {

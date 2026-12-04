@@ -119,6 +119,20 @@ async function recoverUncommittedAudit(params: {
     const { runtime, journal, command, checkpoint, session, auditId, options } = params;
     const discard = options?.discardUnpublishedAudit === true;
     const lease = typeof auditId === 'string' ? runtime.api.leaseLookup(auditId) : undefined;
+    if (discard && lease?.phase && lease.phase !== 'auditing') {
+        return {
+            handled: true,
+            result: {
+                outcome: {
+                    ...unknownResult(
+                        '阶段一审查已提交并进入自动修复阶段，禁止清理审查目录；请通过 audit-finalize 收口或核验已提交记录',
+                    ).outcome,
+                    auditId: lease.auditId,
+                },
+                delivery: { state: 'unknown' },
+            },
+        };
+    }
 
     const phasedRunner =
         command.operation === 'audit' &&

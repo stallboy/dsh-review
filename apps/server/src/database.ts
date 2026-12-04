@@ -45,7 +45,7 @@ export function rowNum(row: Row, key: string): number {
     return Number(row[key] ?? 0);
 }
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const NODE_ONLINE_TTL_MS = 30_000;
 
@@ -90,7 +90,7 @@ export class CentralDatabase {
                 recovery_requested INTEGER NOT NULL DEFAULT 0, stage TEXT, stages TEXT, UNIQUE(project_id,idempotency_key));
             CREATE TABLE IF NOT EXISTS audit_plans (project_id TEXT NOT NULL REFERENCES projects, plan_id TEXT NOT NULL,
                 name TEXT NOT NULL, enabled INTEGER NOT NULL, start_time TEXT NOT NULL, time_zone TEXT NOT NULL,
-                recurrence TEXT NOT NULL, note TEXT NOT NULL, audit_mode TEXT NOT NULL DEFAULT 'economy', effective_at TEXT NOT NULL,
+                recurrence TEXT NOT NULL, note TEXT NOT NULL, audit_mode TEXT NOT NULL DEFAULT 'economy', auto_fix INTEGER NOT NULL DEFAULT 0, effective_at TEXT NOT NULL,
                 review_identity TEXT NOT NULL, last_missed_at TEXT, version INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (project_id,plan_id));
             CREATE TABLE IF NOT EXISTS audit_plan_creations (project_id TEXT NOT NULL REFERENCES projects,
                 request_key TEXT NOT NULL, request_hash TEXT NOT NULL, plan_id TEXT NOT NULL, PRIMARY KEY (project_id,request_key));
@@ -200,6 +200,18 @@ export class CentralDatabase {
                     CREATE INDEX IF NOT EXISTS idx_sessions_expires
                         ON sessions(expires_at);
                 `);
+            }
+            if (currentVersion < 2) {
+                const planColumns = new Set(
+                    (this.sql.prepare('PRAGMA table_info(audit_plans)').all() as Row[]).map((col) =>
+                        rowStr(col, 'name'),
+                    ),
+                );
+                if (!planColumns.has('auto_fix')) {
+                    this.sql.exec(
+                        'ALTER TABLE audit_plans ADD COLUMN auto_fix INTEGER NOT NULL DEFAULT 0',
+                    );
+                }
             }
             this.sql.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
         });
@@ -517,6 +529,14 @@ export class CentralDatabase {
             return null;
         }
         return Boolean(row.supports_scheduled_audit_notes);
+    }
+
+    workspaceSupportsAuditAutoFix(nodeId: string, workspaceId: string): boolean {
+        const node = this.getNode(nodeId);
+        return node.workspaces.some(
+            (workspace) =>
+                workspace.workspaceId === workspaceId && workspace.supportsAuditAutoFix === true,
+        );
     }
 
     listNodes(): NodeRecord[] {

@@ -14,7 +14,7 @@ import { AuditStopUnknown } from '../runtime/errors.js';
 import { splitCommandLine } from '../runtime/runner.js';
 import { commandExists, runProcess } from '../runtime/shell.js';
 import { DshEventStreamParser, parseJsonPayload } from '../runtime/stream.js';
-import type { AuditStage } from './prompts.js';
+import type { AuditSubStage } from './prompts.js';
 
 export type AuditExecutor = 'codex' | 'claude' | 'claude-code' | 'dsh-subagent';
 
@@ -25,7 +25,7 @@ export interface ExecutorProbeStatus {
 }
 
 export interface StageRunRequest {
-    stage: AuditStage;
+    stage: AuditSubStage;
     runner: AuditExecutor;
     cwd: string;
     artifactDir?: string;

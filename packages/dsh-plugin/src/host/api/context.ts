@@ -12,9 +12,11 @@ import type { AuditLeaseRecord, AuditLifecycle } from '../audit/lifecycle.js';
 import type { ExecuteAuditStage, StageRunOutcome, StageRunRequest } from '../audit/stage-runner.js';
 import {
     ApiError,
+    ISSUE_RESOLUTIONS,
     REVIEW_STATUSES,
     type AppSettings,
     type ConcurrencyGuard,
+    type IssueResolution,
     type IssueSelection,
     type JobRecord,
     type OptionPatchCheck,
@@ -64,6 +66,7 @@ export interface TrustedActor {
         target: string;
         signal: AbortSignal;
     };
+    onStage1Committed?: (commitRevision: string) => Promise<void>;
 }
 
 export interface ApiInvocation {
@@ -294,8 +297,14 @@ export function filterFrom(url: URL, owner: string): ReviewFilter {
     const text = url.searchParams.get('text')?.trim();
     const createdAfter = url.searchParams.get('createdAfter')?.trim();
     const createdBefore = url.searchParams.get('createdBefore')?.trim();
+    const rawResolution = url.searchParams.get('resolution')?.trim();
+    const resolution =
+        rawResolution && ISSUE_RESOLUTIONS.includes(rawResolution as IssueResolution)
+            ? (rawResolution as IssueResolution)
+            : undefined;
     const filter: ReviewFilter = { owner };
     if (statuses.length > 0) filter.statuses = statuses;
+    if (resolution) filter.resolution = resolution;
     if (tag) filter.tag = tag;
     if (dir) filter.dir = dir;
     if (text) filter.text = text;

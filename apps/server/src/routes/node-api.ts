@@ -13,6 +13,7 @@ import {
     routeParam,
     type CentralRouteDeps,
 } from '../middleware/auth.js';
+import { CENTRAL_REGISTRATION_CAPABILITIES } from './auth.js';
 
 function readWorkspaceIssues(value: unknown): Record<string, string> | undefined {
     if (value === undefined) return undefined;
@@ -48,6 +49,7 @@ export function registerNodeApiRoutes(app: FastifyInstance, deps: CentralRouteDe
                 req.headers['x-dsh-review-admission'] === 'paused',
                 readWorkspaceIssues(workspaceIssues),
             ),
+            registrationCapabilities: { ...CENTRAL_REGISTRATION_CAPABILITIES },
         };
     });
 
@@ -127,7 +129,11 @@ export function registerNodeApiRoutes(app: FastifyInstance, deps: CentralRouteDe
 
     app.post('/node-api/v1/heartbeat', async (req) => {
         const id = identify(req);
-        return { node: database.getNode(id), projects: database.listProjects(id) };
+        return {
+            node: database.getNode(id),
+            projects: database.listProjects(id),
+            registrationCapabilities: { ...CENTRAL_REGISTRATION_CAPABILITIES },
+        };
     });
 
     app.post('/node-api/v1/commands/poll', async (req) => {

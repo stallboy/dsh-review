@@ -36,6 +36,7 @@ const EXPIRED_MESSAGE = '30 分钟等待期已结束，本轮未启动';
 const CHANGED_REASON = 'SCHEDULE_CHANGED';
 const CHANGED_MESSAGE = '定时设置已修改，本轮未启动';
 const NOTES_UNSUPPORTED = 'SCHEDULE_NOTES_UNSUPPORTED';
+const AUTO_FIX_UNSUPPORTED = 'SCHEDULE_AUTO_FIX_UNSUPPORTED';
 const SCHEDULE_KEY_PREFIX = 'scheduled-audit:';
 const WITHDRAWN_KEY_PREFIX = 'withdrawn-scheduled:';
 const UNACCEPTED_SCHEDULED =
@@ -43,6 +44,7 @@ const UNACCEPTED_SCHEDULED =
 
 interface SchedulePolicy extends AuditPlanSettings {
     auditMode: AuditMode;
+    autoFix: boolean;
     planId: string;
     version: number;
     effectiveAt: string;
@@ -155,9 +157,20 @@ function localCalendar(policy: SchedulePolicy, now: string) {
     return { today, slot: (day: number) => slotAt(formatter, policy, day) };
 }
 
-function planSettings(input: JsonRecord): AuditPlanSettings & { auditMode: AuditMode } {
-    const { name, enabled, startTime, timeZone, recurrence, note, auditMode, reviewIdentity } =
-        input;
+function planSettings(
+    input: JsonRecord,
+): AuditPlanSettings & { auditMode: AuditMode; autoFix: boolean } {
+    const {
+        name,
+        enabled,
+        startTime,
+        timeZone,
+        recurrence,
+        note,
+        auditMode,
+        autoFix,
+        reviewIdentity,
+    } = input;
     if (
         Object.keys(input).some(
             (key) =>
@@ -169,6 +182,7 @@ function planSettings(input: JsonRecord): AuditPlanSettings & { auditMode: Audit
                     'recurrence',
                     'note',
                     'auditMode',
+                    'autoFix',
                     'reviewIdentity',
                 ].includes(key),
         ) ||
@@ -180,6 +194,9 @@ function planSettings(input: JsonRecord): AuditPlanSettings & { auditMode: Audit
     }
     if (auditMode !== undefined && !AUDIT_MODES.includes(auditMode as AuditMode)) {
         throw new CentralError(422, 'bad_request', '审查模式必须是 economy（经济）或 deep（重度）');
+    }
+    if (autoFix !== undefined && typeof autoFix !== 'boolean') {
+        throw new CentralError(422, 'bad_request', 'autoFix 必须是布尔值');
     }
     let resolvedReviewIdentity: string | undefined;
     if (reviewIdentity !== undefined) {
@@ -235,6 +252,7 @@ function planSettings(input: JsonRecord): AuditPlanSettings & { auditMode: Audit
         recurrence: rule,
         note: note.trim(),
         auditMode: resolvedAuditMode,
+        autoFix: autoFix === true,
         ...(resolvedReviewIdentity !== undefined ? { reviewIdentity: resolvedReviewIdentity } : {}),
     };
 }
@@ -290,6 +308,7 @@ function policyFrom(row: Row): SchedulePolicy {
         recurrence: JSON.parse(rowStr(row, 'recurrence')) as AuditRecurrence,
         note: rowStr(row, 'note'),
         auditMode: normalizeAuditMode(row.audit_mode),
+        autoFix: Boolean(row.auto_fix),
         effectiveAt: rowStr(row, 'effective_at'),
         reviewIdentity: rowStr(row, 'review_identity'),
         lastMissedAt: rowOptStr(row, 'last_missed_at'),
@@ -415,6 +434,7 @@ export class AuditSchedules {
         const now = db.now();
         const recurrence = JSON.stringify(settings.recurrence);
         const auditMode = normalizeAuditMode(settings.auditMode);
+        const autoFix = settings.autoFix === true;
         const resolvedReviewIdentity =
             settings.reviewIdentity ?? old?.reviewIdentity ?? user.reviewIdentity;
         if (!db.hasReviewIdentity(resolvedReviewIdentity)) {
@@ -431,6 +451,7 @@ export class AuditSchedules {
             old.timeZone !== settings.timeZone ||
             old.note !== settings.note ||
             old.auditMode !== auditMode ||
+            old.autoFix !== autoFix ||
             old.reviewIdentity !== resolvedReviewIdentity ||
             JSON.stringify(old.recurrence) !== recurrence;
         if (old && !executionChanged && old.name === settings.name) {
@@ -442,10 +463,10 @@ export class AuditSchedules {
                 ? lastRun.scheduledAt
                 : (old?.lastMissedAt ?? null);
         db.sql
-            .prepare(`INSERT INTO audit_plans (project_id,plan_id,name,enabled,start_time,time_zone,recurrence,note,audit_mode,effective_at,review_identity,last_missed_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,plan_id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,
+            .prepare(`INSERT INTO audit_plans (project_id,plan_id,name,enabled,start_time,time_zone,recurrence,note,audit_mode,auto_fix,effective_at,review_identity,last_missed_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,plan_id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,
                 start_time=excluded.start_time,time_zone=excluded.time_zone,recurrence=excluded.recurrence,note=excluded.note,
-                audit_mode=excluded.audit_mode,effective_at=excluded.effective_at,review_identity=excluded.review_identity,last_missed_at=excluded.last_missed_at,
+                audit_mode=excluded.audit_mode,auto_fix=excluded.auto_fix,effective_at=excluded.effective_at,review_identity=excluded.review_identity,last_missed_at=excluded.last_missed_at,
                 version=audit_plans.version+1`)
             .run(
                 project.projectId,
@@ -457,6 +478,7 @@ export class AuditSchedules {
                 recurrence,
                 settings.note,
                 auditMode,
+                Number(autoFix),
                 executionChanged ? now : old.effectiveAt,
                 resolvedReviewIdentity,
                 missed,
@@ -510,6 +532,18 @@ export class AuditSchedules {
             .run(
                 this.database.now(),
                 this.skipped(NOTES_UNSUPPORTED, '执行节点不支持定时审查要求，本轮未启动'),
+                commandId,
+            );
+        this.invalidateExpireCache();
+    }
+
+    skipUnsupportedAutoFix(commandId: string): void {
+        this.database.sql
+            .prepare(`UPDATE commands SET state='completed',updated_at=?,result=?
+            WHERE command_id=? AND ${UNACCEPTED_SCHEDULED}`)
+            .run(
+                this.database.now(),
+                this.skipped(AUTO_FIX_UNSUPPORTED, '执行节点不支持审查后置自动修复，本轮未启动'),
                 commandId,
             );
         this.invalidateExpireCache();
@@ -647,6 +681,7 @@ export class AuditSchedules {
             'SCHEDULE_WORKSPACE_INCOMPLETE',
             'RUNNER_UNAVAILABLE',
             NOTES_UNSUPPORTED,
+            AUTO_FIX_UNSUPPORTED,
         ];
         const skipped =
             unacceptedExpired ||
@@ -707,6 +742,7 @@ export class AuditSchedules {
             recurrence,
             note,
             auditMode,
+            autoFix,
             reviewIdentity,
         } = policy;
         const { last, next } =
@@ -717,18 +753,25 @@ export class AuditSchedules {
         const notesUnsupported =
             Boolean(note) &&
             this.database.nodeSupportsScheduledAuditNotes(project.nodeId) === false;
+        const autoFixUnsupported =
+            autoFix &&
+            !this.database.workspaceSupportsAuditAutoFix(project.nodeId, project.workspaceId);
         const currentWindow: AuditPlanRun | null =
             last && !run
                 ? {
                       scheduledAt: last.scheduledAt,
                       state: now < last.expiresAt ? 'waiting' : 'skipped',
-                      reason: notesUnsupported
+                      reason: autoFixUnsupported
                           ? now < last.expiresAt
-                              ? `${NOTES_UNSUPPORTED}：执行节点不支持定时审查要求，升级节点后本轮将自动启动`
-                              : `${NOTES_UNSUPPORTED}：执行节点不支持定时审查要求，本轮未启动`
-                          : now < last.expiresAt
-                            ? '等待执行节点空闲并领取任务'
-                            : EXPIRED_MESSAGE,
+                              ? `${AUTO_FIX_UNSUPPORTED}：执行节点不支持审查后置自动修复，升级节点后本轮将自动启动`
+                              : `${AUTO_FIX_UNSUPPORTED}：执行节点不支持审查后置自动修复，本轮未启动`
+                          : notesUnsupported
+                            ? now < last.expiresAt
+                                ? `${NOTES_UNSUPPORTED}：执行节点不支持定时审查要求，升级节点后本轮将自动启动`
+                                : `${NOTES_UNSUPPORTED}：执行节点不支持定时审查要求，本轮未启动`
+                            : now < last.expiresAt
+                              ? '等待执行节点空闲并领取任务'
+                              : EXPIRED_MESSAGE,
                       commandId: null,
                   }
                 : null;
@@ -753,6 +796,8 @@ export class AuditSchedules {
             recurrence,
             note,
             auditMode,
+            autoFix,
+            ...(autoFixUnsupported ? { autoFixUnsupported: true } : {}),
             reviewIdentity,
             nextRunAt: next?.scheduledAt ?? null,
             lastRun: latest[0] ?? null,
@@ -765,15 +810,29 @@ export class AuditSchedules {
         );
     }
 
-    due(nodeId: string, workspaces: ReadonlySet<string>, supportsScheduledAuditNotes: boolean) {
+    due(
+        nodeId: string,
+        workspaces: ReadonlySet<string>,
+        supportsScheduledAuditNotes: boolean,
+        autoFixWorkspaces?: ReadonlySet<string>,
+    ) {
         if (!workspaces.size) return [];
         const now = this.database.now();
         return this.database
             .listProjects(nodeId)
             .flatMap((project) => {
                 if (!project.enabled || !workspaces.has(project.workspaceId)) return [];
+                const canAutoFix = autoFixWorkspaces
+                    ? autoFixWorkspaces.has(project.workspaceId)
+                    : this.database.workspaceSupportsAuditAutoFix(nodeId, project.workspaceId);
                 return this.policies(project.projectId).flatMap((policy) => {
-                    if (!policy.enabled || (policy.note && !supportsScheduledAuditNotes)) return [];
+                    if (
+                        !policy.enabled ||
+                        (policy.note && !supportsScheduledAuditNotes) ||
+                        (policy.autoFix && !canAutoFix)
+                    ) {
+                        return [];
+                    }
                     const { today, slot } = localCalendar(policy, now);
                     const due = [today - DAY_MS, today]
                         .map(slot)
@@ -792,6 +851,7 @@ export class AuditSchedules {
                                   reviewIdentity: policy.reviewIdentity,
                                   note: policy.note,
                                   auditMode: policy.auditMode,
+                                  autoFix: policy.autoFix,
                               },
                           ]
                         : [];

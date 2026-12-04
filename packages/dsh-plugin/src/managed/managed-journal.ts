@@ -10,8 +10,8 @@ import { DatabaseSync } from 'node:sqlite';
 import {
     canClearRecoveryResult,
     validateCommand,
-    type ApprovalStage,
-    type ApprovalStageEntry,
+    type CommandStage,
+    type CommandStageEntry,
     type ManagedCommand,
     type ManagedResult,
     type NodeEvent,
@@ -159,7 +159,7 @@ export class ManagedJournal {
         logs?: string[],
         result?: ManagedResult,
         auditTimeoutStopping?: true,
-        stageMeta?: { stage?: ApprovalStage; stages?: ApprovalStageEntry[] },
+        stageMeta?: { stage?: CommandStage; stages?: CommandStageEntry[] },
     ): NodeEvent {
         return this.transaction(() => {
             const row = this.database

@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom';
 import Markdown from 'react-markdown';
+import { isPatchClosedResolution } from '@dsh-review/protocol';
 import { encodePathSegment, type CandidateView } from '../api.js';
 import {
     Badge,
@@ -209,9 +210,12 @@ export function CandidatePage() {
                                 {wf.repairAttempts.map((attempt) => (
                                     <article key={attempt.id}>
                                         <h3>
-                                            尝试 #{attempt.id} · {attempt.optionId} / patch{' '}
-                                            {attempt.patchId} · {attempt.result} (
-                                            {attempt.applyMode})
+                                            尝试 #{attempt.id} ·{' '}
+                                            {attempt.trigger === 'auto_fix'
+                                                ? 'AI 自动修复'
+                                                : '人工批准'}{' '}
+                                            · {attempt.optionId} / patch {attempt.patchId} ·{' '}
+                                            {attempt.result} ({attempt.applyMode})
                                         </h3>
                                         <p>
                                             {attempt.evidence}（业务工作区还原：
@@ -227,18 +231,59 @@ export function CandidatePage() {
                             </div>
                         </Panel>
                     )}
-                    {meta.status === 'closed' && meta.resolution === 'approved' && (
-                        <div className={s.notice}>
-                            <span>业务提交版本：{value.approvalCommitRevision ?? '尚未派生'}</span>
+                    {meta.status === 'closed' && meta.resolution === 'auto_fixed' && (
+                        <div className={s.notice} role="status">
+                            <strong>已由 AI 自动修复并提交（只读存档，无需再次审批）</strong>
+                            <span>
+                                方案 {meta.approval?.optionId ?? '-'} / patch #
+                                {meta.approval?.patchId ?? '-'}
+                                {meta.approval?.confidence !== undefined
+                                    ? ` · 置信度 ${String(meta.approval.confidence)}（门槛 ${String(meta.approval.minConfidence ?? 0.9)}）`
+                                    : ''}
+                                {meta.approval?.auditId ? (
+                                    <>
+                                        {' '}
+                                        · 所属审查{' '}
+                                        <Link
+                                            to={`/reports?projectId=${encodePathSegment(wf.projectId)}&auditId=${encodeURIComponent(meta.approval.auditId)}`}
+                                        >
+                                            {meta.approval.auditId}
+                                        </Link>
+                                    </>
+                                ) : null}
+                            </span>
+                            {meta.approval?.autoFixReason && (
+                                <span>AI 复判理由：{meta.approval.autoFixReason}</span>
+                            )}
+                            <span>
+                                独立业务提交：{value.approvalCommitRevision ?? '尚未派生'}
+                                {meta.approval?.gateResults?.length
+                                    ? ` · 门禁全部通过（${String(meta.approval.gateResults.length)} 项）`
+                                    : ''}
+                            </span>
                             <small>
                                 {value.approvalCommitLookup === 'found'
-                                    ? '已找到业务提交。'
+                                    ? '已找到对应的独立原子提交，可在“代码差异”与“补丁账本与门禁”中回溯详情。'
                                     : value.approvalCommitLookup === 'ambiguous'
                                       ? '匹配到多个业务提交，仅为诊断。'
                                       : '暂未确认业务提交版本，仅为诊断。'}
                             </small>
                         </div>
                     )}
+                    {meta.status === 'closed' &&
+                        meta.resolution !== 'auto_fixed' &&
+                        isPatchClosedResolution(meta.resolution) && (
+                            <div className={s.notice}>
+                                <span>业务提交版本：{value.approvalCommitRevision ?? '尚未派生'}</span>
+                                <small>
+                                    {value.approvalCommitLookup === 'found'
+                                        ? '已找到业务提交。'
+                                        : value.approvalCommitLookup === 'ambiguous'
+                                          ? '匹配到多个业务提交，仅为诊断。'
+                                          : '暂未确认业务提交版本，仅为诊断。'}
+                                </small>
+                            </div>
+                        )}
                     {value.candidate.parseError && <ErrorBox error={value.candidate.parseError} />}
                     {value.isBaseBehind && wf.commentable && wf.selectedOption && (
                         <div className={s.notice}>
@@ -367,6 +412,7 @@ export function CandidatePage() {
                             confirmed={wf.confirmed}
                             waived={wf.waived}
                             pageStale={wf.pageStale}
+                            closed={meta.status === 'closed'}
                             onToggleConfirmed={wf.toggleDecisionConfirmed}
                             onUpdateWaived={wf.updateDecisionWaived}
                             selectedOption={wf.selectedOption}

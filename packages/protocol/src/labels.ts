@@ -3,13 +3,14 @@
  */
 
 import type {
+    AuditAutoFixOutcome,
     CommentStatus,
     IssueKind,
     IssueResolution,
     IssueVerification,
     ReviewStatus,
 } from './domain.js';
-import type { ApprovalStage, ApprovalStageStatus } from './execution.js';
+import type { ApprovalStage, ApprovalStageStatus, AuditStage } from './execution.js';
 import type { CandidateHealth } from './views.js';
 
 export const REVIEW_STATUS_LABELS: Readonly<Record<ReviewStatus, string>> = {
@@ -26,7 +27,17 @@ export const ISSUE_VERIFICATION_LABELS: Readonly<Record<IssueVerification, strin
 
 export const ISSUE_RESOLUTION_LABELS: Readonly<Record<IssueResolution, string>> = {
     approved: '已批准交付',
+    auto_fixed: 'AI 自动修复',
     external_verified: '外部已验证',
+};
+
+export const AUDIT_AUTO_FIX_OUTCOME_LABELS: Readonly<Record<AuditAutoFixOutcome, string>> = {
+    committed: '已自动修复',
+    fallback_conflict: '合并冲突转待审',
+    fallback_gate_failed: '门禁失败转待审',
+    fallback_guardrail: '护栏限制转待审',
+    fallback_triage: '复判转待审',
+    fallback_skipped: '已跳过转待审',
 };
 
 export const CANDIDATE_HEALTH_LABELS: Readonly<Record<CandidateHealth, string>> = {
@@ -62,6 +73,22 @@ export const APPROVAL_STAGE_LABELS: Readonly<Record<ApprovalStage, string>> = {
     agent_assist: 'AI 解冲突',
     gate_checks: '执行门禁',
     commit: '原子提交',
+    deliver: '交付远端',
+};
+
+export const AUDIT_STAGE_ORDER: readonly AuditStage[] = [
+    'audit_review',
+    'auto_fix_select',
+    'auto_fix_apply',
+    'audit_report',
+    'deliver',
+] as const;
+
+export const AUDIT_STAGE_LABELS: Readonly<Record<AuditStage, string>> = {
+    audit_review: '审查与归档',
+    auto_fix_select: '筛选低级疏漏',
+    auto_fix_apply: '自动修复与门禁',
+    audit_report: '回写审查报告',
     deliver: '交付远端',
 };
 
@@ -109,6 +136,14 @@ export function outcomeLabel(status: string): string {
 
 export function approvalStageLabel(stage: string): string {
     return (APPROVAL_STAGE_LABELS as Record<string, string>)[stage] ?? stage;
+}
+
+export function auditStageLabel(stage: string): string {
+    return (AUDIT_STAGE_LABELS as Record<string, string>)[stage] ?? stage;
+}
+
+export function autoFixOutcomeLabel(outcome: string): string {
+    return (AUDIT_AUTO_FIX_OUTCOME_LABELS as Record<string, string>)[outcome] ?? outcome;
 }
 
 export function approvalStageStatusLabel(status: string): string {

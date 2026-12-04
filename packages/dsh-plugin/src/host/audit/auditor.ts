@@ -90,6 +90,7 @@ export interface HeadlessAuditDeps {
     scheduledBaseMatches?: () => Promise<boolean>;
     onSeal?: (manifest: StageSeal, issueIds: string[]) => Promise<void>;
     onStageStateChange?: (active: boolean) => Promise<void>;
+    onFailedRunners?: (failed: Map<AuditExecutor, string>) => void;
     recoveryStore?: RepoRecoveryStore;
     finalizeWithLock?: <T>(fn: () => Promise<T>) => Promise<T>;
     refreshCandidateSource?: () => Promise<SharedCandidateSource | undefined>;
@@ -329,6 +330,7 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
                 beforeIds: new Set(lease.candidateIdsBefore),
                 ...(publishedIssueIds ? { publishedIssueIds } : {}),
                 ...(stageSeal ? { stageSeal } : {}),
+                ...(lease.autoFix ? { autoFix: true } : {}),
                 runError,
             },
         );
@@ -336,6 +338,7 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
     const finalized = deps.finalizeWithLock
         ? await deps.finalizeWithLock(runFinalize)
         : await runFinalize();
+    deps.onFailedRunners?.(session.getFailedRunners());
 
     return {
         manual: false,

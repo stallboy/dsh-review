@@ -557,6 +557,7 @@ test('P2-15A：中央 Web Tasks.tsx 增量日志轮询具备在途互斥锁，�
                 Heading: ({ children }) => children,
                 Panel: ({ children }) => children,
                 time: (v) => v,
+                useProjects: () => ({ data: { projects: [] } }),
             },
         },
     });

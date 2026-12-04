@@ -300,6 +300,8 @@ export class ReviewStore {
             approval: ApprovalInfo;
             attempt: RepairAttempt;
             commitMessage: string;
+            resolution?: 'approved' | 'auto_fixed';
+            historyLines?: readonly string[];
             now?: Date;
         },
     ): Promise<ReviewCandidate> {
@@ -310,8 +312,9 @@ export class ReviewStore {
         candidate: ReviewCandidate,
         attempt: RepairAttempt,
         now: Date = new Date(),
+        historyLines?: readonly string[],
     ): Promise<ReviewCandidate> {
-        return recordRepairFailureOnCandidate(this.repoRoot, candidate, attempt, now);
+        return recordRepairFailureOnCandidate(this.repoRoot, candidate, attempt, now, historyLines);
     }
 
     async findDuplicateForCandidate(

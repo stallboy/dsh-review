@@ -9,6 +9,7 @@ export function HumanDecisionsSidebar({
     confirmed,
     waived,
     pageStale,
+    closed = false,
     onToggleConfirmed,
     onUpdateWaived,
     selectedOption,
@@ -26,6 +27,7 @@ export function HumanDecisionsSidebar({
     confirmed: readonly string[];
     waived: Readonly<Record<string, string>>;
     pageStale: boolean;
+    closed?: boolean;
     onToggleConfirmed: (itemId: string, checked: boolean) => void;
     onUpdateWaived: (itemId: string, value: string) => void;
     selectedOption?: RepairOption;
@@ -44,13 +46,14 @@ export function HumanDecisionsSidebar({
                     {!humanJudgmentDeclared && (
                         <ErrorBox error="问题未填写人工判断章节，暂不能批准。" />
                     )}
+                    {closed && <small>该问题已关闭，以下人工判断仅供只读查阅。</small>}
                     {decisions.length ? (
                         decisions.map((item) => (
                             <div key={item.id} className={s.form}>
                                 <label className={s.check}>
                                     <input
                                         type="checkbox"
-                                        disabled={pageStale}
+                                        disabled={pageStale || closed}
                                         checked={confirmed.includes(item.id)}
                                         onChange={(event) =>
                                             onToggleConfirmed(item.id, event.target.checked)
@@ -64,7 +67,7 @@ export function HumanDecisionsSidebar({
                                 {!confirmed.includes(item.id) && (
                                     <input
                                         placeholder="或填写放弃理由（选填）"
-                                        disabled={pageStale}
+                                        disabled={pageStale || closed}
                                         value={waived[item.id] ?? ''}
                                         onChange={(event) =>
                                             onUpdateWaived(item.id, event.target.value)

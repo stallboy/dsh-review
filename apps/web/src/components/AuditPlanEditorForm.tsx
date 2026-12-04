@@ -24,6 +24,7 @@ export function describePlan({
     timeZone,
     recurrence,
     auditMode,
+    autoFix,
     reviewIdentity,
 }: AuditPlanSettings): string {
     const when =
@@ -33,7 +34,8 @@ export function describePlan({
               ? recurrence.weekdays.map((day) => WEEKDAYS[day - 1]).join('、') || '请选择星期'
               : `从 ${recurrence.startDate || '起始日期'} 起，每隔 ${recurrence.days || 'N'} 天`;
     const ownerSuffix = reviewIdentity ? ` · 归属 ${reviewIdentity}` : '';
-    return `${when} ${startTime}（${timeZone}）· ${auditModeLabel(auditMode)}${ownerSuffix}`;
+    const autoFixSuffix = autoFix ? ' · 允许 AI 自动修复' : '';
+    return `${when} ${startTime}（${timeZone}）· ${auditModeLabel(auditMode)}${autoFixSuffix}${ownerSuffix}`;
 }
 
 export function AuditPlanEditorForm({
@@ -41,6 +43,7 @@ export function AuditPlanEditorForm({
     draft,
     reviewUsers,
     defaultReviewIdentity,
+    supportsAuditAutoFix,
     busy,
     error,
     onChange,
@@ -51,6 +54,7 @@ export function AuditPlanEditorForm({
     draft: AuditPlanSettings;
     reviewUsers: readonly string[];
     defaultReviewIdentity: string;
+    supportsAuditAutoFix?: boolean;
     busy: boolean;
     error: unknown;
     onChange: (patch: Partial<AuditPlanSettings>) => void;
@@ -250,6 +254,21 @@ export function AuditPlanEditorForm({
                     value={draft.auditMode}
                     onChange={(auditMode) => onChange({ auditMode })}
                 />
+                <label className={s.check}>
+                    <input
+                        type="checkbox"
+                        checked={Boolean(draft.autoFix)}
+                        onChange={(event) => onChange({ autoFix: event.target.checked })}
+                    />
+                    <span>
+                        允许 AI 在审查完成后自动修复低级问题
+                        {supportsAuditAutoFix === false && (
+                            <small>
+                                （当前执行节点暂不支持，开启后到期轮次将自动跳过直至节点升级）
+                            </small>
+                        )}
+                    </span>
+                </label>
                 {reviewUsers.length > 1 && (
                     <label>
                         审查归属身份

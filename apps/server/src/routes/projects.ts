@@ -135,6 +135,7 @@ export function registerProjectRoutes(app: FastifyInstance, deps: CentralRouteDe
             ? (readQueryString(req.query, 'owner') ?? '')
             : me;
         const statuses = readQueryString(req.query, 'statuses');
+        const resolution = readQueryString(req.query, 'resolution');
         const tag = readQueryString(req.query, 'tag');
         const dir = readQueryString(req.query, 'dir');
         const text = readQueryString(req.query, 'text');
@@ -143,6 +144,7 @@ export function registerProjectRoutes(app: FastifyInstance, deps: CentralRouteDe
         const { items, counts } = filterQueueItems(snapshot?.queue ?? [], {
             owner,
             ...(statuses ? { statuses } : {}),
+            ...(resolution ? { resolution } : {}),
             ...(tag ? { tag } : {}),
             ...(dir ? { dir } : {}),
             ...(text ? { text } : {}),

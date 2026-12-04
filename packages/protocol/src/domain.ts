@@ -19,12 +19,19 @@ export const ISSUE_VERIFICATIONS: readonly IssueVerification[] = [
     'awaiting',
 ] as const;
 
-export type IssueResolution = 'approved' | 'external_verified';
+export type IssueResolution = 'approved' | 'auto_fixed' | 'external_verified';
 
 export const ISSUE_RESOLUTIONS: readonly IssueResolution[] = [
     'approved',
+    'auto_fixed',
     'external_verified',
 ] as const;
+
+export function isPatchClosedResolution(
+    resolution: IssueResolution | null | undefined,
+): resolution is 'approved' | 'auto_fixed' {
+    return resolution === 'approved' || resolution === 'auto_fixed';
+}
 
 export type IssueKind = 'repair' | 'confirm';
 export type ReviewPriority = 'P0' | 'P1' | 'P2' | 'P3';
@@ -53,6 +60,29 @@ export type IssueDecisionAction =
 
 export type RepairApplyMode = 'program_strict' | 'program_3way' | 'agent_assisted';
 export type RepairAttemptResult = 'applied' | 'verification_failed';
+export type RepairAttemptTrigger = 'approval' | 'auto_fix';
+export type ApprovalMode = 'human' | 'auto';
+
+export const AUDIT_AUTO_FIX_OUTCOMES = [
+    'committed',
+    'fallback_conflict',
+    'fallback_gate_failed',
+    'fallback_guardrail',
+    'fallback_triage',
+    'fallback_skipped',
+] as const;
+
+export type AuditAutoFixOutcome = (typeof AUDIT_AUTO_FIX_OUTCOMES)[number];
+
+export interface AuditAutoFixSummary {
+    id: string;
+    findingId: string;
+    optionId: string;
+    patchId: number;
+    outcome: AuditAutoFixOutcome;
+    commitRevision: string | null;
+    reason: string;
+}
 
 export interface PauseInfo {
     actor: string;
@@ -122,6 +152,7 @@ export interface IssueDecision {
 
 export interface RepairAttempt {
     id: number;
+    trigger?: RepairAttemptTrigger;
     optionId: string;
     patchId: number;
     baseRevision: string;
@@ -181,6 +212,7 @@ export interface GateCheckResult {
 }
 
 export interface ApprovalInfo {
+    mode?: ApprovalMode;
     approvedBy: string;
     approvedAt: string;
     recordRevision: number;
@@ -193,6 +225,10 @@ export interface ApprovalInfo {
     gateResults: GateCheckResult[];
     confirmedDecisions: string[];
     waivedDecisions: WaivedDecision[];
+    auditId?: string;
+    confidence?: number;
+    minConfidence?: number;
+    autoFixReason?: string;
     extra?: Record<string, unknown>;
 }
 
@@ -245,7 +281,7 @@ export type IssueLifecycle =
     | { status: 'open'; pause: PauseInfo | null }
     | { status: 'human_takeover'; verification: IssueVerification }
     | { status: 'rejected'; rejection: RejectionInfo }
-    | { status: 'closed'; resolution: 'approved'; approval: ApprovalInfo }
+    | { status: 'closed'; resolution: 'approved' | 'auto_fixed'; approval: ApprovalInfo }
     | { status: 'closed'; resolution: 'external_verified' };
 
 export function getIssueLifecycle(
@@ -268,11 +304,13 @@ export function getIssueLifecycle(
             }
             return { status: 'rejected', rejection: meta.rejection };
         case 'closed':
-            if (meta.resolution === 'approved') {
+            if (isPatchClosedResolution(meta.resolution)) {
                 if (!meta.approval) {
-                    throw new Error('无效生命周期状态：closed (approved) 缺少 approval 快照');
+                    throw new Error(
+                        `无效生命周期状态：closed (${meta.resolution}) 缺少 approval 快照`,
+                    );
                 }
-                return { status: 'closed', resolution: 'approved', approval: meta.approval };
+                return { status: 'closed', resolution: meta.resolution, approval: meta.approval };
             }
             if (meta.resolution === 'external_verified') {
                 return { status: 'closed', resolution: 'external_verified' };

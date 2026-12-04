@@ -114,6 +114,7 @@ test('停用目录缺失仍声明历史工作副本，旧配置项目继续立�
             target,
             executionConfigHash: expectedHash,
             auditSelfTest: true,
+            supportsAuditAutoFix: true,
             stageExecutors: DEFAULT_SETTINGS.stageExecutors,
         })),
     );

@@ -17,13 +17,15 @@ import {
     Heading,
     Panel,
     time,
+    useProjects,
 } from '../components/Common.js';
-import { ApprovalStageBar } from '../components/SharedControls.js';
+import { ApprovalStageBar, AuditStageBar } from '../components/SharedControls.js';
 import s from '../styles/Common.module.css';
 
 export function Tasks() {
     const location = useLocation();
     const client = useQueryClient();
+    const projects = useProjects();
     const params = new URLSearchParams(location.search);
     const projectId = params.get('projectId') ?? '';
     const linkedId = params.get('commandId') ?? '';
@@ -163,6 +165,14 @@ export function Tasks() {
     });
 
     const promptText = selected?.result?.outcome.manualPrompt ?? selected?.result?.outcome.prompt;
+    const selectedLease = projects.data?.projects.find(
+        (view) => view.project.projectId === selected?.projectId,
+    )?.snapshot?.auditLease;
+    const inAuditStage2 = Boolean(selectedLease?.phase && selectedLease.phase !== 'auditing');
+    const showRecoveryClear =
+        canClearRecoveryResult(selected?.result) ||
+        (selected?.operation === 'audit' &&
+            selected.result?.outcome.status === 'RECOVERY_REQUIRED');
 
     return (
         <>
@@ -226,7 +236,14 @@ export function Tasks() {
                                     </>
                                 )}
                             </div>
-                            <ApprovalStageBar stage={selected.stage} stages={selected.stages} />
+                            {selected.operation === 'audit' ? (
+                                <AuditStageBar stage={selected.stage} stages={selected.stages} />
+                            ) : (
+                                <ApprovalStageBar
+                                    stage={selected.stage}
+                                    stages={selected.stages}
+                                />
+                            )}
                             {selected.scheduledAudit && (
                                 <p>
                                     定时触发 · 计划开始 {time(selected.scheduledAudit.scheduledAt)}{' '}
@@ -284,7 +301,7 @@ export function Tasks() {
                                             ? '我已确认旧执行已停止，并核对过结果未知的外部操作'
                                             : '我已确认旧执行已停止'}
                                     </label>
-                                    {selected.operation === 'audit' && (
+                                    {selected.operation === 'audit' && !inAuditStage2 && (
                                         <label className={s.check}>
                                             <input
                                                 type="checkbox"
@@ -296,6 +313,11 @@ export function Tasks() {
                                             同时放弃并清理本轮未交付的审查中间目录（仅限本轮
                                             .ai-review/audits 与 .ai-review/.tmp）
                                         </label>
+                                    )}
+                                    {selected.operation === 'audit' && inAuditStage2 && (
+                                        <small>
+                                            阶段一审查已提交并进入自动修复阶段，禁止清理审查目录；请先核验工作区并解除恢复阻塞，再到项目页执行「对账收口并释放租约」。
+                                        </small>
                                     )}
                                     <div className={s.actions}>
                                         <button
@@ -310,7 +332,7 @@ export function Tasks() {
                                                   ? '核验审查工作副本并恢复'
                                                   : '核验并重试原提交交付'}
                                         </button>
-                                        {canClearRecoveryResult(selected.result) && (
+                                        {showRecoveryClear && (
                                             <button
                                                 type="button"
                                                 disabled={!confirmStopped || control.isPending}

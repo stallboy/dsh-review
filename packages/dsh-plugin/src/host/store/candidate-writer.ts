@@ -294,6 +294,21 @@ export async function applyDecisionOnDetail(params: {
     );
 }
 
+export function appendReviewHistoryEntry(
+    body: string,
+    recordRevision: number,
+    lines: readonly string[],
+): string {
+    const cleanedLines = lines.map((line) => line.trim()).filter(Boolean);
+    if (cleanedLines.length === 0) return body;
+    const entry = `## 记录版本 ${String(recordRevision)}\n${cleanedLines.map((line) => (line.startsWith('- ') ? line : `- ${line}`)).join('\n')}`;
+    const trimmed = body.trimEnd();
+    if (/^#\s+审核记录\s*$/m.test(trimmed)) {
+        return `${trimmed}\n\n${entry}\n`;
+    }
+    return `${trimmed}\n\n# 审核记录\n\n${entry}\n`;
+}
+
 export async function applyApprovalToCandidate(
     repoRoot: string,
     candidate: ReviewCandidate,
@@ -301,24 +316,35 @@ export async function applyApprovalToCandidate(
         approval: ApprovalInfo;
         attempt: RepairAttempt;
         commitMessage: string;
+        resolution?: 'approved' | 'auto_fixed';
+        historyLines?: readonly string[];
         now?: Date;
     },
 ): Promise<ReviewCandidate> {
     const at = nextUpdatedAt(candidate.meta.updatedAt, input.now ?? new Date());
+    const nextRevision = candidate.meta.recordRevision + 1;
     const nextMeta: ReviewFrontmatter = {
         ...candidate.meta,
         status: 'closed',
         pause: null,
         verification: null,
-        resolution: 'approved',
-        recordRevision: candidate.meta.recordRevision + 1,
+        resolution: input.resolution ?? 'approved',
+        recordRevision: nextRevision,
         updatedAt: at,
         repairAttempts: [...candidate.meta.repairAttempts, input.attempt],
         approval: input.approval,
         rejection: null,
         commitMessage: input.commitMessage,
     };
-    return writeCandidate(repoRoot, { ...candidate, meta: nextMeta }, { touchUpdatedAt: false });
+    const nextBody =
+        input.historyLines && input.historyLines.length > 0
+            ? appendReviewHistoryEntry(candidate.body, nextRevision, input.historyLines)
+            : candidate.body;
+    return writeCandidate(
+        repoRoot,
+        { ...candidate, meta: nextMeta, body: nextBody },
+        { touchUpdatedAt: false },
+    );
 }
 
 export async function recordRepairFailureOnCandidate(
@@ -326,16 +352,26 @@ export async function recordRepairFailureOnCandidate(
     candidate: ReviewCandidate,
     attempt: RepairAttempt,
     now: Date = new Date(),
+    historyLines?: readonly string[],
 ): Promise<ReviewCandidate> {
     const at = nextUpdatedAt(candidate.meta.updatedAt, now);
+    const nextRevision = candidate.meta.recordRevision + 1;
     const nextMeta: ReviewFrontmatter = {
         ...candidate.meta,
         status: 'open',
-        recordRevision: candidate.meta.recordRevision + 1,
+        recordRevision: nextRevision,
         updatedAt: at,
         repairAttempts: [...candidate.meta.repairAttempts, attempt],
     };
-    return writeCandidate(repoRoot, { ...candidate, meta: nextMeta }, { touchUpdatedAt: false });
+    const nextBody =
+        historyLines && historyLines.length > 0
+            ? appendReviewHistoryEntry(candidate.body, nextRevision, historyLines)
+            : candidate.body;
+    return writeCandidate(
+        repoRoot,
+        { ...candidate, meta: nextMeta, body: nextBody },
+        { touchUpdatedAt: false },
+    );
 }
 
 export function nextPatchNumber(meta: ReviewFrontmatter): { id: number; patch: string } {

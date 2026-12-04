@@ -310,8 +310,12 @@ test('AC-RECOVERY-01：自动收尾提交结果不明时阻断 /audit/finalize �
     );
 });
 
-test('G20：未配置 reviewers.yml 启动手动审查返回 412；配置后重复 finalize 拒绝、release 需显式确认停止', async () => {
+test('G20：损坏的 reviewers.yml 启动手动审查返回 412；配置后重复 finalize 拒绝、release 需显式确认停止', async () => {
     const root = await createGitFixture();
+    await mkdir(path.join(root, '.ai-review'), { recursive: true });
+    await writeFile(path.join(root, '.ai-review', 'reviewers.yml'), 'stale_days: -1\n', 'utf8');
+    runCommand('git', ['add', '.ai-review'], root);
+    runCommand('git', ['commit', '-q', '-m', 'invalid reviewers'], root);
     const { base } = await startApi(root);
     const precheck = await fetch(`${base}/audit/session`, {
         method: 'POST',

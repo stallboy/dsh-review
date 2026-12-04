@@ -3,7 +3,13 @@
  * 作为单一契约真源，防止服务端匿名投影对象与前端手写接口发生字段漂移。
  */
 
-import type { PatchEntry, RepairOption, ReviewCandidate, ReviewComment } from './domain.js';
+import type {
+    AuditAutoFixSummary,
+    PatchEntry,
+    RepairOption,
+    ReviewCandidate,
+    ReviewComment,
+} from './domain.js';
 import type { AuditPlanSettings, CommandRecord, ProjectRecord } from './execution.js';
 import type {
     CandidateSummary,
@@ -33,6 +39,7 @@ export interface ProjectView {
     recoveryCommand?: { commandId: string; operation: string };
     lastSyncedAt: string | null;
     vcsSnapshot: string | null;
+    supportsAuditAutoFix?: boolean;
     snapshot?: ProjectSnapshot | null;
 }
 
@@ -48,6 +55,7 @@ export interface AuditPlan extends AuditPlanSettings {
     version: number;
     nextRunAt: string | null;
     lastRun: AuditPlanRun | null;
+    autoFixUnsupported?: boolean;
 }
 
 export interface ProjectDetail extends ProjectView {
@@ -81,6 +89,8 @@ export interface AuditReportDetail {
         baseRevision: string;
         trigger: string;
         issues: string[];
+        autoFix?: boolean;
+        autoFixes?: AuditAutoFixSummary[];
     };
 }
 

@@ -445,9 +445,21 @@ export async function ensureMainBranchSynced(params: {
         return { ok: false, kind: 'unavailable', detail: '无法取得影子 Git 基线提交' };
     }
 
-    meta.lastSvnRev = currentSvnRev;
+    const curNum = Number(currentSvnRev);
+    const hasNewer =
+        Number.isFinite(curNum) &&
+        Object.keys(meta.revMap).some((r) => {
+            const n = Number(r);
+            return Number.isFinite(n) && n > curNum;
+        });
+    // SPEC §5.2.1：严禁以更新的目录树覆写 revMap 中已存在的更小版本号映射。
+    if (!Object.hasOwn(meta.revMap, currentSvnRev) && !hasNewer) {
+        meta.revMap[currentSvnRev] = head;
+    }
+    if (!hasNewer) {
+        meta.lastSvnRev = currentSvnRev;
+    }
     meta.lastGitHead = head;
-    meta.revMap[currentSvnRev] = head;
     await atomicWriteJson(metaPath, meta);
     return { ok: true, head };
 }

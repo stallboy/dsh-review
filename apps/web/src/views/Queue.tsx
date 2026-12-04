@@ -4,6 +4,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
     filterFindingViews,
     filterQueueItems,
+    ISSUE_RESOLUTIONS,
     REVIEW_STATUSES,
     type AuditLeaseSummary,
 } from '@dsh-review/protocol';
@@ -33,6 +34,7 @@ export function Queue() {
     const [projectId, setProjectId] = useState('');
     const [owner, setOwner] = useState(user.reviewIdentity);
     const [status, setStatus] = useState('');
+    const [resolution, setResolution] = useState('');
     const [search, setSearch] = useState('');
     const [tag, setTag] = useState('');
     const [dir, setDir] = useState('');
@@ -78,6 +80,7 @@ export function Queue() {
     const { items, counts } = filterQueueItems(allItems, {
         owner,
         ...(status ? { statuses: status } : {}),
+        ...(resolution ? { resolution } : {}),
         ...(tag ? { tag } : {}),
         ...(dir ? { dir } : {}),
         ...(search ? { text: search } : {}),
@@ -110,6 +113,7 @@ export function Queue() {
             {
                 ...(owner ? { owner } : {}),
                 ...(status ? { statuses: status } : {}),
+                ...(resolution ? { resolution } : {}),
                 ...(dir.trim() ? { scope: dir.trim() } : {}),
                 ...(search.trim() ? { text: search.trim() } : {}),
             },
@@ -204,6 +208,20 @@ export function Queue() {
                     <select value={status} onChange={(event) => setStatus(event.target.value)}>
                         <option value="">全部状态</option>
                         {REVIEW_STATUSES.map((value) => (
+                            <option key={value} value={value}>
+                                {label(value)}
+                            </option>
+                        ))}
+                    </select>
+                </label>
+                <label>
+                    结论
+                    <select
+                        value={resolution}
+                        onChange={(event) => setResolution(event.target.value)}
+                    >
+                        <option value="">全部结论</option>
+                        {ISSUE_RESOLUTIONS.map((value) => (
                             <option key={value} value={value}>
                                 {label(value)}
                             </option>

@@ -18,6 +18,8 @@ export type { ShadowGitConfig };
 export interface ReviewersConfig {
     staleDays: number;
     rejectionMemoryDays: number;
+    autoFixMinConfidence: number;
+    autoFixMaxItems: number;
     shadowGit: ShadowGitConfig;
     exists: boolean;
     valid: boolean;
@@ -27,6 +29,8 @@ export interface ReviewersConfig {
 
 export const DEFAULT_STALE_DAYS = 14;
 export const DEFAULT_REJECTION_MEMORY_DAYS = 30;
+export const DEFAULT_AUTO_FIX_MIN_CONFIDENCE = 0.9;
+export const DEFAULT_AUTO_FIX_MAX_ITEMS = 10;
 
 export function reviewersPath(repoRoot: string): string {
     return path.join(repoRoot, '.ai-review', 'reviewers.yml');
@@ -53,6 +57,20 @@ function stringArray(value: unknown, field: string, errors: string[]): string[] 
     return out;
 }
 
+function confidenceThreshold(
+    value: unknown,
+    fallback: number,
+    field: string,
+    errors: string[],
+): number {
+    if (value === undefined) return fallback;
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0.5 && value <= 1) {
+        return value;
+    }
+    errors.push(`${field} 必须是 [0.5, 1] 内的有限数值（已回退默认值 ${String(fallback)}）`);
+    return fallback;
+}
+
 /** AC-ROUTING-01：.ai-review/reviewers.yml 为纯可选配置，历史键（default_owner、rules、max_anti_patterns 等）向后忽略。 */
 export function parseReviewersYaml(text: string): ReviewersConfig {
     const errors: string[] = [];
@@ -65,6 +83,8 @@ export function parseReviewersYaml(text: string): ReviewersConfig {
         return {
             staleDays: DEFAULT_STALE_DAYS,
             rejectionMemoryDays: DEFAULT_REJECTION_MEMORY_DAYS,
+            autoFixMinConfidence: DEFAULT_AUTO_FIX_MIN_CONFIDENCE,
+            autoFixMaxItems: DEFAULT_AUTO_FIX_MAX_ITEMS,
             shadowGit: defaultShadowGitConfig(),
             exists: true,
             valid: false,
@@ -77,6 +97,8 @@ export function parseReviewersYaml(text: string): ReviewersConfig {
         return {
             staleDays: DEFAULT_STALE_DAYS,
             rejectionMemoryDays: DEFAULT_REJECTION_MEMORY_DAYS,
+            autoFixMinConfidence: DEFAULT_AUTO_FIX_MIN_CONFIDENCE,
+            autoFixMaxItems: DEFAULT_AUTO_FIX_MAX_ITEMS,
             shadowGit: defaultShadowGitConfig(),
             exists: true,
             valid: false,
@@ -91,6 +113,18 @@ export function parseReviewersYaml(text: string): ReviewersConfig {
         record['rejection_memory_days'],
         DEFAULT_REJECTION_MEMORY_DAYS,
         'rejection_memory_days',
+        errors,
+    );
+    const autoFixMinConfidence = confidenceThreshold(
+        record['auto_fix_min_confidence'],
+        DEFAULT_AUTO_FIX_MIN_CONFIDENCE,
+        'auto_fix_min_confidence',
+        errors,
+    );
+    const autoFixMaxItems = positiveInt(
+        record['auto_fix_max_items'],
+        DEFAULT_AUTO_FIX_MAX_ITEMS,
+        'auto_fix_max_items',
         errors,
     );
 
@@ -162,6 +196,8 @@ export function parseReviewersYaml(text: string): ReviewersConfig {
     return {
         staleDays,
         rejectionMemoryDays,
+        autoFixMinConfidence,
+        autoFixMaxItems,
         shadowGit,
         exists: true,
         valid: errors.length === 0,
@@ -189,6 +225,8 @@ export async function loadReviewers(
         return {
             staleDays: DEFAULT_STALE_DAYS,
             rejectionMemoryDays: DEFAULT_REJECTION_MEMORY_DAYS,
+            autoFixMinConfidence: DEFAULT_AUTO_FIX_MIN_CONFIDENCE,
+            autoFixMaxItems: DEFAULT_AUTO_FIX_MAX_ITEMS,
             shadowGit: defaultShadowGitConfig(),
             exists: false,
             valid: true,

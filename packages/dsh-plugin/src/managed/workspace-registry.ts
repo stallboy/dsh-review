@@ -112,6 +112,7 @@ export class WorkspaceRegistry {
                         target,
                         executionConfigHash: executionConfigHash(config),
                         auditSelfTest: true,
+                        supportsAuditAutoFix: true,
                         stageExecutors: settings.stageExecutors,
                     });
                 }
@@ -287,6 +288,7 @@ export class WorkspaceRegistry {
                 target,
                 executionConfigHash: executionConfigHash(config),
                 auditSelfTest: true,
+                supportsAuditAutoFix: true,
                 stageExecutors: settings.stageExecutors,
                 ...(settings.runner !== 'manual' &&
                 (settings.runner !== 'external' || settings.externalCommand.trim())

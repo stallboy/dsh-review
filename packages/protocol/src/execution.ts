@@ -3,6 +3,7 @@
  * 与持久化业务领域模型（domain.ts）严格分离。
  */
 
+import type { AuditAutoFixSummary } from './domain.js';
 import type { JsonRecord } from './primitives.js';
 
 export const PROTOCOL_VERSION = 1;
@@ -49,10 +50,27 @@ export type ApprovalStage =
     | 'commit'
     | 'deliver';
 
+export type AuditStage =
+    | 'audit_review'
+    | 'auto_fix_select'
+    | 'auto_fix_apply'
+    | 'audit_report'
+    | 'deliver';
+
+export type CommandStage = ApprovalStage | AuditStage;
+
 export type ApprovalStageStatus = 'pending' | 'running' | 'completed' | 'skipped' | 'failed';
 
 export interface ApprovalStageEntry {
     stage: ApprovalStage;
+    status: ApprovalStageStatus;
+    startedAt?: string;
+    finishedAt?: string;
+    detail?: string;
+}
+
+export interface CommandStageEntry {
+    stage: CommandStage;
     status: ApprovalStageStatus;
     startedAt?: string;
     finishedAt?: string;
@@ -88,6 +106,7 @@ export interface AuditPlanSettings {
     recurrence: AuditRecurrence;
     note: string;
     auditMode?: AuditMode;
+    autoFix?: boolean;
     reviewIdentity?: string;
 }
 
@@ -143,6 +162,7 @@ export interface WorkspaceRegistration {
     auditSelfTest?: boolean;
     supportsScheduledAudit?: boolean;
     scheduledAuditNotes?: boolean;
+    supportsAuditAutoFix?: boolean;
     stageExecutors?: string[];
 }
 
@@ -177,6 +197,8 @@ export interface ProjectRecord {
     enabled: boolean;
 }
 
+export type AuditLeasePhase = 'auditing' | 'auto_fixing' | 'finalizing_report';
+
 export interface AuditSummary {
     auditId: string;
     createdAt: string;
@@ -185,6 +207,9 @@ export interface AuditSummary {
     trigger: 'manual' | 'scheduled';
     issueCount: number;
     issues: string[];
+    autoFix?: boolean;
+    autoFixes?: AuditAutoFixSummary[];
+    autoFixedCount?: number;
 }
 
 export interface AuditLeaseSummary {
@@ -197,6 +222,8 @@ export interface AuditLeaseSummary {
     targetPath: string;
     sessionId?: string;
     commitOutcomeUnknown?: true;
+    autoFix?: boolean;
+    phase?: AuditLeasePhase;
 }
 
 export interface PendingCommandSummary {
@@ -211,8 +238,8 @@ export interface CommandRecord extends ManagedCommand {
     state: 'queued' | 'dispatched' | 'accepted' | 'executing' | 'completed' | 'recovery_required';
     cancelRequested: boolean;
     updatedAt: string;
-    stage?: ApprovalStage;
-    stages?: ApprovalStageEntry[];
+    stage?: CommandStage;
+    stages?: CommandStageEntry[];
     result?: ManagedResult;
 }
 
@@ -231,8 +258,8 @@ export interface NodeEvent {
     type: 'accepted' | 'progress' | 'result' | 'recovery_required';
     at?: string;
     logs?: string[];
-    stage?: ApprovalStage;
-    stages?: ApprovalStageEntry[];
+    stage?: CommandStage;
+    stages?: CommandStageEntry[];
     result?: ManagedResult;
     auditTimeoutStopping?: true;
     event?: JsonRecord;

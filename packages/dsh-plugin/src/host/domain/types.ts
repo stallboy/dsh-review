@@ -8,12 +8,19 @@ import {
     ISSUE_VERIFICATIONS,
     REVIEW_STATUSES,
     type ApprovalInfo,
+    type ApprovalMode,
     type ApprovalStage,
     type ApprovalStageEntry,
     type ApprovalStageStatus,
+    type AuditAutoFixOutcome,
+    type AuditAutoFixSummary,
+    type AuditLeasePhase,
+    type AuditStage,
     type AuditType,
     type CandidateHealth,
     type CandidateSummary,
+    type CommandStage,
+    type CommandStageEntry,
     type CommentAnchor,
     type CommentSide,
     type CommentStatus,
@@ -41,6 +48,7 @@ import {
     type RepairApplyMode,
     type RepairAttempt,
     type RepairAttemptResult,
+    type RepairAttemptTrigger,
     type RepairOption,
     type ReviewCandidate,
     type ReviewComment,
@@ -59,12 +67,19 @@ export type RunnerType = 'dsh' | 'manual' | 'external';
 export { ISSUE_RESOLUTIONS, ISSUE_VERIFICATIONS, REVIEW_STATUSES };
 export type {
     ApprovalInfo,
+    ApprovalMode,
     ApprovalStage,
     ApprovalStageEntry,
     ApprovalStageStatus,
+    AuditAutoFixOutcome,
+    AuditAutoFixSummary,
+    AuditLeasePhase,
+    AuditStage,
     AuditType,
     CandidateHealth,
     CandidateSummary,
+    CommandStage,
+    CommandStageEntry,
     CommentAnchor,
     CommentSide,
     CommentStatus,
@@ -92,6 +107,7 @@ export type {
     RepairApplyMode,
     RepairAttempt,
     RepairAttemptResult,
+    RepairAttemptTrigger,
     RepairOption,
     ReviewCandidate,
     ReviewComment,
@@ -115,6 +131,7 @@ export interface AppSettings extends NodeExecutionSettings {
 export interface ReviewFilter {
     owner?: string;
     statuses?: ReviewStatus[];
+    resolution?: IssueResolution;
     tag?: string;
     dir?: string;
     text?: string;
@@ -311,6 +328,8 @@ export interface AuditOutcome {
     detail?: string;
     message: string;
     outputTail?: string;
+    autoFix?: boolean;
+    autoFixes?: AuditAutoFixSummary[];
 }
 
 export interface JobRecord {
@@ -319,8 +338,8 @@ export interface JobRecord {
     status: 'running' | 'succeeded' | 'failed';
     startedAt: string;
     finishedAt?: string;
-    stage?: ApprovalStage;
-    stages?: ApprovalStageEntry[];
+    stage?: CommandStage;
+    stages?: CommandStageEntry[];
     log: string[];
     logStartOffset?: number;
     result?: unknown;

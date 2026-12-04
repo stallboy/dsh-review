@@ -8,6 +8,13 @@ import {
     type RequestContext,
 } from '../middleware/auth.js';
 
+export const CENTRAL_REGISTRATION_CAPABILITIES = {
+    executionConfigHash: true,
+    workspaceIssues: true,
+    auditSelfTest: true,
+    auditAutoFix: true,
+} as const;
+
 export function registerAuthRoutes(app: FastifyInstance, deps: CentralRouteDeps): void {
     const { database, loginLimiter, localSession, secureCookies } = deps;
 
@@ -20,11 +27,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: CentralRouteDeps)
     app.get('/api/v1/info', async () => ({
         centralId: database.centralId,
         protocolVersion: PROTOCOL_VERSION,
-        registrationCapabilities: {
-            executionConfigHash: true,
-            workspaceIssues: true,
-            auditSelfTest: true,
-        },
+        registrationCapabilities: { ...CENTRAL_REGISTRATION_CAPABILITIES },
     }));
 
     app.post('/api/v1/auth/login', async (req, reply) => {

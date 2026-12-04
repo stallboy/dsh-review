@@ -585,6 +585,41 @@ export class SvnAdapter implements VcsAdapter {
         };
     }
 
+    async updateToRevision(revision: string): Promise<SyncResult> {
+        const before = await this.getCurrentBase();
+        const update = await svn(this.root, ['update', '-r', revision]);
+        if (update.timedOut || update.aborted || update.processTreeStopped === false) {
+            return {
+                base: null,
+                synced: false,
+                uncertain: true,
+                message: `svn update -r ${revision} 超时、中断或进程树未确认停止，基线状态不明：${describeProcess(update)}`,
+            };
+        }
+        if (update.code !== 0) {
+            return {
+                base: before,
+                synced: false,
+                failed: true,
+                message: `同步失败：svn update -r ${revision} 失败：${describeProcess(update)}`,
+            };
+        }
+        const base = await this.getCurrentBase();
+        if (base === null) {
+            return {
+                base: null,
+                synced: false,
+                uncertain: true,
+                message: `svn update -r ${revision} 后无法读取工作副本 revision，基线状态不明`,
+            };
+        }
+        return {
+            base,
+            synced: base !== before,
+            message: base === before ? `已在 r${String(base)}` : `已推进到 r${String(base)}`,
+        };
+    }
+
     async applyPatch(patchPath: string, _threeWay = false): Promise<ApplyPatchResult> {
         if (!existsSync(patchPath)) {
             return { ok: false, conflict: false, message: `补丁不存在：${patchPath}` };

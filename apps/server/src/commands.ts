@@ -10,14 +10,15 @@ import {
     validateManagedResult,
     validateStageProgress,
     type Actor,
-    type ApprovalStage,
-    type ApprovalStageEntry,
     type CommandRecord,
+    type CommandStage,
+    type CommandStageEntry,
     type JsonRecord,
     type ManagedResult,
     type NodeEvent,
     type NodeRecord,
     type ProjectRecord,
+    type ProjectSnapshot,
     type ScheduledAudit,
     type TaskLogsResponse,
 } from '@dsh-review/protocol';
@@ -37,6 +38,10 @@ function requiresAuditNotes(command: CommandRecord): boolean {
     return Boolean(command.scheduledAudit && command.payload.note);
 }
 
+function requiresAuditAutoFix(command: CommandRecord): boolean {
+    return command.operation === 'audit' && command.payload.autoFix === true;
+}
+
 function commandFromRow(row: Row): CommandRecord {
     const resultRaw = rowOptStr(row, 'result');
     const stageRaw = rowOptStr(row, 'stage');
@@ -46,8 +51,8 @@ function commandFromRow(row: Row): CommandRecord {
         state: rowStr(row, 'state') as CommandRecord['state'],
         cancelRequested: Boolean(row.cancel_requested),
         updatedAt: rowStr(row, 'updated_at'),
-        ...(stageRaw ? { stage: stageRaw as ApprovalStage } : {}),
-        ...(stagesRaw ? { stages: JSON.parse(stagesRaw) as ApprovalStageEntry[] } : {}),
+        ...(stageRaw ? { stage: stageRaw as CommandStage } : {}),
+        ...(stagesRaw ? { stages: JSON.parse(stagesRaw) as CommandStageEntry[] } : {}),
         ...(resultRaw ? { result: JSON.parse(resultRaw) as ManagedResult } : {}),
     };
 }
@@ -55,6 +60,14 @@ function commandFromRow(row: Row): CommandRecord {
 function supportsSelfTestOnNode(node: NodeRecord, project: ProjectRecord): boolean {
     return node.workspaces.some(
         (workspace) => workspace.workspaceId === project.workspaceId && workspace.auditSelfTest,
+    );
+}
+
+function supportsAuditAutoFixOnNode(node: NodeRecord, project: ProjectRecord): boolean {
+    return node.workspaces.some(
+        (workspace) =>
+            workspace.workspaceId === project.workspaceId &&
+            workspace.supportsAuditAutoFix === true,
     );
 }
 
@@ -158,6 +171,17 @@ export class Commands {
             }
             if (input.operation === 'audit-self-test' && !supportsSelfTestOnNode(node, project)) {
                 throw new CentralError(409, 'conflict', '节点尚未声明审查流程自检能力');
+            }
+            if (
+                input.operation === 'audit' &&
+                payload.autoFix === true &&
+                !supportsAuditAutoFixOnNode(node, project)
+            ) {
+                throw new CentralError(
+                    409,
+                    'conflict',
+                    '执行节点尚未声明支持审查后置自动修复（supportsAuditAutoFix），请升级节点后再启用',
+                );
             }
             if (
                 (input.operation === 'comments' || input.operation === 'comments-batch') &&
@@ -289,10 +313,17 @@ export class Commands {
                 ),
             );
             const busyProjects = new Set(all.map((c) => c.projectId));
+            const autoFixWorkspaces = new Set(
+                node.workspaces
+                    .filter((workspace) => workspace.supportsAuditAutoFix === true)
+                    .map((workspace) => workspace.workspaceId),
+            );
             const canDispatchScheduled = (command: CommandRecord): boolean =>
                 !command.scheduledAudit ||
                 (scheduledAuditWorkspaces.has(projectOf(command.projectId).workspaceId) &&
-                    (supportsScheduledAuditNotes || !requiresAuditNotes(command)));
+                    (supportsScheduledAuditNotes || !requiresAuditNotes(command)) &&
+                    (!requiresAuditAutoFix(command) ||
+                        autoFixWorkspaces.has(projectOf(command.projectId).workspaceId)));
 
             const relevant = all.filter((command) => {
                 if (command.state === 'recovery_required') return false;
@@ -302,6 +333,14 @@ export class Commands {
                 if (unavailable(command) && command.operation === 'audit-self-test') return false;
                 if (!supportsScheduledAuditNotes && requiresAuditNotes(command)) {
                     this.schedules.skipUnsupportedNotes(command.commandId);
+                    return false;
+                }
+                if (
+                    command.scheduledAudit &&
+                    requiresAuditAutoFix(command) &&
+                    !autoFixWorkspaces.has(projectOf(command.projectId).workspaceId)
+                ) {
+                    this.schedules.skipUnsupportedAutoFix(command.commandId);
                     return false;
                 }
                 if (
@@ -337,7 +376,12 @@ export class Commands {
                         return !bound || !busyProjects.has(bound.projectId);
                     }),
                 );
-                const due = this.schedules.due(nodeId, ready, supportsScheduledAuditNotes)[0];
+                const due = this.schedules.due(
+                    nodeId,
+                    ready,
+                    supportsScheduledAuditNotes,
+                    autoFixWorkspaces,
+                )[0];
                 if (due) {
                     const { key, ...schedule } = due.slot;
                     const input = {
@@ -346,6 +390,7 @@ export class Commands {
                             targetPath: '.',
                             note: due.note,
                             auditMode: due.auditMode,
+                            ...(due.autoFix ? { autoFix: true } : {}),
                         },
                     };
                     const actor = {
@@ -431,6 +476,23 @@ export class Commands {
                 if (command.state === 'queued' || command.state === 'dispatched') {
                     this.schedules.skipUnsupportedNotes(commandId);
                     return this.get(commandId);
+                }
+            }
+            if (command.scheduledAudit && requiresAuditAutoFix(command)) {
+                const nodeForAutoFix = db.getNode(nodeId);
+                const projectForAutoFix = db.getProject(command.projectId);
+                if (!supportsAuditAutoFixOnNode(nodeForAutoFix, projectForAutoFix)) {
+                    if (command.state === 'accepted') {
+                        throw new CentralError(
+                            409,
+                            'audit_auto_fix_unsupported',
+                            '此任务已受理，请使用支持审查后置自动修复的节点继续处理',
+                        );
+                    }
+                    if (command.state === 'queued' || command.state === 'dispatched') {
+                        this.schedules.skipUnsupportedAutoFix(commandId);
+                        return this.get(commandId);
+                    }
                 }
             }
             if (command.state === 'queued' || command.state === 'dispatched') {
@@ -529,6 +591,21 @@ export class Commands {
                     'discardUnpublishedAudit 仅适用于处于 recovery_required 态的 audit 指令',
                 );
             }
+            if (discardUnpublishedAudit) {
+                const snapRow = this.database.sql
+                    .prepare('SELECT payload FROM snapshots WHERE project_id=?')
+                    .get(command.projectId) as Row | undefined;
+                if (snapRow) {
+                    const snap = JSON.parse(rowStr(snapRow, 'payload')) as ProjectSnapshot;
+                    if (snap.auditLease?.phase && snap.auditLease.phase !== 'auditing') {
+                        throw new CentralError(
+                            409,
+                            'conflict',
+                            '阶段一审查已提交并进入自动修复阶段，禁止清理审查目录；请执行收尾（audit-finalize）',
+                        );
+                    }
+                }
+            }
             const flag = discardUnpublishedAudit ? 2 : 1;
             const updated = this.database.sql
                 .prepare(
@@ -573,11 +650,11 @@ export class Commands {
         ) {
             throw new CentralError(422, 'bad_request', '日志批次无效');
         }
-        validateStageProgress(event);
         const db = this.database;
         return db.transaction(() => {
             const command = this.get(commandId);
             this.authorize(nodeId, command);
+            validateStageProgress(event, command.operation);
             if (event.type === 'result') {
                 if (event.result === undefined) {
                     throw new CentralError(422, 'bad_request', 'result 事件必须提供 result');

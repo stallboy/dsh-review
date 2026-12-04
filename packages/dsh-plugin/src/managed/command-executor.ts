@@ -5,8 +5,8 @@
  */
 
 import type {
-    ApprovalStage,
-    ApprovalStageEntry,
+    CommandStage,
+    CommandStageEntry,
     ManagedCommand,
     ManagedResult,
     Operation,
@@ -82,16 +82,31 @@ async function executeRecoveryClear(params: {
         const verified = await runtime.api.withWriteLock(runtime.root, async () => {
             const current = await runtime.api.runtimeFor(new URL('http://managed/'));
             const blockingLease = runtime.api.auditLifecycle.blockingLeaseFor(runtime.root);
+            const stage2Releasable =
+                blockingLease &&
+                blockingLease.state === 'releasable' &&
+                blockingLease.phase &&
+                blockingLease.phase !== 'auditing';
             try {
                 await verifyRecoveryClean(runtime.root, current.vcs, {
-                    blockingLeaseDetail: blockingLease
-                        ? '存在未释放的审查租约，请先在任务页对原审查任务执行恢复核验（recover）'
-                        : null,
+                    blockingLeaseDetail:
+                        blockingLease && !stage2Releasable
+                            ? '存在未释放的审查租约，请先在任务页对原审查任务执行恢复核验（recover）'
+                            : null,
                     shadowGitRoot: runtime.api.currentSettings().shadowGitRoot,
                 });
+                if (stage2Releasable && blockingLease.commitOutcomeUnknown) {
+                    await runtime.api.auditLifecycle.transition(
+                        blockingLease.auditId,
+                        'releasable',
+                        false,
+                    );
+                }
                 return {
                     ok: true as const,
-                    message: '已核验工作区与 VCS 状态干净，恢复阻塞已解除',
+                    message: stage2Releasable
+                        ? '已核验工作区与 VCS 状态干净，已清除阶段二未知阻塞；请继续执行「收尾」完成报告对账与释放租约'
+                        : '已核验工作区与 VCS 状态干净，恢复阻塞已解除',
                 };
             } catch (error) {
                 return {
@@ -150,7 +165,7 @@ async function pollManagedJob(params: {
     });
     let offset = 0;
     let lastStageKey = '';
-    let lastStages: ApprovalStageEntry[] | undefined;
+    let lastStages: CommandStageEntry[] | undefined;
     const cancel = () => runtime.api.jobManager.abort(jobId);
     if (!inSession) {
         signal.addEventListener('abort', cancel, { once: true });
@@ -166,10 +181,10 @@ async function pollManagedJob(params: {
             const stageMeta =
                 job.stage || job.stages?.length
                     ? {
-                          ...(job.stage ? { stage: job.stage as ApprovalStage } : {}),
+                          ...(job.stage ? { stage: job.stage as CommandStage } : {}),
                           ...(job.stages?.length
                               ? {
-                                    stages: structuredClone(job.stages) as ApprovalStageEntry[],
+                                    stages: structuredClone(job.stages) as CommandStageEntry[],
                                 }
                               : {}),
                       }
@@ -209,7 +224,7 @@ async function pollManagedJob(params: {
     } finally {
         signal.removeEventListener('abort', cancel);
     }
-    if (lastStages && command.operation === 'approve') {
+    if (lastStages && (command.operation === 'approve' || command.operation === 'audit')) {
         journal.checkpoint(command.commandId, {
             ...journal.recoveryData(command.commandId),
             stages: lastStages,
@@ -277,7 +292,10 @@ export async function executeManagedCommand(params: {
     if (command.operation === 'recovery-clear') {
         return executeRecoveryClear({ runtime, command, project, journal });
     }
-    if (command.payload.autoFix === true) {
+    if (
+        (command.operation === 'comments' || command.operation === 'comments-batch') &&
+        command.payload.autoFix === true
+    ) {
         return {
             outcome: {
                 status: 'ABORTED',
@@ -307,6 +325,9 @@ export async function executeManagedCommand(params: {
         !command.scheduledAudit &&
         Boolean(auditSessions?.createAuditSession);
     let session: { auditId: string; sessionId: string } | undefined;
+    let stage1Delivery:
+        | { commitRevision: string; delivery: ManagedResult['delivery'] }
+        | undefined;
     const response = await runtime.api.invoke({
         method: 'POST',
         path: inSession ? '/audit/session' : OPERATION_ROUTES[command.operation],
@@ -325,6 +346,16 @@ export async function executeManagedCommand(params: {
         actor: {
             ...command.actor,
             commandId: command.commandId,
+            ...(command.operation === 'audit' && runtime.registration.vcsType === 'git'
+                ? {
+                      onStage1Committed: async (commitRevision: string) => {
+                          const delivery = await runtime.api.withWriteLock(runtime.root, () =>
+                              runtime.delivery.deliver(commitRevision, nodeShutdown),
+                          );
+                          stage1Delivery = { commitRevision, delivery };
+                      },
+                  }
+                : {}),
             ...(inSession
                 ? {
                       managedAuditSession: {
@@ -416,23 +447,34 @@ export async function executeManagedCommand(params: {
 
     if (commit && !unverifiedRecovery) {
         const deliveryCommit = commit;
+        const reuseStage1Delivery =
+            stage1Delivery &&
+            stage1Delivery.commitRevision === deliveryCommit &&
+            ['delivered', 'conflict', 'unknown'].includes(stage1Delivery.delivery.state)
+                ? stage1Delivery.delivery
+                : undefined;
         const recovery = journal.recoveryData(command.commandId);
         const savedStages = Array.isArray(recovery?.stages)
-            ? (structuredClone(recovery.stages) as ApprovalStageEntry[])
+            ? (structuredClone(recovery.stages) as CommandStageEntry[])
             : undefined;
         if (savedStages) {
             const deliverStart = new Date().toISOString();
-            const withRunning: ApprovalStageEntry[] = [
+            const withRunning: CommandStageEntry[] = [
                 ...savedStages.filter((s) => s.stage !== 'deliver'),
                 { stage: 'deliver', status: 'running', startedAt: deliverStart },
             ];
-            emit('正在交付远端…', { stage: 'deliver', stages: withRunning });
-            result.delivery = await runtime.api.withWriteLock(runtime.root, () =>
-                runtime.delivery.deliver(deliveryCommit, nodeShutdown),
-            );
+            emit(reuseStage1Delivery ? '复用阶段一远端交付结果…' : '正在交付远端…', {
+                stage: 'deliver',
+                stages: withRunning,
+            });
+            result.delivery =
+                reuseStage1Delivery ??
+                (await runtime.api.withWriteLock(runtime.root, () =>
+                    runtime.delivery.deliver(deliveryCommit, nodeShutdown),
+                ));
             const deliveredOk =
                 result.delivery.state === 'delivered' || result.delivery.state === 'not_required';
-            const withDone: ApprovalStageEntry[] = [
+            const withDone: CommandStageEntry[] = [
                 ...savedStages.filter((s) => s.stage !== 'deliver'),
                 {
                     stage: 'deliver',
@@ -449,9 +491,11 @@ export async function executeManagedCommand(params: {
                 { stage: 'deliver', stages: withDone },
             );
         } else {
-            result.delivery = await runtime.api.withWriteLock(runtime.root, () =>
-                runtime.delivery.deliver(deliveryCommit, nodeShutdown),
-            );
+            result.delivery =
+                reuseStage1Delivery ??
+                (await runtime.api.withWriteLock(runtime.root, () =>
+                    runtime.delivery.deliver(deliveryCommit, nodeShutdown),
+                ));
         }
     }
 

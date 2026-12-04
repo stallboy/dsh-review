@@ -116,6 +116,8 @@ export interface VcsAdapter {
     readonly root: string;
     ensureCleanWorkspace(): Promise<CleanResult>;
     syncAndGetLatestBase(): Promise<SyncResult>;
+    /** 仅 SVN 阶段二使用：在干净工作区将工作副本根精确推进至指定 revision，避免混合版本。 */
+    updateToRevision?(revision: string): Promise<SyncResult>;
     getCurrentBase(): Promise<string | null>;
     getApprovalTarget?(): Promise<GitApprovalTarget | null>;
     getCurrentBranch?(): Promise<string | null>;
@@ -176,6 +178,7 @@ export function acceptedDirtyPath(value: string): boolean {
 
 export function approvalIdentityKey(approval: ApprovalInfo): string {
     return JSON.stringify([
+        approval.mode ?? 'human',
         approval.optionId,
         approval.patchId,
         approval.recordRevision,

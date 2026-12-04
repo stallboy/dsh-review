@@ -5,7 +5,11 @@
  * - 提供不可变 `patchLease()` 与失败回滚快照，统一收敛停机守卫。
  */
 
-import type { AuditMode } from '@dsh-review/protocol';
+import type {
+    AuditAutoFixSummary,
+    AuditLeasePhase,
+    AuditMode,
+} from '@dsh-review/protocol';
 import { sameRepoRoot } from '../store/recovery-store.js';
 
 export const AUDIT_TIMEOUT_HOURS = 3;
@@ -19,6 +23,10 @@ export interface AuditLeaseRecord {
     targetPath: string;
     trigger: 'manual' | 'scheduled';
     auditMode?: AuditMode;
+    autoFix?: boolean;
+    phase?: AuditLeasePhase;
+    stage1CommitRevision?: string;
+    autoFixResults?: AuditAutoFixSummary[];
     baseRevision: string;
     svnUrl?: string;
     owner: string;
@@ -38,6 +46,9 @@ export type AuditLeasePatch = {
     stageProcessActive?: true | undefined;
     stageSeal?: Record<string, string> | undefined;
     publishedIssueIds?: string[] | undefined;
+    phase?: AuditLeasePhase | undefined;
+    stage1CommitRevision?: string | undefined;
+    autoFixResults?: AuditAutoFixSummary[] | undefined;
 };
 
 export type BlockingLease = AuditLeaseRecord & { state: 'active' | 'releasable' };
@@ -61,6 +72,9 @@ function cloneLease(lease: AuditLeaseRecord): AuditLeaseRecord {
         candidateIdsBefore: [...lease.candidateIdsBefore],
         ...(lease.stageSeal ? { stageSeal: { ...lease.stageSeal } } : {}),
         ...(lease.publishedIssueIds ? { publishedIssueIds: [...lease.publishedIssueIds] } : {}),
+        ...(lease.autoFixResults
+            ? { autoFixResults: lease.autoFixResults.map((item) => ({ ...item })) }
+            : {}),
     };
 }
 
@@ -199,6 +213,20 @@ export class AuditLifecycle {
             if ('publishedIssueIds' in patch) {
                 if (patch.publishedIssueIds) next.publishedIssueIds = [...patch.publishedIssueIds];
                 else delete next.publishedIssueIds;
+            }
+            if ('phase' in patch) {
+                if (patch.phase) next.phase = patch.phase;
+                else delete next.phase;
+            }
+            if ('stage1CommitRevision' in patch) {
+                if (patch.stage1CommitRevision) {
+                    next.stage1CommitRevision = patch.stage1CommitRevision;
+                } else delete next.stage1CommitRevision;
+            }
+            if ('autoFixResults' in patch) {
+                if (patch.autoFixResults) {
+                    next.autoFixResults = patch.autoFixResults.map((item) => ({ ...item }));
+                } else delete next.autoFixResults;
             }
             this.leases[index] = next;
             try {

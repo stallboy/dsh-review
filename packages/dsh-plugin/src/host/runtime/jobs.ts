@@ -1,5 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import type { ApprovalStage, ApprovalStageEntry, JobRecord } from '../domain/types.js';
+import type {
+    ApprovalStage,
+    ApprovalStageEntry,
+    CommandStage,
+    CommandStageEntry,
+    JobRecord,
+} from '../domain/types.js';
 
 export type JobType = JobRecord['type'];
 
@@ -18,7 +24,7 @@ const LOCAL_APPROVE_STAGES: readonly ApprovalStage[] = [
 export interface JobContext {
     id: string;
     log: (line: string) => void;
-    setStage: (stage: ApprovalStage, status: ApprovalStageEntry['status'], detail?: string) => void;
+    setStage: (stage: CommandStage, status: CommandStageEntry['status'], detail?: string) => void;
     signal: AbortSignal;
 }
 
@@ -58,8 +64,8 @@ export class JobManager {
         this.prune();
         const log = (line: string): void => this.appendLog(id, line);
         const setStage = (
-            stage: ApprovalStage,
-            status: ApprovalStageEntry['status'],
+            stage: CommandStage,
+            status: CommandStageEntry['status'],
             detail?: string,
         ): void => {
             this.updateStage(id, stage, status, detail);
@@ -82,8 +88,8 @@ export class JobManager {
 
     updateStage(
         id: string,
-        stage: ApprovalStage,
-        status: ApprovalStageEntry['status'],
+        stage: CommandStage,
+        status: CommandStageEntry['status'],
         detail?: string,
     ): void {
         const record = this.jobs.get(id);

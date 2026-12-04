@@ -464,6 +464,42 @@ export async function runProgrammaticApply(params: {
         };
     }
 
+    if (ctx.input.autoFixContext) {
+        // SPEC §2.5 / I19：阶段二后置自动修复强制禁用 Mode C，遇真实合并冲突直接还原并退回 open。
+        if (merged.svnShadowHandle) {
+            await merged.svnShadowHandle.clearMergeState().catch(() => undefined);
+        }
+        const reverted = await revertAndVerifyClean({
+            vcs: ctx.deps.vcs,
+            preHead: ctx.preHead,
+            preBranch: ctx.preBranch,
+            preSvnUrl: ctx.preSvnUrl,
+            preAiReviewDigest: ctx.preAiReviewDigest,
+            ...(merged.patchRestore ? { patchRestore: merged.patchRestore } : {}),
+        });
+        if (!reverted.ok) {
+            emitStage('apply', 'failed', reverted.detail);
+            return {
+                ok: false,
+                outcome: makeRecoveryOutcome(
+                    ctx.deps.jobId,
+                    'RESTORE_INCOMPLETE',
+                    `自动修复合并冲突后还原工作区失败：${reverted.detail}`,
+                ),
+            };
+        }
+        emitStage('apply', 'failed', '阶段二自动修复合并产生冲突（禁用 Mode C），已还原退回待审');
+        return {
+            ok: false,
+            outcome: {
+                status: 'FALLBACK_TO_OPEN',
+                jobId: ctx.deps.jobId,
+                reason: 'PATCH_CONFLICT',
+                message: `阶段二自动修复合并产生冲突（强制禁用 Mode C）：${merged.conflictMessage}`,
+            },
+        };
+    }
+
     emitStage('apply', 'completed', '合并产生冲突，转入冲突解决');
     emitStage('agent_assist', 'running');
     const svnShadowHandle = merged.svnShadowHandle;
