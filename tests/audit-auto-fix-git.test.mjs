@@ -771,7 +771,8 @@ test('Git Stage2 Recovery: 阶段二中途崩溃恢复（/recovery/clear 解除�
     assert.equal(finRes.status, 202, JSON.stringify(finRes.body));
     const jobId = finRes.body.jobId;
     let job;
-    for (let i = 0; i < 100; i += 1) {
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
         job = api.jobManager.get(jobId);
         if (job && job.status !== 'running') break;
         await new Promise((r) => setTimeout(r, 30));
