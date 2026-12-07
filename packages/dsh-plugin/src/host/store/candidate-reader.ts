@@ -223,7 +223,12 @@ export async function validateFullCandidateWithCache(
 export async function scanSharedSnapshot(
     reviewRoot: string,
     activeSource: CandidateSource,
-    options: { includeLocal: boolean; collectCandidateErrors: boolean },
+    options: {
+        includeLocal: boolean;
+        collectCandidateErrors: boolean;
+        /** 轻量 Frontmatter 扫描模式（AC-MEMORY-01）：跳过已关闭（closed）条目的补丁字节读取与 SHA-256 全量校验。 */
+        skipClosedPatchValidation?: boolean;
+    },
     patchBytesCache?: Map<string, Buffer | null>,
 ): Promise<{
     sharedIds: string[];
@@ -252,7 +257,11 @@ export async function scanSharedSnapshot(
         if (!options.includeLocal && isLocal) continue;
         const candidate = await loadCandidateFromSource(reviewRoot, month, slug, activeSource);
         if (!candidate) continue;
-        if (!candidate.parseError) {
+        const shouldSkipFull =
+            options.skipClosedPatchValidation === true &&
+            !candidate.parseError &&
+            candidate.meta.status === 'closed';
+        if (!candidate.parseError && !shouldSkipFull) {
             const fullErrors = await validateFullCandidateWithCache(
                 candidate,
                 activeSource,

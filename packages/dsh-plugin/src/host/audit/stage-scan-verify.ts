@@ -1,86 +1,152 @@
 /**
- * 分阶段审查初审（scan）与独立复核（verify 单条/批量）处理器（AC-AUDIT-04 / I18）。
+ * 阶段 1 初审（auditScan）与阶段 2 受控中性独立复核（auditVerify）处理器（AC-HARNESS-READ / AC-RUNNER-01 / I17 / I18）：
+ * - 初审记录每条线索的 `LeadRecord.scanExecutor`，为跨模型独立性判定提供精确依据；
+ * - 复核支持中性 `question`（≤ 240 字）+ 可选定位链 `navigation[]`（缺省继承线索 `path:line`）+ 仅 Host 消费的 `isolate?: boolean`；
+ * - Host 内部按 `auditMode` 严格保序拆批（`economy` ≤ 20，`deep` 相邻同文件普通线索静默微合批 ≤ 3）；
+ * - 漏返 `subjectId` 归入 `skippedIds`（不误标 `insufficient_evidence`），撞死线/熔断/Headless 软时间片优雅截断绝不丢已完成成果。
  */
 
+import type { AuditMode } from '@dsh-review/protocol';
 import type { AuditHistorySnapshot } from '../domain/audit-history.js';
 import type { ReviewPriority } from '../domain/types.js';
 import { scopeCovers } from '../store/audit-archive.js';
 import { REVIEW_PRIORITIES } from '../store/frontmatter.js';
-import { renderAuditTemplate } from './prompts.js';
 import { oneLine, validSourcePath, withinScope } from '../store/stage-artifacts.js';
+import { renderAuditTemplate } from './prompts.js';
 import { verifyArtifactList, verifyEvidenceList } from './stage-evidence.js';
-import { AuditStopUnknown, type AuditExecutor, type StageRunOutcome } from './stage-runner.js';
+import type { AuditExecutor } from './stage-runner.js';
+import { planAutoRunnerCandidates, runStageWithAutoRouting } from './stage-runner-dispatch.js';
 import {
-    runStageWithHandoffCleanup,
-    type EffectiveRunnerDecision,
-} from './stage-runner-dispatch.js';
-import {
-    ALLOWED_VERIFY_BATCH_ITEM_KEYS,
-    ALLOWED_VERIFY_TASK_KEYS,
+    ALLOWED_VERIFY_ITEM_KEYS,
     asObj,
     asStrArray,
+    buildActionHint,
     ECONOMY_BATCH_STAGE_TIMEOUT_MS,
-    parseExpectationIndexes,
+    parseRequirementIndexes,
     SCAN_SCHEMA,
     STAGE_MAX_TIMEOUT_MS,
     validateVerifyNavigation,
     VERIFY_BATCH_LIMIT,
     VERIFY_BATCH_SCHEMA,
-    VERIFY_EXTERNAL_SCHEMA,
-    VERIFY_SCHEMA,
+    VERIFY_QUESTION_MAX_CHARS,
     type AuditStageState,
+    type BatchStopReason,
     type LeadRecord,
-    type VerifiedExternalReview,
+    type NavigationPointer,
     type VerifiedLead,
 } from './stage-state.js';
+
+export interface PreparedVerifyItem {
+    subjectId: string;
+    lead: LeadRecord;
+    question: string;
+    navigation: NavigationPointer[];
+    primaryFile: string;
+    isMultiFile: boolean;
+    isolate: boolean;
+    requirementIndexes: number[];
+}
+
+/**
+ * 严格保序复核拆批规划器（AC-HARNESS-READ / I17）：
+ * - economy：按上限 20 顺序切片；
+ * - deep：仅将相邻、主文件相同、非跨多文件调用链且未标记 `isolate` / 非 P0 的普通线索微合批（≤ 3 条）。
+ */
+export function planVerifyBatches(
+    items: readonly PreparedVerifyItem[],
+    mode: AuditMode,
+): PreparedVerifyItem[][] {
+    if (items.length === 0) return [];
+    if (mode === 'economy') {
+        const batches: PreparedVerifyItem[][] = [];
+        const max = VERIFY_BATCH_LIMIT.economy;
+        for (let i = 0; i < items.length; i += max) {
+            batches.push(items.slice(i, i + max));
+        }
+        return batches;
+    }
+
+    const batches: PreparedVerifyItem[][] = [];
+    const maxMicro = VERIFY_BATCH_LIMIT.deep;
+    let i = 0;
+    while (i < items.length) {
+        const first = items[i];
+        if (!first) break;
+        const firstIsolated =
+            first.isolate || first.lead.priorityHint === 'P0' || first.isMultiFile;
+        if (firstIsolated) {
+            batches.push([first]);
+            i += 1;
+            continue;
+        }
+        const group: PreparedVerifyItem[] = [first];
+        i += 1;
+        while (i < items.length && group.length < maxMicro) {
+            const next = items[i];
+            if (!next) break;
+            const nextIsolated =
+                next.isolate || next.lead.priorityHint === 'P0' || next.isMultiFile;
+            if (nextIsolated || next.primaryFile !== first.primaryFile) break;
+            group.push(next);
+            i += 1;
+        }
+        batches.push(group);
+    }
+    return batches;
+}
 
 export async function runScanStage(params: {
     state: AuditStageState;
     task: Record<string, unknown>;
-    decision: EffectiveRunnerDecision;
     remainingMs: number;
     signal: AbortSignal;
     getHistory: () => Promise<AuditHistorySnapshot>;
+    explicitRunner?: AuditExecutor;
 }): Promise<unknown> {
-    const { state, task, decision, remainingMs, signal, getHistory } = params;
+    const { state, task, remainingMs, signal, getHistory, explicitRunner } = params;
 
     if (state.options.trigger === 'scheduled') {
         const history = await getHistory();
-        const { open, duePaused, awaitingVerification } = history.summary.counts;
-        const hasFollowUpHistory = open > 0 || duePaused > 0 || awaitingVerification > 0;
-        if (hasFollowUpHistory && state.historyQueryCount === 0) {
-            throw new Error(
-                `定时审查范围存在待跟进历史项（开放 ${String(open)}、到期暂停 ${String(duePaused)}、待核验外部完成 ${String(awaitingVerification)}），派发全仓 scan 前必须先调用 queryAuditHistory 查阅并覆盖历史待跟进项`,
-            );
-        }
-        if (history.awaitingVerification.length > 0) {
+        if (history.awaitingVerification.length > 0 && !state.historyReviewCompleted) {
             const pendingAwaiting = history.awaitingVerification
                 .map((item) => item.findingId)
                 .filter((fid) => !state.attemptedExternalVerifications.has(fid));
             if (pendingAwaiting.length > 0) {
                 throw new Error(
-                    `定时审查派发全仓 scan 前必须先对本轮范围内的待核验外部完成项（human_takeover / awaiting）派发独立 verify：尚未核验 ${pendingAwaiting.join(', ')}`,
+                    `定时审查派发全仓 auditScan 前必须先完成阶段 0 auditHistoryReview 核验待核验外部完成项：尚未核验 ${pendingAwaiting.join(', ')}`,
                 );
             }
         }
     }
 
-    const rawTaskScope = asStrArray(task['taskScope'] ?? [state.options.scope || '.'], 'taskScope');
+    const rawTaskScope = asStrArray(
+        task['taskScope'] ?? task['scope'] ?? [state.options.scope || '.'],
+        'taskScope',
+    );
     const taskScope = rawTaskScope.map((p) => {
         const normalized = p.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
         return normalized || '.';
     });
     for (const p of taskScope) {
         if (p !== '.' && (!validSourcePath(p) || !withinScope(state.options.scope, p))) {
-            throw new Error(`scan.taskScope 超出本轮范围或路径非法：${p}`);
+            throw new Error(`auditScan.taskScope 超出本轮范围或路径非法：${p}`);
         }
     }
     const scenarios = asStrArray(task['scenarios'] ?? [], 'scenarios');
     const questions = asStrArray(task['questions'] ?? [], 'questions');
-    const constraints = asStrArray(task['constraints'] ?? [], 'constraints');
+    const constraints = asStrArray(task['constraints'] ?? task['ignore'] ?? [], 'constraints');
+
+    const route = planAutoRunnerCandidates(state, {
+        ...(explicitRunner ? { explicitRunner } : {}),
+    });
     const taskId = `scan-${String(++state.taskSeq)}`;
     state.completePrecedingStages('audit_scan');
-    state.reportStage('audit_scan', 'running', `正在执行 ${taskId}（${decision.runner}）`);
+    state.reportStage(
+        'audit_scan',
+        'running',
+        `正在执行 ${taskId}（${route.candidates[0] ?? 'none'}）`,
+    );
+
     const prompt = await renderAuditTemplate('scan', {
         auditId: state.options.auditId,
         baseRevision: state.options.baseRevision,
@@ -93,16 +159,17 @@ export async function runScanStage(params: {
         constraints,
     });
 
-    const outcome = await runStageWithHandoffCleanup({
+    const outcome = await runStageWithAutoRouting({
         state,
         stage: 'scan',
-        decision,
+        route,
         remainingMs,
         taskId,
         prompt,
         schema: SCAN_SCHEMA,
         signal,
     });
+
     if (!outcome.ok) {
         state.stageFailures += 1;
         state.reportStage(
@@ -111,17 +178,29 @@ export async function runScanStage(params: {
             `${taskId} 未成功（${outcome.reason ?? 'failed'}）`,
         );
         await state.persist();
+        const clock = state.buildClock();
+        const stopReason: BatchStopReason | undefined =
+            outcome.reason === 'unavailable' || outcome.reason === 'auth'
+                ? 'all_runners_unavailable'
+                : outcome.reason === 'aborted'
+                  ? 'aborted'
+                  : undefined;
+        const actionHint = buildActionHint(clock, stopReason);
         return {
             ok: false,
             stage: 'scan',
             taskId,
             reason: outcome.reason,
             diagnostic: outcome.diagnostic,
-            circuitOpenRunners: [...state.failedRunners.keys()],
-            clock: state.buildClock(),
+            ...(outcome.executorUsed ? { executorUsed: outcome.executorUsed } : {}),
+            ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
+            executorsUsed: outcome.executorUsed ? [outcome.executorUsed] : [],
+            clock,
+            ...(actionHint ? { actionHint } : {}),
         };
     }
 
+    const usedExecutor = outcome.executorUsed ?? route.candidates[0] ?? 'dsh-subagent';
     const data = asObj(outcome.output, 'scan.output');
     const rawLeads = Array.isArray(data['leads']) ? data['leads'] : [];
     const registered: LeadRecord[] = [];
@@ -155,12 +234,12 @@ export async function runScanStage(params: {
             expected: oneLine(String(r['expected'] ?? '')),
             impact: oneLine(String(r['impact'] ?? '')),
             ...(priorityHint ? { priorityHint } : {}),
+            scanExecutor: usedExecutor,
         };
         state.leads.set(leadId, lead);
         registered.push(lead);
     }
 
-    const usedExecutor = outcome.executorUsed ?? decision.runner;
     state.scanExecutors.add(usedExecutor);
     state.scanCount += 1;
     state.emitLog(
@@ -178,43 +257,45 @@ export async function runScanStage(params: {
         `已完成 ${String(state.scanCount)} 次初审，累计发现 ${String(state.leads.size)} 条线索`,
     );
     await state.persist();
+    const clock = state.buildClock();
+    const actionHint = buildActionHint(clock);
+    const degraded = outcome.degradedFrom
+        ? [
+              `${outcome.degradedFrom} -> ${usedExecutor}${outcome.degradedReason ? ` (${outcome.degradedReason})` : ''}`,
+          ]
+        : [];
     return {
         ok: true,
         stage: 'scan',
         taskId,
         executorUsed: usedExecutor,
+        executorsUsed: [usedExecutor],
         ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
+        ...(degraded.length > 0 ? { degraded } : {}),
         leads: registered,
         coverage: Array.isArray(data['coverage']) ? data['coverage'] : [],
         limits: Array.isArray(data['limits']) ? data['limits'] : [],
-        circuitOpenRunners: [...state.failedRunners.keys()],
-        clock: state.buildClock(),
+        clock,
+        ...(actionHint ? { actionHint } : {}),
     };
 }
 
-/** 统一单条与批量普通 lead 的独立复核结论、基线证据与 scope 门控。 */
 async function evaluateVerifiedLeadRecord(
     state: AuditStageState,
-    subjectId: string,
+    item: PreparedVerifyItem,
     rec: Record<string, unknown>,
     usedExecutor: AuditExecutor,
-    strictVerdict: boolean,
-): Promise<
-    | { ok: false }
-    | {
-          ok: true;
-          record: VerifiedLead;
-          evidenceErrors: string[];
-          artifacts: Awaited<ReturnType<typeof verifyArtifactList>>['valid'];
-          artifactErrors: string[];
-      }
-> {
+): Promise<{
+    record: VerifiedLead;
+    evidenceErrors: string[];
+    artifacts: Awaited<ReturnType<typeof verifyArtifactList>>['valid'];
+    artifactErrors: string[];
+}> {
     const rawVerdict = rec['verdict'];
     const isValidVerdict =
         rawVerdict === 'confirmed' ||
         rawVerdict === 'refuted' ||
         rawVerdict === 'insufficient_evidence';
-    if (strictVerdict && !isValidVerdict) return { ok: false };
 
     const reason = oneLine(String(rec['reason'] ?? ''));
     const [checked, checkedArtifacts] = await Promise.all([
@@ -241,8 +322,13 @@ async function evaluateVerifiedLeadRecord(
         }
     }
 
+    const leadScanExecutor = item.lead.scanExecutor;
+    const independenceDegraded = leadScanExecutor
+        ? leadScanExecutor === usedExecutor
+        : state.scanExecutors.size > 0 && state.scanExecutors.has(usedExecutor);
+
     const record: VerifiedLead = {
-        subjectId,
+        subjectId: item.subjectId,
         verdict: finalVerdict,
         reason:
             checked.errors.length > 0
@@ -251,10 +337,10 @@ async function evaluateVerifiedLeadRecord(
         evidence: checked.valid,
         ...(checkedArtifacts.valid.length > 0 ? { artifacts: checkedArtifacts.valid } : {}),
         executor: usedExecutor,
+        independenceDegraded,
     };
-    state.verified.set(subjectId, record);
+    state.verified.set(item.subjectId, record);
     return {
-        ok: true,
         record,
         evidenceErrors: checked.errors,
         artifacts: checkedArtifacts.valid,
@@ -262,513 +348,284 @@ async function evaluateVerifiedLeadRecord(
     };
 }
 
-async function runVerifyBatchStage(params: {
-    state: AuditStageState;
-    task: Record<string, unknown>;
-    extraReqs: string[];
-    decision: EffectiveRunnerDecision;
-    remainingMs: number;
-    signal: AbortSignal;
-}): Promise<unknown> {
-    const { state, task, extraReqs, decision, remainingMs, signal } = params;
-    const maxVerifyBatch = VERIFY_BATCH_LIMIT[state.auditMode];
-    if (
-        !Array.isArray(task['items']) ||
-        task['items'].length === 0 ||
-        task['items'].length > maxVerifyBatch
-    ) {
-        throw new Error(
-            `verify.items 必须是长度为 1–${String(maxVerifyBatch)} 的对象数组（当前模式：${state.auditMode}）`,
-        );
-    }
-    if (task['subjectId'] !== undefined) {
-        throw new Error('verify.items 与 verify.subjectId 不能同时指定');
-    }
-    const seenBatchIds = new Set<string>();
-    const batchItems = (task['items'] as unknown[]).map((rawItem, idx) => {
-        const itemObj = asObj(rawItem, `verify.items[${String(idx)}]`);
-        const itemForbidden = Object.keys(itemObj).filter(
-            (k) => !ALLOWED_VERIFY_BATCH_ITEM_KEYS.has(k),
-        );
-        if (itemForbidden.length > 0) {
-            throw new Error(
-                `verify.items[${String(idx)}] 包含禁止透传的字段（防初审推理泄漏）：${itemForbidden.join(', ')}`,
-            );
-        }
-        const sid = typeof itemObj['subjectId'] === 'string' ? itemObj['subjectId'].trim() : '';
-        const lead = state.leads.get(sid);
-        if (!lead) {
-            throw new Error(
-                `verify.items[${String(idx)}].subjectId 必须是已登记的初审线索（批量核验不支持待核验外部完成项）：${sid}`,
-            );
-        }
-        if (seenBatchIds.has(sid)) {
-            throw new Error(`verify.items 包含重复的 subjectId：${sid}`);
-        }
-        seenBatchIds.add(sid);
-        const scenario =
-            typeof itemObj['scenario'] === 'string'
-                ? itemObj['scenario'].trim()
-                : 'reachable_behavior';
-        if (!scenario || scenario.length > 120 || /\r|\n/.test(scenario)) {
-            throw new Error(
-                `verify.items[${String(idx)}].scenario 必须是简短单行中性场景标识（不超过 120 字符）`,
-            );
-        }
-        const fallbackNav = { path: lead.path, line: lead.line };
-        const navigation = validateVerifyNavigation(itemObj['navigation'], fallbackNav);
-        const indexes = parseExpectationIndexes(
-            itemObj['expectationIndexes'],
-            extraReqs.length,
-            `verify.items[${String(idx)}].expectationIndexes`,
-        );
-        return { subjectId: sid, scenario, fallbackNav, navigation, indexes };
-    });
-
-    const taskId = `verify-${String(++state.taskSeq)}`;
-    state.completePrecedingStages('audit_verify');
-    state.reportStage(
-        'audit_verify',
-        'running',
-        `正在执行 ${taskId}（${decision.runner}，批量 ${String(batchItems.length)} 条）`,
-    );
-    const flattenedNav = batchItems.flatMap((it) =>
-        Array.isArray(it.navigation) ? it.navigation : [it.navigation],
-    );
-    const expectedBehavior = batchItems.map((it) => {
-        const extraText =
-            it.indexes.length > 0
-                ? `；额外业务约束：${it.indexes.map((i) => extraReqs[i] ?? '').join(' / ')}`
-                : '';
-        return `[${it.subjectId}] 场景 ${it.scenario}（定位 ${it.fallbackNav.path}:${String(it.fallbackNav.line)}）：独立核查是否成立，并在 results[] 中返回对应 subjectId 的 verdict、reason、evidence（仅基线业务源码）与可选 artifacts${extraText}`;
-    });
-    const prompt = await renderAuditTemplate('verify', {
-        auditId: state.options.auditId,
-        baseRevision: state.options.baseRevision,
-        scope: state.options.scope || '.',
-        vcsType: state.options.vcs.type,
-        taskId,
-        subjectId: batchItems.map((it) => it.subjectId).join(','),
-        question: `请在单次独立复核中逐条核查以下 ${String(batchItems.length)} 条线索并按 results[] 返回结论：${batchItems.map((it) => `${it.subjectId}(${it.fallbackNav.path}:${String(it.fallbackNav.line)} ${it.scenario})`).join('；')}`,
-        navigation: flattenedNav,
-        expectedBehavior,
-    });
-
-    const outcome = await runStageWithHandoffCleanup({
-        state,
-        stage: 'verify',
-        decision,
-        remainingMs,
-        taskId,
-        prompt,
-        schema: VERIFY_BATCH_SCHEMA,
-        signal,
-        timeoutOverrideMs:
-            state.auditMode === 'economy'
-                ? ECONOMY_BATCH_STAGE_TIMEOUT_MS.verify
-                : STAGE_MAX_TIMEOUT_MS.verify,
-    });
-    if (!outcome.ok) {
-        state.stageFailures += 1;
-        state.reportStage(
-            'audit_verify',
-            'running',
-            `${taskId} 批量复核未成功（${outcome.reason ?? 'failed'}）`,
-        );
-        await state.persist();
-        return {
-            ok: false,
-            stage: 'verify',
-            taskId,
-            batch: true,
-            reason: outcome.reason,
-            diagnostic: outcome.diagnostic,
-            circuitOpenRunners: [...state.failedRunners.keys()],
-            clock: state.buildClock(),
-        };
-    }
-
-    const data = asObj(outcome.output, 'verify.batch.output');
-    const rawResults = Array.isArray(data['results']) ? data['results'] : [];
-    const bySubject = new Map<string, Record<string, unknown>>();
-    for (const rawRes of rawResults) {
-        if (!rawRes || typeof rawRes !== 'object' || Array.isArray(rawRes)) continue;
-        const rec = rawRes as Record<string, unknown>;
-        const sid = typeof rec['subjectId'] === 'string' ? rec['subjectId'].trim() : '';
-        if (sid) bySubject.set(sid, rec);
-    }
-    const usedExecutor = outcome.executorUsed ?? decision.runner;
-    const independenceDegraded =
-        state.scanExecutors.size > 0 && state.scanExecutors.has(usedExecutor);
-    const results = [];
-    for (const item of batchItems) {
-        const rec = bySubject.get(item.subjectId);
-        if (!rec) {
-            const fallbackRecord: VerifiedLead = {
-                subjectId: item.subjectId,
-                verdict: 'insufficient_evidence',
-                reason: '批量复核输出未包含该线索结论',
-                evidence: [],
-                executor: usedExecutor,
-            };
-            state.verified.set(item.subjectId, fallbackRecord);
-            results.push({
-                subjectId: item.subjectId,
-                verdict: fallbackRecord.verdict,
-                reason: fallbackRecord.reason,
-                evidence: [],
-                evidenceErrors: ['批量复核结果缺失该 subjectId'],
-                artifacts: [],
-                artifactErrors: [],
-            });
-            continue;
-        }
-        const evaluated = await evaluateVerifiedLeadRecord(
-            state,
-            item.subjectId,
-            rec,
-            usedExecutor,
-            false,
-        );
-        if (evaluated.ok) {
-            results.push({
-                subjectId: item.subjectId,
-                verdict: evaluated.record.verdict,
-                reason: evaluated.record.reason,
-                evidence: evaluated.record.evidence,
-                evidenceErrors: evaluated.evidenceErrors,
-                artifacts: evaluated.artifacts,
-                artifactErrors: evaluated.artifactErrors,
-            });
-        }
-    }
-    let confirmedCount = 0;
-    let refutedCount = 0;
-    let insufficientCount = 0;
-    for (const v of state.verified.values()) {
-        if (v.verdict === 'confirmed') confirmedCount += 1;
-        else if (v.verdict === 'refuted') refutedCount += 1;
-        else insufficientCount += 1;
-    }
-    const verifySummary = `已复核 ${String(state.verified.size)}/${String(state.leads.size)} 条（确认 ${String(confirmedCount)} / 驳回 ${String(refutedCount)} / 证据不足 ${String(insufficientCount)}）`;
-    state.emitLog(`${taskId} 批量复核汇总：${verifySummary}`, {
-        taskId,
-        confirmedCount,
-        refutedCount,
-        insufficientCount,
-    });
-    state.reportStage('audit_verify', 'running', verifySummary);
-    await state.persist();
-    return {
-        ok: true,
-        stage: 'verify',
-        taskId,
-        batch: true,
-        results,
-        executorUsed: usedExecutor,
-        ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
-        independenceDegraded,
-        circuitOpenRunners: [...state.failedRunners.keys()],
-        clock: state.buildClock(),
-    };
-}
-
-async function runVerifySingleStage(params: {
-    state: AuditStageState;
-    task: Record<string, unknown>;
-    extraReqs: string[];
-    decision: EffectiveRunnerDecision;
-    remainingMs: number;
-    signal: AbortSignal;
-    getHistory: () => Promise<AuditHistorySnapshot>;
-}): Promise<unknown> {
-    const { state, task, extraReqs, decision, remainingMs, signal, getHistory } = params;
-    const subjectId = typeof task['subjectId'] === 'string' ? task['subjectId'].trim() : '';
-    const lead = state.leads.get(subjectId);
-    const history = lead ? null : await getHistory();
-    const awaitingCandidate =
-        !lead && history
-            ? (history.byFindingId.get(subjectId) ?? history.byDirId.get(subjectId))
-            : undefined;
-    const isAwaitingExternal = Boolean(
-        awaitingCandidate &&
-            awaitingCandidate.meta.status === 'human_takeover' &&
-            awaitingCandidate.meta.verification === 'awaiting',
-    );
-    if (!lead && !isAwaitingExternal) {
-        throw new Error(
-            `verify.subjectId 未在初审阶段登记且非待核验（human_takeover / awaiting）历史问题：${subjectId}`,
-        );
-    }
-
-    const fallbackNav = lead
-        ? { path: lead.path, line: lead.line }
-        : {
-              path:
-                  awaitingCandidate?.meta.observations.at(-1)?.evidence[0]?.path ??
-                  awaitingCandidate?.meta.targetFiles[0] ??
-                  '',
-              line: awaitingCandidate?.meta.observations.at(-1)?.evidence[0]?.line ?? 1,
-          };
-
-    const scenario =
-        typeof task['scenario'] === 'string' ? task['scenario'].trim() : 'reachable_behavior';
-    if (!scenario || scenario.length > 120 || /\r|\n/.test(scenario)) {
-        throw new Error('verify.scenario 必须是简短单行中性场景标识（不超过 120 字符）');
-    }
-    const navigation = validateVerifyNavigation(task['navigation'], fallbackNav);
-    const indexes = parseExpectationIndexes(
-        task['expectationIndexes'],
-        extraReqs.length,
-        'verify.expectationIndexes',
-    );
-    const taskId = `verify-${String(++state.taskSeq)}`;
-    state.completePrecedingStages('audit_verify');
-    state.reportStage(
-        'audit_verify',
-        'running',
-        `正在执行 ${taskId}（${decision.runner}，${subjectId}）`,
-    );
-    const expectedBehavior = isAwaitingExternal
-        ? [
-              `请针对场景 ${scenario} 独立核查：在 ${fallbackNav.path}:${String(fallbackNav.line)} 附近，原待核验问题是否已由当前基线代码真正修复（resolved）或仍然成立（confirmed），并给出可回读代码证据。`,
-              ...indexes.map((i) => `额外业务约束：${extraReqs[i] ?? ''}`),
-          ]
-        : [
-              `请针对场景 ${scenario} 独立核查：在 ${fallbackNav.path}:${String(fallbackNav.line)} 附近是否存在可触发的缺陷或冗余行为。`,
-              ...indexes.map((i) => `额外业务约束：${extraReqs[i] ?? ''}`),
-          ];
-
-    const prompt = await renderAuditTemplate('verify', {
-        auditId: state.options.auditId,
-        baseRevision: state.options.baseRevision,
-        scope: state.options.scope || '.',
-        vcsType: state.options.vcs.type,
-        taskId,
-        subjectId,
-        question: isAwaitingExternal
-            ? `独立核验 ${fallbackNav.path}:${String(fallbackNav.line)}（场景：${scenario}）在当前基线上是否已解决或仍然存在，并附真实代码证据。`
-            : `核查 ${fallbackNav.path}:${String(fallbackNav.line)}（场景：${scenario}）是否成立，以及实际触发前提与后果。`,
-        navigation,
-        expectedBehavior,
-    });
-
-    let outcome: StageRunOutcome;
-    try {
-        outcome = await runStageWithHandoffCleanup({
-            state,
-            stage: 'verify',
-            decision,
-            remainingMs,
-            taskId,
-            prompt,
-            schema: isAwaitingExternal ? VERIFY_EXTERNAL_SCHEMA : VERIFY_SCHEMA,
-            signal,
-        });
-    } catch (error) {
-        if (error instanceof AuditStopUnknown) throw error;
-        if (isAwaitingExternal && awaitingCandidate && !signal.aborted) {
-            state.attemptedExternalVerifications.add(awaitingCandidate.meta.findingId);
-            state.stageFailures += 1;
-            await state.persist();
-        }
-        throw error;
-    }
-    if (isAwaitingExternal && awaitingCandidate && (outcome.ok || outcome.reason !== 'aborted')) {
-        state.attemptedExternalVerifications.add(awaitingCandidate.meta.findingId);
-    }
-    if (!outcome.ok) {
-        state.stageFailures += 1;
-        state.reportStage(
-            'audit_verify',
-            'running',
-            `${taskId} 复核未成功（${outcome.reason ?? 'failed'}）`,
-        );
-        await state.persist();
-        return {
-            ok: false,
-            stage: 'verify',
-            taskId,
-            reason: outcome.reason,
-            diagnostic: outcome.diagnostic,
-            circuitOpenRunners: [...state.failedRunners.keys()],
-            clock: state.buildClock(),
-        };
-    }
-
-    const data = asObj(outcome.output, 'verify.output');
-    const usedExecutor = outcome.executorUsed ?? decision.runner;
-    const independenceDegraded =
-        state.scanExecutors.size > 0 && state.scanExecutors.has(usedExecutor);
-
-    if (isAwaitingExternal && awaitingCandidate) {
-        const rawVerdict = data['verdict'];
-        if (
-            rawVerdict !== 'confirmed' &&
-            rawVerdict !== 'resolved' &&
-            rawVerdict !== 'refuted' &&
-            rawVerdict !== 'insufficient_evidence'
-        ) {
-            return {
-                ok: false,
-                stage: 'verify',
-                taskId,
-                reason: 'invalid_output',
-                diagnostic: 'verify verdict 非法',
-                circuitOpenRunners: [...state.failedRunners.keys()],
-                clock: state.buildClock(),
-            };
-        }
-        const reason = oneLine(String(data['reason'] ?? ''));
-        const [checked, checkedArtifacts] = await Promise.all([
-            verifyEvidenceList(state.options.vcs, state.options.baseRevision, data['evidence']),
-            verifyArtifactList(state.options.root, state.options.auditId, data['artifacts']),
-        ]);
-        const evidenceInScope =
-            checked.valid.length > 0 &&
-            scopeCovers(
-                state.options.scope,
-                checked.valid.map((e) => e.path),
-            );
-        const mappedVerdict: VerifiedExternalReview['verdict'] =
-            rawVerdict === 'resolved' || rawVerdict === 'refuted'
-                ? evidenceInScope
-                    ? 'resolved'
-                    : 'unverified'
-                : rawVerdict === 'confirmed'
-                  ? evidenceInScope
-                      ? 'confirmed'
-                      : 'unverified'
-                  : 'unverified';
-        const extRecord: VerifiedExternalReview = {
-            findingId: awaitingCandidate.meta.findingId,
-            verdict: mappedVerdict,
-            reason:
-                checked.errors.length > 0
-                    ? `${reason}（证据校验提示：${checked.errors.join('；')}）`
-                    : reason,
-            evidence: checked.valid,
-            ...(checkedArtifacts.valid.length > 0 ? { artifacts: checkedArtifacts.valid } : {}),
-            executor: usedExecutor,
-        };
-        state.verifiedExternal.set(extRecord.findingId, extRecord);
-        if (mappedVerdict === 'confirmed') {
-            state.verified.set(subjectId, {
-                subjectId,
-                verdict: 'confirmed',
-                reason: extRecord.reason,
-                evidence: extRecord.evidence,
-                ...(extRecord.artifacts ? { artifacts: extRecord.artifacts } : {}),
-                executor: extRecord.executor,
-            });
-        }
-        state.emitLog(
-            `${taskId} 外部完成项复核（${extRecord.findingId}）：verdict=${extRecord.verdict}`,
-            { taskId, findingId: extRecord.findingId, verdict: extRecord.verdict },
-        );
-        state.reportStage(
-            'audit_verify',
-            'running',
-            `已复核外部完成项 ${String(state.verifiedExternal.size)} 条（最新 ${extRecord.findingId}: ${extRecord.verdict}）`,
-        );
-        await state.persist();
-        return {
-            ok: true,
-            stage: 'verify',
-            taskId,
-            subjectId,
-            findingId: extRecord.findingId,
-            verdict: extRecord.verdict,
-            reason: extRecord.reason,
-            evidence: extRecord.evidence,
-            evidenceErrors: checked.errors,
-            artifacts: checkedArtifacts.valid,
-            artifactErrors: checkedArtifacts.errors,
-            executorUsed: usedExecutor,
-            ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
-            independenceDegraded,
-            circuitOpenRunners: [...state.failedRunners.keys()],
-            clock: state.buildClock(),
-        };
-    }
-
-    const evaluated = await evaluateVerifiedLeadRecord(state, subjectId, data, usedExecutor, true);
-    if (!evaluated.ok) {
-        return {
-            ok: false,
-            stage: 'verify',
-            taskId,
-            reason: 'invalid_output',
-            diagnostic: 'verify verdict 非法',
-            circuitOpenRunners: [...state.failedRunners.keys()],
-            clock: state.buildClock(),
-        };
-    }
-    let singleConfirmed = 0;
-    let singleRefuted = 0;
-    let singleInsufficient = 0;
-    for (const v of state.verified.values()) {
-        if (v.verdict === 'confirmed') singleConfirmed += 1;
-        else if (v.verdict === 'refuted') singleRefuted += 1;
-        else singleInsufficient += 1;
-    }
-    const singleVerifySummary = `已复核 ${String(state.verified.size)}/${String(state.leads.size)} 条（确认 ${String(singleConfirmed)} / 驳回 ${String(singleRefuted)} / 证据不足 ${String(singleInsufficient)}）`;
-    state.emitLog(
-        `${taskId} 复核结果（${subjectId}）：verdict=${evaluated.record.verdict}；${singleVerifySummary}`,
-        { taskId, subjectId, verdict: evaluated.record.verdict },
-    );
-    state.reportStage('audit_verify', 'running', singleVerifySummary);
-    await state.persist();
-    return {
-        ok: true,
-        stage: 'verify',
-        taskId,
-        subjectId,
-        verdict: evaluated.record.verdict,
-        reason: evaluated.record.reason,
-        evidence: evaluated.record.evidence,
-        evidenceErrors: evaluated.evidenceErrors,
-        artifacts: evaluated.artifacts,
-        artifactErrors: evaluated.artifactErrors,
-        executorUsed: usedExecutor,
-        ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
-        independenceDegraded,
-        circuitOpenRunners: [...state.failedRunners.keys()],
-        clock: state.buildClock(),
-    };
-}
-
 export async function runVerifyStage(params: {
     state: AuditStageState;
     task: Record<string, unknown>;
-    decision: EffectiveRunnerDecision;
     remainingMs: number;
     signal: AbortSignal;
-    getHistory: () => Promise<AuditHistorySnapshot>;
+    explicitRunner?: AuditExecutor;
 }): Promise<unknown> {
-    const { state, task, decision, remainingMs, signal, getHistory } = params;
-    const forbiddenKeys = Object.keys(task).filter((k) => !ALLOWED_VERIFY_TASK_KEYS.has(k));
-    if (forbiddenKeys.length > 0) {
-        throw new Error(
-            `verify.task 包含禁止透传的字段（防初审推理泄漏）：${forbiddenKeys.join(', ')}`,
-        );
+    const { state, task, signal, explicitRunner } = params;
+    const rawItems = task['items'];
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+        throw new Error('auditVerify.items 必须是非空对象数组');
     }
+
     const extraReqs = state.options.note.trim()
         ? state.options.note
               .split(/\r?\n/)
               .map((l) => l.trim())
               .filter(Boolean)
         : [];
-    if (task['items'] !== undefined) {
-        return runVerifyBatchStage({ state, task, extraReqs, decision, remainingMs, signal });
-    }
-    return runVerifySingleStage({
-        state,
-        task,
-        extraReqs,
-        decision,
-        remainingMs,
-        signal,
-        getHistory,
+
+    const seenIds = new Set<string>();
+    const preparedItems: PreparedVerifyItem[] = rawItems.map((rawItem, idx) => {
+        const obj = asObj(rawItem, `auditVerify.items[${String(idx)}]`);
+        const forbidden = Object.keys(obj).filter((k) => !ALLOWED_VERIFY_ITEM_KEYS.has(k));
+        if (forbidden.length > 0) {
+            throw new Error(
+                `auditVerify.items[${String(idx)}] 包含禁止透传的字段（防初审推理泄漏）：${forbidden.join(', ')}`,
+            );
+        }
+        const subjectId = typeof obj['subjectId'] === 'string' ? obj['subjectId'].trim() : '';
+        const lead = state.leads.get(subjectId);
+        if (!lead) {
+            throw new Error(
+                `auditVerify.items[${String(idx)}].subjectId 必须是已登记的初审线索：${subjectId}`,
+            );
+        }
+        if (seenIds.has(subjectId)) {
+            throw new Error(`auditVerify.items 包含重复的 subjectId：${subjectId}`);
+        }
+        seenIds.add(subjectId);
+
+        const rawQuestion = typeof obj['question'] === 'string' ? obj['question'].trim() : '';
+        const question = rawQuestion.replace(/\s+/g, ' ').trim();
+        if (!question || question.length > VERIFY_QUESTION_MAX_CHARS) {
+            throw new Error(
+                `auditVerify.items[${String(idx)}].question 必须是非空中性待证问题且不超过 ${String(VERIFY_QUESTION_MAX_CHARS)} 字符`,
+            );
+        }
+        const navigation = validateVerifyNavigation(obj['navigation'], {
+            path: lead.path,
+            line: lead.line,
+        });
+        const uniqueFiles = new Set(navigation.map((n) => n.path));
+        const primaryFile = navigation[0]?.path ?? lead.path;
+        const isMultiFile = uniqueFiles.size > 1;
+        const isolateRaw = obj['isolate'];
+        if (isolateRaw !== undefined && typeof isolateRaw !== 'boolean') {
+            throw new Error(`auditVerify.items[${String(idx)}].isolate 必须是布尔值`);
+        }
+        const requirementIndexes = parseRequirementIndexes(
+            obj['requirementIndexes'],
+            extraReqs.length,
+            `auditVerify.items[${String(idx)}].requirementIndexes`,
+        );
+        return {
+            subjectId,
+            lead,
+            question,
+            navigation,
+            primaryFile,
+            isMultiFile,
+            isolate: isolateRaw === true,
+            requirementIndexes,
+        };
     });
+
+    const batches = planVerifyBatches(preparedItems, state.auditMode);
+    const callStartedAt = Date.now();
+    const completedResults: Array<Record<string, unknown>> = [];
+    const skippedIds: string[] = [];
+    const executorsUsed = new Set<AuditExecutor>();
+    const degradedNotes: string[] = [];
+    let anyIndependenceDegraded = false;
+    let lastExecutorUsed: AuditExecutor | undefined;
+    let lastDegradedFrom: AuditExecutor | undefined;
+    let lastDiagnostic: string | undefined;
+    let stopReason: BatchStopReason | undefined;
+
+    for (let bIdx = 0; bIdx < batches.length; bIdx += 1) {
+        const batch = batches[bIdx] ?? [];
+        const restItems = batches.slice(bIdx).flat();
+
+        if (signal.aborted) {
+            stopReason = 'aborted';
+            for (const it of restItems) skippedIds.push(it.subjectId);
+            break;
+        }
+        const leftMs = Math.max(0, Date.parse(state.options.deadlineAt) - Date.now());
+        if (leftMs <= 10_000) {
+            stopReason = 'deadline';
+            for (const it of restItems) skippedIds.push(it.subjectId);
+            break;
+        }
+        if (bIdx > 0 && state.buildClock().shouldWrapUp) {
+            stopReason = 'wrap_up';
+            for (const it of restItems) skippedIds.push(it.subjectId);
+            break;
+        }
+        if (
+            state.options.isHeadlessChannel &&
+            bIdx > 0 &&
+            Date.now() - callStartedAt >= state.headlessSliceSoftLimitMs
+        ) {
+            stopReason = 'slice_budget';
+            for (const it of restItems) skippedIds.push(it.subjectId);
+            break;
+        }
+
+        const avoidExecutors = new Set<AuditExecutor>();
+        for (const it of batch) {
+            if (it.lead.scanExecutor) avoidExecutors.add(it.lead.scanExecutor);
+        }
+        const route = planAutoRunnerCandidates(state, {
+            ...(avoidExecutors.size > 0 ? { avoidExecutors } : {}),
+            ...(explicitRunner ? { explicitRunner } : {}),
+        });
+        if (route.circuitShortCircuit || route.candidates.length === 0) {
+            stopReason = 'all_runners_unavailable';
+            lastDiagnostic = route.circuitShortCircuit?.diagnostic ?? '无可用阶段执行器';
+            for (const it of restItems) skippedIds.push(it.subjectId);
+            break;
+        }
+
+        const taskId = `verify-${String(++state.taskSeq)}`;
+        state.completePrecedingStages('audit_verify');
+        state.reportStage(
+            'audit_verify',
+            'running',
+            `正在执行 ${taskId}（${route.candidates[0] ?? 'auto'}，本批 ${String(batch.length)} 条）`,
+        );
+
+        const promptItems = batch.map((it) => ({
+            subjectId: it.subjectId,
+            question: it.question,
+            navigation: it.navigation,
+            expectedBehavior: [
+                `以反证视角独立核查 ${it.primaryFile} 附近是否存在待验证行为，并在 results[] 中返回对应 subjectId 的 verdict、reason、evidence（仅基线业务源码）与可选 artifacts。`,
+                ...it.requirementIndexes.map((idx) => `额外业务约束：${extraReqs[idx] ?? ''}`),
+            ],
+        }));
+
+        const prompt = await renderAuditTemplate('verify', {
+            auditId: state.options.auditId,
+            baseRevision: state.options.baseRevision,
+            scope: state.options.scope || '.',
+            vcsType: state.options.vcs.type,
+            taskId,
+            items: promptItems,
+        });
+
+        const outcome = await runStageWithAutoRouting({
+            state,
+            stage: 'verify',
+            route,
+            remainingMs: leftMs,
+            taskId,
+            prompt,
+            schema: VERIFY_BATCH_SCHEMA,
+            signal,
+            timeoutOverrideMs:
+                state.auditMode === 'economy'
+                    ? ECONOMY_BATCH_STAGE_TIMEOUT_MS.verify
+                    : STAGE_MAX_TIMEOUT_MS.verify,
+        });
+
+        if (!outcome.ok) {
+            state.stageFailures += 1;
+            lastDiagnostic = outcome.diagnostic;
+            if (outcome.executorUsed) lastExecutorUsed = outcome.executorUsed;
+            if (outcome.degradedFrom) lastDegradedFrom = outcome.degradedFrom;
+            state.reportStage(
+                'audit_verify',
+                'running',
+                `${taskId} 复核未成功（${outcome.reason ?? 'failed'}）`,
+            );
+            for (const it of batch) skippedIds.push(it.subjectId);
+            await state.persist();
+            if (outcome.reason === 'aborted') {
+                stopReason = 'aborted';
+                for (const it of batches.slice(bIdx + 1).flat()) skippedIds.push(it.subjectId);
+                break;
+            }
+            if (outcome.reason === 'unavailable' || outcome.reason === 'auth') {
+                stopReason = 'all_runners_unavailable';
+                for (const it of batches.slice(bIdx + 1).flat()) skippedIds.push(it.subjectId);
+                break;
+            }
+            continue;
+        }
+
+        const usedExecutor = outcome.executorUsed ?? route.candidates[0] ?? 'dsh-subagent';
+        lastExecutorUsed = usedExecutor;
+        if (outcome.degradedFrom) {
+            lastDegradedFrom = outcome.degradedFrom;
+            degradedNotes.push(
+                `${outcome.degradedFrom} -> ${usedExecutor}${outcome.degradedReason ? ` (${outcome.degradedReason})` : ''}`,
+            );
+        }
+        executorsUsed.add(usedExecutor);
+
+        const data = asObj(outcome.output, 'verify.output');
+        const rawResults = Array.isArray(data['results']) ? data['results'] : [];
+        const bySubject = new Map<string, Record<string, unknown>>();
+        for (const rawRes of rawResults) {
+            if (!rawRes || typeof rawRes !== 'object' || Array.isArray(rawRes)) continue;
+            const rec = rawRes as Record<string, unknown>;
+            const sid = typeof rec['subjectId'] === 'string' ? rec['subjectId'].trim() : '';
+            if (sid) bySubject.set(sid, rec);
+        }
+
+        for (const it of batch) {
+            const rec = bySubject.get(it.subjectId);
+            if (!rec) {
+                // AC-HARNESS-READ：批量复核漏返条目必须归入 skippedIds，绝不静默误标为 insufficient_evidence。
+                skippedIds.push(it.subjectId);
+                continue;
+            }
+            const evaluated = await evaluateVerifiedLeadRecord(state, it, rec, usedExecutor);
+            if (evaluated.record.independenceDegraded) anyIndependenceDegraded = true;
+            completedResults.push({
+                subjectId: it.subjectId,
+                verdict: evaluated.record.verdict,
+                reason: evaluated.record.reason,
+                evidence: evaluated.record.evidence,
+                evidenceErrors: evaluated.evidenceErrors,
+                artifacts: evaluated.artifacts,
+                artifactErrors: evaluated.artifactErrors,
+                executorUsed: usedExecutor,
+                independenceDegraded: Boolean(evaluated.record.independenceDegraded),
+            });
+        }
+
+        let confirmedCount = 0;
+        let refutedCount = 0;
+        let insufficientCount = 0;
+        for (const v of state.verified.values()) {
+            if (v.verdict === 'confirmed') confirmedCount += 1;
+            else if (v.verdict === 'refuted') refutedCount += 1;
+            else insufficientCount += 1;
+        }
+        const verifySummary = `已复核 ${String(state.verified.size)}/${String(state.leads.size)} 条（确认 ${String(confirmedCount)} / 驳回 ${String(refutedCount)} / 证据不足 ${String(insufficientCount)}）`;
+        state.emitLog(`${taskId} 复核汇总：${verifySummary}`, {
+            taskId,
+            confirmedCount,
+            refutedCount,
+            insufficientCount,
+            skipped: skippedIds.length,
+        });
+        state.reportStage('audit_verify', 'running', verifySummary);
+        await state.persist();
+    }
+
+    const clock = state.buildClock();
+    const actionHint = buildActionHint(clock, stopReason, skippedIds.length);
+    const ok = completedResults.length > 0 || skippedIds.length === 0;
+    return {
+        ok,
+        stage: 'verify',
+        completedResults,
+        skippedIds,
+        ...(stopReason ? { stopReason } : {}),
+        ...(lastDiagnostic && !ok ? { diagnostic: lastDiagnostic } : {}),
+        ...(lastExecutorUsed ? { executorUsed: lastExecutorUsed } : {}),
+        ...(lastDegradedFrom ? { degradedFrom: lastDegradedFrom } : {}),
+        executorsUsed: [...executorsUsed],
+        ...(degradedNotes.length > 0 ? { degraded: degradedNotes } : {}),
+        independenceDegraded: anyIndependenceDegraded,
+        clock,
+        ...(actionHint ? { actionHint } : {}),
+    };
 }

@@ -462,6 +462,23 @@ export function applyIssueDecision(
     };
 }
 
+function extractPlainSummaryLine(markdown: string): string {
+    for (const rawLine of markdown.replace(/\r\n/g, '\n').split('\n')) {
+        const trimmed = rawLine.trim();
+        if (!trimmed || /^(`{3,}|~{3,})/.test(trimmed)) continue;
+        const stripped = trimmed
+            .replace(/^#{1,6}\s+/, '')
+            .replace(/^[-*+]\s+/, '')
+            .replace(/^\d+\.\s+/, '')
+            .replace(/^>\s+/, '')
+            .replace(/\*\*([^*]+)\*\*/g, '$1')
+            .replace(/`([^`]+)`/g, '$1')
+            .trim();
+        if (stripped) return stripped;
+    }
+    return '';
+}
+
 export function buildFindingView(candidate: ReviewCandidate): IssueFindingView {
     const { meta, sections } = candidate;
     const banned = bannedOptionPatches(meta);
@@ -473,7 +490,7 @@ export function buildFindingView(candidate: ReviewCandidate): IssueFindingView {
         .map((d) => d.reason);
     const summary =
         meta.observations[meta.observations.length - 1]?.reason ||
-        sections.problem.split('\n')[0]?.trim() ||
+        extractPlainSummaryLine(sections.problem) ||
         meta.title;
 
     return {

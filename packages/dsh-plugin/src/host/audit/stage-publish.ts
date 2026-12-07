@@ -1,8 +1,9 @@
 /**
- * 分阶段审查产物发布与重启收缩发布统一引擎（AC-MEMORY-01 / AC-CENTRAL-SCHEDULE-06 / I20）：
- * - 移除开发期 `A/B` 分类残留，严格校验 `kind`（`repair` / `confirm`）与显式 `auditType`；
- * - 统一正常发布与重启收缩发布的负向记忆重复查重逻辑；
- * - 提供显式 `isRecovery` 入口供重启收缩发布，消除 `api-audit.ts` 空跑 `queryHistory()` 的 hack。
+ * 阶段 4 产物发布与重启收缩发布统一引擎（AC-MEMORY-01 / AC-AUDIT-01 / AC-RUNNER-01 / I15 / I17 / I20）：
+ * - 取消“未调用 queryAuditHistory 即拒绝发布”的强制打卡门禁，保留确定性指纹查重兜底；
+ * - 自动合并阶段 0 已写入病历本的 `verifiedExternal`（含配额截断 `unverified`），总调度无需重抄；
+ * - 放开 `summary`/`rootCause`/`repairPlan` 多行 Markdown，落盘前统一经 `sanitizeMarkdownSection` 确定性清洗；
+ * - 若本轮已确认发现全部落入单执行器自审自核，由 Host 确定性向 `coverage` 补充独立性降级披露。
  */
 
 import type { AuditHistorySnapshot } from '../domain/audit-history.js';
@@ -11,6 +12,7 @@ import {
     buildIssuePublication,
     ensureModuleTitlePrefix,
     resolveIssueModule,
+    sanitizeMarkdownSection,
     type PublishedFindingInput,
     type PublishedPatchProposal,
     type ReviewedExternalFindingInput,
@@ -63,7 +65,7 @@ function checkDuplicateRejectionForFinding(params: {
     );
 }
 
-/** 基于本机持久态构建重启收缩发布载荷（仅纳入已确认 finding 与外部完成项复核）。 */
+/** 基于本机持久态构建重启收缩发布载荷（纳入已确认 finding、阶段 0 外部复核与独立性降级披露）。 */
 export async function buildRecoveryPublicationPayload(
     state: AuditStageState,
     getHistory: () => Promise<AuditHistorySnapshot>,
@@ -142,6 +144,9 @@ export async function buildRecoveryPublicationPayload(
     const unverifiedIds = [...state.leads.keys()].filter((id) => !state.verified.has(id));
     const coverage = [
         `本轮审查在节点重启后基于持久化阶段状态完成收缩发布（已完成 ${String(state.scanCount)} 次初审，独立核验 ${String(state.verified.size)}/${String(state.leads.size)} 条线索，确认 ${String(confirmed.length)} 条，外部复核 ${String(state.verifiedExternal.size)} 条）。`,
+        ...(state.historyReviewTruncated
+            ? ['阶段 0 历史核验触及配额上限，未核验外部项已记为 unverified 留待下轮。']
+            : []),
         ...(unverifiedIds.length > 0
             ? [`未完成独立复核的悬置线索（不得直接采信）：${unverifiedIds.join(', ')}`]
             : []),
@@ -165,7 +170,7 @@ export async function publishAuditPayload(params: {
     getHistory: () => Promise<AuditHistorySnapshot>;
     getReviewers: () => Promise<ReviewersConfig>;
 }): Promise<unknown> {
-    const { state, rawPublication, isRecovery, getHistory, getReviewers } = params;
+    const { state, rawPublication, getHistory, getReviewers } = params;
     state.completePrecedingStages('audit_publish');
     state.reportStage('audit_publish', 'running', '正在校验并归档本轮审查产物');
     const pub = asObj(rawPublication, 'publication');
@@ -175,17 +180,11 @@ export async function publishAuditPayload(params: {
     const historyLines = asStrArray(pub['history'] ?? [], 'history');
 
     const [history, reviewers] = await Promise.all([getHistory(), getReviewers()]);
-
-    if (!isRecovery && history.historyCount > 0 && state.historyQueryCount === 0) {
-        throw new Error(
-            `本轮审查范围存在 ${String(history.historyCount)} 条历史记录（含开放/待核验/拒绝记忆），发布前必须先调用 queryAuditHistory 查阅历史决策后再重新提交发布`,
-        );
-    }
-
     const existingDirIds = new Set(
         await state.options.store.listCandidateIds(state.options.source),
     );
     const findings: PublishedFindingInput[] = [];
+    const publishedSubjectIds: string[] = [];
 
     for (const rawItem of rawFindings) {
         const item = asObj(rawItem, 'findings[]');
@@ -194,6 +193,7 @@ export async function publishAuditPayload(params: {
         if (verified?.verdict !== 'confirmed') {
             throw new Error(`发布发现 ${subjectId} 未通过独立复核 confirmed`);
         }
+        publishedSubjectIds.push(subjectId);
 
         const rawKind = typeof item['kind'] === 'string' ? item['kind'].trim() : '';
         if (!ISSUE_KINDS.includes(rawKind as IssueKind)) {
@@ -278,7 +278,9 @@ export async function publishAuditPayload(params: {
             }
         }
 
-        const baseRepairPlan = String(item['repairPlan'] ?? item['decision'] ?? '').trim();
+        const baseRepairPlan = sanitizeMarkdownSection(
+            String(item['repairPlan'] ?? item['decision'] ?? ''),
+        );
         const artifactNote =
             verified.artifacts && verified.artifacts.length > 0
                 ? `归档取证产物：${verified.artifacts.map((a) => `${a.path}（${a.summary}）`).join('；')}`
@@ -289,6 +291,12 @@ export async function publishAuditPayload(params: {
                 : artifactNote
             : baseRepairPlan;
 
+        // AC-AUDIT-01：放开多行 Markdown 正文并统一经 sanitizeMarkdownSection 确定性清洗，不再以 oneLine 压扁换行。
+        const problemSummary =
+            sanitizeMarkdownSection(String(item['summary'] ?? '')) || verified.reason;
+        const rootCause =
+            sanitizeMarkdownSection(String(item['rootCause'] ?? '')) || verified.reason;
+
         findings.push({
             findingId: rawFindingId,
             title: rawTitle,
@@ -298,8 +306,8 @@ export async function publishAuditPayload(params: {
             dependsOn: finalKind === 'confirm' ? unresolvedDependsOn : null,
             priority,
             reason: verified.reason,
-            problemSummary: oneLine(String(item['summary'] ?? verified.reason)),
-            rootCause: oneLine(String(item['rootCause'] ?? verified.reason)),
+            problemSummary,
+            rootCause,
             repairPlan,
             tags: Array.isArray(item['tags']) ? asStrArray(item['tags'], 'tags') : [],
             evidence: verified.evidence,
@@ -308,6 +316,7 @@ export async function publishAuditPayload(params: {
     }
 
     const reviewedExternal: ReviewedExternalFindingInput[] = [];
+    const coveredExternalIds = new Set<string>();
     if (Array.isArray(pub['reviewedFindings'])) {
         for (const rawRev of pub['reviewedFindings']) {
             const rev = asObj(rawRev, 'reviewedFindings[]');
@@ -333,6 +342,7 @@ export async function publishAuditPayload(params: {
 
             if (requestedVerdict === 'resolved' || requestedVerdict === 'confirmed') {
                 if (verifiedExt && verifiedExt.verdict === requestedVerdict) {
+                    coveredExternalIds.add(findingId);
                     reviewedExternal.push({
                         findingId,
                         verdict: verifiedExt.verdict,
@@ -346,6 +356,7 @@ export async function publishAuditPayload(params: {
                     verifiedLead &&
                     verifiedLead.verdict === 'confirmed'
                 ) {
+                    coveredExternalIds.add(findingId);
                     reviewedExternal.push({
                         findingId,
                         verdict: 'confirmed',
@@ -355,7 +366,7 @@ export async function publishAuditPayload(params: {
                     continue;
                 }
                 throw new Error(
-                    `外部完成项 ${findingId} 声明结论 ${requestedVerdict} 但尚未通过独立 verify 阶段核验，请先调用 runAuditStage(stage="verify", subjectId="${findingId}") 独立核验`,
+                    `外部完成项 ${findingId} 声明结论 ${requestedVerdict} 但尚未通过阶段 0 auditHistoryReview 独立核验，请先执行 auditHistoryReview`,
                 );
             }
 
@@ -383,6 +394,7 @@ export async function publishAuditPayload(params: {
                 state.options.baseRevision,
                 rawEv,
             );
+            coveredExternalIds.add(findingId);
             reviewedExternal.push({
                 findingId,
                 verdict: 'unverified',
@@ -392,15 +404,26 @@ export async function publishAuditPayload(params: {
         }
     }
 
+    // 自动合并阶段 0 已写入病历本的外部核验结论（含配额截断 unverified），总调度无需重复抄写。
+    for (const ext of state.verifiedExternal.values()) {
+        if (coveredExternalIds.has(ext.findingId)) continue;
+        coveredExternalIds.add(ext.findingId);
+        reviewedExternal.push({
+            findingId: ext.findingId,
+            verdict: ext.verdict,
+            reason: ext.reason || '沿用阶段 0 独立外部核验结果',
+            evidence: ext.evidence,
+        });
+    }
+
     if (state.options.trigger === 'scheduled') {
         if (history.awaitingVerification.length > 0) {
-            const coveredIds = new Set(reviewedExternal.map((item) => item.findingId));
             const missing = history.awaitingVerification
                 .map((item) => item.findingId)
-                .filter((fid) => !coveredIds.has(fid));
+                .filter((fid) => !coveredExternalIds.has(fid));
             if (missing.length > 0) {
                 throw new Error(
-                    `定时审查发布前必须在 reviewedFindings 中交代全部本轮范围内的待核验外部完成项（resolved / confirmed 须经独立 verify，或显式 unverified 附理由）：缺失 ${missing.join(', ')}`,
+                    `定时审查发布前必须在阶段 0 auditHistoryReview 或 reviewedFindings 中覆盖全部本轮待核验外部完成项：缺失 ${missing.join(', ')}`,
                 );
             }
         }
@@ -423,11 +446,19 @@ export async function publishAuditPayload(params: {
     const unverifiedIds = [...state.leads.keys()].filter((id) => !state.verified.has(id));
     const modeLabel =
         state.auditMode === 'deep'
-            ? '审查模式：重度模式（deep，逐条独立复核与逐条补丁）'
+            ? '审查模式：重度模式（deep，高精复核与逐条补丁）'
             : '审查模式：经济模式（economy，批量独立复核与批量补丁预检）';
     const finalCoverageLines = coverageLines.some((line) => line.includes('审查模式：'))
         ? [...coverageLines]
         : [modeLabel, ...coverageLines];
+    if (
+        state.isAllConfirmedIndependenceDegraded(publishedSubjectIds) &&
+        !finalCoverageLines.some((line) => line.includes('独立性降级'))
+    ) {
+        finalCoverageLines.push(
+            '独立性降级披露：本轮已确认发现均由与初审相同的执行器完成独立复核（受可用执行器或熔断策略限制）。',
+        );
+    }
     if (
         unverifiedIds.length > 0 &&
         !finalCoverageLines.some((line) => line.includes('未完成独立复核'))

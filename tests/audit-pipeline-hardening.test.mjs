@@ -435,7 +435,7 @@ test('Batch 2：stageFallbackPolicy（on_failure / direct / never）、尾部错
         else process.env.PATH = prevPath;
     }
 
-    // 4. AuditStageSession 会话级熔断：auth 不可用首次即跳闸，后续同会话请求 codex 直接熔断跳过
+    // 4. AuditStageSession 会话级熔断：auth 不可用首次即跳闸并同次自动回退至 dsh-subagent，后续同会话直接跳过已熔断的 codex
     const { root, baseRevision } = await createSampleRepo(t);
     const runnerCalls = [];
     const session = new AuditStageSession({
@@ -468,25 +468,16 @@ test('Batch 2：stageFallbackPolicy（on_failure / direct / never）、尾部错
             };
         },
     });
-    const r1 = await session.runStage(
-        'scan',
-        'codex',
-        { taskScope: ['.'] },
-        new AbortController().signal,
-    );
-    assert.equal(r1.ok, false);
-    assert.deepEqual(r1.circuitOpenRunners, ['codex']);
+    const r1 = await session.runScan({ taskScope: ['.'] }, new AbortController().signal);
+    assert.equal(r1.ok, true);
+    assert.equal(r1.executorUsed, 'dsh-subagent');
+    assert.equal(r1.degradedFrom, 'codex');
+    assert.deepEqual([...session.getFailedRunners().keys()], ['codex']);
 
-    const r2 = await session.runStage(
-        'scan',
-        'codex',
-        { taskScope: ['.'] },
-        new AbortController().signal,
-    );
+    const r2 = await session.runScan({ taskScope: ['.'] }, new AbortController().signal);
     assert.equal(r2.ok, true);
     assert.equal(r2.executorUsed, 'dsh-subagent');
-    assert.equal(r2.degradedFrom, 'codex');
-    assert.deepEqual(runnerCalls, ['codex', 'dsh-subagent']);
+    assert.deepEqual(runnerCalls, ['codex', 'dsh-subagent', 'dsh-subagent']);
 });
 
 describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4) }, () => {
@@ -532,13 +523,7 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
         assert.equal(startRes.status, 202, JSON.stringify(startRes.body));
         const { jobId, sessionId } = startRes.body;
 
-        await api.runAuditStage(
-            sessionId,
-            'scan',
-            'dsh-subagent',
-            { taskScope: ['.'] },
-            new AbortController().signal,
-        );
+        await api.runAuditScan(sessionId, { taskScope: ['.'] }, new AbortController().signal);
 
         const jobRes = await api.invoke({
             method: 'GET',
@@ -671,19 +656,18 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
                 },
             },
             {
-                runAuditStage: (_sid, stage, runner, task, sig) =>
-                    session.runStage(stage, runner, task, sig),
+                runAuditHistoryReview: (_sid, task, sig, runner) =>
+                    session.runHistoryReview(task, sig, runner),
+                runAuditScan: (_sid, task, sig, runner) => session.runScan(task, sig, runner),
+                runAuditVerify: (_sid, task, sig, runner) => session.runVerify(task, sig, runner),
+                runAuditPatch: (_sid, task, sig, runner) => session.runPatch(task, sig, runner),
                 publishAuditStages: (_sid, pub, sig) => session.publish(pub, sig),
                 queryAuditHistory: () => session.queryHistory(),
             },
         );
-        const runTool = tools.get('runAuditStage');
-        const scanToolRaw = await runTool.execute(
-            {
-                stage: 'scan',
-                runner: 'dsh-subagent',
-                task: { taskScope: ['src/'], scenarios: ['边界检查'] },
-            },
+        const scanTool = tools.get('auditScan');
+        const scanToolRaw = await scanTool.execute(
+            { taskScope: ['src/'], scenarios: ['边界检查'] },
             { agent: { session: { id: 'sess-1' } }, signal: new AbortController().signal },
         );
         const scanToolRes = JSON.parse(scanToolRaw.json);
@@ -693,41 +677,51 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
         assert.equal(scanToolRes.leads[0].priorityHint, 'P1');
         assert.equal(existsSync(stateFile), true);
 
-        // 2. expectationIndexes 传字符串直接抛错且不消耗 taskSeq
+        // 2. requirementIndexes 传字符串直接抛错且不消耗 taskSeq
         await assert.rejects(
             () =>
-                session.runStage(
-                    'verify',
-                    'dsh-subagent',
-                    { subjectId: 'lead-port', expectationIndexes: ['端口必须合法'] },
+                session.runVerify(
+                    {
+                        items: [
+                            {
+                                subjectId: 'lead-port',
+                                question: '核实端口解析边界',
+                                requirementIndexes: ['端口必须合法'],
+                            },
+                        ],
+                    },
                     new AbortController().signal,
                 ),
             /必须是非负整数下标/,
         );
 
-        // 3. 小批量 verify：seq 应仍为 verify-2（未因参数报错空耗），且双轨校验生效
-        const batchRes = await session.runStage(
-            'verify',
-            'dsh-subagent',
+        // 3. 批量 verify：双轨 evidence/artifacts 校验与独立性降级标记生效
+        const batchRes = await session.runVerify(
             {
                 items: [
-                    { subjectId: 'lead-port', scenario: 'invalid_port', expectationIndexes: [0] },
-                    { subjectId: 'lead-url', scenario: 'invalid_host', expectationIndexes: [] },
+                    {
+                        subjectId: 'lead-port',
+                        question: 'parsePort 对非数字输入是否返回 NaN？',
+                        requirementIndexes: [0],
+                    },
+                    {
+                        subjectId: 'lead-url',
+                        question: 'buildUrl 是否校验包含空白的 host？',
+                        requirementIndexes: [],
+                    },
                 ],
             },
             new AbortController().signal,
         );
         assert.equal(batchRes.ok, true);
-        assert.equal(batchRes.taskId, 'verify-2');
-        assert.equal(batchRes.batch, true);
         assert.equal(batchRes.independenceDegraded, true);
-        assert.equal(batchRes.results[0].verdict, 'confirmed');
-        assert.equal(batchRes.results[0].evidence.length, 1);
-        assert.equal(batchRes.results[0].evidenceErrors.length, 1);
-        assert.equal(batchRes.results[0].artifacts.length, 1);
-        assert.equal(batchRes.results[0].artifacts[0].path, artifactRel);
-        assert.equal(batchRes.results[0].artifactErrors.length, 1);
-        assert.equal(batchRes.results[1].verdict, 'refuted');
+        assert.equal(batchRes.completedResults[0].verdict, 'confirmed');
+        assert.equal(batchRes.completedResults[0].evidence.length, 1);
+        assert.equal(batchRes.completedResults[0].evidenceErrors.length, 1);
+        assert.equal(batchRes.completedResults[0].artifacts.length, 1);
+        assert.equal(batchRes.completedResults[0].artifacts[0].path, artifactRel);
+        assert.equal(batchRes.completedResults[0].artifactErrors.length, 1);
+        assert.equal(batchRes.completedResults[1].verdict, 'refuted');
 
         // 4. 模拟进程重启：新建 ReviewApi 与持久化租约（releasable，无 stageSeal），调 /audit/finalize 自动基于持久态收缩发布
         const runtimeStateFile = path.join(stateDir, 'runtime-state.json');
@@ -834,14 +828,19 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
                     ok: true,
                     executorUsed: 'dsh-subagent',
                     output: {
-                        verdict: 'confirmed',
-                        reason: 'parsePort 返回 NaN',
-                        evidence: [
+                        results: [
                             {
-                                path: 'src/app.js',
-                                line: 2,
-                                excerpt: 'return Number(raw);',
-                                reason: '无校验',
+                                subjectId: 'lead-1',
+                                verdict: 'confirmed',
+                                reason: 'parsePort 返回 NaN',
+                                evidence: [
+                                    {
+                                        path: 'src/app.js',
+                                        line: 2,
+                                        excerpt: 'return Number(raw);',
+                                        reason: '无校验',
+                                    },
+                                ],
                             },
                         ],
                     },
@@ -849,28 +848,27 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
             },
         });
 
-        const scanRes = await session.runStage(
-            'scan',
-            'dsh-subagent',
-            { taskScope: ['.'] },
-            new AbortController().signal,
-        );
+        const scanRes = await session.runScan({ taskScope: ['.'] }, new AbortController().signal);
         assert.equal(scanRes.clock.shouldWrapUp, true);
 
-        await session.runStage(
-            'verify',
-            'dsh-subagent',
-            { subjectId: 'lead-1' },
+        await session.runVerify(
+            { items: [{ subjectId: 'lead-1', question: 'parsePort 是否未判 NaN？' }] },
             new AbortController().signal,
         );
-        const patchRes = await session.runStage(
-            'patch',
-            'dsh-subagent',
-            { subjectId: 'lead-1', allowedPaths: ['src/app.js'], gateCommands: ['node -v'] },
+        const patchRes = await session.runPatch(
+            {
+                items: [
+                    {
+                        subjectId: 'lead-1',
+                        allowedPaths: ['src/app.js'],
+                        gateCommands: ['node -v'],
+                    },
+                ],
+            },
             new AbortController().signal,
         );
         assert.equal(patchRes.ok, false);
-        assert.equal(patchRes.reason, 'timeout');
+        assert.equal(patchRes.stopReason, 'patch_cutoff');
         assert.match(patchRes.diagnostic, /死线收缩/);
     });
 
@@ -946,6 +944,7 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
         // 3. hasHostSubagent 懒探测 + queryHistory 返回 clock + publish 自动追加未核验线索 + artifacts:null 兼容
         const { root, baseRevision } = await createSampleRepo(t);
         let hostReady = false;
+        const observedHostSubagent = [];
         const session = new AuditStageSession({
             auditId: '20261202-150001-lazy',
             root,
@@ -966,8 +965,8 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
                 output: { leads: [], coverage: ['ok'], limits: [] },
             }),
             executor: async (req) => {
+                observedHostSubagent.push(typeof req.hostSubagent === 'function');
                 if (req.stage === 'scan') {
-                    assert.equal(typeof req.hostSubagent, 'function');
                     return {
                         ok: true,
                         executorUsed: 'dsh-subagent',
@@ -1001,46 +1000,39 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
                     ok: true,
                     executorUsed: 'dsh-subagent',
                     output: {
-                        verdict: 'confirmed',
-                        reason: 'parsePort 未判 NaN',
-                        evidence: [
+                        results: [
                             {
-                                path: 'src/app.js',
-                                line: 2,
-                                excerpt: 'return Number(raw);',
-                                reason: '无校验',
+                                subjectId: 'l-verified',
+                                verdict: 'confirmed',
+                                reason: 'parsePort 未判 NaN',
+                                evidence: [
+                                    {
+                                        path: 'src/app.js',
+                                        line: 2,
+                                        excerpt: 'return Number(raw);',
+                                        reason: '无校验',
+                                    },
+                                ],
+                                artifacts: null,
                             },
                         ],
-                        artifacts: null,
                     },
                 };
             },
         });
-        const promptBefore = await session.buildOrchestratorPrompt('session');
-        assert.match(promptBefore, /"stageFallbackPolicy": "on_failure"/);
-        assert.doesNotMatch(promptBefore, /"availableRunners": \[\s*"dsh-subagent"\s*\]/);
-        hostReady = true;
-        const promptAfter = await session.buildOrchestratorPrompt('session');
-        assert.match(promptAfter, /"availableRunners": \[\s*"dsh-subagent"\s*\]/);
-
         const hist = await session.queryHistory();
         assert.equal(typeof hist.clock?.remainingMinutes, 'number');
 
-        await session.runStage(
-            'scan',
-            'dsh-subagent',
-            { taskScope: ['.'] },
+        await session.runScan({ taskScope: ['.'] }, new AbortController().signal);
+        hostReady = true;
+        const ver = await session.runVerify(
+            { items: [{ subjectId: 'l-verified', question: 'parsePort 是否缺少 NaN 校验？' }] },
             new AbortController().signal,
         );
-        const ver = await session.runStage(
-            'verify',
-            'dsh-subagent',
-            { subjectId: 'l-verified' },
-            new AbortController().signal,
-        );
-        assert.equal(ver.verdict, 'confirmed');
-        assert.deepEqual(ver.artifacts, []);
-        assert.deepEqual(ver.artifactErrors, []);
+        assert.deepEqual(observedHostSubagent, [false, true]);
+        assert.equal(ver.completedResults[0].verdict, 'confirmed');
+        assert.deepEqual(ver.completedResults[0].artifacts, []);
+        assert.deepEqual(ver.completedResults[0].artifactErrors, []);
 
         const pub = await session.publish(
             {
@@ -1230,22 +1222,24 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
                         .trimEnd()
                         .split('\n');
                     await session.queryHistory();
-                    const scan = await session.runStage(
-                        'scan',
-                        'dsh-subagent',
+                    const scan = await session.runScan(
                         { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
                         signal,
-                    );
-                    await session.runStage(
-                        'verify',
                         'dsh-subagent',
+                    );
+                    await session.runVerify(
                         {
-                            subjectId: scan.leads[0].leadId,
-                            scenario: 'self_test_tail_token',
-                            navigation: { path: 'large-sample.txt', line: lines.length },
-                            expectationIndexes: [0, 1, 2],
+                            items: [
+                                {
+                                    subjectId: scan.leads[0].leadId,
+                                    question: '核实 large-sample.txt 末行是否存在硬编码敏感令牌',
+                                    navigation: [{ path: 'large-sample.txt', line: lines.length }],
+                                    requirementIndexes: [0, 1, 2],
+                                },
+                            ],
                         },
                         signal,
+                        'dsh-subagent',
                     );
                     return { sessionId: sid };
                 },
@@ -1281,14 +1275,19 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
                     ok: true,
                     executorUsed: 'dsh-subagent',
                     output: {
-                        verdict: 'rejected',
-                        reason: '模拟模型否定',
-                        evidence: [
+                        results: [
                             {
-                                path: 'large-sample.txt',
-                                line: lines.length,
-                                excerpt: observedTailLine,
-                                reason: '末行',
+                                subjectId: 'selftest-tail',
+                                verdict: 'rejected',
+                                reason: '模拟模型否定',
+                                evidence: [
+                                    {
+                                        path: 'large-sample.txt',
+                                        line: lines.length,
+                                        excerpt: observedTailLine,
+                                        reason: '末行',
+                                    },
+                                ],
                             },
                         ],
                     },
@@ -1627,14 +1626,19 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
                         ok: true,
                         executorUsed: 'dsh-subagent',
                         output: {
-                            verdict: 'confirmed',
-                            reason: 'parsePort 返回 NaN',
-                            evidence: [
+                            results: [
                                 {
-                                    path: 'src/app.js',
-                                    line: 2,
-                                    excerpt: 'return Number(raw);',
-                                    reason: '无校验',
+                                    subjectId: 'lead-1',
+                                    verdict: 'confirmed',
+                                    reason: 'parsePort 返回 NaN',
+                                    evidence: [
+                                        {
+                                            path: 'src/app.js',
+                                            line: 2,
+                                            excerpt: 'return Number(raw);',
+                                            reason: '无校验',
+                                        },
+                                    ],
                                 },
                             ],
                         },
@@ -1649,42 +1653,41 @@ describe('audit-pipeline-hardening Batch 2-4', { concurrency: testConcurrency(4)
             },
         });
 
-        await session.runStage(
-            'scan',
-            'dsh-subagent',
-            { taskScope: ['.'] },
-            new AbortController().signal,
-        );
-        await session.runStage(
-            'verify',
-            'dsh-subagent',
-            { subjectId: 'lead-1' },
+        await session.runScan({ taskScope: ['.'] }, new AbortController().signal);
+        await session.runVerify(
+            { items: [{ subjectId: 'lead-1', question: 'parsePort 是否未判 NaN？' }] },
             new AbortController().signal,
         );
 
-        await assert.rejects(
-            () =>
-                session.runStage(
-                    'patch',
-                    'dsh-subagent',
+        const rejectedPatch = await session.runPatch(
+            {
+                items: [
                     {
                         subjectId: 'lead-1',
                         allowedPaths: ['src/app.js'],
                         gateCommands: ['npm test -w packages/domain'],
                     },
-                    new AbortController().signal,
-                ),
+                ],
+            },
+            new AbortController().signal,
+        );
+        assert.equal(rejectedPatch.ok, false);
+        assert.equal(rejectedPatch.completedResults[0].reason, 'invalid_input');
+        assert.match(
+            rejectedPatch.completedResults[0].diagnostic,
             /静态预检未通过.*packages\/domain\/package\.json.*未定义脚本 "test"/,
         );
         assert.equal(patchCalls, 0, '无效门禁命令应在调用 patch 子代理前拦截');
 
-        const retried = await session.runStage(
-            'patch',
-            'dsh-subagent',
+        const retried = await session.runPatch(
             {
-                subjectId: 'lead-1',
-                allowedPaths: ['src/app.js'],
-                gateCommands: ['npm test'],
+                items: [
+                    {
+                        subjectId: 'lead-1',
+                        allowedPaths: ['src/app.js'],
+                        gateCommands: ['npm test'],
+                    },
+                ],
             },
             new AbortController().signal,
         );

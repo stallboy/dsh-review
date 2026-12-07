@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url';
 
 export async function runAuditChannel(prompt, { empty = false } = {}) {
     const address = /http:\/\/127\.0\.0\.1:\d+\//.exec(prompt)?.[0];
-    const bearer = /Authorization: Bearer ([\w-]+)[。.]/.exec(prompt)?.[1];
+    const bearer = /Authorization: Bearer ([\w-]+)/.exec(prompt)?.[1];
     assert.ok(address && bearer);
     const send = (body, authenticated = true) =>
         fetch(address, {
@@ -20,13 +20,12 @@ export async function runAuditChannel(prompt, { empty = false } = {}) {
         assert.equal(response.status, expected, JSON.stringify(result));
         return result;
     }
-    const stage = (stage, task) =>
-        invoke({ operation: 'runAuditStage', stage, runner: 'codex', task });
     assert.equal((await send({ operation: 'queryAuditHistory' }, false)).status, 404);
     const historyResp = await invoke({ operation: 'queryAuditHistory' });
     assert.equal(typeof historyResp.result.total, 'number');
     assert.ok(Array.isArray(historyResp.result.items));
-    const scan = await stage('scan', {
+    const scan = await invoke({
+        operation: 'auditScan',
         taskScope: ['src'],
         scenarios: [],
         questions: [],
@@ -45,22 +44,28 @@ export async function runAuditChannel(prompt, { empty = false } = {}) {
         assert.deepEqual(result.overview, []);
         return result;
     }
-    for (const lead of scan.result.leads) {
-        await stage('verify', {
+    await invoke({
+        operation: 'auditVerify',
+        items: scan.result.leads.map((lead) => ({
             subjectId: lead.leadId,
-            scenario: 'reachable_behavior',
-            navigation: { path: lead.path, line: lead.line },
-            expectationIndexes: [],
-        });
-    }
-    const patch = await stage('patch', {
-        subjectId: 'local-fix',
-        auditType: 'bugfix',
-        allowedPaths: [scan.result.leads[0].path],
-        acceptance: ['加法返回正确结果'],
-        gateCommands: ['node --version'],
+            question: `核实 ${lead.path}:${lead.line} 是否存在可达行为缺陷`,
+            navigation: [{ path: lead.path, line: lead.line }],
+            requirementIndexes: [],
+        })),
     });
-    assert.equal(patch.result.status, 'ready');
+    const patch = await invoke({
+        operation: 'auditPatch',
+        items: [
+            {
+                subjectId: 'local-fix',
+                auditType: 'bugfix',
+                allowedPaths: [scan.result.leads[0].path],
+                acceptance: ['加法返回正确结果'],
+                gateCommands: ['node --version'],
+            },
+        ],
+    });
+    assert.equal(patch.result.completedResults[0].status, 'ready');
     const findings = [
         {
             subjectId: 'local-fix',

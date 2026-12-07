@@ -25,7 +25,6 @@ import {
 import type { SharedCandidateSource } from '../store/shared-facts.js';
 import type { VcsAdapter } from '../vcs/index.js';
 import { AUDIT_TIMEOUT_MS, type AuditLeaseRecord } from './lifecycle.js';
-import type { AuditStage } from './prompts.js';
 import type { StageSeal } from '../store/stage-artifacts.js';
 import { openAuditStageChannel } from './stage-channel.js';
 import type { AuditExecutor, ExecuteAuditStage, StageRunRequest } from './stage-runner.js';
@@ -109,7 +108,7 @@ export interface HeadlessAuditDeps {
 export type ProductionAuditStageChannel = Awaited<ReturnType<typeof openAuditStageChannel>>;
 
 /**
- * 生产环境统一阶段回环通道装配（AC-SELF-TEST-01 / AC-HARNESS-READ）：
+ * 生产环境统一五阶段回环通道装配（AC-SELF-TEST-01 / AC-HARNESS-READ / I17）：
  * 由 headless 总调度、手动审查阶段入口与节点审查流程自检共同调用。
  */
 export async function openProductionAuditStageChannel(
@@ -119,13 +118,33 @@ export async function openProductionAuditStageChannel(
     return openAuditStageChannel(async (input, reqSignal) => {
         await options?.beforeDispatch?.();
         const op = input['operation'];
-        if (op === 'runAuditStage') {
-            return session.runStage(
-                input['stage'] as AuditStage,
-                (input['runner'] as AuditExecutor | undefined) ?? 'dsh-subagent',
-                parseStageJsonPayload(input['task'], 'task', 128 * 1024),
-                reqSignal,
-            );
+        const extractRunnerAndBody = () => {
+            const { operation: _op, runner, ...rest } = input;
+            const explicitRunner =
+                typeof runner === 'string' && runner.trim()
+                    ? (runner.trim() as AuditExecutor)
+                    : undefined;
+            const payload =
+                rest['task'] !== undefined
+                    ? parseStageJsonPayload(rest['task'], 'task', 128 * 1024)
+                    : parseStageJsonPayload(rest, 'task', 128 * 1024);
+            return { explicitRunner, payload };
+        };
+        if (op === 'auditHistoryReview') {
+            const { explicitRunner, payload } = extractRunnerAndBody();
+            return session.runHistoryReview(payload, reqSignal, explicitRunner);
+        }
+        if (op === 'auditScan') {
+            const { explicitRunner, payload } = extractRunnerAndBody();
+            return session.runScan(payload, reqSignal, explicitRunner);
+        }
+        if (op === 'auditVerify') {
+            const { explicitRunner, payload } = extractRunnerAndBody();
+            return session.runVerify(payload, reqSignal, explicitRunner);
+        }
+        if (op === 'auditPatch') {
+            const { explicitRunner, payload } = extractRunnerAndBody();
+            return session.runPatch(payload, reqSignal, explicitRunner);
         }
         if (op === 'publishAuditArtifacts') {
             return session.publish(
@@ -185,6 +204,7 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
         ...(deps.hostSubagent ? { hostSubagent: deps.hostSubagent } : {}),
         ...(deps.hasHostSubagent ? { hasHostSubagent: deps.hasHostSubagent } : {}),
         ...(deps.stateFilePath ? { stateFilePath: deps.stateFilePath } : {}),
+        isHeadlessChannel: true,
         onLog: log,
         ...(deps.debugLog ? { onDebugLog: deps.debugLog } : {}),
         ...(deps.onStage ? { onCommandStage: deps.onStage } : {}),
@@ -410,6 +430,6 @@ export async function previewAuditPrompt(input: {
         auditId,
         reportPath: `.ai-review/audits/${auditId}/audit.md`,
         baseRevision: base,
-        prompt: `${orchestratorPrompt}\n\n## 历史决策查阅说明（纯预览模式）\n当前为无在线工具通道的纯预览模式，请自行只读检查 \`.ai-review/\` 或调用只读 \`GET /findings\` 核对历史问题与既往拒绝理由。\n`,
+        prompt: `${orchestratorPrompt}\n\n## 纯预览模式说明\n当前为无在线五阶段工具通道的纯提示词预览，不可直接调用 \`auditHistoryReview / auditScan / auditVerify / auditPatch / publishAuditArtifacts\`；请通过正式桌面会话或 Headless 审查任务执行，或自行只读检查 \`.ai-review/\` / \`GET /findings\`。\n`,
     };
 }

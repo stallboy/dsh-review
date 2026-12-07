@@ -46,10 +46,14 @@ import { pathToFileURL } from 'node:url';
 
 const scanTask = { taskScope: ['src'], scenarios: [], questions: [], constraints: [] };
 const verifyTask = {
-    subjectId: 'math',
-    scenario: 'reachable_behavior',
-    navigation: { path: 'src/math.js', line: 1 },
-    expectationIndexes: [],
+    items: [
+        {
+            subjectId: 'math',
+            question: '核实 src/math.js:1 add 函数是否存在可达行为缺陷',
+            navigation: [{ path: 'src/math.js', line: 1 }],
+            requirementIndexes: [],
+        },
+    ],
 };
 const emptyPublication = { findings: [], coverage: [], requirements: [], history: [] };
 const scanOutput = {
@@ -102,7 +106,12 @@ async function createStageFixture(t, executor) {
         root,
         vcs,
         store,
-        run: (stage, task) => session.runStage(stage, 'codex', task, new AbortController().signal),
+        run: (stage, task) => {
+            const sig = new AbortController().signal;
+            if (stage === 'scan') return session.runScan(task, sig);
+            if (stage === 'verify') return session.runVerify(task, sig);
+            return session.runPatch(task, sig);
+        },
     };
 }
 
@@ -146,7 +155,7 @@ describe('harness-review-boundaries 前半段并发', { concurrency: testConcurr
                 return { ok: true, output: scanOutput, executorUsed: 'codex' };
             },
         });
-        const res = await session.runStage('scan', 'codex', scanTask, new AbortController().signal);
+        const res = await session.runScan(scanTask, new AbortController().signal);
         assert.equal(res.ok, true);
         assert.equal(res.leads.length, 1);
     });
@@ -165,14 +174,19 @@ describe('harness-review-boundaries 前半段并发', { concurrency: testConcurr
                 ok: true,
                 executorUsed: 'codex',
                 output: {
-                    verdict: 'confirmed',
-                    reason: '实验现象',
-                    evidence: [
+                    results: [
                         {
-                            path: 'src/math.js',
-                            line: 1,
-                            excerpt: 'export const add = () => 999;',
-                            reason: '实验文件',
+                            subjectId: 'math',
+                            verdict: 'confirmed',
+                            reason: '实验现象',
+                            evidence: [
+                                {
+                                    path: 'src/math.js',
+                                    line: 1,
+                                    excerpt: 'export const add = () => 999;',
+                                    reason: '实验文件',
+                                },
+                            ],
                         },
                     ],
                 },
@@ -183,7 +197,7 @@ describe('harness-review-boundaries 前半段并发', { concurrency: testConcurr
         await fixture.run('scan', scanTask);
         const verdict = await fixture.run('verify', verifyTask);
         assert.equal(verdict.ok, true);
-        assert.equal(verdict.verdict, 'insufficient_evidence');
+        assert.equal(verdict.completedResults[0].verdict, 'insufficient_evidence');
         assert.equal(await readFile(path.join(fixture.root, 'src/math.js'), 'utf8'), original);
         assert.equal((await stat(path.join(fixture.root, 'src/math.js'))).mode, mode);
         await assert.rejects(stat(path.join(fixture.root, '.ai-review', '.tmp', 'scratch.txt')));
@@ -226,16 +240,11 @@ describe('harness-review-boundaries 前半段并发', { concurrency: testConcurr
             });
             if (failure) {
                 await assert.rejects(
-                    session.runStage('scan', 'codex', scanTask, new AbortController().signal),
+                    session.runScan(scanTask, new AbortController().signal),
                     /执行器异常/,
                 );
             } else {
-                const res = await session.runStage(
-                    'scan',
-                    'codex',
-                    scanTask,
-                    new AbortController().signal,
-                );
+                const res = await session.runScan(scanTask, new AbortController().signal);
                 assert.equal(res.ok, false);
             }
             assert.deepEqual(stageStates, [true, false]);
@@ -302,14 +311,19 @@ describe('harness-review-boundaries 前半段并发', { concurrency: testConcurr
                     ok: true,
                     executorUsed: 'codex',
                     output: {
-                        verdict: 'confirmed',
-                        reason: '确认运算符写反',
-                        evidence: [
+                        results: [
                             {
-                                path: 'src/math.js',
-                                line: 1,
-                                excerpt: 'export const add = (a, b) => a - b;',
-                                reason: '减号',
+                                subjectId: 'math',
+                                verdict: 'confirmed',
+                                reason: '确认运算符写反',
+                                evidence: [
+                                    {
+                                        path: 'src/math.js',
+                                        line: 1,
+                                        excerpt: 'export const add = (a, b) => a - b;',
+                                        reason: '减号',
+                                    },
+                                ],
                             },
                         ],
                     },
@@ -322,14 +336,19 @@ describe('harness-review-boundaries 前半段并发', { concurrency: testConcurr
                     ok: true,
                     executorUsed: 'codex',
                     output: {
-                        status: 'ready',
-                        optionId: 'INVALID_ID!',
-                        patchPath: 'x.patch',
-                        summary: 'bad',
-                        tradeoff: 't',
-                        confidence: 80,
-                        humanDecisions: [],
-                        reason: 'r',
+                        results: [
+                            {
+                                subjectId: 'math',
+                                status: 'ready',
+                                optionId: 'INVALID_ID!',
+                                patchPath: 'x.patch',
+                                summary: 'bad',
+                                tradeoff: 't',
+                                confidence: 80,
+                                humanDecisions: [],
+                                reason: 'r',
+                            },
+                        ],
                     },
                 };
             }
@@ -347,14 +366,19 @@ describe('harness-review-boundaries 前半段并发', { concurrency: testConcurr
                     ok: true,
                     executorUsed: 'codex',
                     output: {
-                        status: 'ready',
-                        optionId: 'opt-evil',
-                        patchPath: patchRel,
-                        summary: 'evil',
-                        tradeoff: 't',
-                        confidence: 80,
-                        humanDecisions: [],
-                        reason: 'r',
+                        results: [
+                            {
+                                subjectId: 'math',
+                                status: 'ready',
+                                optionId: 'opt-evil',
+                                patchPath: patchRel,
+                                summary: 'evil',
+                                tradeoff: 't',
+                                confidence: 80,
+                                humanDecisions: [],
+                                reason: 'r',
+                            },
+                        ],
                     },
                 };
             }
@@ -372,46 +396,59 @@ describe('harness-review-boundaries 前半段并发', { concurrency: testConcurr
                 ok: true,
                 executorUsed: 'codex',
                 output: {
-                    status: 'ready',
-                    optionId: callIdx === 3 ? 'opt-a' : 'opt-b',
-                    title: callIdx === 3 ? '直接修正' : '显式数值转换',
-                    patchPath: patchRel,
-                    summary: '修复加法',
-                    tradeoff: '权衡说明',
-                    confidence: 90,
-                    humanDecisions: [],
-                    reason: 'ok',
+                    results: [
+                        {
+                            subjectId: 'math',
+                            status: 'ready',
+                            optionId: callIdx === 3 ? 'opt-a' : 'opt-b',
+                            title: callIdx === 3 ? '直接修正' : '显式数值转换',
+                            patchPath: patchRel,
+                            summary: '修复加法',
+                            tradeoff: '权衡说明',
+                            confidence: 90,
+                            humanDecisions: [],
+                            reason: 'ok',
+                        },
+                    ],
                 },
             };
         });
         const patchTask = {
-            subjectId: 'math',
-            auditType: 'bugfix',
-            allowedPaths: ['src/math.js'],
-            gateCommands: ['node --version'],
-            acceptance: ['加法正确'],
+            items: [
+                {
+                    subjectId: 'math',
+                    auditType: 'bugfix',
+                    allowedPaths: ['src/math.js'],
+                    gateCommands: ['node --version'],
+                    acceptance: ['加法正确'],
+                },
+            ],
         };
         await fixture.run('scan', scanTask);
-        await assert.rejects(fixture.run('patch', patchTask), /独立复核确认/);
+        const beforeVerify = await fixture.run('patch', patchTask);
+        assert.equal(beforeVerify.ok, false);
+        assert.match(beforeVerify.completedResults[0].diagnostic, /独立复核确认/);
         await fixture.run('verify', verifyTask);
 
         const badOpt = await fixture.run('patch', patchTask);
         assert.equal(badOpt.ok, false);
-        assert.match(badOpt.diagnostic, /optionId/);
+        assert.match(badOpt.completedResults[0].diagnostic, /optionId/);
 
         const evilPath = await fixture.run('patch', patchTask);
         assert.equal(evilPath.ok, false);
-        assert.match(evilPath.diagnostic, /允许范围之外|禁止路径/);
+        assert.match(evilPath.completedResults[0].diagnostic, /允许范围之外|禁止路径/);
 
         const optA = await fixture.run('patch', patchTask);
         assert.equal(optA.ok, true, JSON.stringify(optA));
-        assert.equal(optA.registeredCount, 1);
+        assert.equal(optA.completedResults[0].registeredCount, 1);
 
         const optB = await fixture.run('patch', patchTask);
         assert.equal(optB.ok, true, JSON.stringify(optB));
-        assert.equal(optB.registeredCount, 2);
+        assert.equal(optB.completedResults[0].registeredCount, 2);
 
-        await assert.rejects(fixture.run('patch', patchTask), /已达上限/);
+        const overLimit = await fixture.run('patch', patchTask);
+        assert.equal(overLimit.ok, false);
+        assert.match(overLimit.completedResults[0].diagnostic, /已达上限/);
     });
 });
 
@@ -528,12 +565,12 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
     for (const [idx, mode] of ['exit_nonzero', 'invalid_json'].entries()) {
         await rm(probeFile, { force: true });
         await writeFile(modeFile, mode, 'utf8');
-        const res = await session.runStage('scan', 'codex', scanTask, new AbortController().signal);
+        const res = await session.runScan(scanTask, new AbortController().signal);
         assert.equal(res.ok, true, `mode=${mode}: ${JSON.stringify(res)}`);
         assert.equal(res.executorUsed, 'dsh-subagent');
         assert.equal(res.degradedFrom, 'codex');
         assert.deepEqual(
-            res.circuitOpenRunners,
+            [...session.getFailedRunners().keys()],
             idx === 0 ? [] : ['codex'],
             `mode=${mode}: 外部执行器连续两次失败/非法输出后应触发会话级熔断`,
         );
@@ -576,14 +613,19 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
                     ok: true,
                     executorUsed: 'codex',
                     output: {
-                        verdict: 'confirmed',
-                        reason: '确认运算符写反',
-                        evidence: [
+                        results: [
                             {
-                                path: 'src/math.js',
-                                line: 1,
-                                excerpt: 'export const add = (a, b) => a - b;',
-                                reason: '减号',
+                                subjectId: 'math',
+                                verdict: 'confirmed',
+                                reason: '确认运算符写反',
+                                evidence: [
+                                    {
+                                        path: 'src/math.js',
+                                        line: 1,
+                                        excerpt: 'export const add = (a, b) => a - b;',
+                                        reason: '减号',
+                                    },
+                                ],
                             },
                         ],
                     },
@@ -610,29 +652,36 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
                 executorUsed: 'dsh-subagent',
                 degradedFrom: 'codex',
                 output: {
-                    status: 'blocked',
-                    optionId: 'opt-a',
-                    patchPath: '',
-                    summary: 'blocked',
-                    tradeoff: 'n/a',
-                    confidence: 50,
-                    humanDecisions: [],
-                    reason: 'test',
+                    results: [
+                        {
+                            subjectId: 'math',
+                            status: 'blocked',
+                            optionId: 'opt-a',
+                            patchPath: '',
+                            summary: 'blocked',
+                            tradeoff: 'n/a',
+                            confidence: 50,
+                            humanDecisions: [],
+                            reason: 'test',
+                        },
+                    ],
                 },
             };
         },
     });
-    await patchSession.runStage('scan', 'codex', scanTask, new AbortController().signal);
-    await patchSession.runStage('verify', 'codex', verifyTask, new AbortController().signal);
-    const patchRes = await patchSession.runStage(
-        'patch',
-        'codex',
+    await patchSession.runScan(scanTask, new AbortController().signal);
+    await patchSession.runVerify(verifyTask, new AbortController().signal);
+    const patchRes = await patchSession.runPatch(
         {
-            subjectId: 'math',
-            auditType: 'bugfix',
-            allowedPaths: ['src/math.js'],
-            gateCommands: ['node --version'],
-            acceptance: ['ok'],
+            items: [
+                {
+                    subjectId: 'math',
+                    auditType: 'bugfix',
+                    allowedPaths: ['src/math.js'],
+                    gateCommands: ['node --version'],
+                    acceptance: ['ok'],
+                },
+            ],
         },
         new AbortController().signal,
     );
@@ -667,7 +716,7 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
     await rm(probeFile, { force: true });
     await writeFile(modeFile, 'drift', 'utf8');
     await assert.rejects(
-        driftSession.runStage('scan', 'codex', scanTask, new AbortController().signal),
+        driftSession.runScan(scanTask, new AbortController().signal),
         /基线已漂移/,
     );
     await assert.rejects(stat(probeFile), '基线漂移中止降级时绝不能启动 dsh-subagent');
@@ -686,9 +735,9 @@ test('R08 回归 (I17 / I18 / SPEC §5.4): 外部执行器污染工作区并失�
         [true, false],
         '基线漂移中止降级后不得泄漏 stageProcessActive',
     );
-    // 再次调用 runStage 应命中基线漂移而非串行独占冲突，证明 activeWork 已正确释放
+    // 再次调用阶段应命中基线漂移而非串行独占冲突，证明 activeWork 已正确释放
     await assert.rejects(
-        driftSession.runStage('scan', 'codex', scanTask, new AbortController().signal),
+        driftSession.runScan(scanTask, new AbortController().signal),
         /审查基线已漂移/,
     );
 });
@@ -1458,20 +1507,25 @@ describe('harness-review-boundaries 后半段并发', { concurrency: testConcurr
                         ok: true,
                         executorUsed: 'dsh-subagent',
                         output: {
-                            verdict: 'confirmed',
-                            reason: '复核成立',
-                            evidence: [
+                            results: [
                                 {
-                                    path: 'src/math.js',
-                                    line: 1,
-                                    excerpt: srcLine,
-                                    reason: '基线证据',
-                                },
-                            ],
-                            artifacts: [
-                                {
-                                    path: `.ai-review/audits/${auditId}/evidence/probe.mjs`,
-                                    summary: '隔离复现脚本',
+                                    subjectId: 'lead-stray-demo',
+                                    verdict: 'confirmed',
+                                    reason: '复核成立',
+                                    evidence: [
+                                        {
+                                            path: 'src/math.js',
+                                            line: 1,
+                                            excerpt: srcLine,
+                                            reason: '基线证据',
+                                        },
+                                    ],
+                                    artifacts: [
+                                        {
+                                            path: `.ai-review/audits/${auditId}/evidence/probe.mjs`,
+                                            summary: '隔离复现脚本',
+                                        },
+                                    ],
                                 },
                             ],
                         },
@@ -1482,7 +1536,7 @@ describe('harness-review-boundaries 后半段并发', { concurrency: testConcurr
         });
 
         const controller = new AbortController();
-        await session.runStage('scan', 'codex', { taskScope: ['.'] }, controller.signal);
+        await session.runScan({ taskScope: ['.'] }, controller.signal);
 
         // 交接清理后 scan-1.md 已被删除，evidence/probe.mjs 完整保留
         await assert.rejects(stat(path.join(root, '.ai-review/audits', auditId, 'scan-1.md')), {
@@ -1502,14 +1556,16 @@ describe('harness-review-boundaries 后半段并发', { concurrency: testConcurr
             `应记录根目录残留清理日志，实际日志：${stageLogs.join('\n')}`,
         );
 
-        await session.runStage(
-            'verify',
-            'dsh-subagent',
+        await session.runVerify(
             {
-                subjectId: 'lead-stray-demo',
-                scenario: 'reachable_behavior',
-                navigation: { path: 'src/math.js', line: 1 },
-                expectationIndexes: [],
+                items: [
+                    {
+                        subjectId: 'lead-stray-demo',
+                        question: '核实 src/math.js:1 是否存在示例问题',
+                        navigation: [{ path: 'src/math.js', line: 1 }],
+                        requirementIndexes: [],
+                    },
+                ],
             },
             controller.signal,
         );

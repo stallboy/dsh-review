@@ -13,12 +13,9 @@ test('总调度与阶段提示词保留作为数据输入的模板语法且展�
         scope: 'src',
         vcsType: 'git',
         trigger: 'manual',
-        auditMode: 'economy',
         deadlineAt: '2026-11-11T13:00:00Z',
         reportPath: '.ai-review/audits/20261111-120000-src/audit.md',
         executionMode: 'session',
-        availableRunners: ['codex', 'dsh-subagent'],
-        stageFallbackPolicy: 'on_failure',
         ownerRouting: { defaultOwner: 'tester' },
         history: { openIssues: [] },
         focus: [note],
@@ -26,9 +23,13 @@ test('总调度与阶段提示词保留作为数据输入的模板语法且展�
     });
     assert.ok(orchestrator.includes(JSON.stringify(note)));
     assert.match(orchestrator, /"trigger": "manual"/);
-    assert.match(orchestrator, /schema_version: 1/);
-    assert.match(orchestrator, /dsh-subagent/);
+    assert.match(orchestrator, /auditHistoryReview/);
+    assert.match(orchestrator, /auditScan/);
+    assert.match(orchestrator, /auditVerify/);
+    assert.match(orchestrator, /auditPatch/);
+    assert.match(orchestrator, /publishAuditArtifacts/);
     assert.doesNotMatch(orchestrator, /allowedGateCommands/);
+    assert.doesNotMatch(orchestrator, /availableRunners/);
 
     const scheduledOrchestrator = await renderAuditTemplate('orchestrator', {
         auditId: '20261111-120000-src',
@@ -36,12 +37,9 @@ test('总调度与阶段提示词保留作为数据输入的模板语法且展�
         scope: 'src',
         vcsType: 'git',
         trigger: 'scheduled',
-        auditMode: 'deep',
         deadlineAt: '2026-11-11T13:00:00Z',
         reportPath: '.ai-review/audits/20261111-120000-src/audit.md',
         executionMode: 'headless',
-        availableRunners: ['codex', 'dsh-subagent'],
-        stageFallbackPolicy: 'on_failure',
         ownerRouting: { defaultOwner: 'tester' },
         history: {
             counts: {
@@ -60,8 +58,7 @@ test('总调度与阶段提示词保留作为数据输入的模板语法且展�
         extraRequirements: [],
     });
     assert.match(scheduledOrchestrator, /"trigger": "scheduled"/);
-    assert.match(scheduledOrchestrator, /先于全仓 `scan`/);
-    assert.match(scheduledOrchestrator, /严禁主动复查已程序修复关闭的/);
+    assert.match(scheduledOrchestrator, /auditHistoryReview/);
 
     const patchPrompt = await renderAuditTemplate('patch', {
         auditId: '20261111-120000-src',
@@ -69,19 +66,21 @@ test('总调度与阶段提示词保留作为数据输入的模板语法且展�
         scope: 'src',
         vcsType: 'git',
         taskId: 'patch-1',
-        subjectId: 'local-fix',
-        confirmedFact: '加法运算符错误',
-        evidence: [{ path: 'src/math.js', line: 1, excerpt: 'a - b', reason: '符号错' }],
-        auditType: 'bugfix',
-        allowedPaths: ['src/math.js'],
-        acceptance: ['add(1, 2) === 3'],
-        gateCommands: ['node --version'],
+        artifactDir: '/tmp/stage-patch-1',
+        artifactRelDir: '.ai-review/audits/20261111-120000-src/stage-patch-1',
         ownerRouting: { defaultOwner: 'tester' },
-        candidate: {
-            optionId: 'opt-a',
-            artifactDir: '.ai-review/audits/20261111-120000-src/stage-artifacts/patch-1',
-        },
-        existingIssue: { id: '2026-11/local-fix', note },
+        items: [
+            {
+                subjectId: 'local-fix',
+                confirmedFact: '加法运算符错误',
+                evidence: [{ path: 'src/math.js', line: 1, excerpt: 'a - b', reason: '符号错' }],
+                auditType: 'bugfix',
+                allowedPaths: ['src/math.js'],
+                acceptance: ['add(1, 2) === 3'],
+                gateCommands: ['node --version'],
+                existingIssue: { id: '2026-11/local-fix', note },
+            },
+        ],
     });
     assert.ok(patchPrompt.includes(JSON.stringify(note)));
     assert.doesNotMatch(patchPrompt, /专用副本/);

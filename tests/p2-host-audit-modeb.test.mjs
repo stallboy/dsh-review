@@ -358,15 +358,15 @@ test('P2-03a / I18：cleanupAfterSubStage 正常路径与异常路径失败均�
         },
     });
     await assert.rejects(
-        () => session1.runStage('scan', 'dsh-subagent', {}, new AbortController().signal),
+        () => session1.runScan({}, new AbortController().signal),
         /子阶段交接还原失败.*src\/dirty-leftover\.js/,
     );
     assert.ok(session1.getDirtyWorkspaceReason(), '必须记录粘滞脏态原因');
     assert.equal(execCalls1, 1);
 
-    // 后续 runStage 与 publish 均必须直接被粘滞脏态阻断
+    // 后续阶段调用与 publish 均必须直接被粘滞脏态阻断
     await assert.rejects(
-        () => session1.runStage('scan', 'dsh-subagent', {}, new AbortController().signal),
+        () => session1.runScan({}, new AbortController().signal),
         /粘滞|脏态|阻断/,
     );
     assert.equal(execCalls1, 1, '被粘滞脏态阻断后不得再次调用子阶段执行器');
@@ -398,12 +398,12 @@ test('P2-03a / I18：cleanupAfterSubStage 正常路径与异常路径失败均�
         },
     });
     await assert.rejects(
-        () => session2.runStage('scan', 'dsh-subagent', {}, new AbortController().signal),
+        () => session2.runScan({}, new AbortController().signal),
         /simulated revert EPERM.*stage runner crashed/,
     );
     assert.ok(session2.getDirtyWorkspaceReason(), 'catch 分支还原失败必须置粘滞脏态');
     await assert.rejects(
-        () => session2.runStage('scan', 'dsh-subagent', {}, new AbortController().signal),
+        () => session2.runScan({}, new AbortController().signal),
         /脏态|阻断/,
     );
     await assert.rejects(
@@ -468,14 +468,19 @@ test('P2-03b / I18：patch 阶段抛普通异常时清理 stage-<taskId>，遇 A
                         ok: true,
                         executorUsed: 'dsh-subagent',
                         output: {
-                            verdict: 'confirmed',
-                            reason: '减号写错',
-                            evidence: [
+                            results: [
                                 {
-                                    path: 'src/math.js',
-                                    line: 1,
-                                    excerpt: 'export const add = (a, b) => a - b;',
-                                    reason: '加法误写为减法',
+                                    subjectId: 'lead-math',
+                                    verdict: 'confirmed',
+                                    reason: '减号写错',
+                                    evidence: [
+                                        {
+                                            path: 'src/math.js',
+                                            line: 1,
+                                            excerpt: 'export const add = (a, b) => a - b;',
+                                            reason: '加法误写为减法',
+                                        },
+                                    ],
                                 },
                             ],
                         },
@@ -484,11 +489,9 @@ test('P2-03b / I18：patch 阶段抛普通异常时清理 stage-<taskId>，遇 A
                 return patchExecutor(req, stageIdx);
             },
         });
-        await session.runStage('scan', 'dsh-subagent', {}, new AbortController().signal);
-        await session.runStage(
-            'verify',
-            'dsh-subagent',
-            { subjectId: 'lead-math', scenario: '检查 add' },
+        await session.runScan({}, new AbortController().signal);
+        await session.runVerify(
+            { items: [{ subjectId: 'lead-math', question: '检查 add 是否实现正确' }] },
             new AbortController().signal,
         );
         return session;
@@ -510,14 +513,19 @@ test('P2-03b / I18：patch 阶段抛普通异常时清理 stage-<taskId>，遇 A
                 ok: true,
                 executorUsed: 'dsh-subagent',
                 output: {
-                    status: 'ready',
-                    optionId: 'opt-clean',
-                    patchPath: pPath,
-                    summary: '修复加法',
-                    tradeoff: '无副作用',
-                    confidence: 90,
-                    humanDecisions: [],
-                    reason: 'ok',
+                    results: [
+                        {
+                            subjectId: 'lead-math',
+                            status: 'ready',
+                            optionId: 'opt-clean',
+                            patchPath: pPath,
+                            summary: '修复加法',
+                            tradeoff: '无副作用',
+                            confidence: 90,
+                            humanDecisions: [],
+                            reason: 'ok',
+                        },
+                    ],
                 },
             };
         },
@@ -525,13 +533,15 @@ test('P2-03b / I18：patch 阶段抛普通异常时清理 stage-<taskId>，遇 A
     );
     await assert.rejects(
         () =>
-            s1.runStage(
-                'patch',
-                'dsh-subagent',
+            s1.runPatch(
                 {
-                    subjectId: 'lead-math',
-                    allowedPaths: ['src/math.js'],
-                    gateCommands: ['node --version'],
+                    items: [
+                        {
+                            subjectId: 'lead-math',
+                            allowedPaths: ['src/math.js'],
+                            gateCommands: ['node --version'],
+                        },
+                    ],
                 },
                 new AbortController().signal,
             ),
@@ -549,13 +559,15 @@ test('P2-03b / I18：patch 阶段抛普通异常时清理 stage-<taskId>，遇 A
     });
     await assert.rejects(
         () =>
-            s2.runStage(
-                'patch',
-                'dsh-subagent',
+            s2.runPatch(
                 {
-                    subjectId: 'lead-math',
-                    allowedPaths: ['src/math.js'],
-                    gateCommands: ['node --version'],
+                    items: [
+                        {
+                            subjectId: 'lead-math',
+                            allowedPaths: ['src/math.js'],
+                            gateCommands: ['node --version'],
+                        },
+                    ],
                 },
                 new AbortController().signal,
             ),

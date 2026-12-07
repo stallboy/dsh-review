@@ -23,7 +23,6 @@ import {
 } from '../audit/auditor.js';
 import { executeAutoFixStage } from '../audit/auto-fix.js';
 import { AUDIT_TIMEOUT_MS, type AuditLeaseRecord } from '../audit/lifecycle.js';
-import type { AuditStage } from '../audit/prompts.js';
 import { readSvnAuditUrl } from '../store/stage-artifacts.js';
 import type { AuditExecutor } from '../audit/stage-runner.js';
 import { AuditStageSession } from '../audit/stage-session.js';
@@ -54,23 +53,72 @@ import {
     type Runtime,
 } from './context.js';
 
-export function runAuditStageForSession(
-    host: ApiHost,
-    sessionId: string,
-    stage: AuditStage,
-    runner: AuditExecutor,
-    task: unknown,
-    signal: AbortSignal,
-): Promise<unknown> {
+function requireActiveStageSession(host: ApiHost, sessionId: string, actionLabel: string) {
     const bound = host.auditCoordinator.getStageSession(sessionId);
     if (!bound) throw new Error('审查会话未绑定活跃阶段租约');
     if (!bound.ephemeral) {
         const lease = host.leaseLookup(bound.auditId);
         if (lease?.state !== 'active' || lease.sessionId !== sessionId) {
-            throw new Error('审查租约已失效，禁止继续执行阶段任务');
+            throw new Error(`审查租约已失效，禁止${actionLabel}`);
         }
     }
-    return bound.session.runStage(stage, runner, task, signal);
+    return bound.session;
+}
+
+export function runAuditHistoryReviewForSession(
+    host: ApiHost,
+    sessionId: string,
+    task: unknown,
+    signal: AbortSignal,
+    explicitRunner?: AuditExecutor,
+): Promise<unknown> {
+    return requireActiveStageSession(host, sessionId, '执行历史清理阶段').runHistoryReview(
+        task,
+        signal,
+        explicitRunner,
+    );
+}
+
+export function runAuditScanForSession(
+    host: ApiHost,
+    sessionId: string,
+    task: unknown,
+    signal: AbortSignal,
+    explicitRunner?: AuditExecutor,
+): Promise<unknown> {
+    return requireActiveStageSession(host, sessionId, '执行初审扫描阶段').runScan(
+        task,
+        signal,
+        explicitRunner,
+    );
+}
+
+export function runAuditVerifyForSession(
+    host: ApiHost,
+    sessionId: string,
+    task: unknown,
+    signal: AbortSignal,
+    explicitRunner?: AuditExecutor,
+): Promise<unknown> {
+    return requireActiveStageSession(host, sessionId, '执行独立复核阶段').runVerify(
+        task,
+        signal,
+        explicitRunner,
+    );
+}
+
+export function runAuditPatchForSession(
+    host: ApiHost,
+    sessionId: string,
+    task: unknown,
+    signal: AbortSignal,
+    explicitRunner?: AuditExecutor,
+): Promise<unknown> {
+    return requireActiveStageSession(host, sessionId, '执行补丁方案阶段').runPatch(
+        task,
+        signal,
+        explicitRunner,
+    );
 }
 
 export function publishAuditStagesForSession(
@@ -79,15 +127,7 @@ export function publishAuditStagesForSession(
     publication: unknown,
     signal: AbortSignal,
 ): Promise<unknown> {
-    const bound = host.auditCoordinator.getStageSession(sessionId);
-    if (!bound) throw new Error('审查会话未绑定活跃阶段租约');
-    if (!bound.ephemeral) {
-        const lease = host.leaseLookup(bound.auditId);
-        if (lease?.state !== 'active' || lease.sessionId !== sessionId) {
-            throw new Error('审查租约已失效，禁止发布审查产物');
-        }
-    }
-    return bound.session.publish(publication, signal);
+    return requireActiveStageSession(host, sessionId, '发布审查产物').publish(publication, signal);
 }
 
 export function queryAuditHistoryForSession(
@@ -447,6 +487,7 @@ export function createStageSessionForLease(params: {
     note: string;
     now: Date;
     source?: SharedCandidateSource;
+    isHeadlessChannel?: boolean;
     onLog?: (line: string) => void;
     onDebugLog?: (line: string) => void;
     onCommandStage?: (
@@ -455,7 +496,18 @@ export function createStageSessionForLease(params: {
         detail?: string,
     ) => void;
 }): AuditStageSession {
-    const { host, runtime, lease, note, now, source, onLog, onDebugLog, onCommandStage } = params;
+    const {
+        host,
+        runtime,
+        lease,
+        note,
+        now,
+        source,
+        isHeadlessChannel,
+        onLog,
+        onDebugLog,
+        onCommandStage,
+    } = params;
     const settings = host.currentSettings();
     const auditId = lease.auditId;
     return new AuditStageSession({
@@ -481,6 +533,7 @@ export function createStageSessionForLease(params: {
             ? { hasHostSubagent: host.deps.hasAuditHostSubagent }
             : {}),
         stateFilePath: auditStateFilePath(host, auditId),
+        ...(isHeadlessChannel ? { isHeadlessChannel: true } : {}),
         ...(onLog ? { onLog } : {}),
         ...(onDebugLog ? { onDebugLog } : {}),
         ...(onCommandStage ? { onCommandStage } : {}),
@@ -646,6 +699,7 @@ async function openManualStageChannel(params: {
             lease,
             note,
             now,
+            isHeadlessChannel: true,
             ...(source ? { source } : {}),
         });
         const orchestratorPrompt = await stageSession.buildOrchestratorPrompt('manual');

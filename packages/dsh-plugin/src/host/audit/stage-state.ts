@@ -1,7 +1,8 @@
 /**
- * 分阶段审查状态机 Schema、输入白名单校验与完整持久态容器（AC-RUNNER-01 / I18）：
- * - 补全持久化 `attemptedExternalVerifications`、`runnerFailureCounts`、`dirtyWorkspaceReason`、`stopUnknownReason`、`published`；
- * - 落盘失败输出显式日志告警，不再静默吞错。
+ * 五阶段审查状态机 Schema、输入白名单校验与完整持久态容器（AC-RUNNER-01 / AC-HARNESS-READ / I17 / I18）：
+ * - 记录单线索 `LeadRecord.scanExecutor`（替代全局集合，精准判定跨模型独立性）；
+ * - 持久化阶段 0 历史清理状态、配额截断项与降级信息，支撑重启收缩发布；
+ * - 提供 Just-in-Time `buildActionHint()`，消除总调度提示词里的死线分钟常数背诵。
  */
 
 import { readFile, rm } from 'node:fs/promises';
@@ -24,9 +25,10 @@ import { atomicWriteJson } from '../runtime/settings.js';
 import type { AuditTrigger } from '../store/audit-archive.js';
 import type { ReviewStore } from '../store/index.js';
 import type { SharedCandidateSource } from '../store/shared-facts.js';
-import type { VcsAdapter } from '../vcs/index.js';
-import type { AuditStage } from './prompts.js';
 import { validSourcePath, type StageSeal } from '../store/stage-artifacts.js';
+import type { VcsAdapter } from '../vcs/index.js';
+import { AUDIT_TIMEOUT_MS } from './lifecycle.js';
+import type { AuditStage } from './prompts.js';
 import type { AuditExecutor, ExecuteAuditStage, StageRunRequest } from './stage-runner.js';
 
 export interface LeadRecord {
@@ -38,6 +40,8 @@ export interface LeadRecord {
     expected: string;
     impact: string;
     priorityHint?: ReviewPriority;
+    /** 产出该线索的初审执行器（AC-RUNNER-01 / I17：按单线索精确判定独立性）。 */
+    scanExecutor?: AuditExecutor;
 }
 
 export interface VerifiedArtifact {
@@ -52,6 +56,7 @@ export interface VerifiedLead {
     evidence: IssueEvidence[];
     artifacts?: VerifiedArtifact[];
     executor: AuditExecutor;
+    independenceDegraded?: boolean;
 }
 
 export interface VerifiedExternalReview {
@@ -76,6 +81,15 @@ export interface AuditStageClock {
     shouldWrapUp: boolean;
 }
 
+export type BatchStopReason =
+    | 'wrap_up'
+    | 'patch_cutoff'
+    | 'deadline'
+    | 'slice_budget'
+    | 'history_quota'
+    | 'all_runners_unavailable'
+    | 'aborted';
+
 export interface PersistedAuditStageState {
     version: 1;
     auditId: string;
@@ -83,6 +97,8 @@ export interface PersistedAuditStageState {
     savedAt: string;
     scanCount: number;
     historyQueryCount: number;
+    historyReviewCompleted?: boolean;
+    historyReviewTruncated?: boolean;
     stageFailures: number;
     taskSeq: number;
     leads: LeadRecord[];
@@ -105,12 +121,16 @@ export interface PersistedAuditStageState {
 }
 
 export const STAGE_MAX_TIMEOUT_MS: Readonly<Record<AuditStage, number>> = {
+    history_review: 16 * 60_000,
     scan: 40 * 60_000,
     verify: 16 * 60_000,
     patch: 20 * 60_000,
 };
 
-export const ECONOMY_BATCH_STAGE_TIMEOUT_MS: Readonly<Record<'verify' | 'patch', number>> = {
+export const ECONOMY_BATCH_STAGE_TIMEOUT_MS: Readonly<
+    Record<'history_review' | 'verify' | 'patch', number>
+> = {
+    history_review: 30 * 60_000,
     verify: 30 * 60_000,
     patch: 40 * 60_000,
 };
@@ -127,6 +147,9 @@ export const PATCH_BATCH_LIMIT: Readonly<Record<AuditMode, number>> = {
 
 export const WRAP_UP_THRESHOLD_MS = 25 * 60_000;
 export const PATCH_CUTOFF_MS = 8 * 60_000;
+export const VERIFY_QUESTION_MAX_CHARS = 240;
+export const HISTORY_REVIEW_BUDGET_RATIO = 0.3;
+export const HEADLESS_SLICE_SOFT_LIMIT_MS = 5 * 60_000;
 
 export interface AuditStageObservation {
     stage: AuditStage;
@@ -155,6 +178,14 @@ export interface AuditStageSessionOptions {
     stateFilePath?: string;
     dshCommand?: string;
     executor?: ExecuteAuditStage;
+    /** 仅对 `ephemeral` 节点自检会话开放显式指定目标执行器探针能力（AC-SELF-TEST-01）。 */
+    allowExplicitRunner?: boolean;
+    /** 标记当前会话经由 Headless / Manual HTTP 回环通道调用，启用单次调用软时间片上限。 */
+    isHeadlessChannel?: boolean;
+    /** 可选覆盖 Headless 软时间片阈值（毫秒，便于测试与调优）。 */
+    headlessSliceSoftLimitMs?: number;
+    /** 可选覆盖阶段 0 历史核验总时间配额（毫秒，默认 30% 总预算）。 */
+    historyReviewBudgetMs?: number;
     onLog?: (line: string) => void;
     onDebugLog?: (line: string) => void;
     onCommandStage?: (
@@ -223,27 +254,18 @@ export const ARTIFACT_LIST_SCHEMA = {
     },
 };
 
-export const VERIFY_SCHEMA = {
-    type: 'object',
-    properties: {
-        verdict: { type: 'string', enum: ['confirmed', 'refuted', 'insufficient_evidence'] },
-        reason: { type: 'string' },
-        evidence: {
-            type: 'array',
-            items: {
-                type: 'object',
-                properties: {
-                    path: { type: 'string' },
-                    line: { type: 'integer' },
-                    excerpt: { type: 'string' },
-                    reason: { type: 'string' },
-                },
-                required: ['path', 'line', 'excerpt', 'reason'],
-            },
+export const EVIDENCE_LIST_SCHEMA = {
+    type: 'array',
+    items: {
+        type: 'object',
+        properties: {
+            path: { type: 'string' },
+            line: { type: 'integer' },
+            excerpt: { type: 'string' },
+            reason: { type: 'string' },
         },
-        artifacts: ARTIFACT_LIST_SCHEMA,
+        required: ['path', 'line', 'excerpt', 'reason'],
     },
-    required: ['verdict', 'reason', 'evidence'],
 };
 
 export const VERIFY_BATCH_SCHEMA = {
@@ -260,7 +282,7 @@ export const VERIFY_BATCH_SCHEMA = {
                         enum: ['confirmed', 'refuted', 'insufficient_evidence'],
                     },
                     reason: { type: 'string' },
-                    evidence: VERIFY_SCHEMA.properties.evidence,
+                    evidence: EVIDENCE_LIST_SCHEMA,
                     artifacts: ARTIFACT_LIST_SCHEMA,
                 },
                 required: ['subjectId', 'verdict', 'reason', 'evidence'],
@@ -270,23 +292,34 @@ export const VERIFY_BATCH_SCHEMA = {
     required: ['results'],
 };
 
-export const VERIFY_EXTERNAL_SCHEMA = {
+export const HISTORY_REVIEW_SCHEMA = {
     type: 'object',
     properties: {
-        verdict: {
-            type: 'string',
-            enum: ['confirmed', 'resolved', 'refuted', 'insufficient_evidence'],
+        results: {
+            type: 'array',
+            items: {
+                type: 'object',
+                properties: {
+                    findingId: { type: 'string' },
+                    verdict: {
+                        type: 'string',
+                        enum: ['confirmed', 'resolved', 'refuted', 'insufficient_evidence'],
+                    },
+                    reason: { type: 'string' },
+                    evidence: EVIDENCE_LIST_SCHEMA,
+                    artifacts: ARTIFACT_LIST_SCHEMA,
+                },
+                required: ['findingId', 'verdict', 'reason', 'evidence'],
+            },
         },
-        reason: { type: 'string' },
-        evidence: VERIFY_SCHEMA.properties.evidence,
-        artifacts: ARTIFACT_LIST_SCHEMA,
     },
-    required: ['verdict', 'reason', 'evidence'],
+    required: ['results'],
 };
 
-export const PATCH_SCHEMA = {
+export const PATCH_ITEM_SCHEMA = {
     type: 'object',
     properties: {
+        subjectId: { type: 'string' },
         status: { type: 'string', enum: ['ready', 'blocked'] },
         optionId: { type: 'string' },
         title: { type: 'string' },
@@ -309,6 +342,7 @@ export const PATCH_SCHEMA = {
         reason: { type: 'string' },
     },
     required: [
+        'subjectId',
         'status',
         'optionId',
         'patchPath',
@@ -325,33 +359,21 @@ export const PATCH_BATCH_SCHEMA = {
     properties: {
         results: {
             type: 'array',
-            items: {
-                type: 'object',
-                properties: {
-                    subjectId: { type: 'string' },
-                    ...PATCH_SCHEMA.properties,
-                },
-                required: ['subjectId', ...PATCH_SCHEMA.required],
-            },
+            items: PATCH_ITEM_SCHEMA,
         },
     },
     required: ['results'],
 };
 
-export const ALLOWED_VERIFY_TASK_KEYS = new Set([
+export const ALLOWED_VERIFY_ITEM_KEYS = new Set([
     'subjectId',
-    'scenario',
+    'question',
     'navigation',
-    'expectationIndexes',
-    'items',
+    'requirementIndexes',
+    'isolate',
 ]);
-export const ALLOWED_VERIFY_BATCH_ITEM_KEYS = new Set([
-    'subjectId',
-    'scenario',
-    'navigation',
-    'expectationIndexes',
-]);
-const ALLOWED_NAVIGATION_KEYS = new Set(['path', 'line', 'symbol']);
+
+export const ALLOWED_NAVIGATION_KEYS = new Set(['path', 'line', 'symbol']);
 
 export function asObj(value: unknown, field: string): Record<string, unknown> {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -367,10 +389,10 @@ export function asStrArray(value: unknown, field: string): string[] {
     return (value as string[]).map((s) => s.trim()).filter(Boolean);
 }
 
-export function parseExpectationIndexes(
+export function parseRequirementIndexes(
     raw: unknown,
     maxLen: number,
-    field = 'verify.expectationIndexes',
+    field = 'requirementIndexes',
 ): number[] {
     if (raw === undefined) return [];
     if (!Array.isArray(raw)) {
@@ -391,10 +413,13 @@ export function parseExpectationIndexes(
     return result;
 }
 
-export function validateNavigationItem(
-    raw: unknown,
-    field: string,
-): { path: string; line?: number; symbol?: string } {
+export interface NavigationPointer {
+    path: string;
+    line?: number;
+    symbol?: string;
+}
+
+export function validateNavigationItem(raw: unknown, field: string): NavigationPointer {
     const obj = asObj(raw, field);
     const extraKeys = Object.keys(obj).filter((k) => !ALLOWED_NAVIGATION_KEYS.has(k));
     if (extraKeys.length > 0) {
@@ -431,17 +456,40 @@ export function validateNavigationItem(
 export function validateVerifyNavigation(
     raw: unknown,
     fallback: { path: string; line: number },
-): unknown {
-    if (raw === undefined) return fallback;
+): NavigationPointer[] {
+    if (raw === undefined) return [fallback];
     if (Array.isArray(raw)) {
         if (raw.length === 0 || raw.length > 12) {
-            throw new Error('verify.navigation 数组长度必须在 1–12 之间');
+            throw new Error('navigation 数组长度必须在 1–12 之间');
         }
-        return raw.map((item, idx) =>
-            validateNavigationItem(item, `verify.navigation[${String(idx)}]`),
-        );
+        return raw.map((item, idx) => validateNavigationItem(item, `navigation[${String(idx)}]`));
     }
-    return validateNavigationItem(raw, 'verify.navigation');
+    return [validateNavigationItem(raw, 'navigation')];
+}
+
+export function buildActionHint(
+    clock: AuditStageClock,
+    stopReason?: BatchStopReason,
+    skippedCount = 0,
+): string | undefined {
+    if (stopReason === 'slice_budget' && skippedCount > 0) {
+        return `本轮单次调用时间片已满，已完成前序子批；剩余 ${String(skippedCount)} 项（见 skippedIds）请立即继续发起下一轮调用。`;
+    }
+    if (stopReason === 'history_quota' && skippedCount > 0) {
+        return `阶段 0 历史核验达到时间配额上限，剩余 ${String(skippedCount)} 项已自动记为 unverified，请直接进入 auditScan 全仓初审。`;
+    }
+    if (stopReason === 'all_runners_unavailable') {
+        return '全部可用执行器已熔断或不可用，请基于已完成成果直接调用 publishAuditArtifacts 收口发布并在 coverage 如实说明。';
+    }
+    if (
+        stopReason === 'patch_cutoff' ||
+        stopReason === 'deadline' ||
+        stopReason === 'wrap_up' ||
+        clock.shouldWrapUp
+    ) {
+        return `距离截止仅剩 ${String(clock.remainingMinutes)} 分钟，已进入收尾窗口：请停止新增扩展，立即整理已确认发现调用 publishAuditArtifacts 交付。`;
+    }
+    return undefined;
 }
 
 export class AuditStageState {
@@ -455,6 +503,8 @@ export class AuditStageState {
     readonly scanExecutors = new Set<AuditExecutor>();
     scanCount = 0;
     historyQueryCount = 0;
+    historyReviewCompleted = false;
+    historyReviewTruncated = false;
     stageFailures = 0;
     taskSeq = 0;
     published = false;
@@ -470,6 +520,17 @@ export class AuditStageState {
         return normalizeAuditMode(this.options.auditMode);
     }
 
+    get historyReviewBudgetMs(): number {
+        return (
+            this.options.historyReviewBudgetMs ??
+            Math.round(AUDIT_TIMEOUT_MS * HISTORY_REVIEW_BUDGET_RATIO)
+        );
+    }
+
+    get headlessSliceSoftLimitMs(): number {
+        return this.options.headlessSliceSoftLimitMs ?? HEADLESS_SLICE_SOFT_LIMIT_MS;
+    }
+
     buildClock(): AuditStageClock {
         const nowMs = Date.now();
         const deadlineMs = Date.parse(this.options.deadlineAt);
@@ -480,6 +541,23 @@ export class AuditStageState {
             remainingMinutes: Math.round((remainingMs / 60_000) * 10) / 10,
             shouldWrapUp: remainingMs <= WRAP_UP_THRESHOLD_MS,
         };
+    }
+
+    /** 判定本轮已确认发现是否全部落入单执行器自审自核（AC-RUNNER-01 / I17）。 */
+    isAllConfirmedIndependenceDegraded(subjectIds?: readonly string[]): boolean {
+        const targets = subjectIds
+            ? subjectIds
+                  .map((id) => this.verified.get(id))
+                  .filter((v): v is VerifiedLead => v?.verdict === 'confirmed')
+            : [...this.verified.values()].filter((v) => v.verdict === 'confirmed');
+        const fromLeads = targets.filter((v) => this.leads.has(v.subjectId));
+        if (fromLeads.length === 0) return false;
+        return fromLeads.every((v) => {
+            if (typeof v.independenceDegraded === 'boolean') return v.independenceDegraded;
+            const leadExec = this.leads.get(v.subjectId)?.scanExecutor;
+            if (leadExec) return leadExec === v.executor;
+            return this.scanExecutors.size > 0 && this.scanExecutors.has(v.executor);
+        });
     }
 
     emitLog(message: string, meta?: Record<string, unknown>): void {
@@ -571,6 +649,8 @@ export class AuditStageState {
             auditMode: this.auditMode,
             scanCount: this.scanCount,
             historyQueryCount: this.historyQueryCount,
+            historyReviewCompleted: this.historyReviewCompleted,
+            historyReviewTruncated: this.historyReviewTruncated,
             stageFailures: this.stageFailures,
             taskSeq: this.taskSeq,
             leads: [...this.leads.values()],
@@ -607,6 +687,8 @@ export class AuditStageState {
         }
         this.scanCount = saved.scanCount;
         this.historyQueryCount = saved.historyQueryCount;
+        this.historyReviewCompleted = Boolean(saved.historyReviewCompleted);
+        this.historyReviewTruncated = Boolean(saved.historyReviewTruncated);
         this.stageFailures = saved.stageFailures;
         this.taskSeq = saved.taskSeq;
         this.published = Boolean(saved.published);

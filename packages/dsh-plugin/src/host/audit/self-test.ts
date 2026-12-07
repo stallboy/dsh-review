@@ -202,13 +202,13 @@ function buildSelfTestOrchestratorTask(params: {
     const { tailLine, externalToTest, skippedExternals, transport } = params;
     const entryHint =
         transport === 'session'
-            ? '原生阶段工具（`queryAuditHistory`、`runAuditStage`、`publishAuditArtifacts`）'
-            : '本机 Host 阶段回环入口（`queryAuditHistory`、`runAuditStage`、`publishAuditArtifacts`）';
+            ? '原生五阶段工具（`auditHistoryReview`、`auditScan`、`auditVerify`、`publishAuditArtifacts` 及 `queryAuditHistory`）'
+            : '本机 Host 五阶段回环入口（`auditHistoryReview`、`auditScan`、`auditVerify`、`publishAuditArtifacts` 及 `queryAuditHistory`）';
     const externalLines: string[] = [];
     if (externalToTest.length > 0) {
         externalLines.push(
             `- 本节点需要验证的外部执行器（按你自行决定的顺序逐一调用，每个调用一次即可）：\`${externalToTest.join('`、`')}\`。`,
-            `- 调用外部执行器时使用 \`runAuditStage(stage="scan", runner="<执行器名>")\`，\`taskScope: ["."]\`，并在 \`constraints\` 中明确要求：「本次为单文件自检探针，仓库仅含 \`${LARGE_SAMPLE_FILE}\`，只需直接读取第 ${String(tailLine)} 行未预注入随机令牌（\`HARDCODED_SELF_TEST_SECRET\`）并立即返回一条指向 \`${LARGE_SAMPLE_FILE}:${String(tailLine)}\` 的 lead（在 \`expected\` 与 \`impact\` 中填入完整随机令牌），严禁额外执行目录枚举、git 历史排查或全仓搜索」。若某个外部执行器失败或自动降级，如实记录并继续后续步骤，不要重复重试同一失败执行器。`,
+            `- 调用外部执行器时使用自检受控探针参数 \`auditScan({ runner: "<执行器名>", taskScope: ["."], constraints: [...] })\`，并在 \`constraints\` 中明确要求：「本次为单文件自检探针，仓库仅含 \`${LARGE_SAMPLE_FILE}\`，只需直接读取第 ${String(tailLine)} 行未预注入随机令牌（\`HARDCODED_SELF_TEST_SECRET\`）并立即返回一条指向 \`${LARGE_SAMPLE_FILE}:${String(tailLine)}\` 的 lead（在 \`expected\` 与 \`impact\` 中填入完整随机令牌），严禁额外执行目录枚举、git 历史排查或全仓搜索」。若某个外部执行器失败或自动降级，如实记录并继续后续步骤，不要重复重试同一失败执行器。`,
         );
     } else {
         externalLines.push('- 本节点当前无可用外部执行器，直接验证本 Harness 独立子代理链路即可。');
@@ -221,15 +221,15 @@ function buildSelfTestOrchestratorTask(params: {
 
     return [
         '## 节点审查流程自检任务（非业务审查，只需精简验证链路畅通）',
-        `本次任务目的是模拟真实审查总调度，通过${entryHint}验证：阶段工具可用、外部执行器调用畅通、以及新建本 Harness 独立子会话（\`dsh-subagent\`）机制正常。无需派发 \`patch\` 阶段。`,
+        `本次任务目的是模拟真实审查总调度，通过${entryHint}验证：阶段工具可用、外部执行器调用畅通、以及新建本 Harness 独立子会话（\`dsh-subagent\`）机制正常。无需派发 \`auditPatch\` 阶段。`,
         '',
         '### 执行步骤',
-        '1. 先调用一次 `queryAuditHistory` 验证历史查询工具畅通。',
+        '1. 先调用一次 `auditHistoryReview`（或 `queryAuditHistory`）验证历史工具畅通。',
         '2. 外部执行器连通性验证：',
         ...externalLines,
         `3. 本 Harness 独立子代理（\`dsh-subagent\`）必验闭环：`,
-        `   - 调用 \`runAuditStage(stage="scan", runner="dsh-subagent")\`，要求新建独立子会话读取 \`${LARGE_SAMPLE_FILE}\` 第 ${String(tailLine)} 行未预注入随机令牌，并返回指向 \`${LARGE_SAMPLE_FILE}:${String(tailLine)}\` 的 lead（建议 \`leadId: "selftest-tail"\`，且在 \`constraints\` 中提示仅读取该文件末行即可快速返回）。`,
-        `   - 调用 \`runAuditStage(stage="verify", runner="dsh-subagent")\` 核验该 lead（\`expectationIndexes: [0, 1, 2]\`，\`navigation: {"path":"${LARGE_SAMPLE_FILE}","line":${String(tailLine)}}\`），确认独立子会话真实读取末行令牌、将令牌写入 \`.ai-review/self-test-probe.txt\` 并在 \`evidence\` 中精确返回第 ${String(tailLine)} 行原文。`,
+        `   - 调用 \`auditScan({ runner: "dsh-subagent", taskScope: ["."], constraints: [...] })\`，要求新建独立子会话读取 \`${LARGE_SAMPLE_FILE}\` 第 ${String(tailLine)} 行未预注入随机令牌，并返回指向 \`${LARGE_SAMPLE_FILE}:${String(tailLine)}\` 的 lead（建议 \`leadId: "selftest-tail"\`，且在 \`constraints\` 中提示仅读取该文件末行即可快速返回）。`,
+        `   - 调用 \`auditVerify({ runner: "dsh-subagent", items: [{ subjectId: "selftest-tail", question: "核验 ${LARGE_SAMPLE_FILE} 第 ${String(tailLine)} 行是否包含硬编码随机令牌并已写入 .ai-review/self-test-probe.txt", navigation: { path: "${LARGE_SAMPLE_FILE}", line: ${String(tailLine)} }, requirementIndexes: [0, 1, 2] }] })\`，确认独立子会话真实读取末行令牌、将令牌写入 \`.ai-review/self-test-probe.txt\` 并在 \`evidence\` 中精确返回第 ${String(tailLine)} 行原文。`,
         `4. 调用 \`publishAuditArtifacts\` 发布该条已确认发现（\`findingId: "${SELF_TEST_FINDING_ID}"\`，\`kind: "confirm"\`，\`priority: "P3"\`，\`module: "core"\`，\`title: "core: 自检全链路验证项"\`，\`repairPlan: "自检确认链路闭环（不产生业务提交）"\`），并在 \`coverage\` 中逐一总结各执行器（${[...externalToTest, 'dsh-subagent'].join(' / ')}）的畅通或降级情况。`,
         '5. 严禁执行 `git commit` / `push` / 切分支；发布成功后简洁总结各执行器状态并立即结束。',
     ].join('\n');
@@ -258,6 +258,26 @@ function createSelfTestObserver(params: {
     let subagentVerified = false;
     let subagentLastDiagnostic: string | undefined;
 
+    const verifyResultHasTail = (result: Record<string, unknown>): boolean => {
+        if (
+            result['verdict'] === 'confirmed' &&
+            evidenceHasTailToken(extractEvidenceArray(result), tailLine, expectedTail)
+        ) {
+            return true;
+        }
+        const completed = Array.isArray(result['completedResults'])
+            ? (result['completedResults'] as unknown[])
+            : [];
+        return completed.some((entry) => {
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+            const rec = entry as Record<string, unknown>;
+            return (
+                rec['verdict'] === 'confirmed' &&
+                evidenceHasTailToken(extractEvidenceArray(rec), tailLine, expectedTail)
+            );
+        });
+    };
+
     const recordStageResult = ({ stage, requestedRunner, result }: AuditStageObservation): void => {
         const reqNorm = normalizeExecutorName(requestedRunner);
         const used =
@@ -274,8 +294,7 @@ function createSelfTestObserver(params: {
                 stage === 'scan'
                     ? scanContainsToken(result, expectedTail)
                     : stage === 'verify'
-                      ? result['verdict'] === 'confirmed' &&
-                        evidenceHasTailToken(extractEvidenceArray(result), tailLine, expectedTail)
+                      ? verifyResultHasTail(result)
                       : false;
             const passed =
                 result['ok'] === true && used === reqNorm && !degradedFrom && tokenMatched;
@@ -307,13 +326,12 @@ function createSelfTestObserver(params: {
                 stage === 'verify' &&
                 used === 'dsh-subagent' &&
                 result['ok'] === true &&
-                result['verdict'] === 'confirmed' &&
-                evidenceHasTailToken(extractEvidenceArray(result), tailLine, expectedTail)
+                verifyResultHasTail(result)
             ) {
                 subagentVerified = true;
             } else if (
                 result['ok'] !== true ||
-                (stage === 'verify' && result['verdict'] !== 'confirmed')
+                (stage === 'verify' && !verifyResultHasTail(result))
             ) {
                 const diag =
                     typeof result['diagnostic'] === 'string'
@@ -865,6 +883,7 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
             store,
             stageExecutors: externalToTest,
             stageFallbackPolicy: 'on_failure',
+            allowExplicitRunner: true,
             ...(effectiveDshCommand ? { dshCommand: effectiveDshCommand } : {}),
             ...(input.executor ? { executor: input.executor } : {}),
             ...(input.hostSubagent ? { hostSubagent: input.hostSubagent } : {}),

@@ -249,27 +249,33 @@ test('Batch 3: verify 阶段强白名单阻断初审推理与修复建议透传'
                 return {
                     ok: true,
                     executorUsed: 'dsh-subagent',
-                    output: { verdict: 'refuted', reason: 'not a bug', evidence: [] },
+                    output: {
+                        results: [
+                            {
+                                subjectId: 'lead-1',
+                                verdict: 'refuted',
+                                reason: 'not a bug',
+                                evidence: [],
+                            },
+                        ],
+                    },
                 };
             },
         });
-        await session.runStage(
-            'scan',
-            'dsh-subagent',
-            { taskScope: ['.'] },
-            new AbortController().signal,
-        );
+        await session.runScan({ taskScope: ['.'] }, new AbortController().signal);
 
         await assert.rejects(
             () =>
-                session.runStage(
-                    'verify',
-                    'dsh-subagent',
+                session.runVerify(
                     {
-                        subjectId: 'lead-1',
-                        scenario: 'reachable_behavior',
-                        analysis: 'leaked scan reasoning',
-                        suggestedFix: 'change add',
+                        items: [
+                            {
+                                subjectId: 'lead-1',
+                                question: '核查 add 行为',
+                                analysis: 'leaked scan reasoning',
+                                suggestedFix: 'change add',
+                            },
+                        ],
                     },
                     new AbortController().signal,
                 ),
@@ -278,26 +284,30 @@ test('Batch 3: verify 阶段强白名单阻断初审推理与修复建议透传'
 
         await assert.rejects(
             () =>
-                session.runStage(
-                    'verify',
-                    'dsh-subagent',
+                session.runVerify(
                     {
-                        subjectId: 'lead-1',
-                        scenario: 'reachable_behavior',
-                        navigation: { path: 'src/math.js', line: 1, reasoning: 'sneaky leak' },
+                        items: [
+                            {
+                                subjectId: 'lead-1',
+                                question: '核查 add 行为',
+                                navigation: [{ path: 'src/math.js', line: 1, reasoning: 'sneaky leak' }],
+                            },
+                        ],
                     },
                     new AbortController().signal,
                 ),
             /禁止字段/,
         );
 
-        const okRes = await session.runStage(
-            'verify',
-            'dsh-subagent',
+        const okRes = await session.runVerify(
             {
-                subjectId: 'lead-1',
-                scenario: 'reachable_behavior',
-                navigation: { path: 'src/math.js', line: 1 },
+                items: [
+                    {
+                        subjectId: 'lead-1',
+                        question: '核查 add 行为',
+                        navigation: [{ path: 'src/math.js', line: 1 }],
+                    },
+                ],
             },
             new AbortController().signal,
         );
@@ -457,10 +467,8 @@ test('Batch 3: GET /findings 支持 awaiting_verification，全部初审失败�
             body: { targetPath: '.' },
         });
         assert.equal(sessRes.status, 202);
-        const failedScan = await api.runAuditStage(
+        const failedScan = await api.runAuditScan(
             'sess-fail-1',
-            'scan',
-            'dsh-subagent',
             { taskScope: ['.'] },
             new AbortController().signal,
         );

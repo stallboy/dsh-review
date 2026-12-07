@@ -1,8 +1,9 @@
 /**
- * 分阶段审查补丁提案阶段（patch 单条/批量）处理器（AC-PATCH-01 / I14 / I18）：
- * - 复用 `domain/issue-review.ts` 的 `computeRetiredOptionIds` 单一真源；
- * - 修复 `confidence = 1` 被误缩为 `0.01` 的归一化缺陷；
- * - 统一单条/批量 patch 校验与临时目录回收。
+ * 阶段 3 方案与补丁生成（auditPatch）处理器（AC-PATCH-01 / AC-HARNESS-READ / I14 / I18）：
+ * - 总调度按风险排序提交扁平 `items[]`（仅传 ID 引用与增量决策，支持可选 `findingId` / `optionId` / `approach`）；
+ * - 逐条执行前置校验（单条 `allowedPaths`/`gateCommands` 错误仅拒收该条，绝不打回同批其余合法项）；
+ * - Host 内部按 `auditMode` 保序自动拆批（`economy` ≤ 10，`deep` 严格逐条），统一 `items[]` 提示词零双份序列化；
+ * - 每批即时落盘，撞 8m 补丁截断窗、死线收缩窗、熔断或 Headless 软时间片优雅返回 `{ completedResults, skippedIds, stopReason, clock, actionHint }`。
  */
 
 import { realpath, rm } from 'node:fs/promises';
@@ -17,27 +18,26 @@ import type { AuditType, HumanDecision } from '../domain/types.js';
 import { isPathInsideDir } from '../runtime/paths.js';
 import { auditFiles } from '../store/audit-files.js';
 import { AUDIT_TYPES } from '../store/frontmatter.js';
-import { renderAuditTemplate } from './prompts.js';
 import {
     createArtifactDirectory,
     oneLine,
     validSourcePath,
     withinScope,
 } from '../store/stage-artifacts.js';
-import { AuditStopUnknown } from './stage-runner.js';
-import {
-    runStageWithHandoffCleanup,
-    type EffectiveRunnerDecision,
-} from './stage-runner-dispatch.js';
+import { renderAuditTemplate } from './prompts.js';
+import { AuditStopUnknown, type AuditExecutor } from './stage-runner.js';
+import { planAutoRunnerCandidates, runStageWithAutoRouting } from './stage-runner-dispatch.js';
 import {
     asObj,
     asStrArray,
+    buildActionHint,
     ECONOMY_BATCH_STAGE_TIMEOUT_MS,
     PATCH_BATCH_LIMIT,
     PATCH_BATCH_SCHEMA,
     PATCH_CUTOFF_MS,
-    PATCH_SCHEMA,
+    STAGE_MAX_TIMEOUT_MS,
     type AuditStageState,
+    type BatchStopReason,
     type PreparedPatchSpec,
 } from './stage-state.js';
 
@@ -173,7 +173,6 @@ function formatExistingIssueContext(spec: PreparedPatchSpec): Record<string, unk
 function normalizeProposalConfidence(raw: unknown): number {
     const num = typeof raw === 'number' && Number.isFinite(raw) ? raw : 80;
     if (num <= 0) return 0;
-    // 兼容 0..1 概率标度（含精确 1）与 0..100 百分制（>1 按百分制归一化），修复 confidence=1 误缩为 0.01。
     return num > 1 ? Math.min(1, num / 100) : num;
 }
 
@@ -188,6 +187,11 @@ async function validateAndRegisterPatchOutput(
           ok: true;
           status: 'ready';
           optionId: string;
+          title: string;
+          summary: string;
+          tradeoff: string;
+          confidence: number;
+          humanDecisions: HumanDecision[];
           registeredCount: number;
           patchStats: ReturnType<typeof parsePatch>['stats'];
       }
@@ -347,6 +351,11 @@ async function validateAndRegisterPatchOutput(
         ok: true,
         status: 'ready',
         optionId,
+        title: proposal.title,
+        summary: proposal.summary,
+        tradeoff: proposal.tradeoff,
+        confidence: proposal.confidence,
+        humanDecisions,
         registeredCount: list.length,
         patchStats: parsedPatch.stats,
     };
@@ -377,348 +386,318 @@ async function withPatchArtifactDir<T>(
     }
 }
 
-async function runPatchBatchStage(params: {
+export async function runPatchStage(params: {
     state: AuditStageState;
     task: Record<string, unknown>;
-    history: AuditHistorySnapshot;
-    decision: EffectiveRunnerDecision;
     remainingMs: number;
     signal: AbortSignal;
+    getHistory: () => Promise<AuditHistorySnapshot>;
+    explicitRunner?: AuditExecutor;
 }): Promise<unknown> {
-    const { state, task, history, decision, remainingMs, signal } = params;
-    if (state.auditMode !== 'economy') {
-        throw new Error(
-            '重度模式（deep）不支持 patch.items 批量派发，请逐条派发 patch，或改用经济模式（economy）',
-        );
+    const { state, task, remainingMs, signal, getHistory, explicitRunner } = params;
+    const rawItems = task['items'];
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+        throw new Error('auditPatch.items 必须是非空对象数组');
     }
-    const maxPatchBatch = PATCH_BATCH_LIMIT[state.auditMode];
-    if (
-        !Array.isArray(task['items']) ||
-        task['items'].length === 0 ||
-        task['items'].length > maxPatchBatch
-    ) {
-        throw new Error(`patch.items 必须是长度为 1–${String(maxPatchBatch)} 的对象数组`);
-    }
-    if (task['subjectId'] !== undefined) {
-        throw new Error('patch.items 与 patch.subjectId 不能同时指定');
-    }
-    const seenBatchSubjects = new Set<string>();
-    const specs: PreparedPatchSpec[] = [];
-    for (let idx = 0; idx < task['items'].length; idx += 1) {
-        const rawItem = asObj(task['items'][idx], `patch.items[${String(idx)}]`);
-        const spec = await preparePatchSpec(state, rawItem, history, `patch.items[${String(idx)}]`);
-        if (seenBatchSubjects.has(spec.subjectId)) {
-            throw new Error(`patch.items 包含重复的 subjectId：${spec.subjectId}`);
+
+    const history = await getHistory();
+    const completedResults: Array<Record<string, unknown>> = [];
+    const validSpecs: PreparedPatchSpec[] = [];
+    const seenSubjects = new Set<string>();
+
+    // AC-HARNESS-READ：逐条前置校验，单条失败仅拒收该条，不打回整组其余合法项。
+    for (let idx = 0; idx < rawItems.length; idx += 1) {
+        const raw = rawItems[idx];
+        const fallbackSid =
+            raw && typeof raw === 'object' && !Array.isArray(raw)
+                ? String((raw as Record<string, unknown>)['subjectId'] ?? '').trim() ||
+                  `item-${String(idx)}`
+                : `item-${String(idx)}`;
+        try {
+            const rawObj = asObj(raw, `auditPatch.items[${String(idx)}]`);
+            const spec = await preparePatchSpec(
+                state,
+                rawObj,
+                history,
+                `auditPatch.items[${String(idx)}]`,
+            );
+            if (seenSubjects.has(spec.subjectId)) {
+                completedResults.push({
+                    subjectId: spec.subjectId,
+                    ok: false,
+                    reason: 'invalid_input',
+                    diagnostic: `auditPatch.items 包含重复的 subjectId：${spec.subjectId}`,
+                });
+                continue;
+            }
+            seenSubjects.add(spec.subjectId);
+            validSpecs.push(spec);
+        } catch (error) {
+            completedResults.push({
+                subjectId: fallbackSid,
+                ok: false,
+                reason: 'invalid_input',
+                diagnostic: error instanceof Error ? error.message : String(error),
+            });
         }
-        seenBatchSubjects.add(spec.subjectId);
-        specs.push(spec);
     }
 
-    const taskId = `patch-${String(++state.taskSeq)}`;
-    state.completePrecedingStages('audit_patch');
-    state.reportStage(
-        'audit_patch',
-        'running',
-        `正在执行 ${taskId}（${decision.runner}，批量 ${String(specs.length)} 条）`,
-    );
-    return withPatchArtifactDir(state, taskId, async (artifactRel, artifactAbs) => {
-        const prompt = await renderAuditTemplate('patch', {
-            auditId: state.options.auditId,
-            baseRevision: state.options.baseRevision,
-            scope: state.options.scope || '.',
-            vcsType: state.options.vcs.type,
-            taskId,
-            subjectId: specs.map((s) => s.subjectId).join(','),
-            confirmedFact: `经济模式批量补丁生成（共 ${String(specs.length)} 条已确认问题）：请在同一产物目录 ${artifactRel} 中为每条问题各自生成独立完整统一 diff 文件（严禁把多个问题的改动混入同一补丁文件），并按 results[] 逐条返回结果；每条补丁仅可触及各自 item.allowedPaths 范围内的文件。`,
-            evidence: specs.flatMap((s) => s.verified.evidence),
-            auditType: specs[0]?.auditType ?? 'bugfix',
-            allowedPaths: [...new Set(specs.flatMap((s) => s.allowedPaths))],
-            acceptance: specs.flatMap((s) => s.acceptance.map((a) => `[${s.subjectId}] ${a}`)),
-            gateCommands: [...new Set(specs.flatMap((s) => s.gateCommands))],
-            ownerRouting: { defaultOwner: state.options.owner },
-            candidate: {
-                batch: true,
-                artifactDir: artifactAbs,
-                artifactRelDir: artifactRel,
-                items: specs.map((s, idx) => {
-                    const suggestedOptionId = s.suggestedOptionId ?? `opt-${String(idx + 1)}`;
-                    return {
-                        subjectId: s.subjectId,
-                        auditType: s.auditType,
-                        confirmedFact: s.verified.reason,
-                        evidence: s.verified.evidence,
-                        allowedPaths: s.allowedPaths,
-                        ...(s.newPaths.length > 0 ? { newPaths: s.newPaths } : {}),
-                        acceptance: s.acceptance,
-                        gateCommands: s.gateCommands,
-                        ...(s.approach ? { approach: s.approach } : {}),
-                        ...(s.suggestedOptionId ? { suggestedOptionId: s.suggestedOptionId } : {}),
-                        suggestedPatchFile: `${artifactRel}/${String(idx + 1)}-${s.subjectId.replace(/[^a-z0-9._-]/gi, '_')}-${suggestedOptionId}.patch`,
-                        existingIssue: formatExistingIssueContext(s),
-                    };
-                }),
-            },
-            existingIssue: null,
-        });
-
-        const outcome = await runStageWithHandoffCleanup({
-            state,
+    if (remainingMs < PATCH_CUTOFF_MS && state.scanCount > 0) {
+        const clock = state.buildClock();
+        const skippedIds = validSpecs.map((s) => s.subjectId);
+        const actionHint = buildActionHint(clock, 'patch_cutoff', skippedIds.length);
+        return {
+            ok: false,
             stage: 'patch',
-            decision,
-            remainingMs,
-            taskId,
-            prompt,
-            schema: PATCH_BATCH_SCHEMA,
-            signal,
-            artifactDir: artifactAbs,
-            timeoutOverrideMs: ECONOMY_BATCH_STAGE_TIMEOUT_MS.patch,
+            completedResults,
+            skippedIds,
+            stopReason: 'patch_cutoff' as BatchStopReason,
+            diagnostic:
+                '距离审查截止时间已不足 8 分钟，触发死线收缩策略：不再开启新 patch 子阶段，请立即调用 publishAuditArtifacts 交付已确认发现',
+            executorsUsed: [],
+            clock,
+            ...(actionHint ? { actionHint } : {}),
+        };
+    }
+
+    if (validSpecs.length === 0) {
+        const clock = state.buildClock();
+        const actionHint = buildActionHint(clock);
+        return {
+            ok: false,
+            stage: 'patch',
+            completedResults,
+            skippedIds: [],
+            executorsUsed: [],
+            clock,
+            ...(actionHint ? { actionHint } : {}),
+        };
+    }
+
+    const batchSize = PATCH_BATCH_LIMIT[state.auditMode];
+    const batches: PreparedPatchSpec[][] = [];
+    for (let i = 0; i < validSpecs.length; i += batchSize) {
+        batches.push(validSpecs.slice(i, i + batchSize));
+    }
+
+    const callStartedAt = Date.now();
+    const skippedIds: string[] = [];
+    const executorsUsed = new Set<AuditExecutor>();
+    const degradedNotes: string[] = [];
+    let stopReason: BatchStopReason | undefined;
+    let registeredTotal = 0;
+    let blockedTotal = 0;
+    let failedTotal = completedResults.length;
+
+    for (let bIdx = 0; bIdx < batches.length; bIdx += 1) {
+        const batch = batches[bIdx] ?? [];
+        const restSpecs = batches.slice(bIdx).flat();
+
+        if (signal.aborted) {
+            stopReason = 'aborted';
+            for (const s of restSpecs) skippedIds.push(s.subjectId);
+            break;
+        }
+        const leftMs = Math.max(0, Date.parse(state.options.deadlineAt) - Date.now());
+        if (leftMs < PATCH_CUTOFF_MS && state.scanCount > 0) {
+            stopReason = 'patch_cutoff';
+            for (const s of restSpecs) skippedIds.push(s.subjectId);
+            break;
+        }
+        if (bIdx > 0 && state.buildClock().shouldWrapUp) {
+            stopReason = 'wrap_up';
+            for (const s of restSpecs) skippedIds.push(s.subjectId);
+            break;
+        }
+        if (
+            state.options.isHeadlessChannel &&
+            bIdx > 0 &&
+            Date.now() - callStartedAt >= state.headlessSliceSoftLimitMs
+        ) {
+            stopReason = 'slice_budget';
+            for (const s of restSpecs) skippedIds.push(s.subjectId);
+            break;
+        }
+
+        const route = planAutoRunnerCandidates(state, {
+            ...(explicitRunner ? { explicitRunner } : {}),
         });
-        if (!outcome.ok) {
+        if (route.circuitShortCircuit || route.candidates.length === 0) {
+            stopReason = 'all_runners_unavailable';
+            for (const s of restSpecs) skippedIds.push(s.subjectId);
+            break;
+        }
+
+        const taskId = `patch-${String(++state.taskSeq)}`;
+        state.completePrecedingStages('audit_patch');
+        state.reportStage(
+            'audit_patch',
+            'running',
+            `正在执行 ${taskId}（${route.candidates[0] ?? 'auto'}，本批 ${String(batch.length)} 条）`,
+        );
+
+        const batchOutcome = await withPatchArtifactDir(
+            state,
+            taskId,
+            async (artifactRel, artifactAbs) => {
+                const prompt = await renderAuditTemplate('patch', {
+                    auditId: state.options.auditId,
+                    baseRevision: state.options.baseRevision,
+                    scope: state.options.scope || '.',
+                    vcsType: state.options.vcs.type,
+                    taskId,
+                    artifactDir: artifactAbs,
+                    artifactRelDir: artifactRel,
+                    ownerRouting: { defaultOwner: state.options.owner },
+                    items: batch.map((s, idx) => {
+                        const suggestedOptionId = s.suggestedOptionId ?? `opt-${String(idx + 1)}`;
+                        return {
+                            subjectId: s.subjectId,
+                            auditType: s.auditType,
+                            confirmedFact: s.verified.reason,
+                            evidence: s.verified.evidence,
+                            allowedPaths: s.allowedPaths,
+                            ...(s.newPaths.length > 0 ? { newPaths: s.newPaths } : {}),
+                            acceptance: s.acceptance,
+                            gateCommands: s.gateCommands,
+                            ...(s.approach ? { approach: s.approach } : {}),
+                            ...(s.suggestedOptionId
+                                ? { suggestedOptionId: s.suggestedOptionId }
+                                : {}),
+                            suggestedPatchFile: `${artifactRel}/${String(idx + 1)}-${s.subjectId.replace(/[^a-z0-9._-]/gi, '_')}-${suggestedOptionId}.patch`,
+                            existingIssue: formatExistingIssueContext(s),
+                        };
+                    }),
+                });
+
+                const outcome = await runStageWithAutoRouting({
+                    state,
+                    stage: 'patch',
+                    route,
+                    remainingMs: leftMs,
+                    taskId,
+                    prompt,
+                    schema: PATCH_BATCH_SCHEMA,
+                    signal,
+                    artifactDir: artifactAbs,
+                    timeoutOverrideMs:
+                        state.auditMode === 'economy'
+                            ? ECONOMY_BATCH_STAGE_TIMEOUT_MS.patch
+                            : STAGE_MAX_TIMEOUT_MS.patch,
+                });
+
+                if (!outcome.ok) {
+                    return { ok: false as const, outcome };
+                }
+
+                const data = asObj(outcome.output, 'patch.output');
+                const rawResults = Array.isArray(data['results']) ? data['results'] : [];
+                const bySubject = new Map<string, Record<string, unknown>>();
+                for (const rawRes of rawResults) {
+                    if (!rawRes || typeof rawRes !== 'object' || Array.isArray(rawRes)) continue;
+                    const rec = rawRes as Record<string, unknown>;
+                    const sid =
+                        typeof rec['subjectId'] === 'string' ? rec['subjectId'].trim() : '';
+                    if (sid) bySubject.set(sid, rec);
+                }
+
+                const realRoot = await realpath(state.options.root);
+                const realArtifactAbs = await realpath(artifactAbs);
+                const perItemResults: Array<Record<string, unknown>> = [];
+                const batchMissing: string[] = [];
+
+                for (const spec of batch) {
+                    const rec = bySubject.get(spec.subjectId);
+                    if (!rec) {
+                        batchMissing.push(spec.subjectId);
+                        continue;
+                    }
+                    const itemResult = await validateAndRegisterPatchOutput(state, spec, rec, {
+                        realRoot,
+                        realArtifactAbs,
+                    });
+                    if (!itemResult.ok) failedTotal += 1;
+                    else if (itemResult.status === 'blocked') blockedTotal += 1;
+                    else registeredTotal += 1;
+                    perItemResults.push({ subjectId: spec.subjectId, ...itemResult });
+                }
+
+                return {
+                    ok: true as const,
+                    outcome,
+                    perItemResults,
+                    batchMissing,
+                };
+            },
+        );
+
+        if (!batchOutcome.ok) {
             state.stageFailures += 1;
             state.reportStage(
                 'audit_patch',
                 'running',
-                `${taskId} 批量补丁未成功（${outcome.reason ?? 'failed'}）`,
+                `${taskId} 补丁未成功（${batchOutcome.outcome.reason ?? 'failed'}）`,
             );
+            for (const s of batch) skippedIds.push(s.subjectId);
             await state.persist();
-            return {
-                ok: false,
-                stage: 'patch',
-                taskId,
-                batch: true,
-                reason: outcome.reason,
-                diagnostic: outcome.diagnostic,
-                circuitOpenRunners: [...state.failedRunners.keys()],
-                clock: state.buildClock(),
-            };
-        }
-
-        const data = asObj(outcome.output, 'patch.batch.output');
-        const rawResults = Array.isArray(data['results']) ? data['results'] : [];
-        const bySubject = new Map<string, Record<string, unknown>>();
-        for (const rawRes of rawResults) {
-            if (!rawRes || typeof rawRes !== 'object' || Array.isArray(rawRes)) continue;
-            const rec = rawRes as Record<string, unknown>;
-            const sid = typeof rec['subjectId'] === 'string' ? rec['subjectId'].trim() : '';
-            if (sid) bySubject.set(sid, rec);
-        }
-
-        const realRoot = await realpath(state.options.root);
-        const realArtifactAbs = await realpath(artifactAbs);
-        const results = [];
-        let registeredTotal = 0;
-        let blockedTotal = 0;
-        let failedTotal = 0;
-
-        for (const spec of specs) {
-            const rec = bySubject.get(spec.subjectId);
-            if (!rec) {
-                failedTotal += 1;
-                results.push({
-                    subjectId: spec.subjectId,
-                    ok: false,
-                    reason: 'invalid_output',
-                    diagnostic: '批量补丁输出缺失该 subjectId 的条目',
-                });
-                continue;
+            if (batchOutcome.outcome.reason === 'aborted') {
+                stopReason = 'aborted';
+                for (const s of batches.slice(bIdx + 1).flat()) skippedIds.push(s.subjectId);
+                break;
             }
-            const itemResult = await validateAndRegisterPatchOutput(state, spec, rec, {
-                realRoot,
-                realArtifactAbs,
-            });
-            if (!itemResult.ok) failedTotal += 1;
-            else if (itemResult.status === 'blocked') blockedTotal += 1;
-            else registeredTotal += 1;
-            results.push({ subjectId: spec.subjectId, ...itemResult });
+            if (
+                batchOutcome.outcome.reason === 'unavailable' ||
+                batchOutcome.outcome.reason === 'auth'
+            ) {
+                stopReason = 'all_runners_unavailable';
+                for (const s of batches.slice(bIdx + 1).flat()) skippedIds.push(s.subjectId);
+                break;
+            }
+            continue;
         }
+
+        const usedExecutor =
+            batchOutcome.outcome.executorUsed ?? route.candidates[0] ?? 'dsh-subagent';
+        executorsUsed.add(usedExecutor);
+        if (batchOutcome.outcome.degradedFrom) {
+            degradedNotes.push(
+                `${batchOutcome.outcome.degradedFrom} -> ${usedExecutor}${batchOutcome.outcome.degradedReason ? ` (${batchOutcome.outcome.degradedReason})` : ''}`,
+            );
+        }
+        completedResults.push(...batchOutcome.perItemResults);
+        skippedIds.push(...batchOutcome.batchMissing);
 
         const totalProposals = [...state.proposalsBySubject.values()].reduce(
             (sum, list) => sum + list.length,
             0,
         );
-        const batchPatchSummary = `本批就绪 ${String(registeredTotal)} / 阻塞 ${String(blockedTotal)} / 失败 ${String(failedTotal)}（累计登记 ${String(totalProposals)} 个补丁方案）`;
-        state.emitLog(`${taskId} 批量补丁结果：${batchPatchSummary}`, {
+        const batchSummary = `本批就绪 ${String(registeredTotal)} / 阻塞 ${String(blockedTotal)} / 失败 ${String(failedTotal)}（累计登记 ${String(totalProposals)} 个补丁方案）`;
+        state.emitLog(`${taskId} 补丁结果：${batchSummary}`, {
             taskId,
             registeredTotal,
             blockedTotal,
             failedTotal,
             totalProposals,
         });
-        state.reportStage('audit_patch', 'running', batchPatchSummary);
+        state.reportStage('audit_patch', 'running', batchSummary);
         await state.persist();
-        return {
-            ok: true,
-            stage: 'patch',
-            taskId,
-            batch: true,
-            results,
-            registeredTotal,
-            blockedTotal,
-            failedTotal,
-            executorUsed: outcome.executorUsed ?? decision.runner,
-            ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
-            circuitOpenRunners: [...state.failedRunners.keys()],
-            clock: state.buildClock(),
-        };
-    });
-}
-
-async function runPatchSingleStage(params: {
-    state: AuditStageState;
-    task: Record<string, unknown>;
-    history: AuditHistorySnapshot;
-    decision: EffectiveRunnerDecision;
-    remainingMs: number;
-    signal: AbortSignal;
-}): Promise<unknown> {
-    const { state, task, history, decision, remainingMs, signal } = params;
-    const spec = await preparePatchSpec(state, task, history, 'patch');
-    const taskId = `patch-${String(++state.taskSeq)}`;
-    state.completePrecedingStages('audit_patch');
-    state.reportStage(
-        'audit_patch',
-        'running',
-        `正在执行 ${taskId}（${decision.runner}，${spec.subjectId}）`,
-    );
-    return withPatchArtifactDir(state, taskId, async (artifactRel, artifactAbs) => {
-        const prompt = await renderAuditTemplate('patch', {
-            auditId: state.options.auditId,
-            baseRevision: state.options.baseRevision,
-            scope: state.options.scope || '.',
-            vcsType: state.options.vcs.type,
-            taskId,
-            subjectId: spec.subjectId,
-            confirmedFact: spec.verified.reason,
-            evidence: spec.verified.evidence,
-            auditType: spec.auditType,
-            allowedPaths: spec.allowedPaths,
-            acceptance: spec.acceptance,
-            gateCommands: spec.gateCommands,
-            ownerRouting: { defaultOwner: state.options.owner },
-            candidate: {
-                artifactDir: artifactAbs,
-                artifactRelDir: artifactRel,
-                ...(spec.newPaths.length > 0 ? { newPaths: spec.newPaths } : {}),
-                ...(spec.approach ? { approach: spec.approach } : {}),
-                ...(spec.suggestedOptionId ? { suggestedOptionId: spec.suggestedOptionId } : {}),
-            },
-            existingIssue: formatExistingIssueContext(spec),
-        });
-
-        const outcome = await runStageWithHandoffCleanup({
-            state,
-            stage: 'patch',
-            decision,
-            remainingMs,
-            taskId,
-            prompt,
-            schema: PATCH_SCHEMA,
-            signal,
-            artifactDir: artifactAbs,
-        });
-        if (!outcome.ok) {
-            state.stageFailures += 1;
-            state.reportStage(
-                'audit_patch',
-                'running',
-                `${taskId} 补丁未成功（${outcome.reason ?? 'failed'}）`,
-            );
-            await state.persist();
-            return {
-                ok: false,
-                stage: 'patch',
-                taskId,
-                reason: outcome.reason,
-                diagnostic: outcome.diagnostic,
-                circuitOpenRunners: [...state.failedRunners.keys()],
-                clock: state.buildClock(),
-            };
-        }
-
-        const data = asObj(outcome.output, 'patch.output');
-        const realRoot = await realpath(state.options.root);
-        const realArtifactAbs = await realpath(artifactAbs);
-        const itemResult = await validateAndRegisterPatchOutput(state, spec, data, {
-            realRoot,
-            realArtifactAbs,
-        });
-        if (!itemResult.ok) {
-            return {
-                ok: false,
-                stage: 'patch',
-                taskId,
-                reason: itemResult.reason,
-                diagnostic: itemResult.diagnostic,
-                circuitOpenRunners: [...state.failedRunners.keys()],
-                clock: state.buildClock(),
-            };
-        }
-        if (itemResult.status === 'blocked') {
-            return {
-                ok: true,
-                stage: 'patch',
-                taskId,
-                status: 'blocked',
-                reason: itemResult.reason,
-                tradeoff: itemResult.tradeoff,
-                executorUsed: outcome.executorUsed ?? decision.runner,
-                circuitOpenRunners: [...state.failedRunners.keys()],
-                clock: state.buildClock(),
-            };
-        }
-        const totalProposals = [...state.proposalsBySubject.values()].reduce(
-            (sum, list) => sum + list.length,
-            0,
-        );
-        state.emitLog(
-            `${taskId} 已登记补丁方案（${spec.subjectId}/${itemResult.optionId}，累计 ${String(totalProposals)} 个方案）`,
-            { taskId, subjectId: spec.subjectId, optionId: itemResult.optionId, totalProposals },
-        );
-        state.reportStage(
-            'audit_patch',
-            'running',
-            `累计登记 ${String(totalProposals)} 个补丁方案`,
-        );
-        await state.persist();
-        return {
-            ok: true,
-            stage: 'patch',
-            taskId,
-            status: 'ready',
-            optionId: itemResult.optionId,
-            registeredCount: itemResult.registeredCount,
-            patchStats: itemResult.patchStats,
-            executorUsed: outcome.executorUsed ?? decision.runner,
-            ...(outcome.degradedFrom ? { degradedFrom: outcome.degradedFrom } : {}),
-            circuitOpenRunners: [...state.failedRunners.keys()],
-            clock: state.buildClock(),
-        };
-    });
-}
-
-export async function runPatchStage(params: {
-    state: AuditStageState;
-    task: Record<string, unknown>;
-    decision: EffectiveRunnerDecision;
-    remainingMs: number;
-    signal: AbortSignal;
-    getHistory: () => Promise<AuditHistorySnapshot>;
-}): Promise<unknown> {
-    const { state, task, decision, remainingMs, signal, getHistory } = params;
-    if (remainingMs < PATCH_CUTOFF_MS && state.scanCount > 0) {
-        return {
-            ok: false,
-            stage: 'patch',
-            reason: 'timeout',
-            diagnostic:
-                '距离审查截止时间已不足 8 分钟，触发死线收缩策略：不再开启新 patch 子阶段，请立即调用 publishAuditArtifacts 交付已确认发现',
-            circuitOpenRunners: [...state.failedRunners.keys()],
-            clock: state.buildClock(),
-        };
     }
-    const history = await getHistory();
-    if (task['items'] !== undefined) {
-        return runPatchBatchStage({ state, task, history, decision, remainingMs, signal });
-    }
-    return runPatchSingleStage({ state, task, history, decision, remainingMs, signal });
+
+    const clock = state.buildClock();
+    const actionHint = buildActionHint(clock, stopReason, skippedIds.length);
+    const hasSuccess = registeredTotal > 0 || blockedTotal > 0;
+    return {
+        ok: hasSuccess || (failedTotal === 0 && skippedIds.length === 0),
+        stage: 'patch',
+        completedResults,
+        skippedIds,
+        registeredTotal,
+        blockedTotal,
+        failedTotal,
+        ...(stopReason ? { stopReason } : {}),
+        executorsUsed: [...executorsUsed],
+        ...(degradedNotes.length > 0 ? { degraded: degradedNotes } : {}),
+        clock,
+        ...(actionHint ? { actionHint } : {}),
+    };
 }

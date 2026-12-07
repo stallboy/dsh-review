@@ -12,7 +12,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { DesktopAuditSessionCoordinator } from '../audit/coordinator.js';
 import { AuditLifecycle, type AuditLeaseRecord, type LeaseStore } from '../audit/lifecycle.js';
-import type { AuditStage } from '../audit/prompts.js';
 import { runAuditSelfTest, type AuditSelfTestOutcome } from '../audit/self-test.js';
 import type { AuditExecutor } from '../audit/stage-runner.js';
 import type { AuditStageSession } from '../audit/stage-session.js';
@@ -41,7 +40,10 @@ import {
     handleAuditStart,
     publishAuditStagesForSession,
     queryAuditHistoryForSession,
-    runAuditStageForSession,
+    runAuditHistoryReviewForSession,
+    runAuditPatchForSession,
+    runAuditScanForSession,
+    runAuditVerifyForSession,
 } from './audit-session.js';
 import {
     API_PREFIX,
@@ -445,15 +447,44 @@ export class ReviewApi implements ApiHost {
         return runModeBJob({ host: this, runtime, id, guard, selection, intent, actor });
     }
 
-    async runAuditStage(
+    async runAuditHistoryReview(
         sessionId: string,
-        stage: AuditStage,
-        runner: AuditExecutor,
         task: unknown,
         signal: AbortSignal,
+        explicitRunner?: AuditExecutor,
     ): Promise<unknown> {
         await this.ready();
-        return runAuditStageForSession(this, sessionId, stage, runner, task, signal);
+        return runAuditHistoryReviewForSession(this, sessionId, task, signal, explicitRunner);
+    }
+
+    async runAuditScan(
+        sessionId: string,
+        task: unknown,
+        signal: AbortSignal,
+        explicitRunner?: AuditExecutor,
+    ): Promise<unknown> {
+        await this.ready();
+        return runAuditScanForSession(this, sessionId, task, signal, explicitRunner);
+    }
+
+    async runAuditVerify(
+        sessionId: string,
+        task: unknown,
+        signal: AbortSignal,
+        explicitRunner?: AuditExecutor,
+    ): Promise<unknown> {
+        await this.ready();
+        return runAuditVerifyForSession(this, sessionId, task, signal, explicitRunner);
+    }
+
+    async runAuditPatch(
+        sessionId: string,
+        task: unknown,
+        signal: AbortSignal,
+        explicitRunner?: AuditExecutor,
+    ): Promise<unknown> {
+        await this.ready();
+        return runAuditPatchForSession(this, sessionId, task, signal, explicitRunner);
     }
 
     async publishAuditStages(

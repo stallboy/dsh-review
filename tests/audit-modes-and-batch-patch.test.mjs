@@ -312,62 +312,58 @@ describe('audit-modes-and-batch-patch', { concurrency: testConcurrency(4) }, () 
             });
 
             const prompt = await session.buildOrchestratorPrompt('headless');
-            assert.match(prompt, /"auditMode": "economy"/);
-            assert.match(prompt, /经济模式/);
+            assert.match(prompt, /auditVerify/);
+            assert.match(prompt, /auditPatch/);
+            assert.doesNotMatch(prompt, /"auditMode"/);
 
             const ac = new AbortController();
-            await session.runStage(
-                'scan',
-                'codex',
+            await session.runScan(
                 { taskScope: ['.'], scenarios: ['基础检查'], questions: [], constraints: [] },
                 ac.signal,
             );
             assert.equal(recorded[0].timeoutMs, 40 * 60_000);
 
-            // 一次批量复核 4 条（突破重度模式 3 条上限）
-            const verifyRes = await session.runStage(
-                'verify',
-                'claude',
+            // 经济模式自动按 ≤20 条合批复核（一次提交 4 条 -> 1 次子代理调用）
+            const verifyRes = await session.runVerify(
                 {
                     items: [
                         {
                             subjectId: 'L1',
-                            scenario: '检查 a',
-                            navigation: { path: 'src/a.js', line: 1 },
-                            expectationIndexes: [],
+                            question: '检查 src/a.js 常量是否正确',
+                            navigation: [{ path: 'src/a.js', line: 1 }],
+                            requirementIndexes: [],
                         },
                         {
                             subjectId: 'L2',
-                            scenario: '检查 b',
-                            navigation: { path: 'src/b.js', line: 1 },
-                            expectationIndexes: [],
+                            question: '检查 src/b.js 常量是否正确',
+                            navigation: [{ path: 'src/b.js', line: 1 }],
+                            requirementIndexes: [],
                         },
                         {
                             subjectId: 'L3',
-                            scenario: '检查 c',
-                            navigation: { path: 'src/c.js', line: 1 },
-                            expectationIndexes: [],
+                            question: '检查 src/c.js 常量是否正确',
+                            navigation: [{ path: 'src/c.js', line: 1 }],
+                            requirementIndexes: [],
                         },
                         {
                             subjectId: 'L4',
-                            scenario: '检查 d',
-                            navigation: { path: 'src/d.js', line: 1 },
-                            expectationIndexes: [],
+                            question: '检查 src/d.js 常量是否正确',
+                            navigation: [{ path: 'src/d.js', line: 1 }],
+                            requirementIndexes: [],
                         },
                     ],
                 },
                 ac.signal,
             );
             assert.equal(verifyRes.ok, true);
-            assert.equal(verifyRes.batch, true);
+            assert.equal(verifyRes.completedResults.length, 4);
+            assert.equal(recorded[1].runner, 'claude');
             assert.equal(recorded[1].timeoutMs, 30 * 60_000);
 
-            // 全量不存在于基线的 allowedPaths 必须前置拦截
-            await assert.rejects(
-                () =>
-                    session.runStage(
-                        'patch',
-                        'claude',
+            // 全量不存在于基线的 allowedPaths 在逐条前置校验中仅拦截该条且不调用子代理
+            const badPatchRes = await session.runPatch(
+                {
+                    items: [
                         {
                             subjectId: 'L1',
                             auditType: 'bugfix',
@@ -375,15 +371,16 @@ describe('audit-modes-and-batch-patch', { concurrency: testConcurrency(4) }, () 
                             acceptance: ['ok'],
                             gateCommands: ['node --version'],
                         },
-                        ac.signal,
-                    ),
-                /没有任何文件存在于审查基线/,
+                    ],
+                },
+                ac.signal,
             );
+            assert.equal(badPatchRes.ok, false);
+            assert.equal(badPatchRes.completedResults[0].reason, 'invalid_input');
+            assert.match(badPatchRes.completedResults[0].diagnostic, /没有任何文件存在于审查基线/);
 
             // 经济模式批量 patch（含 1 个不存在的测试路径，应标记在 newPaths 中；1 成功 + 1 越界失败 + 1 blocked）
-            const patchRes = await session.runStage(
-                'patch',
-                'claude',
+            const patchRes = await session.runPatch(
                 {
                     items: [
                         {
@@ -415,7 +412,6 @@ describe('audit-modes-and-batch-patch', { concurrency: testConcurrency(4) }, () 
                 ac.signal,
             );
             assert.equal(patchRes.ok, true);
-            assert.equal(patchRes.batch, true);
             assert.equal(patchRes.registeredTotal, 1);
             assert.equal(patchRes.failedTotal, 1);
             assert.equal(patchRes.blockedTotal, 1);
@@ -423,7 +419,7 @@ describe('audit-modes-and-batch-patch', { concurrency: testConcurrency(4) }, () 
             assert.match(recorded[2].prompt, /"newPaths"/);
             assert.match(recorded[2].prompt, /tests\/new-a\.test\.js/);
 
-            const l2Entry = patchRes.results.find((r) => r.subjectId === 'L2');
+            const l2Entry = patchRes.completedResults.find((r) => r.subjectId === 'L2');
             assert.equal(l2Entry.ok, false);
             assert.match(l2Entry.diagnostic, /允许范围之外/);
 
@@ -462,12 +458,14 @@ describe('audit-modes-and-batch-patch', { concurrency: testConcurrency(4) }, () 
         }
     });
 
-    test('重度模式维持严格逐条边界：拒绝 >3 条批量 verify 与批量 patch，超时翻倍生效', async () => {
+    test('重度模式透明保序拆批：同文件相邻 ≤3 条静默微合批、不同文件拆批、patch 严格逐条执行且超时分档生效', async () => {
         const { dir, baseRevision } = await createSampleGitRepo();
         try {
             const vcs = new GitAdapter(dir);
             const store = new ReviewStore(dir);
             const timeouts = [];
+            const verifyBatchSizes = [];
+            const patchBatchSizes = [];
             const session = new AuditStageSession({
                 auditId: '20261202-191000-repo',
                 root: dir,
@@ -488,7 +486,7 @@ describe('audit-modes-and-batch-patch', { concurrency: testConcurrency(4) }, () 
                             ok: true,
                             executorUsed: 'codex',
                             output: {
-                                leads: ['a', 'b', 'c', 'd'].map((n, i) => ({
+                                leads: ['a', 'a', 'a', 'a'].map((n, i) => ({
                                     leadId: `L${i + 1}`,
                                     entry: `src/${n}.js`,
                                     path: `src/${n}.js`,
@@ -502,118 +500,93 @@ describe('audit-modes-and-batch-patch', { concurrency: testConcurrency(4) }, () 
                             },
                         };
                     }
+                    const jsonMatch = req.prompt.match(/```json\s*\n([\s\S]*?)\n```/);
+                    const taskObj = JSON.parse(jsonMatch[1]);
                     if (req.stage === 'verify') {
+                        verifyBatchSizes.push(taskObj.items.length);
                         return {
                             ok: true,
                             executorUsed: 'claude',
                             output: {
-                                verdict: 'confirmed',
-                                reason: 'a 错误',
-                                evidence: [
-                                    {
-                                        path: 'src/a.js',
-                                        line: 1,
-                                        excerpt: 'export const a = 1;',
-                                        reason: '错误',
-                                    },
-                                ],
+                                results: taskObj.items.map((item) => ({
+                                    subjectId: item.subjectId,
+                                    verdict: 'confirmed',
+                                    reason: 'a 错误',
+                                    evidence: [
+                                        {
+                                            path: 'src/a.js',
+                                            line: 1,
+                                            excerpt: 'export const a = 1;',
+                                            reason: '错误',
+                                        },
+                                    ],
+                                })),
                             },
                         };
                     }
+                    patchBatchSizes.push(taskObj.items.length);
                     return {
                         ok: true,
                         executorUsed: 'codex',
                         output: {
-                            status: 'blocked',
-                            optionId: '',
-                            title: '',
-                            patchPath: '',
-                            summary: 'blocked',
-                            tradeoff: 'blocked',
-                            confidence: 50,
-                            humanDecisions: [],
-                            reason: 'blocked',
+                            results: taskObj.items.map((item) => ({
+                                subjectId: item.subjectId,
+                                status: 'blocked',
+                                optionId: '',
+                                title: '',
+                                patchPath: '',
+                                summary: 'blocked',
+                                tradeoff: 'blocked',
+                                confidence: 50,
+                                humanDecisions: [],
+                                reason: 'blocked',
+                            })),
                         },
                     };
                 },
             });
 
             const ac = new AbortController();
-            await session.runStage(
-                'scan',
-                'codex',
+            await session.runScan(
                 { taskScope: ['.'], scenarios: ['s'], questions: [], constraints: [] },
                 ac.signal,
             );
-            // 重度模式拒绝 4 条批量 verify
-            await assert.rejects(
-                () =>
-                    session.runStage(
-                        'verify',
-                        'claude',
-                        {
-                            items: ['L1', 'L2', 'L3', 'L4'].map((id) => ({
-                                subjectId: id,
-                                scenario: 's',
-                                navigation: { path: 'src/a.js', line: 1 },
-                                expectationIndexes: [],
-                            })),
-                        },
-                        ac.signal,
-                    ),
-                /1–3/,
-            );
-
-            await session.runStage(
-                'verify',
-                'claude',
+            // 重度模式提交 4 条同文件项：Host 自动保序拆为 [3, 1] 两批，绝不报错打回
+            const verifyRes = await session.runVerify(
                 {
-                    subjectId: 'L1',
-                    scenario: 's',
-                    navigation: { path: 'src/a.js', line: 1 },
-                    expectationIndexes: [],
+                    items: ['L1', 'L2', 'L3', 'L4'].map((id) => ({
+                        subjectId: id,
+                        question: `检查 ${id} 常量定义`,
+                        navigation: [{ path: 'src/a.js', line: 1 }],
+                        requirementIndexes: [],
+                    })),
                 },
                 ac.signal,
             );
+            assert.equal(verifyRes.ok, true);
+            assert.equal(verifyRes.completedResults.length, 4);
+            assert.deepEqual(verifyBatchSizes, [3, 1]);
 
-            // 重度模式拒绝 patch.items 批量派发
-            await assert.rejects(
-                () =>
-                    session.runStage(
-                        'patch',
-                        'codex',
-                        {
-                            items: [
-                                {
-                                    subjectId: 'L1',
-                                    auditType: 'bugfix',
-                                    allowedPaths: ['src/a.js'],
-                                    acceptance: ['ok'],
-                                    gateCommands: ['node --version'],
-                                },
-                            ],
-                        },
-                        ac.signal,
-                    ),
-                /重度模式（deep）不支持 patch\.items/,
-            );
-
-            // 重度模式单条 patch 超时为 20m，单条 verify 为 16m
-            await session.runStage(
-                'patch',
-                'codex',
+            // 重度模式提交 2 条 patch.items：Host 自动按严格逐条（[1, 1]）分别执行且每次超时为 20m
+            const patchRes = await session.runPatch(
                 {
-                    subjectId: 'L1',
-                    auditType: 'bugfix',
-                    allowedPaths: ['src/a.js'],
-                    acceptance: ['ok'],
-                    gateCommands: ['node --version'],
+                    items: ['L1', 'L2'].map((id) => ({
+                        subjectId: id,
+                        auditType: 'bugfix',
+                        allowedPaths: ['src/a.js'],
+                        acceptance: ['ok'],
+                        gateCommands: ['node --version'],
+                    })),
                 },
                 ac.signal,
             );
+            assert.equal(patchRes.ok, true);
+            assert.deepEqual(patchBatchSizes, [1, 1]);
             assert.deepEqual(timeouts, [
                 { stage: 'scan', timeoutMs: 40 * 60_000 },
                 { stage: 'verify', timeoutMs: 16 * 60_000 },
+                { stage: 'verify', timeoutMs: 16 * 60_000 },
+                { stage: 'patch', timeoutMs: 20 * 60_000 },
                 { stage: 'patch', timeoutMs: 20 * 60_000 },
             ]);
         } finally {

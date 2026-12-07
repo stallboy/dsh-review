@@ -96,6 +96,101 @@ export function allocateIssueDirId(
     throw new Error(`无法为 ${findingId} 分配不冲突的目录 ID`);
 }
 
+const DEFAULT_MARKDOWN_SECTION_MAX_CHARS = 12_000;
+
+/**
+ * 确定性多行 Markdown 章节安全清洗（AC-AUDIT-01）：
+ * 1. 规范换行并限制单章节长度；
+ * 2. 追踪围栏代码块状态，将非围栏内的 `# ` 一级标题降级为 `## `（防触发 parseBodySections 章节劫持或静默丢段）；
+ * 3. 若末尾残留未闭合代码围栏，自动补全对应闭合围栏（防吞没后续固定章节导致 VALIDATION_FAILED）。
+ */
+export function sanitizeMarkdownSection(
+    raw: string,
+    maxChars = DEFAULT_MARKDOWN_SECTION_MAX_CHARS,
+): string {
+    const normalized = raw.replace(/\r\n/g, '\n').trim();
+    if (!normalized) return '';
+    const bounded =
+        normalized.length > maxChars
+            ? `${normalized.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`
+            : normalized;
+
+    let activeFence: { char: '`' | '~'; length: number } | null = null;
+    const outLines: string[] = [];
+
+    for (const line of bounded.split('\n')) {
+        const fenceMatch = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
+        if (fenceMatch) {
+            const seq = fenceMatch[1] ?? '';
+            const rest = fenceMatch[2] ?? '';
+            const ch: '`' | '~' = seq[0] === '~' ? '~' : '`';
+            if (activeFence === null) {
+                if (ch === '~' || !rest.includes('`')) {
+                    activeFence = { char: ch, length: seq.length };
+                    outLines.push(line);
+                    continue;
+                }
+            } else if (
+                ch === activeFence.char &&
+                seq.length >= activeFence.length &&
+                rest.trim().length === 0
+            ) {
+                activeFence = null;
+                outLines.push(line);
+                continue;
+            }
+        }
+        if (activeFence === null && /^#[ \t]+/.test(line)) {
+            outLines.push(`## ${line.replace(/^#[ \t]+/, '')}`);
+        } else {
+            outLines.push(line);
+        }
+    }
+
+    if (activeFence !== null) {
+        outLines.push(activeFence.char.repeat(activeFence.length));
+    }
+
+    return outLines.join('\n').trim();
+}
+
+/** 围栏感知截取已有正文中的 `# 审核记录` 章节内容（避免代码块内字面 `# 审核记录` 误切分）。 */
+export function extractPriorHistorySection(existingBody: string): string {
+    let activeFence: { char: '`' | '~'; length: number } | null = null;
+    const lines = existingBody.replace(/\r\n/g, '\n').split('\n');
+    let historyStartLine = -1;
+
+    for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i] ?? '';
+        const fenceMatch = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
+        if (fenceMatch) {
+            const seq = fenceMatch[1] ?? '';
+            const rest = fenceMatch[2] ?? '';
+            const ch: '`' | '~' = seq[0] === '~' ? '~' : '`';
+            if (activeFence === null) {
+                if (ch === '~' || !rest.includes('`')) {
+                    activeFence = { char: ch, length: seq.length };
+                    continue;
+                }
+            } else if (
+                ch === activeFence.char &&
+                seq.length >= activeFence.length &&
+                rest.trim().length === 0
+            ) {
+                activeFence = null;
+                continue;
+            }
+        }
+        if (activeFence === null && /^#\s+审核记录\s*$/.test(line)) {
+            historyStartLine = i + 1;
+            break;
+        }
+    }
+
+    if (historyStartLine < 0) return '';
+    return lines.slice(historyStartLine).join('\n').trim();
+}
+
 export function renderIssueBody(input: {
     finding: IssueRenderFinding;
     options: readonly RepairOption[];
@@ -117,18 +212,22 @@ export function renderIssueBody(input: {
         existingBody,
     } = input;
     const patchById = new Map(patches.map((p) => [p.id, p]));
+    const safeProblem = sanitizeMarkdownSection(finding.problemSummary) || sanitizeMarkdownSection(finding.reason);
+    const safeRootCause = sanitizeMarkdownSection(finding.rootCause) || sanitizeMarkdownSection(finding.reason);
+    const safeRepairPlan = sanitizeMarkdownSection(finding.repairPlan);
+
     const optionLines =
         options.length === 0
             ? [
                   `- **分类**：${finding.dependsOn ? `confirm 纯文字方案（前置依赖 \`${finding.dependsOn}\`，无自动补丁）` : 'confirm 纯文字方案（无自动补丁）'}`,
-                  finding.repairPlan.trim() || '- 详见问题分析与验收建议。',
+                  safeRepairPlan || '- 详见问题分析与验收建议。',
               ]
             : [
                   ...options.map((opt, idx) => {
                       const p = patchById.get(opt.currentPatch);
                       return `- **${idx === 0 ? '推荐方案' : '备选方案'} \`${opt.id}\`（补丁 \`${p?.patch ?? formatPatchFilename(opt.currentPatch)}\`，置信度 ${String(Math.round(opt.confidence * 100))}%）**：${opt.title} — ${opt.tradeoff}`;
                   }),
-                  ...(finding.repairPlan.trim() ? ['', finding.repairPlan.trim()] : []),
+                  ...(safeRepairPlan ? ['', safeRepairPlan] : []),
               ];
 
     const uniqueDecisions = new Map<string, HumanDecision>();
@@ -160,24 +259,18 @@ export function renderIssueBody(input: {
 
     let historySection = newHistoryBlock;
     if (existingBody) {
-        const existingHistoryIdx = existingBody.search(/^#\s+审核记录\s*$/m);
-        if (existingHistoryIdx >= 0) {
-            const priorHistory = existingBody
-                .slice(existingHistoryIdx)
-                .replace(/^#\s+审核记录\s*\r?\n/, '')
-                .trim();
-            historySection = priorHistory
-                ? `${priorHistory}\n\n${newHistoryBlock}`
-                : newHistoryBlock;
+        const priorHistory = extractPriorHistorySection(existingBody);
+        if (priorHistory) {
+            historySection = `${priorHistory}\n\n${newHistoryBlock}`;
         }
     }
 
     return [
         '# 问题与影响',
-        finding.problemSummary.trim() || finding.reason,
+        safeProblem,
         '',
         '# 根因',
-        finding.rootCause.trim() || finding.reason,
+        safeRootCause,
         '',
         '# 当前修复方案',
         ...optionLines,

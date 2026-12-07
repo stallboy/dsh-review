@@ -92,6 +92,7 @@ const SVN_SUITE_FILES = new Set<string>([
 const UNIT_SUITE_FILES = new Set<string>([
     'audit-auto-fix-unit.test.mjs',
     'audit-direct-prompt.test.mjs',
+    'audit-five-stage-unit.test.mjs',
     'audit-lifecycle.test.mjs',
     'audit-session-idle.test.mjs',
     'central-diff-ui.test.mjs',

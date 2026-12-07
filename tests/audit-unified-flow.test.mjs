@@ -153,28 +153,31 @@ for (const vcsType of ['git', 'svn']) {
                                 limits: [],
                             },
                         };
-                    if (stage === 'verify')
+                    if (stage === 'verify') {
+                        const data = taskData(prompt);
+                        const items = Array.isArray(data.items) ? data.items : [];
                         return {
                             ok: true,
                             executorUsed: runner,
                             output: {
-                                verdict: 'confirmed',
-                                reason: '基线中实际执行减法',
-                                evidence: [
-                                    {
-                                        path: sourceFile,
-                                        line: 1,
-                                        excerpt: source,
-                                        reason: '计算表达式',
-                                    },
-                                ],
+                                results: items.map((item) => ({
+                                    subjectId: item.subjectId,
+                                    verdict: 'confirmed',
+                                    reason: '基线中实际执行减法',
+                                    evidence: [
+                                        {
+                                            path: sourceFile,
+                                            line: 1,
+                                            excerpt: source,
+                                            reason: '计算表达式',
+                                        },
+                                    ],
+                                })),
                             },
                         };
+                    }
                     const data = taskData(prompt);
-                    const patchRel = path.posix.join(
-                        data.candidate.artifactRelDir,
-                        'proposal.patch',
-                    );
+                    const patchRel = path.posix.join(data.artifactRelDir, 'proposal.patch');
                     await writeFile(
                         path.join(artifactDir, 'proposal.patch'),
                         fullPatch(
@@ -183,19 +186,23 @@ for (const vcsType of ['git', 'svn']) {
                             source.replace('a - b', 'a + b') + '\n',
                         ),
                     );
+                    const items = Array.isArray(data.items) ? data.items : [];
                     return {
                         ok: true,
                         executorUsed: runner,
                         output: {
-                            status: 'ready',
-                            optionId: 'opt-fix',
-                            title: '直接修正表达式',
-                            patchPath: patchRel,
-                            confidence: 95,
-                            tradeoff: '直接修正表达式',
-                            humanDecisions: [],
-                            summary: '修正加法',
-                            reason: '',
+                            results: items.map((item) => ({
+                                subjectId: item.subjectId,
+                                status: 'ready',
+                                optionId: 'opt-fix',
+                                title: '直接修正表达式',
+                                patchPath: patchRel,
+                                confidence: 95,
+                                tradeoff: '直接修正表达式',
+                                humanDecisions: [],
+                                summary: '修正加法',
+                                reason: '',
+                            })),
                         },
                     };
                 },

@@ -108,8 +108,8 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
         const vcs = createVcs('git', root);
         const source = await GitHeadCandidateSource.create(root);
         let scanListCalls = 0;
-        const origListShared = store.listSharedCandidates.bind(store);
-        store.listSharedCandidates = async (...args) => {
+        const origListShared = store.listSharedCandidatesLightweight.bind(store);
+        store.listSharedCandidatesLightweight = async (...args) => {
             scanListCalls += 1;
             return origListShared(...args);
         };
@@ -153,14 +153,19 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
                     ok: true,
                     executorUsed: 'codex',
                     output: {
-                        verdict: 'confirmed',
-                        reason: '确认复现',
-                        evidence: [
+                        results: [
                             {
-                                path: 'src/math.js',
-                                line: 1,
-                                excerpt: 'export const add',
-                                reason: '源码证据',
+                                subjectId: 'dup-lead',
+                                verdict: 'confirmed',
+                                reason: '确认复现',
+                                evidence: [
+                                    {
+                                        path: 'src/math.js',
+                                        line: 1,
+                                        excerpt: 'export const add',
+                                        reason: '源码证据',
+                                    },
+                                ],
                             },
                         ],
                     },
@@ -176,34 +181,25 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
         assert.match(prompt, /"blockingRejections": 1/);
         assert.match(prompt, /"windowDays": 30/);
 
-        await session.runStage(
-            'scan',
-            'codex',
+        await session.runScan(
             { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
             new AbortController().signal,
         );
-        await session.runStage(
-            'verify',
-            'codex',
+        await session.runVerify(
             {
-                subjectId: 'dup-lead',
-                scenario: 'check',
-                navigation: { path: 'src/math.js', line: 1 },
-                expectationIndexes: [],
+                items: [
+                    {
+                        subjectId: 'dup-lead',
+                        question: '核实 src/math.js:1 add 运算符是否正确',
+                        navigation: [{ path: 'src/math.js', line: 1 }],
+                        requirementIndexes: [],
+                    },
+                ],
             },
             new AbortController().signal,
         );
 
-        // 硬门禁 1：存在历史记录但从未调用 queryAuditHistory -> 拒绝发布（可重试）
-        await assert.rejects(
-            session.publish(
-                { findings: [], coverage: ['src'], requirements: [], history: [] },
-                new AbortController().signal,
-            ),
-            /queryAuditHistory/,
-        );
-
-        // 查询历史：scope='src' 经 scopeOverlaps 命中跨目录项，且会话内缓存共享快照（listSharedCandidates 仅调 1 次）
+        // 查询历史：scope='src' 经 scopeOverlaps 命中跨目录项，且会话内缓存共享快照（listSharedCandidatesLightweight 仅调 1 次）
         const env = await session.queryHistory({
             hasRejectionHistory: true,
             module: 'math',
@@ -289,38 +285,43 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
                           ok: true,
                           executorUsed: 'dsh-subagent',
                           output: {
-                              verdict: 'confirmed',
-                              reason: '存在',
-                              evidence: [
+                              results: [
                                   {
-                                      path: 'src/math.js',
-                                      line: 1,
-                                      excerpt: 'export const add',
-                                      reason: '行1',
+                                      subjectId: 'l1',
+                                      verdict: 'confirmed',
+                                      reason: '存在',
+                                      evidence: [
+                                          {
+                                              path: 'src/math.js',
+                                              line: 1,
+                                              excerpt: 'export const add',
+                                              reason: '行1',
+                                          },
+                                      ],
                                   },
                               ],
                           },
                       },
         });
-        await session2.queryHistory({ hasRejectionHistory: true });
-        await session2.runStage(
-            'scan',
-            'dsh-subagent',
+        await session2.runScan(
             { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
             new AbortController().signal,
         );
-        await session2.runStage(
-            'verify',
-            'dsh-subagent',
+        await session2.runVerify(
             {
-                subjectId: 'l1',
-                scenario: 's',
-                navigation: { path: 'src/math.js', line: 1 },
-                expectationIndexes: [],
+                items: [
+                    {
+                        subjectId: 'l1',
+                        question: '核实 src/math.js:1 是否存在单文件缺陷',
+                        navigation: [{ path: 'src/math.js', line: 1 }],
+                        requirementIndexes: [],
+                    },
+                ],
             },
             new AbortController().signal,
         );
 
+        // 取消强制打卡门禁后，仍必须保留窗口内同指纹负向记忆查重硬拦截
         await assert.rejects(
             session2.publish(
                 {
@@ -646,28 +647,30 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
                           ok: true,
                           executorUsed: 'dsh-subagent',
                           output: {
-                              verdict: 'resolved',
-                              reason: '当前基线已改为加法',
-                              evidence: [
+                              results: [
                                   {
-                                      path: 'src/math.js',
-                                      line: 1,
-                                      excerpt: 'a + b',
-                                      reason: '已修复',
+                                      findingId: 'ext-done-item',
+                                      verdict: 'resolved',
+                                      reason: '当前基线已改为加法',
+                                      evidence: [
+                                          {
+                                              path: 'src/math.js',
+                                              line: 1,
+                                              excerpt: 'a + b',
+                                              reason: '已修复',
+                                          },
+                                      ],
                                   },
                               ],
                           },
                       },
         });
 
-        await session.queryHistory({ status: 'human_takeover', verification: 'awaiting' });
-        await session.runStage(
-            'scan',
-            'dsh-subagent',
+        await session.runScan(
             { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
             new AbortController().signal,
         );
-        // 未经 verify 直接声明 resolved 必须被拒绝
+        // 未经阶段 0 独立核验直接声明 resolved 必须被拒绝
         await assert.rejects(
             session.publish(
                 {
@@ -681,27 +684,17 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
                 },
                 new AbortController().signal,
             ),
-            /独立 verify/,
+            /auditHistoryReview|独立核验/,
         );
 
-        // 直接对 awaiting_verification 派发 verify 成功
-        const verified = await session.runStage(
-            'verify',
-            'codex',
-            {
-                subjectId: 'ext-done-item',
-                scenario: 'check_fixed',
-                navigation: { path: 'src/math.js', line: 1 },
-                expectationIndexes: [],
-            },
-            new AbortController().signal,
-        );
-        assert.equal(verified.ok, true);
-        assert.equal(verified.verdict, 'resolved');
-        assert.equal(
-            verified.executorUsed,
-            'dsh-subagent',
-            'stageExecutors=[] 必须强制禁用外部 codex 改用 dsh-subagent',
+        // 通过阶段 0 auditHistoryReview 对 awaiting_verification 独立核验成功，且自动路由使用 dsh-subagent
+        const histReview = await session.runHistoryReview({}, new AbortController().signal);
+        assert.equal(histReview.ok, true);
+        assert.equal(histReview.completedResults[0].verdict, 'resolved');
+        assert.deepEqual(
+            histReview.executorsUsed,
+            ['dsh-subagent'],
+            'stageExecutors=[] 必须自动路由至 dsh-subagent',
         );
 
         const pub = await session.publish(
@@ -772,9 +765,7 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
             },
         });
         await assert.rejects(
-            session.runStage(
-                'scan',
-                'dsh-subagent',
+            session.runScan(
                 { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
                 new AbortController().signal,
             ),
@@ -782,11 +773,9 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
         );
         assert.deepEqual(states, [true], 'AuditStopUnknown 时不得清除 stageProcessActive');
         assert.ok(session.getStopUnknownReason(), 'AuditStopUnknown 必须记录会话级粘滞状态');
-        // P1-1 回归：后续 runStage 与 publish 必须全部被粘滞 AuditStopUnknown 阻断，绝不允许下一阶段抹除 stageProcessActive
+        // P1-1 回归：后续阶段调用与 publish 必须全部被粘滞 AuditStopUnknown 阻断，绝不允许下一阶段抹除 stageProcessActive
         await assert.rejects(
-            session.runStage(
-                'scan',
-                'dsh-subagent',
+            session.runScan(
                 { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
                 new AbortController().signal,
             ),
@@ -965,14 +954,19 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
                     ok: true,
                     executorUsed: 'dsh-subagent',
                     output: {
-                        verdict: 'confirmed',
-                        reason: '复核确认',
-                        evidence: [
+                        results: [
                             {
-                                path: 'src/math.js',
-                                line: 1,
-                                excerpt: 'export const add',
-                                reason: '源码行',
+                                subjectId: 'l-r01',
+                                verdict: 'confirmed',
+                                reason: '复核确认',
+                                evidence: [
+                                    {
+                                        path: 'src/math.js',
+                                        line: 1,
+                                        excerpt: 'export const add',
+                                        reason: '源码行',
+                                    },
+                                ],
                             },
                         ],
                     },
@@ -980,10 +974,8 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
             },
         });
 
-        // 1) 并发调用两次 runStage：第二次立即被拒，不还原正在运行的第一次工作区，也不提前清除 stageProcessActive
-        const firstScanPromise = session.runStage(
-            'scan',
-            'dsh-subagent',
+        // 1) 并发调用两次 runScan：第二次立即被拒，不还原正在运行的第一次工作区，也不提前清除 stageProcessActive
+        const firstScanPromise = session.runScan(
             { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
             new AbortController().signal,
         );
@@ -991,20 +983,18 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
         assert.deepEqual(states, [true]);
 
         await assert.rejects(
-            session.runStage(
-                'scan',
-                'dsh-subagent',
+            session.runScan(
                 { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
                 new AbortController().signal,
             ),
             /串行/,
         );
-        assert.equal(executorCalls, 1, '被拒绝的并发 runStage 不得启动第二个执行器');
-        assert.deepEqual(states, [true], '被拒绝的并发 runStage 不得提前清除 stageProcessActive');
+        assert.equal(executorCalls, 1, '被拒绝的并发 runScan 不得启动第二个执行器');
+        assert.deepEqual(states, [true], '被拒绝的并发 runScan 不得提前清除 stageProcessActive');
         assert.equal(
             await readFile(path.join(root, 'src', 'math.js'), 'utf8'),
             'export const add = (a, b) => a * b;\n',
-            '被拒绝的并发 runStage 不得提前还原运行中的工作区',
+            '被拒绝的并发 runScan 不得提前还原运行中的工作区',
         );
 
         // 只读 queryHistory 在阶段运行期间仍可并发调用
@@ -1021,14 +1011,16 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
         );
 
         // 2) 已有 scan 结果后，verify 运行期间并发调用 publish 必须被拦截；待 verify 完成还原后再 publish 成功
-        const verifyPromise = session.runStage(
-            'verify',
-            'dsh-subagent',
+        const verifyPromise = session.runVerify(
             {
-                subjectId: 'l-r01',
-                scenario: 'check',
-                navigation: { path: 'src/math.js', line: 1 },
-                expectationIndexes: [],
+                items: [
+                    {
+                        subjectId: 'l-r01',
+                        question: '核实 src/math.js:1 add 运算符是否正确',
+                        navigation: [{ path: 'src/math.js', line: 1 }],
+                        requirementIndexes: [],
+                    },
+                ],
             },
             new AbortController().signal,
         );
@@ -1068,7 +1060,7 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
         );
         assert.equal(pubRes.ok, true);
 
-        // 3) 经真实 openAuditStageChannel 并发 POST 两次 runAuditStage：HTTP 层同样严格串行拒绝并发请求
+        // 3) 经真实 openAuditStageChannel 并发 POST 两次 auditScan：HTTP 层同样严格串行拒绝并发请求
         let releaseHttpScan;
         let httpScanStarted;
         const httpScanEntered = new Promise((resolve) => {
@@ -1102,13 +1094,8 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
             },
         });
         const channel = await openAuditStageChannel(async (input, reqSignal) => {
-            if (input.operation === 'runAuditStage') {
-                return httpSession.runStage(
-                    input.stage,
-                    input.runner ?? 'dsh-subagent',
-                    input.task,
-                    reqSignal,
-                );
+            if (input.operation === 'auditScan') {
+                return httpSession.runScan(input, reqSignal);
             }
             throw new Error(`unsupported ${String(input.operation)}`);
         });
@@ -1122,10 +1109,11 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
                     authorization: `Bearer ${channel.token}`,
                 },
                 body: JSON.stringify({
-                    operation: 'runAuditStage',
-                    stage: 'scan',
-                    runner: 'dsh-subagent',
-                    task: { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
+                    operation: 'auditScan',
+                    taskScope: ['src'],
+                    scenarios: [],
+                    questions: [],
+                    constraints: [],
                 }),
             });
 
@@ -1143,7 +1131,7 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
         const firstBody = await firstHttpRes.json();
         assert.equal(firstBody.result.ok, true);
 
-        // 4) P1-1 回归：publish 期间触发 AuditStopUnknown 时记录粘滞 stopUnknownReason，后续 runStage 与 publish 持续被粘滞阻断
+        // 4) P1-1 回归：publish 期间触发 AuditStopUnknown 时记录粘滞 stopUnknownReason，后续阶段调用与 publish 持续被粘滞阻断
         const pubStopSession = new AuditStageSession({
             auditId: '20261130-100200-r01-pub-stop',
             root,
@@ -1166,9 +1154,7 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
                 throw new AuditStopUnknown('模拟 publish 阶段遇到未知停止态');
             },
         });
-        await pubStopSession.runStage(
-            'scan',
-            'dsh-subagent',
+        await pubStopSession.runScan(
             { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
             new AbortController().signal,
         );
@@ -1181,9 +1167,7 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
         );
         assert.match(pubStopSession.getStopUnknownReason() ?? '', /未知停止态/);
         await assert.rejects(
-            pubStopSession.runStage(
-                'scan',
-                'dsh-subagent',
+            pubStopSession.runScan(
                 { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
                 new AbortController().signal,
             ),
@@ -1289,19 +1273,24 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
             stageExecutors: [],
             executor: async ({ stage }) => {
                 stageOrder.push(stage);
-                if (stage === 'verify') {
+                if (stage === 'history_review') {
                     return {
                         ok: true,
                         executorUsed: 'dsh-subagent',
                         output: {
-                            verdict: 'resolved',
-                            reason: '当前基线 add 已改为 a + b',
-                            evidence: [
+                            results: [
                                 {
-                                    path: 'src/math.js',
-                                    line: 1,
-                                    excerpt: 'a + b',
-                                    reason: '外部修复已落地',
+                                    findingId: 'sched-ext-awaiting',
+                                    verdict: 'resolved',
+                                    reason: '当前基线 add 已改为 a + b',
+                                    evidence: [
+                                        {
+                                            path: 'src/math.js',
+                                            line: 1,
+                                            excerpt: 'a + b',
+                                            reason: '外部修复已落地',
+                                        },
+                                    ],
                                 },
                             ],
                         },
@@ -1315,26 +1304,24 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
             },
         });
 
-        // 1) buildOrchestratorPrompt 含 trigger: "scheduled" 与先历史后全仓指引
+        // 1) buildOrchestratorPrompt 含 trigger: "scheduled" 与阶段 0 auditHistoryReview 指引
         const prompt = await scheduledSession.buildOrchestratorPrompt('headless');
         assert.match(prompt, /"trigger": "scheduled"/);
-        assert.match(prompt, /先于全仓 `scan`/);
+        assert.match(prompt, /auditHistoryReview/);
         assert.match(prompt, /"awaitingVerification": 1/);
         assert.match(prompt, /"duePaused": 1/);
 
-        // 2) 未查历史直接 scan 被拒绝
+        // 2) 未执行阶段 0 auditHistoryReview 直接 scan 被拒绝
         await assert.rejects(
-            scheduledSession.runStage(
-                'scan',
-                'dsh-subagent',
+            scheduledSession.runScan(
                 { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
                 new AbortController().signal,
             ),
-            /queryAuditHistory/,
+            /auditHistoryReview|sched-ext-awaiting/,
         );
-        assert.deepEqual(stageOrder, [], '未查历史前不得执行 scan 执行器');
+        assert.deepEqual(stageOrder, [], '未执行阶段 0 历史复核前不得执行 scan 执行器');
 
-        // 3) 查完历史但未先对 awaiting_verification 项执行独立 verify 直接 scan 被拒绝
+        // 3) 默认 queryHistory 不含已 approved 问题，包含待核验外部完成项
         const histEnv = await scheduledSession.queryHistory();
         assert.equal(
             histEnv.items.some((i) => i.findingId === 'sched-approved-closed'),
@@ -1345,58 +1332,27 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
             histEnv.items.some((i) => i.findingId === 'sched-ext-awaiting'),
             true,
         );
-        await assert.rejects(
-            scheduledSession.runStage(
-                'scan',
-                'dsh-subagent',
-                { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
-                new AbortController().signal,
-            ),
-            /sched-ext-awaiting/,
-        );
-        assert.deepEqual(stageOrder, [], '未独立 verify 待核验外部完成项前不得执行 scan 执行器');
 
-        // 4) 先完成 awaiting_verification 的独立 verify，再 scan 成功
-        const verified = await scheduledSession.runStage(
-            'verify',
-            'dsh-subagent',
-            {
-                subjectId: 'sched-ext-awaiting',
-                scenario: 'check_external_fix',
-                navigation: { path: 'src/math.js', line: 1 },
-                expectationIndexes: [],
-            },
+        // 4) 先完成阶段 0 auditHistoryReview 对 awaiting_verification 的独立核验，再 scan 成功
+        const histReview = await scheduledSession.runHistoryReview(
+            {},
             new AbortController().signal,
         );
-        assert.equal(verified.ok, true);
-        assert.equal(verified.verdict, 'resolved');
+        assert.equal(histReview.ok, true);
+        assert.equal(histReview.completedResults[0].verdict, 'resolved');
 
-        const scanRes = await scheduledSession.runStage(
-            'scan',
-            'dsh-subagent',
+        const scanRes = await scheduledSession.runScan(
             { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
             new AbortController().signal,
         );
         assert.equal(scanRes.ok, true);
         assert.deepEqual(
             stageOrder,
-            ['verify', 'scan'],
-            '定时审查必须先 verify 外部完成项再执行全仓 scan',
+            ['history_review', 'scan'],
+            '定时审查必须先执行阶段 0 history_review 再执行全仓 scan',
         );
 
-        // 5) publish 遗漏 reviewedFindings 或遗漏开放/到期 defer 的 history 交代时均被可重试拒绝
-        await assert.rejects(
-            scheduledSession.publish(
-                {
-                    findings: [],
-                    coverage: ['src'],
-                    requirements: [],
-                    history: ['已复核 sched-due-defer'],
-                },
-                new AbortController().signal,
-            ),
-            /reviewedFindings.*sched-ext-awaiting/,
-        );
+        // 5) publish 遗漏开放/到期 defer 的 history 交代时被可重试拒绝；阶段 0 结论已由 Host 自动并入 reviewedFindings
         await assert.rejects(
             scheduledSession.publish(
                 {
@@ -1404,33 +1360,19 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
                     coverage: ['src'],
                     requirements: [],
                     history: [],
-                    reviewedFindings: [
-                        {
-                            findingId: 'sched-ext-awaiting',
-                            status: 'resolved',
-                            reason: '已独立核验修复',
-                        },
-                    ],
                 },
                 new AbortController().signal,
             ),
             /history/,
         );
 
-        // 6) 补齐 reviewedFindings 与 history 后发布与收尾成功，外部完成项关闭为 resolved
+        // 6) 补齐 history 后即使未手填 reviewedFindings，publish 也能自动合并阶段 0 结论并关闭外部完成项为 external_verified
         const pubRes = await scheduledSession.publish(
             {
                 findings: [],
                 coverage: ['src'],
                 requirements: [],
                 history: ['已独立核验 sched-ext-awaiting 并复核到期延期项 sched-due-defer'],
-                reviewedFindings: [
-                    {
-                        findingId: 'sched-ext-awaiting',
-                        status: 'resolved',
-                        reason: '独立 verify 确认已修复',
-                    },
-                ],
             },
             new AbortController().signal,
         );
@@ -1456,7 +1398,7 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
         assert.equal(afterReview.meta.status, 'closed');
         assert.equal(afterReview.meta.resolution, 'external_verified');
 
-        // 7) 回归不死锁：若某条 awaiting 项的独立 verify 执行器失败，仍计入已尝试不死锁 scan，且 publish 要求显式 unverified 附非空理由
+        // 7) 回归不死锁：若阶段 0 独立核验执行器失败，仍计入已尝试不死锁 scan，且 publish 要求显式 unverified 附非空理由
         const failVerifyId = await writeSharedIssue(root, 'sched-ext-fail-verify', {
             findingId: 'sched-ext-fail-verify',
             module: 'math',
@@ -1484,7 +1426,7 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
             source: source2,
             stageExecutors: [],
             executor: async ({ stage }) =>
-                stage === 'verify'
+                stage === 'history_review'
                     ? { ok: false, reason: 'failed', diagnostic: '模拟复核执行器短暂失败' }
                     : {
                           ok: true,
@@ -1492,29 +1434,19 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
                           output: { leads: [], coverage: ['src'], limits: [] },
                       },
         });
-        await nonDeadlockSession.queryHistory();
-        const failedVerify = await nonDeadlockSession.runStage(
-            'verify',
-            'dsh-subagent',
-            {
-                subjectId: 'sched-ext-fail-verify',
-                scenario: 'check_retry',
-                navigation: { path: 'src/math.js', line: 1 },
-                expectationIndexes: [],
-            },
+        const failedHist = await nonDeadlockSession.runHistoryReview(
+            {},
             new AbortController().signal,
         );
-        assert.equal(failedVerify.ok, false);
-        const scanAfterFailedVerify = await nonDeadlockSession.runStage(
-            'scan',
-            'dsh-subagent',
+        assert.equal(failedHist.skippedIds.includes('sched-ext-fail-verify'), true);
+        const scanAfterFailedVerify = await nonDeadlockSession.runScan(
             { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
             new AbortController().signal,
         );
         assert.equal(
             scanAfterFailedVerify.ok,
             true,
-            'verify 执行器失败后应计入已尝试，不得死锁 scan',
+            '阶段 0 核验执行器失败后应计入已尝试，不得死锁 scan',
         );
         await assert.rejects(
             nonDeadlockSession.publish(
@@ -1541,7 +1473,7 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
                     {
                         findingId: 'sched-ext-fail-verify',
                         status: 'unverified',
-                        reason: '独立 verify 执行器短暂失败，留待下轮复核',
+                        reason: '独立核验执行器短暂失败，留待下轮复核',
                     },
                 ],
             },
@@ -1572,7 +1504,7 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
         );
         assert.equal(afterUnverified.meta.verification, 'awaiting');
 
-        // 8) 手动审查（trigger: 'manual'）不受定时审查前置顺序门禁误伤：仍可直接 scan 后再 verify 外部完成项
+        // 8) 手动审查（trigger: 'manual'）不受定时审查前置顺序门禁误伤：仍可直接 scan 后再运行阶段 0 核验外部完成项
         const source3 = await GitHeadCandidateSource.create(root);
         const manualOrder = [];
         const manualSession = new AuditStageSession({
@@ -1601,10 +1533,20 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
                     ok: true,
                     executorUsed: 'dsh-subagent',
                     output: {
-                        verdict: 'resolved',
-                        reason: '手动审查后置复核确认已修复',
-                        evidence: [
-                            { path: 'src/math.js', line: 1, excerpt: 'a + b', reason: '已修复' },
+                        results: [
+                            {
+                                findingId: 'sched-ext-fail-verify',
+                                verdict: 'resolved',
+                                reason: '手动审查后置复核确认已修复',
+                                evidence: [
+                                    {
+                                        path: 'src/math.js',
+                                        line: 1,
+                                        excerpt: 'a + b',
+                                        reason: '已修复',
+                                    },
+                                ],
+                            },
                         ],
                     },
                 };
@@ -1612,27 +1554,14 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
         });
         const manualPrompt = await manualSession.buildOrchestratorPrompt('headless');
         assert.match(manualPrompt, /"trigger": "manual"/);
-        const manualScan = await manualSession.runStage(
-            'scan',
-            'dsh-subagent',
+        const manualScan = await manualSession.runScan(
             { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
             new AbortController().signal,
         );
         assert.equal(manualScan.ok, true);
-        await manualSession.queryHistory();
-        const manualVerify = await manualSession.runStage(
-            'verify',
-            'dsh-subagent',
-            {
-                subjectId: 'sched-ext-fail-verify',
-                scenario: 'manual_verify',
-                navigation: { path: 'src/math.js', line: 1 },
-                expectationIndexes: [],
-            },
-            new AbortController().signal,
-        );
-        assert.equal(manualVerify.ok, true);
-        assert.deepEqual(manualOrder, ['scan', 'verify']);
+        const manualHist = await manualSession.runHistoryReview({}, new AbortController().signal);
+        assert.equal(manualHist.ok, true);
+        assert.deepEqual(manualOrder, ['scan', 'history_review']);
 
         // 9) 定时审查在无待跟进历史项（范围 'lib' 无任何历史记录）时可直接正常进入 scan
         const emptyScheduledSession = new AuditStageSession({
@@ -1654,15 +1583,13 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
                 output: { leads: [], coverage: ['lib'], limits: [] },
             }),
         });
-        const emptyScan = await emptyScheduledSession.runStage(
-            'scan',
-            'dsh-subagent',
+        const emptyScan = await emptyScheduledSession.runScan(
             { taskScope: ['lib'], scenarios: [], questions: [], constraints: [] },
             new AbortController().signal,
         );
         assert.equal(emptyScan.ok, true);
 
-        // 10) P1-1 回归：awaiting_verification 的 verify 抛出普通异常或返回 insufficient_evidence 均不死锁后续 scan 与 publish（unverified + 非空 reason）
+        // 10) P1-1 回归：阶段 0 核验抛出普通异常或返回 insufficient_evidence 均不死锁后续 scan 与 publish（unverified + 非空 reason）
         const throwVerifySession = new AuditStageSession({
             auditId: '20261130-112000-sched-throw',
             root,
@@ -1677,7 +1604,7 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
             source: source3,
             stageExecutors: [],
             executor: async ({ stage }) => {
-                if (stage === 'verify') {
+                if (stage === 'history_review') {
                     throw new Error('模拟独立复核执行器崩溃');
                 }
                 return {
@@ -1687,29 +1614,16 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
                 };
             },
         });
-        await throwVerifySession.queryHistory();
         await assert.rejects(
-            throwVerifySession.runStage(
-                'verify',
-                'dsh-subagent',
-                {
-                    subjectId: 'sched-ext-fail-verify',
-                    scenario: 'check_throw',
-                    navigation: { path: 'src/math.js', line: 1 },
-                    expectationIndexes: [],
-                },
-                new AbortController().signal,
-            ),
+            throwVerifySession.runHistoryReview({}, new AbortController().signal),
             /模拟独立复核执行器崩溃/,
         );
         assert.equal(throwVerifySession.hasStageFailure(), true);
-        const scanAfterThrow = await throwVerifySession.runStage(
-            'scan',
-            'dsh-subagent',
+        const scanAfterThrow = await throwVerifySession.runScan(
             { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
             new AbortController().signal,
         );
-        assert.equal(scanAfterThrow.ok, true, 'verify 抛普通异常后应计入已尝试，不得死锁 scan');
+        assert.equal(scanAfterThrow.ok, true, '阶段 0 抛普通异常后应计入已尝试，不得死锁 scan');
         const pubAfterThrow = await throwVerifySession.publish(
             {
                 findings: [],
@@ -1748,14 +1662,19 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
             source: source3,
             stageExecutors: [],
             executor: async ({ stage }) =>
-                stage === 'verify'
+                stage === 'history_review'
                     ? {
                           ok: true,
                           executorUsed: 'dsh-subagent',
                           output: {
-                              verdict: 'insufficient_evidence',
-                              reason: '无法定位外部改动上下文',
-                              evidence: [],
+                              results: [
+                                  {
+                                      findingId: 'sched-ext-fail-verify',
+                                      verdict: 'insufficient_evidence',
+                                      reason: '无法定位外部改动上下文',
+                                      evidence: [],
+                                  },
+                              ],
                           },
                       }
                     : {
@@ -1764,27 +1683,17 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
                           output: { leads: [], coverage: ['src'], limits: [] },
                       },
         });
-        await insuffVerifySession.queryHistory();
-        const insuffRes = await insuffVerifySession.runStage(
-            'verify',
-            'dsh-subagent',
-            {
-                subjectId: 'sched-ext-fail-verify',
-                scenario: 'check_insuff',
-                navigation: { path: 'src/math.js', line: 1 },
-                expectationIndexes: [],
-            },
+        const insuffRes = await insuffVerifySession.runHistoryReview(
+            {},
             new AbortController().signal,
         );
         assert.equal(insuffRes.ok, true);
-        assert.equal(insuffRes.verdict, 'unverified');
-        const scanAfterInsuff = await insuffVerifySession.runStage(
-            'scan',
-            'dsh-subagent',
+        assert.equal(insuffRes.completedResults[0].verdict, 'unverified');
+        const scanAfterInsuff = await insuffVerifySession.runScan(
             { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
             new AbortController().signal,
         );
-        assert.equal(scanAfterInsuff.ok, true, 'verify 返回 insufficient_evidence 后不得死锁 scan');
+        assert.equal(scanAfterInsuff.ok, true, '阶段 0 返回 insufficient_evidence 后不得死锁 scan');
         const pubAfterInsuff = await insuffVerifySession.publish(
             {
                 findings: [],
@@ -1808,7 +1717,7 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
             force: true,
         });
 
-        // 11) P1-1 回归：awaiting_verification 的 verify 抛出 AuditStopUnknown 时保持粘滞阻断，scan 与 publish 均持续抛出 AuditStopUnknown
+        // 11) P1-1 回归：阶段 0 核验抛出 AuditStopUnknown 时保持粘滞阻断，scan 与 publish 均持续抛出 AuditStopUnknown
         const stopUnknownSession = new AuditStageSession({
             auditId: '20261130-113000-sched-stop-unknown',
             root,
@@ -1826,25 +1735,12 @@ describe('Phase 3 审查阶段工具并发回归', { concurrency: testConcurrenc
                 throw new AuditStopUnknown('模拟定时复核后代进程树未确认停止');
             },
         });
-        await stopUnknownSession.queryHistory();
         await assert.rejects(
-            stopUnknownSession.runStage(
-                'verify',
-                'dsh-subagent',
-                {
-                    subjectId: 'sched-ext-fail-verify',
-                    scenario: 'check_stop_unknown',
-                    navigation: { path: 'src/math.js', line: 1 },
-                    expectationIndexes: [],
-                },
-                new AbortController().signal,
-            ),
+            stopUnknownSession.runHistoryReview({}, new AbortController().signal),
             AuditStopUnknown,
         );
         await assert.rejects(
-            stopUnknownSession.runStage(
-                'scan',
-                'dsh-subagent',
+            stopUnknownSession.runScan(
                 { taskScope: ['src'], scenarios: [], questions: [], constraints: [] },
                 new AbortController().signal,
             ),

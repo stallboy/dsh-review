@@ -36,7 +36,7 @@ export function AuditModeSelect({
                 onChange={(event) => onChange(event.target.value as AuditMode)}
             >
                 <option value="economy">经济模式（批量复核与批量补丁）</option>
-                <option value="deep">重度模式（逐条独立复核与逐条补丁）</option>
+                <option value="deep">重度模式（高精复核与逐条补丁）</option>
             </select>
         </label>
     );

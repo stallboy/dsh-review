@@ -1,6 +1,6 @@
 /**
- * 分阶段审查状态机薄门面协调器（scan → verify → patch → publish）：
- * 组合 `stage-state`、`stage-evidence`、`stage-executors` 与 `stage-publish`，对外保持单一清晰入口。
+ * 五阶段审查状态机薄门面协调器（history_review → scan → verify → patch → publish）：
+ * 组合 `stage-state`、`stage-evidence`、`stage-executors` 与 `stage-publish`，对外提供强类型阶段方法。
  */
 
 import {
@@ -14,28 +14,36 @@ import { loadReviewers, type ReviewersConfig } from '../domain/reviewers.js';
 import { renderAuditTemplate, type AuditStage } from './prompts.js';
 import { dispatchAuditStage } from './stage-executors.js';
 import { buildRecoveryPublicationPayload, publishAuditPayload } from './stage-publish.js';
-import { AuditStopUnknown, probeStageExecutors, type AuditExecutor } from './stage-runner.js';
+import { AuditStopUnknown, type AuditExecutor } from './stage-runner.js';
 import {
     AuditStageState,
     ECONOMY_BATCH_STAGE_TIMEOUT_MS,
+    HEADLESS_SLICE_SOFT_LIMIT_MS,
+    HISTORY_REVIEW_BUDGET_RATIO,
     PATCH_BATCH_LIMIT,
     STAGE_MAX_TIMEOUT_MS,
     VERIFY_BATCH_LIMIT,
+    VERIFY_QUESTION_MAX_CHARS,
     type AuditStageClock,
     type AuditStageObservation,
     type AuditStageSessionOptions,
+    type BatchStopReason,
     type PersistedAuditStageState,
     type VerifiedArtifact,
 } from './stage-state.js';
 
 export {
     ECONOMY_BATCH_STAGE_TIMEOUT_MS,
+    HEADLESS_SLICE_SOFT_LIMIT_MS,
+    HISTORY_REVIEW_BUDGET_RATIO,
     PATCH_BATCH_LIMIT,
     STAGE_MAX_TIMEOUT_MS,
     VERIFY_BATCH_LIMIT,
+    VERIFY_QUESTION_MAX_CHARS,
     type AuditStageClock,
     type AuditStageObservation,
     type AuditStageSessionOptions,
+    type BatchStopReason,
     type PersistedAuditStageState,
     type VerifiedArtifact,
 };
@@ -93,6 +101,10 @@ export class AuditStageSession {
         return new Map(this.state.failedRunners);
     }
 
+    get allowsExplicitRunner(): boolean {
+        return this.options.allowExplicitRunner === true;
+    }
+
     private async getHistory(): Promise<AuditHistorySnapshot> {
         if (!this.historyCache) {
             const reviewers = await this.getReviewers().catch(() => null);
@@ -118,15 +130,6 @@ export class AuditStageSession {
         executionMode: 'session' | 'headless' | 'manual',
     ): Promise<string> {
         const history = await this.getHistory();
-        const hostSubagentAvailable = this.options.hasHostSubagent
-            ? this.options.hasHostSubagent()
-            : Boolean(this.options.hostSubagent);
-        const probe = probeStageExecutors(this.options.stageExecutors, this.options.dshCommand, {
-            hasHostSubagent: hostSubagentAvailable,
-            ...(this.options.stageFallbackPolicy
-                ? { fallbackPolicy: this.options.stageFallbackPolicy }
-                : {}),
-        });
         const reportPath = `.ai-review/audits/${this.options.auditId}/audit.md`;
         const extraRequirements = this.options.note.trim()
             ? this.options.note
@@ -141,12 +144,9 @@ export class AuditStageSession {
             scope: this.options.scope || '.',
             vcsType: this.options.vcs.type,
             trigger: this.options.trigger,
-            auditMode: this.state.auditMode,
             deadlineAt: this.options.deadlineAt,
             reportPath,
             executionMode,
-            availableRunners: probe.availableRunners,
-            stageFallbackPolicy: this.options.stageFallbackPolicy ?? 'on_failure',
             ownerRouting: {
                 defaultOwner: this.options.owner,
                 automaticCandidates: true,
@@ -178,15 +178,48 @@ export class AuditStageSession {
                 params,
                 history.windowDays,
             ),
+            brokenRecords: history.brokenRecords,
             clock: this.state.buildClock(),
         };
     }
 
-    async runStage(
-        stage: AuditStage,
-        requestedRunner: AuditExecutor,
+    runHistoryReview(
         rawTask: unknown,
         signal: AbortSignal,
+        explicitRunner?: AuditExecutor,
+    ): Promise<unknown> {
+        return this.executeStage('history_review', rawTask, signal, explicitRunner);
+    }
+
+    runScan(
+        rawTask: unknown,
+        signal: AbortSignal,
+        explicitRunner?: AuditExecutor,
+    ): Promise<unknown> {
+        return this.executeStage('scan', rawTask, signal, explicitRunner);
+    }
+
+    runVerify(
+        rawTask: unknown,
+        signal: AbortSignal,
+        explicitRunner?: AuditExecutor,
+    ): Promise<unknown> {
+        return this.executeStage('verify', rawTask, signal, explicitRunner);
+    }
+
+    runPatch(
+        rawTask: unknown,
+        signal: AbortSignal,
+        explicitRunner?: AuditExecutor,
+    ): Promise<unknown> {
+        return this.executeStage('patch', rawTask, signal, explicitRunner);
+    }
+
+    private async executeStage(
+        stage: AuditStage,
+        rawTask: unknown,
+        signal: AbortSignal,
+        explicitRunner?: AuditExecutor,
     ): Promise<unknown> {
         if (this.state.stopUnknownReason) {
             throw new AuditStopUnknown(this.state.stopUnknownReason);
@@ -202,20 +235,25 @@ export class AuditStageSession {
         }
         this.state.activeWork = `stage:${stage}`;
         try {
-            await this.options.onBeforeStage?.(stage, requestedRunner);
             const res = await dispatchAuditStage({
                 state: this.state,
                 stage,
-                requestedRunner,
                 rawTask,
                 signal,
                 getHistory: () => this.getHistory(),
+                ...(explicitRunner ? { explicitRunner } : {}),
             });
             if (res && typeof res === 'object' && !Array.isArray(res)) {
+                const rec = res as Record<string, unknown>;
+                const observedRunner =
+                    explicitRunner ??
+                    (typeof rec['executorUsed'] === 'string'
+                        ? (rec['executorUsed'] as AuditExecutor)
+                        : 'dsh-subagent');
                 this.options.onStageResult?.({
                     stage,
-                    requestedRunner,
-                    result: res as Record<string, unknown>,
+                    requestedRunner: observedRunner,
+                    result: rec,
                 });
             }
             return res;
@@ -238,7 +276,7 @@ export class AuditStageSession {
         return this.runPublish(rawPublication, false);
     }
 
-    /** 节点重启后基于本机持久态的显式收缩发布入口，无需通过空跑 queryHistory 绕过历史校验。 */
+    /** 节点重启后基于本机持久态的显式收缩发布入口。 */
     async publishRecovery(rawPublication: unknown, _signal: AbortSignal): Promise<unknown> {
         return this.runPublish(rawPublication, true);
     }
@@ -257,7 +295,7 @@ export class AuditStageSession {
             );
         }
         if (this.state.scanCount === 0 && this.state.verifiedExternal.size === 0) {
-            throw new Error('发布前至少需要完成一次初审（scan）');
+            throw new Error('发布前至少需要完成一次初审（auditScan）或阶段 0 外部核验');
         }
         this.state.activeWork = 'publish';
         try {

@@ -59,9 +59,30 @@ export interface AuditHistorySummary {
     windowDays: number;
 }
 
+export interface AuditHistoryBrokenRecord {
+    id: string;
+    error: string;
+}
+
+export interface AuditHistoryEffectiveIgnoredItem {
+    id: string;
+    findingId: string;
+    title: string;
+    module: string;
+    auditType: AuditType;
+    targetFiles: string[];
+    rejectedAt: string;
+    actor: string;
+    reason: string;
+    category: string;
+    relatedSymbols: string[];
+}
+
 export interface AuditHistorySnapshot {
     /** 会话级共享候选快照（全部非 broken 问题，供 queryAuditHistory 与发布查重复用，避免重复全仓扫盘）。 */
     allCandidates: ReviewCandidate[];
+    /** 显式暴露的损坏记录清单（AC-MEMORY-01：避免静默过滤导致收尾踩踏 broken 目录）。 */
+    brokenRecords: AuditHistoryBrokenRecord[];
     /** 全部共享问题（按 findingId 索引，用于跨轮沿用目录与退役检查）。 */
     byFindingId: Map<string, ReviewCandidate>;
     /** 全部共享问题（按目录 ID `YYYY-MM/<slug>` 索引，用于外部复核等按目录 ID 引用场景）。 */
@@ -74,11 +95,13 @@ export interface AuditHistorySnapshot {
     duePaused: IssueFindingView[];
     /** 近期已拒绝（rejected）问题。 */
     rejected: IssueFindingView[];
+    /** 有效“人类已标记不管”清单（严格限定 active === true 且在阻止窗口内，仅交总调度用于 scan→verify 剪枝）。 */
+    effectiveIgnored: AuditHistoryEffectiveIgnoredItem[];
     /** 已关闭（status === 'closed'）的 findingId 集合，供前置依赖解除判定。 */
     closedFindingIds: Set<string>;
     /** 供 taskJson.history 使用的极简摘要（禁止注入全量历史数组）。 */
     summary: AuditHistorySummary;
-    /** 本轮 scope 内存在交集的历史记录数（活跃/待核验/接管/暂停/历史拒绝；用于发布前强制查历史门禁）。 */
+    /** 本轮 scope 内存在交集的历史记录数（活跃/待核验/接管/暂停/历史拒绝）。 */
     historyCount: number;
     /** 生效的负向记忆阻止窗口（天）。 */
     windowDays: number;
@@ -258,14 +281,23 @@ export async function loadAuditHistory(
     now: Date = new Date(),
     windowDays: number = DEFAULT_REJECTION_MEMORY_DAYS,
 ): Promise<AuditHistorySnapshot> {
-    const { candidates } = await store.listSharedCandidates(source);
-    const validCandidates = candidates.filter((c) => !c.parseError);
+    const { candidates } = await store.listSharedCandidatesLightweight(source);
+    const validCandidates: ReviewCandidate[] = [];
+    const brokenRecords: AuditHistoryBrokenRecord[] = [];
+    for (const c of candidates) {
+        if (c.parseError) {
+            brokenRecords.push({ id: c.id, error: c.parseError });
+        } else {
+            validCandidates.push(c);
+        }
+    }
     const byFindingId = new Map<string, ReviewCandidate>();
     const byDirId = new Map<string, ReviewCandidate>();
     const activeForOrchestrator: IssueFindingView[] = [];
     const awaitingVerification: IssueFindingView[] = [];
     const duePaused: IssueFindingView[] = [];
     const rejected: IssueFindingView[] = [];
+    const effectiveIgnored: AuditHistoryEffectiveIgnoredItem[] = [];
     const closedFindingIds = new Set<string>();
     const knownModuleSet = new Set<string>();
     const todayUtc = now.toISOString().slice(0, 10);
@@ -312,6 +344,21 @@ export async function loadAuditHistory(
         if (meta.status === 'rejected') {
             counts.rejected += 1;
             rejected.push(view);
+            if (rejectionEntry && rejectionEntry.active && inBlockingWindow) {
+                effectiveIgnored.push({
+                    id: candidate.id,
+                    findingId: meta.findingId,
+                    title: truncateText(meta.title, 160),
+                    module: meta.module,
+                    auditType: meta.auditType,
+                    targetFiles: [...meta.targetFiles],
+                    rejectedAt: rejectionEntry.rejectedAt,
+                    actor: rejectionEntry.actor,
+                    reason: truncateText(rejectionEntry.reason, 240),
+                    category: rejectionEntry.category,
+                    relatedSymbols: [...rejectionEntry.relatedSymbols],
+                });
+            }
             continue;
         }
         if (meta.status === 'human_takeover') {
@@ -341,12 +388,14 @@ export async function loadAuditHistory(
 
     return {
         allCandidates: validCandidates,
+        brokenRecords,
         byFindingId,
         byDirId,
         activeForOrchestrator,
         awaitingVerification,
         duePaused,
         rejected,
+        effectiveIgnored,
         closedFindingIds,
         summary: {
             counts,

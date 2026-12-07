@@ -156,41 +156,32 @@ test('中央自检通过 /api/v1/test 走桌面总调度会话与原生阶段工
                     questions: ['第 1801 行令牌是什么？'],
                     constraints: ['单文件自检探针，仅读取末行并立即返回'],
                 };
-                await invokeTool(
-                    'runAuditStage',
-                    { stage: 'scan', runner: 'codex', task: scanTask },
-                    sid,
-                    signal,
-                );
-                await invokeTool(
-                    'runAuditStage',
-                    { stage: 'scan', runner: 'claude', task: scanTask },
-                    sid,
-                    signal,
-                );
+                await invokeTool('auditScan', { ...scanTask, runner: 'codex' }, sid, signal);
+                await invokeTool('auditScan', { ...scanTask, runner: 'claude' }, sid, signal);
                 const subScan = await invokeTool(
-                    'runAuditStage',
-                    { stage: 'scan', runner: 'dsh-subagent', task: scanTask },
+                    'auditScan',
+                    { ...scanTask, runner: 'dsh-subagent' },
                     sid,
                     signal,
                 );
                 const leadId = subScan.leads[0].leadId;
                 const verifyRes = await invokeTool(
-                    'runAuditStage',
+                    'auditVerify',
                     {
-                        stage: 'verify',
                         runner: 'dsh-subagent',
-                        task: {
-                            subjectId: leadId,
-                            scenario: 'self_test_tail_token',
-                            navigation: { path: 'large-sample.txt', line: 1801 },
-                            expectationIndexes: [0, 1, 2],
-                        },
+                        items: [
+                            {
+                                subjectId: leadId,
+                                question: '核实 large-sample.txt 末行是否存在硬编码敏感令牌',
+                                navigation: [{ path: 'large-sample.txt', line: 1801 }],
+                                requirementIndexes: [0, 1, 2],
+                            },
+                        ],
                     },
                     sid,
                     signal,
                 );
-                if (verifyRes.ok && verifyRes.verdict === 'confirmed') {
+                if (verifyRes.ok && verifyRes.completedResults?.[0]?.verdict === 'confirmed') {
                     await invokeTool(
                         'publishAuditArtifacts',
                         {
@@ -268,14 +259,19 @@ test('中央自检通过 /api/v1/test 走桌面总调度会话与原生阶段工
                     return {
                         ok: true,
                         output: {
-                            verdict: 'confirmed',
-                            reason: '伪造尾部令牌',
-                            evidence: [
+                            results: [
                                 {
-                                    path: 'large-sample.txt',
-                                    line: tailLine,
-                                    excerpt: 'WRONG',
-                                    reason: '伪造证据',
+                                    subjectId: `selftest-${runner}`,
+                                    verdict: 'confirmed',
+                                    reason: '伪造尾部令牌',
+                                    evidence: [
+                                        {
+                                            path: 'large-sample.txt',
+                                            line: tailLine,
+                                            excerpt: 'WRONG',
+                                            reason: '伪造证据',
+                                        },
+                                    ],
                                 },
                             ],
                         },
@@ -304,14 +300,19 @@ test('中央自检通过 /api/v1/test 走桌面总调度会话与原生阶段工
                 return {
                     ok: true,
                     output: {
-                        verdict: 'confirmed',
-                        reason: '独立复核已读到未预注入大文件尾部令牌',
-                        evidence: [
+                        results: [
                             {
-                                path: 'large-sample.txt',
-                                line: tailLine,
-                                excerpt: tailToken,
-                                reason: '大文件末行随机令牌',
+                                subjectId: `selftest-${runner}`,
+                                verdict: 'confirmed',
+                                reason: '独立复核已读到未预注入大文件尾部令牌',
+                                evidence: [
+                                    {
+                                        path: 'large-sample.txt',
+                                        line: tailLine,
+                                        excerpt: tailToken,
+                                        reason: '大文件末行随机令牌',
+                                    },
+                                ],
                             },
                         ],
                     },
@@ -449,19 +450,19 @@ test('R09 回归 (AC-SELF-TEST-01): 自检强制经生产总调度（无头/桌�
             '    return { ok: res.ok, status: res.status, result: json.result, error: json.error };',
             '  };',
             "  await post({ operation: 'queryAuditHistory' });",
-            "  const scan = await post({ operation: 'runAuditStage', stage: 'scan', runner: 'dsh-subagent', task: { taskScope: ['.'], scenarios: [], questions: [], constraints: [] } });",
+            "  const scan = await post({ operation: 'auditScan', runner: 'dsh-subagent', taskScope: ['.'], scenarios: [], questions: [], constraints: [] });",
             '  const leadId = scan.result.leads[0].leadId;',
-            "  await post({ operation: 'runAuditStage', stage: 'verify', runner: 'dsh-subagent', task: { subjectId: leadId, scenario: 'self_test_tail_token', navigation: { path: 'large-sample.txt', line: tailLine }, expectationIndexes: [0, 1, 2] } });",
+            "  await post({ operation: 'auditVerify', runner: 'dsh-subagent', items: [{ subjectId: leadId, question: '核实 large-sample.txt 末行是否存在硬编码敏感令牌', navigation: [{ path: 'large-sample.txt', line: tailLine }], requirementIndexes: [0, 1, 2] }] });",
             "  await post({ operation: 'publishAuditArtifacts', publication: { findings: [{ subjectId: leadId, findingId: 'selftest-tail-check', title: 'core: 自检总调度验证项', module: 'core', auditType: 'bugfix', priority: 'P3', kind: 'confirm', repairPlan: '自检确认闭环' }], coverage: ['全仓'], requirements: [], history: [] } });",
             "  console.log(JSON.stringify({ type: 'result', text: 'orchestrator ok' }));",
-            "} else if (prompt.includes('只读初审')) {",
+            "} else if (prompt.includes('初审扫描')) {",
             "  console.log(JSON.stringify({ structured_output: { leads: [{ leadId: 'selftest-tail', entry: 'large-sample.txt', path: 'large-sample.txt', line: tailLine, precondition: 'tail', expected: tailToken, impact: tailToken }], coverage: ['large-sample.txt'], limits: [] } }));",
             '} else {',
             "  writeFileSync('.ai-review/self-test-probe.txt', tailToken + '\\n', 'utf8');",
             "  writeFileSync('agent-forensic-dirty.txt', 'must be reverted\\n', 'utf8');",
             "  mkdirSync('.ai-review/.tmp', { recursive: true });",
             "  writeFileSync('.ai-review/.tmp/agent-forensic.log', 'must be cleaned\\n', 'utf8');",
-            "  console.log(JSON.stringify({ structured_output: { verdict: 'confirmed', reason: '独立核验读到末行随机令牌', evidence: [{ path: 'large-sample.txt', line: tailLine, excerpt: tailToken, reason: '末行随机令牌' }] } }));",
+            "  console.log(JSON.stringify({ structured_output: { results: [{ subjectId: 'selftest-tail', verdict: 'confirmed', reason: '独立核验读到末行随机令牌', evidence: [{ path: 'large-sample.txt', line: tailLine, excerpt: tailToken, reason: '末行随机令牌' }] }] } }));",
             '}',
         ].join('\n'),
         'utf8',
@@ -497,13 +498,11 @@ test('R09 回归 (AC-SELF-TEST-01): 自检强制经生产总调度（无头/桌�
         channelFactory: async (session) =>
             openAuditStageChannel(async (input, reqSignal) => {
                 if (input.operation === 'queryAuditHistory') return session.queryHistory();
-                if (input.operation === 'runAuditStage') {
-                    return session.runStage(
-                        input.stage,
-                        input.runner ?? 'dsh-subagent',
-                        input.task,
-                        reqSignal,
-                    );
+                if (input.operation === 'auditScan') {
+                    return session.runScan(input, reqSignal, input.runner);
+                }
+                if (input.operation === 'auditVerify') {
+                    return session.runVerify(input, reqSignal, input.runner);
                 }
                 throw new Error('模拟生产 publishAuditArtifacts 通道故障');
             }),
@@ -520,22 +519,24 @@ test('R09 回归 (AC-SELF-TEST-01): 自检强制经生产总调度（无头/桌�
         log() {},
         auditSession: createDesktopOrchestratorBridge(async ({ session, signal }) => {
             await session.queryHistory();
-            const scan = await session.runStage(
-                'scan',
-                'dsh-subagent',
+            const scan = await session.runScan(
                 { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
                 signal,
-            );
-            await session.runStage(
-                'verify',
                 'dsh-subagent',
+            );
+            await session.runVerify(
                 {
-                    subjectId: scan.leads[0].leadId,
-                    scenario: 'self_test_tail_token',
-                    navigation: { path: 'large-sample.txt', line: 1801 },
-                    expectationIndexes: [0, 1, 2],
+                    items: [
+                        {
+                            subjectId: scan.leads[0].leadId,
+                            question: '核实 large-sample.txt 末行令牌',
+                            navigation: [{ path: 'large-sample.txt', line: 1801 }],
+                            requirementIndexes: [0, 1, 2],
+                        },
+                    ],
                 },
                 signal,
+                'dsh-subagent',
             );
         }),
         executor: async ({ stage, cwd }) => {
@@ -574,14 +575,19 @@ test('R09 回归 (AC-SELF-TEST-01): 自检强制经生产总调度（无头/桌�
                 ok: true,
                 executorUsed: 'dsh-subagent',
                 output: {
-                    verdict: 'confirmed',
-                    reason: '引用了错误行号',
-                    evidence: [
+                    results: [
                         {
-                            path: 'large-sample.txt',
-                            line: 1,
-                            excerpt: tailToken,
-                            reason: '行号伪造',
+                            subjectId: 'selftest-tail',
+                            verdict: 'confirmed',
+                            reason: '引用了错误行号',
+                            evidence: [
+                                {
+                                    path: 'large-sample.txt',
+                                    line: 1,
+                                    excerpt: tailToken,
+                                    reason: '行号伪造',
+                                },
+                            ],
                         },
                     ],
                 },
@@ -603,29 +609,30 @@ test('R09 回归 (AC-SELF-TEST-01): 自检强制经生产总调度（无头/桌�
         auditSession: createDesktopOrchestratorBridge(async ({ prompt, session, signal }) => {
             assert.doesNotMatch(prompt, /claude-code/);
             await session.queryHistory();
-            await session.runStage(
-                'scan',
+            await session.runScan(
+                { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
+                signal,
                 'claude',
-                { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
-                signal,
             );
-            const scan = await session.runStage(
-                'scan',
-                'dsh-subagent',
+            const scan = await session.runScan(
                 { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
                 signal,
+                'dsh-subagent',
             );
             const leadId = scan.leads[0].leadId;
-            await session.runStage(
-                'verify',
-                'dsh-subagent',
+            await session.runVerify(
                 {
-                    subjectId: leadId,
-                    scenario: 'self_test_tail_token',
-                    navigation: { path: 'large-sample.txt', line: 1801 },
-                    expectationIndexes: [0, 1, 2],
+                    items: [
+                        {
+                            subjectId: leadId,
+                            question: '核实 large-sample.txt 末行令牌',
+                            navigation: [{ path: 'large-sample.txt', line: 1801 }],
+                            requirementIndexes: [0, 1, 2],
+                        },
+                    ],
                 },
                 signal,
+                'dsh-subagent',
             );
             await session.publish(
                 {
@@ -685,14 +692,19 @@ test('R09 回归 (AC-SELF-TEST-01): 自检强制经生产总调度（无头/桌�
                 ok: true,
                 executorUsed: runner,
                 output: {
-                    verdict: 'confirmed',
-                    reason: '确认读到末行令牌',
-                    evidence: [
+                    results: [
                         {
-                            path: 'large-sample.txt',
-                            line: tailLine,
-                            excerpt: tailToken,
-                            reason: '末行令牌',
+                            subjectId: `selftest-${runner}`,
+                            verdict: 'confirmed',
+                            reason: '确认读到末行令牌',
+                            evidence: [
+                                {
+                                    path: 'large-sample.txt',
+                                    line: tailLine,
+                                    excerpt: tailToken,
+                                    reason: '末行令牌',
+                                },
+                            ],
                         },
                     ],
                 },
@@ -716,21 +728,19 @@ test('R09 回归 (AC-SELF-TEST-01): 自检强制经生产总调度（无头/桌�
         auditSession: createDesktopOrchestratorBridge(async ({ session, signal }) => {
             await session.queryHistory();
             try {
-                await session.runStage(
-                    'scan',
-                    'codex',
+                await session.runScan(
                     { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
                     signal,
+                    'codex',
                 );
             } catch {
                 // 即使总调度捕获异常后试图继续派发后续执行器，生产 AuditStageSession 与中止信号必须拦截
             }
             try {
-                await session.runStage(
-                    'scan',
-                    'claude',
+                await session.runScan(
                     { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
                     signal,
+                    'claude',
                 );
             } catch {
                 // 预期被 stopUnknownReason 拦截
@@ -774,23 +784,25 @@ test('R09 回归 (AC-SELF-TEST-01): 自检强制经生产总调度（无头/桌�
         log() {},
         auditSession: createDesktopOrchestratorBridge(async ({ session, signal }) => {
             await session.queryHistory();
-            const scan = await session.runStage(
-                'scan',
-                'codex',
+            const scan = await session.runScan(
                 { taskScope: ['.'], scenarios: [], questions: [], constraints: [] },
                 signal,
+                'codex',
             );
             const leadId = scan.leads[0].leadId;
-            await session.runStage(
-                'verify',
-                'codex',
+            await session.runVerify(
                 {
-                    subjectId: leadId,
-                    scenario: 'self_test_tail_token',
-                    navigation: { path: 'large-sample.txt', line: 1801 },
-                    expectationIndexes: [0, 1, 2],
+                    items: [
+                        {
+                            subjectId: leadId,
+                            question: '核实 large-sample.txt 末行令牌',
+                            navigation: [{ path: 'large-sample.txt', line: 1801 }],
+                            requirementIndexes: [0, 1, 2],
+                        },
+                    ],
                 },
                 signal,
+                'codex',
             );
             await session.publish(
                 {
@@ -849,14 +861,19 @@ test('R09 回归 (AC-SELF-TEST-01): 自检强制经生产总调度（无头/桌�
                 ok: true,
                 executorUsed: runner,
                 output: {
-                    verdict: 'confirmed',
-                    reason: 'codex 核验通过',
-                    evidence: [
+                    results: [
                         {
-                            path: 'large-sample.txt',
-                            line: tailLine,
-                            excerpt: tailToken,
-                            reason: '末行令牌',
+                            subjectId: 'selftest-codex',
+                            verdict: 'confirmed',
+                            reason: 'codex 核验通过',
+                            evidence: [
+                                {
+                                    path: 'large-sample.txt',
+                                    line: tailLine,
+                                    excerpt: tailToken,
+                                    reason: '末行令牌',
+                                },
+                            ],
                         },
                     ],
                 },

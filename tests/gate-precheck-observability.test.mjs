@@ -225,24 +225,21 @@ test('runGateChecks：门禁失败时将精简输出尾部写入日志，通过�
     assert.ok(logs.some((line) => line.includes('  | failure detail line 35')));
 });
 
-test('orchestrator 提示词包含门禁命令核实纪律', async () => {
+test('orchestrator 提示词精简为单真源，保留真实门禁命令核实约束并由 Host 静态预检兜底', async () => {
     const prompt = await renderAuditTemplate('orchestrator', {
         auditId: '20261203-120000-repo',
         baseRevision: 'b'.repeat(40),
         scope: '.',
         vcsType: 'git',
         trigger: 'manual',
-        auditMode: 'economy',
         deadlineAt: '2026-12-03T13:00:00Z',
         reportPath: '.ai-review/audits/20261203-120000-repo/audit.md',
         executionMode: 'session',
-        availableRunners: ['codex', 'dsh-subagent'],
-        stageFallbackPolicy: 'on_failure',
         ownerRouting: { defaultOwner: 'tester' },
         history: { counts: { open: 0 } },
         focus: [],
         extraRequirements: [],
     });
-    assert.match(prompt, /门禁命令核实纪律/);
-    assert.match(prompt, /只读静态预检/);
+    assert.match(prompt, /auditPatch/);
+    assert.match(prompt, /根目录可执行的 `gateCommands`/);
 });

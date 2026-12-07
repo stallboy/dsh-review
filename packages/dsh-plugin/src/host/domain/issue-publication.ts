@@ -21,6 +21,7 @@ import {
     ensureModuleTitlePrefix,
     renderIssueBody,
     resolveIssueModule,
+    sanitizeMarkdownSection,
     slugFromFindingId,
 } from './issue-publication-render.js';
 import {
@@ -30,7 +31,12 @@ import {
     sha256Hex,
 } from './issue-review.js';
 
-export { ensureModuleTitlePrefix, resolveIssueModule, slugFromFindingId };
+export {
+    ensureModuleTitlePrefix,
+    resolveIssueModule,
+    sanitizeMarkdownSection,
+    slugFromFindingId,
+};
 import { parsePatch } from './patch.js';
 import type {
     AuditType,

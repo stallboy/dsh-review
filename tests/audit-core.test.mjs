@@ -128,7 +128,9 @@ test('previewAuditPrompt session mode instructs orchestrator without allowing VC
     });
 
     assert.match(preview.prompt, /session/);
-    assert.match(preview.prompt, /runAuditStage/);
+    assert.match(preview.prompt, /auditScan/);
+    assert.match(preview.prompt, /auditVerify/);
+    assert.match(preview.prompt, /auditPatch/);
     assert.match(preview.prompt, /publishAuditArtifacts/);
 });
 

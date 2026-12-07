@@ -135,6 +135,19 @@ export class ReviewStore {
         return { candidates: entries.map((entry) => entry.candidate), errors };
     }
 
+    /** 阶段 0 轻量 Frontmatter 扫描（AC-MEMORY-01）：跳过已关闭（closed）旧账的补丁字节读取与 SHA-256 校验。 */
+    async listSharedCandidatesLightweight(
+        source?: CandidateSource,
+    ): Promise<{ candidates: ReviewCandidate[]; errors: string[] }> {
+        const activeSource: CandidateSource = source ?? this.fsSource();
+        const { entries, errors } = await scanSharedSnapshot(this.reviewRoot, activeSource, {
+            includeLocal: false,
+            collectCandidateErrors: false,
+            skipClosedPatchValidation: true,
+        });
+        return { candidates: entries.map((entry) => entry.candidate), errors };
+    }
+
     nonCanonicalReviewEntries(source?: CandidateSource): Promise<string[]> {
         return listNonCanonicalReviewEntries(this.repoRoot, source ?? this.fsSource());
     }
