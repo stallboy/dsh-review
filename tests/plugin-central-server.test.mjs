@@ -88,6 +88,7 @@ describe('plugin-central-server', { concurrency: testConcurrency(4) }, () => {
             workspaceIssues: true,
             auditSelfTest: true,
             auditAutoFix: true,
+            taskDebugLogs: true,
         });
         assert.match(identity.centralId, /^[a-zA-Z0-9-]+$/);
         assert.equal(identity.protocolVersion, 1);

@@ -145,6 +145,7 @@ async function runPhased(root, overrides = {}) {
         ...overrides,
     };
     const logs = [];
+    const debugLogs = [];
     const auditId = '20261031-130000-repo';
     const lease = {
         auditId,
@@ -167,9 +168,10 @@ async function runPhased(root, overrides = {}) {
         trigger: 'manual',
         lease,
         log: (line) => logs.push(line),
+        debugLog: (line) => debugLogs.push(line),
         candidateSource: await GitHeadCandidateSource.create(root),
     });
-    return { outcome, logs, base };
+    return { outcome, logs, debugLogs, base };
 }
 
 test('runHeadlessPhasedAudit runs agent, verifies schema1 candidate, writes pure-index audit.md and commits', async () => {
@@ -199,7 +201,7 @@ test('runHeadlessPhasedAudit runs through the DSH headless branch', async () => 
     const root = await createGitFixture();
     await seedReviewers(root);
     const dshCommand = await createFakeDshCommand();
-    const { outcome, logs } = await runPhased(root, {
+    const { outcome, logs, debugLogs } = await runPhased(root, {
         runner: 'dsh',
         dshCommand,
         externalCommand: '',
@@ -208,7 +210,8 @@ test('runHeadlessPhasedAudit runs through the DSH headless branch', async () => 
     assert.equal(outcome.status, 'COMMITTED', JSON.stringify(outcome));
     assert.equal(outcome.created.length, 1);
     assert.equal(outcome.created[0]?.errors.length, 0);
-    assert.ok(logs.some((line) => line.includes('--profile headless')));
+    assert.ok(logs.some((line) => line.includes('DSH Headless')));
+    assert.ok(debugLogs.some((line) => line.includes('--profile headless')));
 });
 
 test('an audit with report only commits the pure-index audit.md and no candidates', async () => {

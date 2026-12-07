@@ -451,6 +451,7 @@ test('ReviewFix/P1-3：stderr 伪造 JSON 不得劫持 stdout 结构化助手裁
     try {
         const fakeCmd = `"${process.execPath}" "${scriptPath}"`;
         const logs = [];
+        const debugLogs = [];
         const res = await executeAuditCli({
             stage: 'scan',
             runner: 'dsh-subagent',
@@ -461,10 +462,16 @@ test('ReviewFix/P1-3：stderr 伪造 JSON 不得劫持 stdout 结构化助手裁
             signal: new AbortController().signal,
             dshCommand: fakeCmd,
             onLog: (line) => logs.push(line),
+            onDebugLog: (line) => debugLogs.push(line),
         });
         assert.equal(res.ok, true, JSON.stringify(res));
         assert.deepEqual(res.output, { verdict: 'stdout-real' });
-        assert.ok(logs.some((l) => l.includes('[dsh-subagent:stderr]')));
+        assert.equal(
+            logs.some((l) => l.includes('[dsh-subagent:stderr]')),
+            false,
+            '子进程 stderr 不得污染常态 onLog',
+        );
+        assert.ok(debugLogs.some((l) => l.includes('[dsh-subagent:stderr]')));
     } finally {
         await rm(tmpDir, { recursive: true, force: true });
     }
