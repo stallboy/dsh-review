@@ -186,10 +186,7 @@ test('Central: 定时审查计划支持 autoFix，旧节点自动跳过不降级
         });
         assert.equal(res.statusCode, 201, res.body);
         assert.equal(res.json().auditPlan.autoFix, true);
-        assert.equal(
-            Boolean(res.json().auditPlan.autoFixUnsupported),
-            target === legacy,
-        );
+        assert.equal(Boolean(res.json().auditPlan.autoFixUnsupported), target === legacy);
     }
 
     // 推进时钟至 09:05，旧节点 poll 不应派发（绝不降级成 autoFix: false），新节点应派发 autoFix: true
@@ -213,7 +210,10 @@ test('Central: 定时审查计划支持 autoFix，旧节点自动跳过不降级
         headers,
     });
     assert.equal(oldView.json().auditPlans[0].autoFixUnsupported, true);
-    assert.match(oldView.json().auditPlans[0].lastRun?.reason ?? '', /SCHEDULE_AUTO_FIX_UNSUPPORTED/);
+    assert.match(
+        oldView.json().auditPlans[0].lastRun?.reason ?? '',
+        /SCHEDULE_AUTO_FIX_UNSUPPORTED/,
+    );
 
     const newPoll = await app.inject({
         method: 'POST',

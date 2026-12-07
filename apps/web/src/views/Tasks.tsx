@@ -239,10 +239,7 @@ export function Tasks() {
                             {selected.operation === 'audit' ? (
                                 <AuditStageBar stage={selected.stage} stages={selected.stages} />
                             ) : (
-                                <ApprovalStageBar
-                                    stage={selected.stage}
-                                    stages={selected.stages}
-                                />
+                                <ApprovalStageBar stage={selected.stage} stages={selected.stages} />
                             )}
                             {selected.scheduledAudit && (
                                 <p>

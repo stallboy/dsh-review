@@ -278,7 +278,7 @@ function validateApprovalSnapshot(
         ) {
             errors.push(`I9: ${field}.confidence 必须大于等于 min_confidence`);
         }
-        if (!approval.autoFixReason || !approval.autoFixReason.trim()) {
+        if (!approval.autoFixReason?.trim()) {
             errors.push(`I9: ${field}.auto_fix_reason 在 mode=auto 时不能为空`);
         }
         if (approval.confirmedDecisions.length > 0 || approval.waivedDecisions.length > 0) {
@@ -843,7 +843,9 @@ function validateApprovalRejectionAndCommitMessage(
             }
         } else if (meta.resolution === 'auto_fixed') {
             if (meta.approval === null) {
-                errors.push('I8: status 为 closed 且 resolution 为 auto_fixed 时 approval 不能为空');
+                errors.push(
+                    'I8: status 为 closed 且 resolution 为 auto_fixed 时 approval 不能为空',
+                );
             } else if (meta.approval.mode !== 'auto') {
                 errors.push(
                     'I8: status 为 closed 且 resolution 为 auto_fixed 时 approval.mode 必须为 auto',

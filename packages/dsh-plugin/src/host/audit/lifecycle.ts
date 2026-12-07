@@ -5,11 +5,7 @@
  * - 提供不可变 `patchLease()` 与失败回滚快照，统一收敛停机守卫。
  */
 
-import type {
-    AuditAutoFixSummary,
-    AuditLeasePhase,
-    AuditMode,
-} from '@dsh-review/protocol';
+import type { AuditAutoFixSummary, AuditLeasePhase, AuditMode } from '@dsh-review/protocol';
 import { sameRepoRoot } from '../store/recovery-store.js';
 
 export const AUDIT_TIMEOUT_HOURS = 3;

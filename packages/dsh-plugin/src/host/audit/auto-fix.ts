@@ -132,7 +132,7 @@ function hasCurrentCycleUnresolvedComment(candidate: ReviewCandidate, optionId: 
 
 function hasValidCommitMessage(candidate: ReviewCandidate): boolean {
     const raw = candidate.meta.commitMessage;
-    if (!raw || !raw.trim()) return false;
+    if (!raw?.trim()) return false;
     const firstLine = raw.replace(/\r\n/g, '\n').split('\n')[0]?.trim() ?? '';
     return firstLine === candidate.meta.title.trim();
 }
@@ -199,7 +199,9 @@ export async function selectAutoFixCandidates(params: {
             (p) => p.id === option.currentPatch && p.optionId === option.id,
         );
         if (!patchEntry) continue;
-        const patchText = await store.readPatch(candidate.id, patchEntry.patch, source).catch(() => null);
+        const patchText = await store
+            .readPatch(candidate.id, patchEntry.patch, source)
+            .catch(() => null);
         if (patchText === null) continue;
 
         pool.push({ id: candidate.id, candidate, option, patchEntry, patchText });
@@ -617,7 +619,9 @@ function buildStage2VerificationBlock(params: {
     if (autoFixes.length > 0) {
         lines.push('', '### 阶段二自动修复摘要');
         for (const item of autoFixes) {
-            const revPart = item.commitRevision ? `（提交 ${item.commitRevision.slice(0, 12)}）` : '';
+            const revPart = item.commitRevision
+                ? `（提交 ${item.commitRevision.slice(0, 12)}）`
+                : '';
             lines.push(`- \`${item.id}\` [${item.outcome}]${revPart}：${item.reason}`);
         }
     }
@@ -764,7 +768,11 @@ export async function commitUpdatedAuditReport(params: {
                 return text !== null && gitBlobHash(text) === expectedBlob;
             },
             restoreOnProvenNotCommitted: async () => {
-                await auditFiles(store.repoRoot, { op: 'write', paths: [relPath], text: originalText });
+                await auditFiles(store.repoRoot, {
+                    op: 'write',
+                    paths: [relPath],
+                    text: originalText,
+                });
             },
             probeExpectation: { expectedReviewPath: relPath, expectedReviewBlob: expectedBlob },
             ...(recoveryStore
@@ -831,11 +839,7 @@ export async function executeAutoFixStage(deps: AutoFixStageDeps): Promise<AutoF
         now = () => new Date(),
     } = deps;
 
-    const emitStage = (
-        stage: AuditStage,
-        status: CommandStageEntry['status'],
-        detail?: string,
-    ) => {
+    const emitStage = (stage: AuditStage, status: CommandStageEntry['status'], detail?: string) => {
         onStage?.(stage, status, detail);
     };
 
@@ -940,12 +944,12 @@ export async function executeAutoFixStage(deps: AutoFixStageDeps): Promise<AutoF
         );
 
         for (let idx = 0; idx < triage.approved.length; idx += 1) {
-            const entry = triage.approved[idx]!;
+            const entry = triage.approved[idx];
+            if (!entry) continue;
             const { item, reason: triageReason } = entry;
             if (signal?.aborted) {
                 cancelledEarly = true;
-                for (let rest = idx; rest < triage.approved.length; rest += 1) {
-                    const rem = triage.approved[rest]!;
+                for (const rem of triage.approved.slice(idx)) {
                     results.push({
                         id: rem.item.id,
                         findingId: rem.item.candidate.meta.findingId,
@@ -961,8 +965,7 @@ export async function executeAutoFixStage(deps: AutoFixStageDeps): Promise<AutoF
             }
             if (remainingBudgetMs() < STAGE2_MIN_BUDGET_MS) {
                 budgetExhaustedEarly = true;
-                for (let rest = idx; rest < triage.approved.length; rest += 1) {
-                    const rem = triage.approved[rest]!;
+                for (const rem of triage.approved.slice(idx)) {
                     results.push({
                         id: rem.item.id,
                         findingId: rem.item.candidate.meta.findingId,
@@ -1048,7 +1051,9 @@ export async function executeAutoFixStage(deps: AutoFixStageDeps): Promise<AutoF
                     const svnSynced = await syncSvnAfterStageCommit({
                         vcs,
                         revision: approveResult.commitRevision,
-                        ...(settings.shadowGitRoot ? { shadowGitRoot: settings.shadowGitRoot } : {}),
+                        ...(settings.shadowGitRoot
+                            ? { shadowGitRoot: settings.shadowGitRoot }
+                            : {}),
                         reviewers: selection.reviewers,
                         ...(recoveryStore ? { recoveryStore } : {}),
                         ...(signal ? { signal } : {}),
@@ -1300,7 +1305,9 @@ export async function reconcileStage2AfterRestart(params: {
     const currentHead = (await vcs.getCurrentBase()) ?? lease.stage1CommitRevision ?? null;
 
     if (finalResults.length === 0 || existingSerialized === nextSerialized) {
-        log(`[auto-fix] 阶段二对账收口：无需二次回写 audit.md（复用提交 ${currentHead ?? 'unknown'}）`);
+        log(
+            `[auto-fix] 阶段二对账收口：无需二次回写 audit.md（复用提交 ${currentHead ?? 'unknown'}）`,
+        );
         return {
             status: 'COMMITTED',
             commitRevision: currentHead,

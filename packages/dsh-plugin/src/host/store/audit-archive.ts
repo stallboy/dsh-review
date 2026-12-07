@@ -9,12 +9,7 @@ import {
     type AuditAutoFixOutcome,
     type AuditAutoFixSummary,
 } from '@dsh-review/protocol';
-import {
-    AUDIT_ID_PATTERN,
-    MONTH_PATTERN,
-    parseTime,
-    SLUG_PATTERN,
-} from '../domain/invariants.js';
+import { AUDIT_ID_PATTERN, MONTH_PATTERN, parseTime, SLUG_PATTERN } from '../domain/invariants.js';
 import { auditFiles } from './audit-files.js';
 import { parseIsoTimestamp } from './frontmatter-parse.js';
 import { dump, readMarkdownFrontmatter } from './yaml.js';
@@ -345,7 +340,7 @@ export function auditInvariantErrors(
             errors.push(`I15: ${prefix}.outcome 非法：${String(entry.outcome)}`);
         }
         if (entry.outcome === 'committed') {
-            if (!entry.commitRevision || !entry.commitRevision.trim()) {
+            if (!entry.commitRevision?.trim()) {
                 errors.push(`I15: ${prefix}.outcome 为 committed 时 commit_revision 必填`);
             }
         } else if (entry.commitRevision !== null) {

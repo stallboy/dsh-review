@@ -266,7 +266,10 @@ test('Protocol: validateStageProgress 按 operation 隔离校验，防止 Approv
     validateStageProgress(
         {
             stage: 'auto_fix_apply',
-            stages: [{ stage: 'audit_review', status: 'completed' }, { stage: 'auto_fix_apply', status: 'running' }],
+            stages: [
+                { stage: 'audit_review', status: 'completed' },
+                { stage: 'auto_fix_apply', status: 'running' },
+            ],
         },
         'audit',
     );
@@ -274,7 +277,10 @@ test('Protocol: validateStageProgress 按 operation 隔离校验，防止 Approv
     validateStageProgress(
         {
             stage: 'gate_checks',
-            stages: [{ stage: 'apply', status: 'completed' }, { stage: 'gate_checks', status: 'running' }],
+            stages: [
+                { stage: 'apply', status: 'completed' },
+                { stage: 'gate_checks', status: 'running' },
+            ],
         },
         'approve',
     );

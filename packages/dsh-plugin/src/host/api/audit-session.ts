@@ -248,7 +248,11 @@ async function runPostAuditAutoFix(params: {
             stage1CommitRevision: stage1Outcome.commitRevision,
         });
     }
-    onStage('audit_review', 'completed', `阶段一审查已提交（${stage1Outcome.commitRevision.slice(0, 12)}）`);
+    onStage(
+        'audit_review',
+        'completed',
+        `阶段一审查已提交（${stage1Outcome.commitRevision.slice(0, 12)}）`,
+    );
 
     if (onStage1Committed) {
         try {
@@ -1069,7 +1073,8 @@ export async function handleAuditSession(
                 .then(async () => {
                     if (!pendingStage2 || settled) return;
                     const { stage1Result, latestLease } = pendingStage2;
-                    if (!stage1Result.commitRevision) return;
+                    const stage1CommitRevision = stage1Result.commitRevision;
+                    if (!stage1CommitRevision) return;
                     const runStage2 = () =>
                         runPostAuditAutoFix({
                             host,
@@ -1087,7 +1092,7 @@ export async function handleAuditSession(
                                     text: stage1Result.body,
                                     issues: stage1Result.issues,
                                 },
-                                commitRevision: stage1Result.commitRevision!,
+                                commitRevision: stage1CommitRevision,
                                 baseRevision: latestLease.baseRevision,
                                 targetPath: latestLease.targetPath,
                                 warnings: stage1Result.warnings,

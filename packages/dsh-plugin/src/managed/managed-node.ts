@@ -211,14 +211,12 @@ export class ManagedNode {
         }
     }
 
-    private applyCapabilities(
-        caps?: {
-            executionConfigHash?: boolean;
-            workspaceIssues?: boolean;
-            auditSelfTest?: boolean;
-            auditAutoFix?: boolean;
-        },
-    ): void {
+    private applyCapabilities(caps?: {
+        executionConfigHash?: boolean;
+        workspaceIssues?: boolean;
+        auditSelfTest?: boolean;
+        auditAutoFix?: boolean;
+    }): void {
         this.capabilities = {
             executionConfigHash: caps?.executionConfigHash === true,
             workspaceIssues: caps?.workspaceIssues === true,

@@ -272,11 +272,7 @@ test('Git Stage2 Happy Path: 硬护栏筛选 + 只读复判 + 独立原子提交
     assert.equal(triageRequests[0].stage, 'auto_fix_triage');
     assert.equal(stage2.autoFixes.length, 1);
     assert.equal(stage2.autoFixes[0].id, '2026-12/fix-add');
-    assert.equal(
-        stage2.autoFixes[0].outcome,
-        'committed',
-        JSON.stringify(stage2.autoFixes),
-    );
+    assert.equal(stage2.autoFixes[0].outcome, 'committed', JSON.stringify(stage2.autoFixes));
     assert.ok(stage2.autoFixes[0].commitRevision);
 
     // 业务代码 src/a.js 已被修复并提交；src/b.js 保持原样
@@ -324,7 +320,10 @@ test('Git Stage2 Happy Path: 硬护栏筛选 + 只读复判 + 独立原子提交
     const finalAudit = await archive.get(auditId, freshSource);
     assert.equal(finalAudit?.meta.autoFix, true);
     assert.equal(finalAudit?.meta.autoFixes?.length, 1);
-    assert.equal(finalAudit?.meta.autoFixes?.[0].commitRevision, stage2.autoFixes[0].commitRevision);
+    assert.equal(
+        finalAudit?.meta.autoFixes?.[0].commitRevision,
+        stage2.autoFixes[0].commitRevision,
+    );
     assert.match(finalAudit?.body ?? '', /阶段一发现的问题正文（阶段二不得改写）/);
     assert.ok(stages.includes('auto_fix_apply:completed'));
     assert.ok(stages.includes('audit_report:completed'));
@@ -581,8 +580,14 @@ test('Git Stage2: 零候选跳过二次提交、门禁失败还原封禁并继�
         assert.equal(byId.get('2026-12/c-conflict')?.commitRevision, null);
 
         // src/fail.js 已还原；src/shared.js 保持 b-succeed 的结果
-        assert.equal(await readFile(path.join(root, 'src/fail.js'), 'utf8'), 'export const bad = 1;\n');
-        assert.equal(await readFile(path.join(root, 'src/shared.js'), 'utf8'), 'export const v = 2;\n');
+        assert.equal(
+            await readFile(path.join(root, 'src/fail.js'), 'utf8'),
+            'export const bad = 1;\n',
+        );
+        assert.equal(
+            await readFile(path.join(root, 'src/shared.js'), 'utf8'),
+            'export const v = 2;\n',
+        );
 
         // a-gate-fail 保持 open 且写入 trigger: auto_fix, result: verification_failed, restored: true
         const freshSource = await GitHeadCandidateSource.create(root);

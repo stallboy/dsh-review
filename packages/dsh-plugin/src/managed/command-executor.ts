@@ -325,9 +325,7 @@ export async function executeManagedCommand(params: {
         !command.scheduledAudit &&
         Boolean(auditSessions?.createAuditSession);
     let session: { auditId: string; sessionId: string } | undefined;
-    let stage1Delivery:
-        | { commitRevision: string; delivery: ManagedResult['delivery'] }
-        | undefined;
+    let stage1Delivery: { commitRevision: string; delivery: ManagedResult['delivery'] } | undefined;
     const response = await runtime.api.invoke({
         method: 'POST',
         path: inSession ? '/audit/session' : OPERATION_ROUTES[command.operation],

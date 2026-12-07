@@ -68,17 +68,17 @@ export function ProjectPage() {
                 : command(
                       projectId,
                       operation,
-                    payload ??
-                        (operation === 'audit'
-                            ? {
-                                  targetPath: '.',
-                                  note,
-                                  auditMode,
-                                  ...(autoFix && project.data?.supportsAuditAutoFix !== false
-                                      ? { autoFix: true }
-                                      : {}),
-                              }
-                            : {}),
+                      payload ??
+                          (operation === 'audit'
+                              ? {
+                                    targetPath: '.',
+                                    note,
+                                    auditMode,
+                                    ...(autoFix && project.data?.supportsAuditAutoFix !== false
+                                        ? { autoFix: true }
+                                        : {}),
+                                }
+                              : {}),
                   ),
         onSuccess: () => {
             navigate(`/tasks?projectId=${encodePathSegment(projectId)}`);

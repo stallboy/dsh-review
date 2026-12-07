@@ -188,9 +188,7 @@ export function Reports() {
                                             </div>
                                             {autoFixes.length > 0 && (
                                                 <article>
-                                                    <h3>
-                                                        AI 自动修复清单（{autoFixes.length}）
-                                                    </h3>
+                                                    <h3>AI 自动修复清单（{autoFixes.length}）</h3>
                                                     <table>
                                                         <thead>
                                                             <tr>

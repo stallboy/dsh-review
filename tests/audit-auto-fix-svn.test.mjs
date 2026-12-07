@@ -239,6 +239,12 @@ test('SVN Stage2: 多条连续自动修复顺序推进 SVN 修订与影子 Git �
     const updatedAudit = await archive.get(auditId, new SvnBaseCandidateSource(wc));
     assert.equal(updatedAudit?.meta.autoFix, true);
     assert.equal(updatedAudit?.meta.autoFixes?.length, 2);
-    assert.equal(updatedAudit?.meta.autoFixes?.[0].commitRevision, stage2.autoFixes[0].commitRevision);
-    assert.equal(updatedAudit?.meta.autoFixes?.[1].commitRevision, stage2.autoFixes[1].commitRevision);
+    assert.equal(
+        updatedAudit?.meta.autoFixes?.[0].commitRevision,
+        stage2.autoFixes[0].commitRevision,
+    );
+    assert.equal(
+        updatedAudit?.meta.autoFixes?.[1].commitRevision,
+        stage2.autoFixes[1].commitRevision,
+    );
 });

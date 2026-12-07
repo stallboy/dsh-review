@@ -302,10 +302,7 @@ export function validateSnapshot(value: unknown): ProjectSnapshot {
         ) {
             throw new ProtocolError('bad_request', '无效协议字段：auditLease.targetPath');
         }
-        if (
-            auditLeaseInput.autoFix !== undefined &&
-            typeof auditLeaseInput.autoFix !== 'boolean'
-        ) {
+        if (auditLeaseInput.autoFix !== undefined && typeof auditLeaseInput.autoFix !== 'boolean') {
             throw new ProtocolError('bad_request', '无效协议字段：auditLease.autoFix');
         }
         if (

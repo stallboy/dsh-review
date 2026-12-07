@@ -274,7 +274,9 @@ export function CandidatePage() {
                         meta.resolution !== 'auto_fixed' &&
                         isPatchClosedResolution(meta.resolution) && (
                             <div className={s.notice}>
-                                <span>业务提交版本：{value.approvalCommitRevision ?? '尚未派生'}</span>
+                                <span>
+                                    业务提交版本：{value.approvalCommitRevision ?? '尚未派生'}
+                                </span>
                                 <small>
                                     {value.approvalCommitLookup === 'found'
                                         ? '已找到业务提交。'
