@@ -78,6 +78,8 @@ export function Tasks() {
     const [debugOnly, setDebugOnly] = useState(false);
     const [debugEntries, setDebugEntries] = useState<TaskDebugLogEntry[]>([]);
     const [debugAvailable, setDebugAvailable] = useState(true);
+    const [debugHasMore, setDebugHasMore] = useState(false);
+    const [debugTotalLines, setDebugTotalLines] = useState(0);
     const [debugNotice, setDebugNotice] = useState('');
     const [debugLoading, setDebugLoading] = useState(false);
     const [debugError, setDebugError] = useState<unknown>(null);
@@ -94,6 +96,8 @@ export function Tasks() {
         setDebugOnly(false);
         setDebugEntries([]);
         setDebugAvailable(true);
+        setDebugHasMore(false);
+        setDebugTotalLines(0);
         setDebugNotice('');
         setDebugLoading(false);
         setDebugError(null);
@@ -173,6 +177,8 @@ export function Tasks() {
                 const data = await fetchTaskDebugLogs(selectedCommandId, since, controller?.signal);
                 if (!active || logCommandRef.current !== selectedCommandId) return;
                 setDebugAvailable(data.available);
+                setDebugHasMore(Boolean(data.hasMore));
+                setDebugTotalLines(data.totalLogLines);
                 setDebugNotice(data.message ?? '');
                 const incoming: TaskDebugLogEntry[] =
                     data.entries ??
@@ -487,6 +493,17 @@ export function Tasks() {
                                                 />
                                                 仅看 Debug 行
                                             </label>
+                                            {debugHasMore && (
+                                                <button
+                                                    type="button"
+                                                    className={s.primary}
+                                                    disabled={debugLoading}
+                                                    onClick={() => debugRefreshRef.current?.()}
+                                                >
+                                                    继续加载（已载 {debugEntries.length} /{' '}
+                                                    {debugTotalLines} 行）
+                                                </button>
+                                            )}
                                             <button
                                                 type="button"
                                                 disabled={debugLoading}

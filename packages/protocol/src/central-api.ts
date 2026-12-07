@@ -110,5 +110,6 @@ export interface TaskLogsResponse {
 export interface TaskDebugLogsResponse extends TaskLogsResponse {
     entries?: TaskDebugLogEntry[];
     available: boolean;
+    hasMore?: boolean;
     message?: string;
 }

@@ -25,6 +25,8 @@ const COMPACT_TRIGGER_LINES = 12000;
 const MAX_COMMANDS_IN_MEMORY = 40;
 const MAX_COMMAND_FILES_ON_DISK = 40;
 const MAX_LINE_CHARS = 4000;
+const DEFAULT_PAGE_MAX_LINES = 500;
+const DEFAULT_PAGE_MAX_BYTES = 384 * 1024;
 const VALID_COMMAND_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
 interface StoredLine extends TaskDebugLogEntry {
@@ -208,8 +210,12 @@ export class TaskDebugLogStore {
         }
     }
 
-    /** 按绝对偏移增量读取指定任务的本地调试日志。 */
-    read(commandId: string, since = 0): TaskDebugLogsResponse {
+    /** 按绝对偏移增量读取指定任务的本地调试日志（带单页行数与字节双上限，防止回传超 2 MiB 请求体限制）。 */
+    read(
+        commandId: string,
+        since = 0,
+        options?: { maxLines?: number; maxBytes?: number },
+    ): TaskDebugLogsResponse {
         const filePath = this.filePathFor(commandId);
         if (!filePath) {
             return {
@@ -220,6 +226,7 @@ export class TaskDebugLogStore {
                 earliestLogOffset: 0,
                 logResetRequired: false,
                 available: false,
+                hasMore: false,
                 message: '无效的任务标识',
             };
         }
@@ -248,6 +255,7 @@ export class TaskDebugLogStore {
                 earliestLogOffset: 0,
                 logResetRequired: false,
                 available: false,
+                hasMore: false,
                 message: '节点本地未找到该任务的调试日志（可能尚未产生输出或已过期清理）',
             };
         }
@@ -256,24 +264,42 @@ export class TaskDebugLogStore {
         const normalizedSince = Number.isSafeInteger(since) && since >= 0 ? since : 0;
         const reset = normalizedSince < earliest || normalizedSince > total;
         const effectiveSince = reset ? earliest : normalizedSince;
-        const sliced = entries
-            .filter((item) => item.offset >= effectiveSince)
-            .map(
-                (item): TaskDebugLogEntry => ({
-                    at: item.at,
-                    level: item.level,
-                    line: item.line,
-                }),
-            );
+        const maxLines = Math.max(1, options?.maxLines ?? DEFAULT_PAGE_MAX_LINES);
+        const maxBytes = Math.max(4096, options?.maxBytes ?? DEFAULT_PAGE_MAX_BYTES);
+
+        const page: StoredLine[] = [];
+        let approxBytes = 0;
+        for (const item of entries) {
+            if (item.offset < effectiveSince) continue;
+            const itemBytes = Buffer.byteLength(item.line, 'utf8') + 64;
+            if (
+                page.length > 0 &&
+                (page.length >= maxLines || approxBytes + itemBytes > maxBytes)
+            ) {
+                break;
+            }
+            page.push(item);
+            approxBytes += itemBytes;
+        }
+
+        const lastReturned = page[page.length - 1];
+        const nextOffset = lastReturned ? lastReturned.offset + 1 : total;
+        const hasMore = nextOffset < total;
+        const sliced: TaskDebugLogEntry[] = page.map((item) => ({
+            at: item.at,
+            level: item.level,
+            line: item.line,
+        }));
 
         return {
             log: sliced.map(formatDebugLine),
             entries: sliced,
-            logOffset: total,
+            logOffset: nextOffset,
             totalLogLines: total,
             earliestLogOffset: earliest,
             logResetRequired: reset,
             available: true,
+            hasMore,
         };
     }
 }

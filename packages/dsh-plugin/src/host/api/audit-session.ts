@@ -133,6 +133,49 @@ function initAuditStages(
     }
 }
 
+/** 阶段一终态收束：成功时收敛所有前序阶段，失败/取消时精准标记当前运行阶段，避免前序阶段永久悬挂在 running。 */
+function settleAuditStage1(
+    host: ApiHost,
+    jobId: string,
+    setStage: (
+        stage: AuditCommandStage,
+        status: CommandStageEntry['status'],
+        detail?: string,
+    ) => void,
+    outcome: {
+        status: string;
+        commitRevision?: string | null;
+        issues?: string[];
+        message?: string;
+    },
+): void {
+    const stages = host.jobManager.get(jobId)?.stages ?? [];
+    const byStage = new Map(stages.map((entry) => [entry.stage, entry]));
+
+    if (outcome.status === 'COMMITTED' && outcome.commitRevision) {
+        for (const stage of AUDIT_STAGE1_ORDER) {
+            if (stage === 'audit_publish') continue;
+            const current = byStage.get(stage)?.status;
+            if (current === 'running') {
+                setStage(stage, 'completed');
+            } else if (!current || current === 'pending') {
+                setStage(stage, stage === 'audit_prepare' ? 'completed' : 'skipped');
+            }
+        }
+        setStage(
+            'audit_publish',
+            'completed',
+            `已提交审查报告（${outcome.commitRevision.slice(0, 12)}，${String(outcome.issues?.length ?? 0)} 条问题）`,
+        );
+        return;
+    }
+
+    const runningStage = AUDIT_STAGE1_ORDER.find(
+        (stage) => byStage.get(stage)?.status === 'running',
+    );
+    setStage(runningStage ?? 'audit_publish', 'failed', outcome.message);
+}
+
 /** 桌面审查会话启动前对 info/debug/stage 做严格分类缓冲，杜绝字符串前缀猜测放行子进程流（AC-TASK-LOG-01）。 */
 function createDesktopSessionEventBuffer(): {
     onLog: (line: string) => void;
@@ -319,11 +362,11 @@ async function runPostAuditAutoFix(params: {
             stage1CommitRevision: stage1Outcome.commitRevision,
         });
     }
-    onStage(
-        'audit_publish',
-        'completed',
-        `阶段一审查已提交（${stage1Outcome.commitRevision.slice(0, 12)}，${String(stage1Outcome.issues.length)} 条问题）`,
-    );
+    settleAuditStage1(host, jobId, onStage, {
+        status: 'COMMITTED',
+        commitRevision: stage1Outcome.commitRevision,
+        issues: stage1Outcome.issues,
+    });
 
     if (onStage1Committed) {
         try {
@@ -783,15 +826,7 @@ export async function handleAuditStart(
                 });
             }
 
-            if (outcome.status === 'COMMITTED' && outcome.commitRevision) {
-                ctx.setStage(
-                    'audit_publish',
-                    'completed',
-                    `已提交审查报告（${outcome.commitRevision.slice(0, 12)}，${String(outcome.issues.length)} 条问题）`,
-                );
-            } else {
-                ctx.setStage('audit_publish', 'failed', outcome.message);
-            }
+            settleAuditStage1(host, ctx.id, ctx.setStage, outcome);
             const latestLease = host.leaseLookup(auditId) ?? setup.lease;
             await applyAuditLeaseOutcome(host, runtime, latestLease, outcome);
             return outcome;
@@ -1148,15 +1183,7 @@ export async function handleAuditSession(
                         pendingStage2 = { stage1Result: result, latestLease: patchedLease };
                         return;
                     }
-                    if (result.status === 'COMMITTED' && result.commitRevision) {
-                        ctx.setStage(
-                            'audit_publish',
-                            'completed',
-                            `已提交审查报告（${result.commitRevision.slice(0, 12)}，${String(result.issues.length)} 条问题）`,
-                        );
-                    } else {
-                        ctx.setStage('audit_publish', 'failed', result.message);
-                    }
+                    settleAuditStage1(host, ctx.id, ctx.setStage, result);
                     await applyAuditLeaseOutcome(host, runtime, latestLease, result);
                     finishJob({
                         manual: false,

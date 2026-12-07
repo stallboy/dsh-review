@@ -182,6 +182,7 @@ export interface ManagedDebugLogQueryResult {
         earliestLogOffset: number;
         logResetRequired: boolean;
         available: boolean;
+        hasMore?: boolean;
         message?: string;
     };
     error?: string;

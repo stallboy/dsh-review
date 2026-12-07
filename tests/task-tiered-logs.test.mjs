@@ -127,6 +127,28 @@ test('TaskDebugLogStore: 凭据脱敏、增量偏移、重启读盘恢复与缺�
     const resetRead = reopened.read('cmd-alpha', 99);
     assert.equal(resetRead.logResetRequired, true);
     assert.equal(resetRead.entries?.length, 4);
+    assert.equal(resetRead.hasMore, false);
+
+    // 大日志分页限流：单页超限时推进 logOffset 并设置 hasMore=true，防止触发 2 MiB 请求体超限
+    for (let i = 0; i < 6; i += 1) {
+        store.append('cmd-paged', 'debug', `[codex] chunk-${String(i)} ${'x'.repeat(1200)}`);
+    }
+    const page1 = store.read('cmd-paged', 0, { maxLines: 2, maxBytes: 4096 });
+    assert.equal(page1.available, true);
+    assert.equal(page1.entries?.length, 2);
+    assert.equal(page1.logOffset, 2);
+    assert.equal(page1.totalLogLines, 6);
+    assert.equal(page1.hasMore, true);
+
+    const page2 = store.read('cmd-paged', page1.logOffset, { maxLines: 2, maxBytes: 4096 });
+    assert.equal(page2.entries?.length, 2);
+    assert.equal(page2.logOffset, 4);
+    assert.equal(page2.hasMore, true);
+
+    const page3 = store.read('cmd-paged', page2.logOffset, { maxLines: 10, maxBytes: 65536 });
+    assert.equal(page3.entries?.length, 2);
+    assert.equal(page3.logOffset, 6);
+    assert.equal(page3.hasMore, false);
 });
 
 test('JobManager: info 进入 job.log 且镜像本地调试，debug 绝不进入 job.log', async (t) => {

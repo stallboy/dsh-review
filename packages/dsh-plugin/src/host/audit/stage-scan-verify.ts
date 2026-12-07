@@ -105,6 +105,11 @@ export async function runScanStage(params: {
     });
     if (!outcome.ok) {
         state.stageFailures += 1;
+        state.reportStage(
+            'audit_scan',
+            'running',
+            `${taskId} 未成功（${outcome.reason ?? 'failed'}）`,
+        );
         await state.persist();
         return {
             ok: false,
@@ -365,6 +370,11 @@ async function runVerifyBatchStage(params: {
     });
     if (!outcome.ok) {
         state.stageFailures += 1;
+        state.reportStage(
+            'audit_verify',
+            'running',
+            `${taskId} 批量复核未成功（${outcome.reason ?? 'failed'}）`,
+        );
         await state.persist();
         return {
             ok: false,
@@ -569,6 +579,11 @@ async function runVerifySingleStage(params: {
     }
     if (!outcome.ok) {
         state.stageFailures += 1;
+        state.reportStage(
+            'audit_verify',
+            'running',
+            `${taskId} 复核未成功（${outcome.reason ?? 'failed'}）`,
+        );
         await state.persist();
         return {
             ok: false,

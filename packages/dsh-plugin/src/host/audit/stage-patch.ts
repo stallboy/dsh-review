@@ -475,6 +475,11 @@ async function runPatchBatchStage(params: {
         });
         if (!outcome.ok) {
             state.stageFailures += 1;
+            state.reportStage(
+                'audit_patch',
+                'running',
+                `${taskId} 批量补丁未成功（${outcome.reason ?? 'failed'}）`,
+            );
             await state.persist();
             return {
                 ok: false,
@@ -613,6 +618,11 @@ async function runPatchSingleStage(params: {
         });
         if (!outcome.ok) {
             state.stageFailures += 1;
+            state.reportStage(
+                'audit_patch',
+                'running',
+                `${taskId} 补丁未成功（${outcome.reason ?? 'failed'}）`,
+            );
             await state.persist();
             return {
                 ok: false,

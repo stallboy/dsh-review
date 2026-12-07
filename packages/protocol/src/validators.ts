@@ -664,6 +664,9 @@ export function validateDebugLogQueryResult(value: unknown): ManagedDebugLogQuer
     if (typeof data.available !== 'boolean') {
         throw new ProtocolError('bad_request', 'debugLogQueryResult.data.available 必须是布尔值');
     }
+    if (data.hasMore !== undefined && typeof data.hasMore !== 'boolean') {
+        throw new ProtocolError('bad_request', 'debugLogQueryResult.data.hasMore 必须是布尔值');
+    }
     const message =
         data.message !== undefined
             ? textValue(data.message, 'debugLogQueryResult.data.message', 500)
@@ -700,6 +703,7 @@ export function validateDebugLogQueryResult(value: unknown): ManagedDebugLogQuer
             earliestLogOffset,
             logResetRequired: data.logResetRequired,
             available: data.available,
+            ...(data.hasMore !== undefined ? { hasMore: data.hasMore } : {}),
             ...(message ? { message } : {}),
         },
     };

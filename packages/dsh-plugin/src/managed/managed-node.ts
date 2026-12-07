@@ -502,8 +502,11 @@ export class ManagedNode {
         await this.flush();
         if (this.stopping) return;
 
+        const hasBlockingBackground = [...this.background.values()].some(
+            (task) => task.projectId !== 'debug-logs',
+        );
         const scheduledAuditWorkspaces =
-            this.active.size || this.background.size || config.pauseAdmission
+            this.active.size || hasBlockingBackground || config.pauseAdmission
                 ? []
                 : workspaces
                       .filter(

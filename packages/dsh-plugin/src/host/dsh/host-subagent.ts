@@ -182,6 +182,9 @@ export async function runDshHostSubagent(
             workspaceId: matchedWorkspace?.id ?? null,
             cwd: request.cwd,
         });
+        request.onDebugLog?.(
+            `[dsh-subagent] 已创建桌面宿主内建子会话 ${sessionId}（stage=${request.stage}）`,
+        );
         await controller
             .rename?.({ sessionId, title: `审查子阶段（${request.stage}）` })
             .catch(() => undefined);
@@ -274,6 +277,9 @@ export async function runDshHostSubagent(
             if (!text) continue;
             const parsed = parseJsonPayload(text);
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                request.onDebugLog?.(
+                    `[dsh-subagent] 桌面宿主内建子会话 ${sessionId} 已返回合法结构化输出`,
+                );
                 return { ok: true, output: parsed, executorUsed: 'dsh-subagent' };
             }
         }
