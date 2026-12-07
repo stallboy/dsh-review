@@ -630,6 +630,13 @@ test('P2-03c / I18 / AC-RECOVERY-01：Headless 审查取消还原失败时持久
             candidateIdsBefore: [],
         },
         log: (line) => {
+            assert.equal(
+                line.includes('READY_FOR_CANCEL'),
+                false,
+                '子进程 stdout 不得污染常态 info 日志',
+            );
+        },
+        debugLog: (line) => {
             if (line.includes('READY_FOR_CANCEL')) controller.abort();
         },
         candidateSource: source,
@@ -850,13 +857,21 @@ test('P2-05a / I18 / AC-RECOVERY-01：runModeBJob 失败与取消两处还原异
     const cancelJobId = startCancel.body.jobId;
     const readyDeadline = Date.now() + 15_000;
     while (Date.now() < readyDeadline) {
-        const snap = await apiCancel.invoke({
-            method: 'GET',
-            path: `/jobs/${encodeURIComponent(cancelJobId)}`,
-        });
-        if ((snap.body?.log ?? []).some((l) => String(l).includes('MODEB_READY'))) break;
+        const currentMath = await readFile(path.join(rootCancel, 'src/math.js'), 'utf8').catch(
+            () => '',
+        );
+        if (currentMath.includes('dirty on cancel')) break;
         await new Promise((r) => setTimeout(r, 40));
     }
+    const snapBeforeCancel = await apiCancel.invoke({
+        method: 'GET',
+        path: `/jobs/${encodeURIComponent(cancelJobId)}`,
+    });
+    assert.equal(
+        (snapBeforeCancel.body?.log ?? []).some((l) => String(l).includes('MODEB_READY')),
+        false,
+        'Mode B 子进程原始 stdout 不得进入常态 job.log',
+    );
     await apiCancel.invoke({
         method: 'POST',
         path: `/jobs/${encodeURIComponent(cancelJobId)}/cancel`,

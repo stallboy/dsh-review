@@ -124,7 +124,7 @@ test('中央定时 Runner 与手动审查共用同一阶段通道并交付纯索
             output: { leads: [], coverage: ['中央定时共享阶段'], limits: [] },
         }),
     };
-    const { execute, root, writer, remote, target } = await setup(
+    const { execute, operations, root, writer, remote, target } = await setup(
         t,
         'external',
         'empty check-scheduled-note',
@@ -154,9 +154,20 @@ test('中央定时 Runner 与手动审查共用同一阶段通道并交付纯索
     const logs = [];
     const result = await execute(command, (entry) => logs.push(entry));
     assert.equal(result.outcome.status, 'COMMITTED', JSON.stringify(result));
-    assert.ok(
+    assert.equal(
         logs.some((entry) => entry.includes('已验证历史提示范围')),
-        logs.join('\n'),
+        false,
+        `子进程原始 stdout 不得混入常态日志：${logs.join('\n')}`,
+    );
+    const debugLogs = operations.readDebugLogs({
+        queryId: 'verify-scheduled-debug',
+        commandId: command.commandId,
+        since: 0,
+    });
+    assert.equal(debugLogs.status, 'ready');
+    assert.ok(
+        (debugLogs.data?.log ?? []).some((entry) => entry.includes('已验证历史提示范围')),
+        (debugLogs.data?.log ?? []).join('\n'),
     );
     assert.equal(result.delivery.state, 'delivered', JSON.stringify(result));
     const report = runCommand(
@@ -194,14 +205,32 @@ for (const scheduled of [false, true]) {
         const command = commandFor('phased-cancel', scheduled);
         const controller = new AbortController();
         journal.accept(command);
-        const result = await operations.execute(
-            command,
-            controller.signal,
-            (message) => {
-                if (message.includes('Runner 已开始等待取消')) controller.abort();
-            },
-            project,
-        );
+        let cancelPollDone = false;
+        const cancelPoller = (async () => {
+            const deadline = Date.now() + 15_000;
+            while (!cancelPollDone && Date.now() < deadline) {
+                const debugRes = operations.readDebugLogs({
+                    queryId: `poll-cancel-${command.commandId}`,
+                    commandId: command.commandId,
+                    since: 0,
+                });
+                if (
+                    (debugRes.data?.log ?? []).some((line) =>
+                        line.includes('Runner 已开始等待取消'),
+                    )
+                ) {
+                    controller.abort();
+                    break;
+                }
+                await new Promise((resolve) => setTimeout(resolve, 40));
+            }
+        })();
+        const result = await operations
+            .execute(command, controller.signal, () => {}, project)
+            .finally(() => {
+                cancelPollDone = true;
+            });
+        await cancelPoller;
         assert.equal(result.outcome.status, 'ABORTED', JSON.stringify(result));
         assert.equal(result.delivery.state, 'not_required');
         assert.equal(runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim(), before);
