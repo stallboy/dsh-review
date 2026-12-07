@@ -410,6 +410,32 @@ a.projectCard:hover {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     margin: 0;
+    font-family: Consolas, monospace;
+}
+.logHeader {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+.logHeader h3 {
+    margin: 0;
+}
+.logToolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    color: var(--muted);
+    font-size: 12px;
+}
+.logLineInfo {
+    color: #9adbc5;
+}
+.logLineDebug {
+    color: #b7c8d6;
 }
 .mono {
     font-family: Consolas, monospace;

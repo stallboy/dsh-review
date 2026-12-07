@@ -137,7 +137,7 @@ class FileLeaseStore implements LeaseStore {
 }
 
 export class ReviewApi implements ApiHost {
-    private readonly jobs = new JobManager();
+    private readonly jobs: JobManager;
     readonly jobManager: ApiJobManager;
     readonly auditLifecycle: AuditLifecycle;
     readonly auditCoordinator = new DesktopAuditSessionCoordinator();
@@ -157,6 +157,10 @@ export class ReviewApi implements ApiHost {
 
     constructor(readonly deps: ApiDeps) {
         this.settings = { ...deps.settings };
+        this.jobs = new JobManager({
+            ...(deps.debugLogStore ? { debugLogStore: deps.debugLogStore } : {}),
+            resolveCommandId: () => currentTrustedActor()?.commandId,
+        });
         this.jobManager = {
             start: (...args) => this.repoLock.runOutsideLockContext(() => this.jobs.start(...args)),
             get: (id) => this.jobs.get(id),
@@ -280,6 +284,7 @@ export class ReviewApi implements ApiHost {
     async runAuditSelfTest(
         signal: AbortSignal,
         onProgress?: (step: string, message: string) => void,
+        onDebugLog?: (line: string) => void,
     ): Promise<AuditSelfTestOutcome> {
         const settings = this.currentSettings();
         const auditSession =
@@ -317,6 +322,7 @@ export class ReviewApi implements ApiHost {
             ...(auditSession ? { auditSession } : {}),
             signal,
             log: (line) => onProgress?.('self-test', line),
+            ...(onDebugLog ? { debugLog: onDebugLog } : {}),
         });
     }
 

@@ -112,6 +112,13 @@ async function runGatesAndTamperCheck(params: {
         cwd: vcs.root,
         timeoutMs: settings.gateTimeoutMs,
         log,
+        ...(deps.debugLog
+            ? {
+                  onLine: (line, stream) => {
+                      if (line.trim()) deps.debugLog?.(`[门禁:${stream}] ${line.slice(0, 1000)}`);
+                  },
+              }
+            : {}),
         ...(deps.signal ? { signal: deps.signal } : {}),
     });
 

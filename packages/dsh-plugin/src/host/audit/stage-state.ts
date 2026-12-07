@@ -5,7 +5,12 @@
  */
 
 import { readFile, rm } from 'node:fs/promises';
-import { normalizeAuditMode, type AuditMode } from '@dsh-review/protocol';
+import {
+    normalizeAuditMode,
+    type AuditMode,
+    type AuditStage as AuditCommandStage,
+    type CommandStageEntry,
+} from '@dsh-review/protocol';
 import type { AuditHistorySnapshot } from '../domain/audit-history.js';
 import type { PublishedPatchProposal } from '../domain/issue-publication.js';
 import type {
@@ -151,6 +156,12 @@ export interface AuditStageSessionOptions {
     dshCommand?: string;
     executor?: ExecuteAuditStage;
     onLog?: (line: string) => void;
+    onDebugLog?: (line: string) => void;
+    onCommandStage?: (
+        stage: AuditCommandStage,
+        status: CommandStageEntry['status'],
+        detail?: string,
+    ) => void;
     onSeal?: (manifest: StageSeal, issueIds: string[]) => Promise<void>;
     onStageStateChange?: (active: boolean) => Promise<void>;
     onBeforeStage?: (stage: AuditStage, requestedRunner: AuditExecutor) => Promise<void> | void;
@@ -450,6 +461,8 @@ export class AuditStageState {
     stopUnknownReason: string | null = null;
     dirtyWorkspaceReason: string | null = null;
     activeWork: string | null = null;
+    private readonly stageStatuses = new Map<AuditCommandStage, CommandStageEntry['status']>();
+    private readonly stageTouched = new Set<AuditCommandStage>();
 
     constructor(readonly options: AuditStageSessionOptions) {}
 
@@ -472,6 +485,47 @@ export class AuditStageState {
     emitLog(message: string, meta?: Record<string, unknown>): void {
         this.options.onLog?.(`[stage] ${message}`);
         debugLog('audit-stage', message, { auditId: this.options.auditId, ...meta });
+    }
+
+    emitDebugLog(line: string): void {
+        this.options.onDebugLog?.(line);
+    }
+
+    reportStage(
+        stage: AuditCommandStage,
+        status: CommandStageEntry['status'],
+        detail?: string,
+    ): void {
+        if (status === 'running' || status === 'completed' || status === 'failed') {
+            this.stageTouched.add(stage);
+        }
+        this.stageStatuses.set(stage, status);
+        this.options.onCommandStage?.(stage, status, detail);
+    }
+
+    completePrecedingStages(
+        target: 'audit_scan' | 'audit_verify' | 'audit_patch' | 'audit_publish',
+    ): void {
+        const markDoneOrSkipped = (stage: AuditCommandStage, ran: boolean): void => {
+            const current = this.stageStatuses.get(stage);
+            if (current === 'completed' || current === 'skipped' || current === 'failed') return;
+            this.reportStage(stage, ran ? 'completed' : 'skipped');
+        };
+        markDoneOrSkipped('audit_prepare', true);
+        if (target === 'audit_scan') return;
+        markDoneOrSkipped('audit_scan', this.stageTouched.has('audit_scan') || this.scanCount > 0);
+        if (target === 'audit_verify') return;
+        markDoneOrSkipped(
+            'audit_verify',
+            this.stageTouched.has('audit_verify') ||
+                this.verified.size > 0 ||
+                this.verifiedExternal.size > 0,
+        );
+        if (target === 'audit_patch') return;
+        markDoneOrSkipped(
+            'audit_patch',
+            this.stageTouched.has('audit_patch') || this.proposalsBySubject.size > 0,
+        );
     }
 
     static async loadFromDisk(stateFilePath: string): Promise<PersistedAuditStageState | null> {

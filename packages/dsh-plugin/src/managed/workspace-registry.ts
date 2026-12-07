@@ -12,6 +12,7 @@ import type { ProjectRecord, WorkspaceRegistration } from '@dsh-review/protocol'
 import { ReviewApi } from '../host/api/api.js';
 import type { AppSettings } from '../host/domain/types.js';
 import { debugLog } from '../host/runtime/debug-log.js';
+import type { TaskDebugLogStore } from '../host/runtime/task-debug-log.js';
 import {
     DEFAULT_SETTINGS,
     inspectVcsDirectory,
@@ -57,6 +58,7 @@ export class WorkspaceRegistry {
             dataDir: string;
             journal: ManagedJournal;
             workspaces: ManagedWorkspace[];
+            debugLogStore?: TaskDebugLogStore;
             resolveCredential?: (reference: string) => Promise<string | undefined>;
             auditSessions?: ManagedAuditSessions;
         },
@@ -272,6 +274,9 @@ export class WorkspaceRegistry {
                     throw new Error('托管配置仅由节点本地文件管理');
                 },
                 statePath: path.join(this.options.dataDir, `${config.workspaceId}-runtime.json`),
+                ...(this.options.debugLogStore
+                    ? { debugLogStore: this.options.debugLogStore }
+                    : {}),
                 decorateVcs: decorateManagedVcs,
                 ...this.options.auditSessions,
                 ...(this.options.resolveCredential

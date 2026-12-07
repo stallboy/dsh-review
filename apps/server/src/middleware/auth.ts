@@ -4,6 +4,7 @@ import { type LoginRateLimiter, tokenEquals } from '../auth.js';
 import type { AuditSchedules } from '../audit-schedule.js';
 import type { Commands } from '../commands.js';
 import { type CentralDatabase, CentralError, type User } from '../database.js';
+import type { DebugLogQueries } from '../debug-logs.js';
 import type { Snapshots } from '../snapshots.js';
 
 export interface RequestContext extends FastifyRequest {
@@ -22,6 +23,7 @@ export interface CentralRouteDeps {
     readonly schedules: AuditSchedules;
     readonly commands: Commands;
     readonly snapshots: Snapshots;
+    readonly debugLogQueries: DebugLogQueries;
     readonly loginLimiter: LoginRateLimiter;
     readonly localSession?: LocalSession;
     readonly secureCookies: boolean;

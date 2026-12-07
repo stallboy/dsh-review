@@ -55,6 +55,7 @@ export interface ApprovalDeps {
     settings: AppSettings;
     jobId: string;
     log: (line: string) => void;
+    debugLog?: (line: string) => void;
     onStage?: (stage: ApprovalStage, status: ApprovalStageEntry['status'], detail?: string) => void;
     sharedSource: () => Promise<SharedCandidateSource | undefined>;
     signal?: AbortSignal;

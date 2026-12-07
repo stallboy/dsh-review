@@ -32,7 +32,7 @@ function readWorkspaceIssues(value: unknown): Record<string, string> | undefined
 }
 
 export function registerNodeApiRoutes(app: FastifyInstance, deps: CentralRouteDeps): void {
-    const { database, schedules, commands, snapshots } = deps;
+    const { database, schedules, commands, snapshots, debugLogQueries } = deps;
 
     const identify = (req: FastifyRequest): string => {
         const id = requireNodeId(req);
@@ -164,6 +164,7 @@ export function registerNodeApiRoutes(app: FastifyInstance, deps: CentralRouteDe
             ...commands.poll(id, workspaces, input.supportsScheduledAuditNotes === true),
             projects: database.listProjects(id),
             queries: snapshots.pending(id),
+            debugLogQueries: debugLogQueries.pending(id),
         };
     });
 
@@ -200,6 +201,16 @@ export function registerNodeApiRoutes(app: FastifyInstance, deps: CentralRouteDe
             throw new CentralError(422, 'bad_request', '查询批次无效');
         }
         for (const result of input.results) snapshots.complete(id, result);
+        return { ok: true };
+    });
+
+    app.post('/node-api/v1/debug-logs/results', async (req) => {
+        const id = identify(req);
+        const input = requestBody(req);
+        if (!Array.isArray(input.results) || input.results.length > 20) {
+            throw new CentralError(422, 'bad_request', '调试日志查询批次无效');
+        }
+        for (const result of input.results) debugLogQueries.complete(id, result);
         return { ok: true };
     });
 

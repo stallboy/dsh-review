@@ -6,6 +6,7 @@ import type {
     CommandStageEntry,
     JobRecord,
 } from '../domain/types.js';
+import type { TaskDebugLogStore } from './task-debug-log.js';
 
 export type JobType = JobRecord['type'];
 
@@ -24,8 +25,14 @@ const LOCAL_APPROVE_STAGES: readonly ApprovalStage[] = [
 export interface JobContext {
     id: string;
     log: (line: string) => void;
+    debug: (line: string) => void;
     setStage: (stage: CommandStage, status: CommandStageEntry['status'], detail?: string) => void;
     signal: AbortSignal;
+}
+
+export interface JobManagerOptions {
+    debugLogStore?: TaskDebugLogStore;
+    resolveCommandId?: () => string | undefined;
 }
 
 export interface JobIncrementalView {
@@ -40,11 +47,20 @@ export interface JobIncrementalView {
 export class JobManager {
     private readonly jobs = new Map<string, JobRecord>();
     private readonly controllers = new Map<string, AbortController>();
+    private readonly commandIds = new Map<string, string>();
 
-    start(type: JobType, task: (ctx: JobContext) => Promise<unknown>): JobRecord {
+    constructor(private readonly options: JobManagerOptions = {}) {}
+
+    start(
+        type: JobType,
+        task: (ctx: JobContext) => Promise<unknown>,
+        startOptions?: { commandId?: string },
+    ): JobRecord {
         const id = `job-${Date.now().toString(36)}-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
         const controller = new AbortController();
         this.controllers.set(id, controller);
+        const commandId = startOptions?.commandId ?? this.options.resolveCommandId?.();
+        if (commandId) this.commandIds.set(id, commandId);
         const record: JobRecord = {
             id,
             type,
@@ -63,6 +79,7 @@ export class JobManager {
         this.jobs.set(id, record);
         this.prune();
         const log = (line: string): void => this.appendLog(id, line);
+        const debug = (line: string): void => this.appendDebugLog(id, line);
         const setStage = (
             stage: CommandStage,
             status: CommandStageEntry['status'],
@@ -72,7 +89,7 @@ export class JobManager {
         };
         void (async () => {
             try {
-                record.result = await task({ id, log, setStage, signal: controller.signal });
+                record.result = await task({ id, log, debug, setStage, signal: controller.signal });
                 record.status = 'succeeded';
             } catch (error) {
                 record.status = 'failed';
@@ -128,6 +145,19 @@ export class JobManager {
             record.log.splice(0, dropped);
             record.logStartOffset += dropped;
         }
+        const commandId = this.commandIds.get(id);
+        if (commandId) {
+            this.options.debugLogStore?.append(commandId, 'info', line);
+        }
+    }
+
+    /** 仅写入节点本地任务调试日志，严禁混入常态上报的 Job.log（AC-TASK-LOG-01）。 */
+    appendDebugLog(id: string, line: string): void {
+        if (!this.jobs.has(id)) return;
+        const commandId = this.commandIds.get(id);
+        if (commandId) {
+            this.options.debugLogStore?.append(commandId, 'debug', line);
+        }
     }
 
     abort(id: string): boolean {
@@ -153,7 +183,10 @@ export class JobManager {
                     right.finishedAt ?? right.startedAt,
                 ),
             );
-        for (const job of finished.slice(0, this.jobs.size - MAX_JOBS)) this.jobs.delete(job.id);
+        for (const job of finished.slice(0, this.jobs.size - MAX_JOBS)) {
+            this.jobs.delete(job.id);
+            this.commandIds.delete(job.id);
+        }
     }
 
     get(id: string): JobRecord | undefined {

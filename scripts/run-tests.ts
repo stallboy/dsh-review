@@ -111,6 +111,7 @@ const UNIT_SUITE_FILES = new Set<string>([
     'review-data-validation.test.mjs',
     'review-fixes-web.test.mjs',
     'run-tests-runner.test.mjs',
+    'task-tiered-logs.test.mjs',
     'win32-job-host.test.mjs',
 ]);
 

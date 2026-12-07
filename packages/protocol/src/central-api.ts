@@ -10,7 +10,12 @@ import type {
     ReviewCandidate,
     ReviewComment,
 } from './domain.js';
-import type { AuditPlanSettings, CommandRecord, ProjectRecord } from './execution.js';
+import type {
+    AuditPlanSettings,
+    CommandRecord,
+    ProjectRecord,
+    TaskDebugLogEntry,
+} from './execution.js';
 import type {
     CandidateSummary,
     IssueFindingView,
@@ -100,4 +105,10 @@ export interface TaskLogsResponse {
     totalLogLines: number;
     earliestLogOffset: number;
     logResetRequired: boolean;
+}
+
+export interface TaskDebugLogsResponse extends TaskLogsResponse {
+    entries?: TaskDebugLogEntry[];
+    available: boolean;
+    message?: string;
 }

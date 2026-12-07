@@ -107,6 +107,7 @@ export async function startManagedNode(
             journal,
             execute: (...args) => operations.execute(...args),
             read: (query, project, signal) => operations.read(query, project, signal),
+            readDebugLogs: (query) => operations.readDebugLogs(query),
             snapshot: (project, signal) => operations.snapshot(project, signal),
             recover: (...args) => operations.recover(...args),
             workspaceIssues: () => operations.workspaceIssues(),

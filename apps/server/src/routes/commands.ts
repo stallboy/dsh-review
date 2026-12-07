@@ -19,7 +19,7 @@ const DETAIL_QUERY_KINDS: readonly QueryKind[] = [
 ];
 
 export function registerCommandRoutes(app: FastifyInstance, deps: CentralRouteDeps): void {
-    const { commands, snapshots } = deps;
+    const { commands, snapshots, debugLogQueries } = deps;
 
     app.get('/api/v1/tasks', async (req) => ({
         tasks: commands.list(readQueryString(req.query, 'projectId')),
@@ -36,6 +36,20 @@ export function registerCommandRoutes(app: FastifyInstance, deps: CentralRouteDe
             sinceRaw === undefined ? 0 : Number(sinceRaw),
         );
     });
+
+    app.get('/api/v1/tasks/:commandId/debug-logs', async (req, reply) => {
+        const sinceRaw = readQueryString(req.query, 'since');
+        const command = commands.get(routeParam(req, 'commandId'));
+        const result = debugLogQueries.request(
+            command,
+            sinceRaw === undefined ? 0 : Number(sinceRaw),
+        );
+        return reply.status(result.status).send(result.body);
+    });
+
+    app.get('/api/v1/debug-log-queries/:queryId', async (req) =>
+        debugLogQueries.status(routeParam(req, 'queryId')),
+    );
 
     app.post('/api/v1/projects/:projectId/commands', async (req, reply) =>
         reply.status(202).send({

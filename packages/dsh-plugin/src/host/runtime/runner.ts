@@ -22,6 +22,7 @@ export interface RunAgentInput {
     cwd: string;
     prompt: string;
     log: (line: string) => void;
+    debugLog?: (line: string) => void;
     timeoutMs?: number;
     label?: string;
     signal?: AbortSignal;
@@ -301,7 +302,6 @@ export async function runAgent(input: RunAgentInput): Promise<RunAgentResult> {
 
     let executable: string;
     let args: string[];
-    let isDshJson = false;
 
     if (input.kind === 'dsh') {
         const tokens = input.settings.dshCommand.trim()
@@ -309,7 +309,6 @@ export async function runAgent(input: RunAgentInput): Promise<RunAgentResult> {
             : ['dsh'];
         executable = tokens[0] ?? 'dsh';
         args = [...tokens.slice(1), '--profile', 'headless', '--json', '-'];
-        isDshJson = true;
     } else {
         const raw = input.settings.externalCommand.trim();
         if (!raw) {
@@ -336,7 +335,8 @@ export async function runAgent(input: RunAgentInput): Promise<RunAgentResult> {
         if (token) env['DSH_REVIEW_RUNNER_TOKEN'] = token;
     }
 
-    input.log(`[${label}] 启动执行器：${executable} ${args.join(' ')}`);
+    input.log(`[${label}] 启动执行器（${input.kind === 'dsh' ? 'DSH Headless' : '外部执行器'}）`);
+    input.debugLog?.(`[${label}] 启动命令：${executable} ${args.join(' ')}`);
 
     const streamParser = new DshEventStreamParser();
     const tailBuffer: string[] = [];
@@ -358,15 +358,11 @@ export async function runAgent(input: RunAgentInput): Promise<RunAgentResult> {
             pushTail(line);
             const trimmed = line.trim();
             if (stream === 'stderr') {
-                if (trimmed) input.log(`[${label}:stderr] ${trimmed.slice(0, 500)}`);
+                if (trimmed) input.debugLog?.(`[${label}:stderr] ${trimmed.slice(0, 1000)}`);
                 return;
             }
-            if (isDshJson) {
-                if (streamParser.feedLine(line)) return;
-            } else {
-                streamParser.feedLine(line);
-            }
-            if (trimmed) input.log(`[${label}] ${trimmed.slice(0, 500)}`);
+            streamParser.feedLine(line);
+            if (trimmed) input.debugLog?.(`[${label}] ${trimmed.slice(0, 1000)}`);
         },
     });
 
@@ -376,6 +372,19 @@ export async function runAgent(input: RunAgentInput): Promise<RunAgentResult> {
     const treeStopped = result.processTreeStopped !== false;
     const ok =
         !result.timedOut && !result.aborted && !result.error && result.code === 0 && treeStopped;
+    const errorMessage = !ok
+        ? !treeStopped
+            ? '执行器退出后无法确认后代进程树已完全停止'
+            : (result.error ??
+              (result.aborted
+                  ? '执行已取消'
+                  : result.timedOut
+                    ? `执行超时（${String(timeoutMs)}ms）`
+                    : `执行器退出码 ${String(result.code ?? 'null')}`))
+        : undefined;
+    if (errorMessage) {
+        input.log(`[${label}] 执行结束（异常）：${errorMessage}`);
+    }
 
     return {
         ok,
@@ -385,17 +394,6 @@ export async function runAgent(input: RunAgentInput): Promise<RunAgentResult> {
         processTreeStopped: treeStopped,
         outputTail: combinedTail,
         assistantText,
-        ...(!ok
-            ? {
-                  errorMessage: !treeStopped
-                      ? '执行器退出后无法确认后代进程树已完全停止'
-                      : (result.error ??
-                        (result.aborted
-                            ? '执行已取消'
-                            : result.timedOut
-                              ? `执行超时（${String(timeoutMs)}ms）`
-                              : `执行器退出码 ${String(result.code ?? 'null')}`)),
-              }
-            : {}),
+        ...(errorMessage ? { errorMessage } : {}),
     };
 }

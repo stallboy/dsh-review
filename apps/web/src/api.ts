@@ -12,6 +12,8 @@ import type {
     QueueItem,
     ReviewUser,
     Session,
+    TaskDebugLogEntry,
+    TaskDebugLogsResponse,
     TaskLogsResponse,
 } from '@dsh-review/protocol';
 import type { QueryClient } from '@tanstack/react-query';
@@ -28,6 +30,8 @@ export type {
     QueueItem,
     ReviewUser,
     Session,
+    TaskDebugLogEntry,
+    TaskDebugLogsResponse,
     TaskLogsResponse,
 };
 export type FindingView = IssueFindingView;
@@ -286,6 +290,62 @@ export async function command(
         if (error instanceof ApiError && error.status < 500) intents.delete(intent);
         throw error;
     }
+}
+
+export async function fetchTaskDebugLogs(
+    commandId: string,
+    since: number | null,
+    signal?: AbortSignal,
+): Promise<TaskDebugLogsResponse> {
+    const query = since === null ? '' : `?since=${String(since)}`;
+    const initial = await request<
+        TaskDebugLogsResponse | { queryId?: string; pollUrl?: string; log?: undefined }
+    >(`/tasks/${encodePathSegment(commandId)}/debug-logs${query}`, 'GET', undefined, signal);
+    if (Array.isArray(initial.log)) {
+        return initial as TaskDebugLogsResponse;
+    }
+    const queryId = 'queryId' in initial ? initial.queryId : undefined;
+    if (!queryId) {
+        throw new ApiError(502, 'invalid_query_response', '服务端未返回有效的调试日志查询标识');
+    }
+    const pollPath = `/debug-log-queries/${encodePathSegment(queryId)}`;
+    const pollDelays = [200, 350, 500, 800, 1000] as const;
+    for (let attempt = 0; attempt < 30; attempt++) {
+        const delayMs = pollDelays[Math.min(attempt, pollDelays.length - 1)] ?? 1000;
+        if (signal) {
+            await waitWithSignal(delayMs, signal);
+        } else {
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+        const polled = await request<{
+            state: 'pending' | 'ready' | 'not_found' | 'error';
+            data?: TaskDebugLogsResponse;
+            error?: string;
+        }>(pollPath, 'GET', undefined, signal);
+        if (polled.state === 'ready' && polled.data) {
+            return polled.data;
+        }
+        if (polled.state === 'not_found') {
+            return {
+                log: [],
+                entries: [],
+                logOffset: since ?? 0,
+                totalLogLines: since ?? 0,
+                earliestLogOffset: 0,
+                logResetRequired: false,
+                available: false,
+                message: polled.error ?? '节点本地未找到该任务的调试日志',
+            };
+        }
+        if (polled.state === 'error') {
+            throw new ApiError(
+                502,
+                'debug_log_query_failed',
+                polled.error ?? '节点读取调试日志失败',
+            );
+        }
+    }
+    throw new ApiError(504, 'query_timeout', '等待节点返回调试日志超时，请稍后重试');
 }
 
 export async function triggerSelfTest(projectId: string) {

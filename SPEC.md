@@ -1001,8 +1001,11 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 
 - **Job 形状与上限**：类型 `approve / ai_fix / audit`；外层状态 `running / succeeded / failed`；最小字段 `{id, type, status, startedAt, finishedAt?, stage?, stages?, log, result?, error?}`。其中阶段进度 `stage / stages` 按指令 `operation` 独立校验（`stages?: Array<{stage, status: 'pending' | 'running' | 'completed' | 'skipped' | 'failed', startedAt?: string, finishedAt?: string, detail?: string}>`，均为可选字段，向后兼容）：
   - `approve` 指令使用 `ApprovalStage`（`workspace_check / sync / apply / agent_assist / gate_checks / commit / deliver`，中央 Web UI 渲染 6 步进度条时将 `commit` 与 `deliver` 合并为第 6 步“落地提交/交付”）；
-  - `audit` 指令使用 `AuditStage`（`audit_review / auto_fix_select / auto_fix_apply / audit_report / deliver`，中央 Web UI 呈现为「审查与归档」→「自动修复与交付」两段进度；旧中央尚未升级时节点不对 `audit` 发射扩展 `stage` 以保障兼容）。
-  最多保留 40 个 Job（淘汰最早完成项），单 Job 最多保留 4000 行日志；日志查询采用单调递增的绝对行序号（`since / logOffset / totalLogLines / earliestLogOffset / logResetRequired`），截断时提示重置而非丢行。
+  - `audit` 指令使用 `AuditStage`（`audit_prepare / audit_scan / audit_verify / audit_patch / audit_publish / auto_fix_select / auto_fix_apply / audit_report / deliver`）：所有审查（含未开启自动修复的审查）统一上报细化后的阶段生命周期进度与实时摘要（未开启 `autoFix` 时呈现阶段一 5 步 + 远端交付，开启 `autoFix` 时无缝接续阶段二 3 步 + 远端交付）。
+  最多保留 40 个 Job（淘汰最早完成项），单 Job 最多保留 4000 行关键日志；日志查询采用单调递增的绝对行序号（`since / logOffset / totalLogLines / earliestLogOffset / logResetRequired`），截断时提示重置而非丢行。
+- **两级任务日志与按需回源调试日志（`AC-TASK-LOG-01`）**：
+  - **关键信息（`info`，默认上报中央）**：涵盖全部执行器相关指令（`audit` 含阶段二、`approve`、`ai-fix`、`rebase`、`audit-self-test` 等），节点平时**仅向中央上报**任务生命周期、阶段切换与完成摘要、执行器降级/熔断、精炼失败诊断与门禁摘要；**严禁**将 `codex` / `claude` / `dsh-subagent` / `runAgent` 等子会话或进程的逐行 `stdout` / `stderr` 与原始事件流上报至中央常态日志。
+  - **调试信息（`debug`，节点本地落盘 + 按需回源）**：子执行器命令行与逐行 `stdout` / `stderr`、原始事件流、门禁完整实时输出等调试明细（连同关键信息时间线）经凭据脱敏后按 `commandId` 持久化于节点本机 `DSH_HOME` 运行时目录（单任务滚动上限 8000 行，目录保留最近 40 个任务，绝不污染被审仓库且不常驻中央数据库）。仅当用户在中央任务页显式切换/开启「调试日志」视图时，中央经独立无锁、零快照绑定的按需回源通道（`GET /api/v1/tasks/:commandId/debug-logs?since=` → `202` / `GET /api/v1/debug-log-queries/:queryId`，运行中与终态任务均可响应）向在线节点拉取；节点离线或本地已过期时返回明确提示，不影响中央关键日志阅读。
 - **互斥纪律**：所有共享写与工作区事务经同一进程内 repo 锁串行；长时间审查通过**持久化审查租约**实现互斥（等待会话投递不长期占 repo 锁）。存在活动审查租约时禁止 `approve / ai-fix / rebase / sync` 等常规写操作；新审查要求无任何运行中 Job 或未释放租约。
 - **取消幂等**：取消仅请求停止，不篡改既成事实。确认进程及子任务停止并探测 VCS 后按真相返回：`COMMITTED` / `REPAIR_FAILED` / `VALIDATION_FAILED` / `ABORTED` / `RECOVERY_REQUIRED`。阶段一（`phase == 'auditing'`）取消/超时及进入 `RECOVERY_REQUIRED` 时持久化审查租约不随取消自动释放，须按 §5.6 / §9.6 核验后收尾或释放；阶段二（`phase == 'auto_fixing'`）干净取消按 §5.6 完成报告回写与远端交付后释放租约。
 - **Rebase（`rebase`）**：在 `ai_fix` Job 内执行 Mode B，绑定原 guard、`optionId`、`patchId`，允许状态为 `open`（含含失败封禁补丁的开放项，绝不因门禁失败自动触发）；核验工作区干净且**有效业务基线**已变化后，直接在最新业务基线生成所选方案的新完整补丁（不应用旧补丁、不跑修复门禁），经只读预检后提交 `.ai-review/`，保持 `status: open`（及原 `pause`）重新人审。
@@ -1126,7 +1129,7 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
   - `open` 存在门禁失败尝试时明确展示失败日志与还原结论，失败方案标红封禁禁选，提供「人工接手」「本次不修改」「延期」「评论后修订新提案/Rebase」入口，双方案中另一未封禁方案可直接选批，绝不提供自动重试按钮。
   - `(human_takeover, in_progress)` 提供线索录入、「外部处理完成」「本次不修改」与「恢复审核」入口；`(human_takeover, awaiting)` 标注等待后续审查代码证据核验（仅提供撤回完成回到接手入口并必填理由），不显示为已解决。
   - `closed`（`approved` / `auto_fixed` / `external_verified`）对普通写操作只读，`approved` 与 `auto_fixed` 均展示派生业务提交版本与 `approvalCommitLookup` 诊断（`ambiguous`/`unknown` 仅提示，不显示失败）。
-  - 任务进度页基于中央结构化进度事件（`stage` / `stages`）按 `operation` 渲染进度条：`approve` 展示**工作区检查、同步、基于基准合并、必要 Mode C 冲突解决、实际门禁与落地提交/交付** 6 步进度条；`audit` 展示**「审查与归档」→「自动修复与交付」**两段进度条（向下兼容无结构化阶段字段的旧节点），按 `ApprovalOutcome` / `AiFixOutcome` 与远端交付状态准确呈现结果，日志轮询使用绝对偏移并响应 `logResetRequired`。
+  - 任务进度页基于中央结构化进度事件（`stage` / `stages`）按 `operation` 渲染进度条：`approve` 展示**工作区检查、同步、基于基准合并、必要 Mode C 冲突解决、实际门禁与落地提交/交付** 6 步进度条；`audit` 展示**准备启动 → 初审扫描 → 独立复核 → 方案补丁 → 归档提交（→ 自动修复阶段二 3 步）→ 交付远端**细化进度条（向下兼容无结构化阶段字段的旧任务），按 `ApprovalOutcome` / `AiFixOutcome` 与远端交付状态准确呈现结果。日志区域提供**「关键进度（默认）」与「调试详情（Debug · 按需回源）」两级阅读视图**：默认仅轮询中央关键信息日志（绝对偏移并响应 `logResetRequired`），仅在用户显式开启调试视图时按需向在线节点回源拉取该任务的完整调试流。
 
 ---
 
@@ -1248,7 +1251,7 @@ Host 必须在每次启动及阶段派发时，将本章及 §0–§4 中全部�
 ### 9.6 任务、事件、取消与桌面会话托管
 
 - 中央分别保存指令状态、业务 outcome（`ApprovalOutcome` 与 `AiFixOutcome` 严格独立）、可选结构化执行阶段（`stage` 与 `stages`，形状同 §5.7）与远端交付结果；`COMMITTED` 不等价于远端已交付，**在业务改动真正落地原生 VCS（Git 原子提交并完成远端推送核验 `delivered`，或 SVN 远端提交成功）之前，中央不将该条目视为最终完成交付**。
-- 事件携带 `commandId` 与单调序号，中央去重并确认最高连续序号，拒绝同号异内容，终态不被迟到进度覆盖；节点持久化未确认回报并重传。日志按绝对偏移增量拉取。
+- 事件携带 `commandId` 与单调序号，中央去重并确认最高连续序号，拒绝同号异内容，终态不被迟到进度覆盖；节点持久化未确认回报并重传。常态日志仅上报关键信息并按绝对偏移增量拉取；任务调试日志按 `commandId` 落盘节点本地，经独立内存态按需回源查询通道（`/node-api/v1/commands/poll` 下发 `debugLogQueries`、`/node-api/v1/debug-logs/results` 回传，不受活动任务与 `vcsSnapshot` 阻塞）供用户显式开启调试视图时按需拉取，不写入中央持久日志表。
 - 取消仅请求停止，不释放项目写名额；忙碌节点仍须处理心跳、取消与结果确认。重启、超时或失联须核验执行记录、租约与 VCS，结果不明保持恢复状态与写阻塞。对处于 `recovery_required` 的 `audit` 指令调用 `POST /api/v1/commands/:commandId/recover` 时，支持可选参数 `discardUnpublishedAudit: boolean`：**仅当租约仍处于 `phase == 'auditing'`（阶段一尚未提交）**、业务工作区干净且 `.ai-review/` 未提交改动完全位于本轮未发布目录 `.ai-review/audits/<auditId>/` 与 `.ai-review/.tmp/` 内时，才允许在操作者显式确认 `discardUnpublishedAudit: true` 后安全清理该本轮目录并释放对应租约；若已进入 `phase != 'auditing'`（存在已提交的阶段一或自动修复提交）或存在业务改动/其他 `.ai-review/` 改动，必须拒绝自动清理。
 - 桌面工作台接入的节点收到手动审查指令时，按绑定工作副本定位 DSH 项目并创建用户可见且保留的独立会话，按 §5.6 跟踪收尾并关联 `sessionId`；后台节点与定时审查使用进程 Runner。
 

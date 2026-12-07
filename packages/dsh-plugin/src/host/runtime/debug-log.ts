@@ -26,15 +26,19 @@ export function debugLogFilePath(baseDir?: string): string {
     return path.join(root, 'logs', 'plugin-debug.log');
 }
 
-function redactLine(text: string): string {
+export function redactLogText(text: string, maxChars = MAX_LINE_CHARS): string {
     let output = text;
     for (const [pattern, replacement] of SECRET_PATTERNS) {
         output = output.replace(pattern, replacement);
     }
-    if (output.length > MAX_LINE_CHARS) {
-        output = `${output.slice(0, MAX_LINE_CHARS)}...[truncated]`;
+    if (output.length > maxChars) {
+        output = `${output.slice(0, maxChars)}...[truncated]`;
     }
     return output;
+}
+
+function redactLine(text: string): string {
+    return redactLogText(text, MAX_LINE_CHARS);
 }
 
 function serializeData(data: Record<string, unknown> | undefined): string {

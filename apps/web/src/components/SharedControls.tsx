@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import {
     approvalStageLabel,
     approvalStageStatusLabel,
+    AUDIT_STAGE1_ORDER,
+    AUDIT_STAGE2_ORDER,
     AUDIT_STAGE_ORDER,
     auditStageLabel,
     normalizeAuditMode,
@@ -234,7 +236,14 @@ export function AuditStageBar({
 }) {
     if (stages && stages.length > 0) {
         const byStage = new Map(stages.map((entry) => [entry.stage, entry]));
-        const ordered = AUDIT_STAGE_ORDER.map((key) => {
+        const hasStage2 = AUDIT_STAGE2_ORDER.some((key) => byStage.has(key));
+        const hasDeliver = byStage.has('deliver');
+        const visibleKeys: readonly AuditStage[] = hasStage2
+            ? AUDIT_STAGE_ORDER
+            : hasDeliver
+              ? [...AUDIT_STAGE1_ORDER, 'deliver']
+              : AUDIT_STAGE1_ORDER;
+        const ordered = visibleKeys.map((key) => {
             const entry = byStage.get(key);
             return {
                 key,
@@ -244,7 +253,10 @@ export function AuditStageBar({
             };
         });
         return (
-            <section className={s.stageBar} aria-label="审查与自动修复阶段进度">
+            <section
+                className={s.stageBar}
+                aria-label={hasStage2 ? '审查与自动修复阶段进度' : '审查阶段进度'}
+            >
                 {ordered.map((entry, idx) => (
                     <div
                         key={entry.key}

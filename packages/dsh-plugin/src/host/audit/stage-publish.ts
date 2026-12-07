@@ -166,6 +166,8 @@ export async function publishAuditPayload(params: {
     getReviewers: () => Promise<ReviewersConfig>;
 }): Promise<unknown> {
     const { state, rawPublication, isRecovery, getHistory, getReviewers } = params;
+    state.completePrecedingStages('audit_publish');
+    state.reportStage('audit_publish', 'running', '正在校验并归档本轮审查产物');
     const pub = asObj(rawPublication, 'publication');
     const rawFindings = Array.isArray(pub['findings']) ? pub['findings'] : [];
     const coverageLines = asStrArray(pub['coverage'] ?? [], 'coverage');
@@ -467,6 +469,11 @@ export async function publishAuditPayload(params: {
     state.emitLog(
         `已发布本轮审查产物（${String(built.auditMeta.issues.length)} 条问题，报告 ${built.reportPath}）`,
         { issues: built.auditMeta.issues.length, reportPath: built.reportPath },
+    );
+    state.reportStage(
+        'audit_publish',
+        'running',
+        `已归档 ${String(built.auditMeta.issues.length)} 条问题，等待最终核验提交`,
     );
     return {
         ok: true,

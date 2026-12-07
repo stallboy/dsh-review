@@ -13,6 +13,7 @@ import type {
     ProjectRecord,
 } from '@dsh-review/protocol';
 import { verifyRecoveryClean } from '../host/store/recovery-store.js';
+import type { TaskDebugLogStore } from '../host/runtime/task-debug-log.js';
 import type { ManagedJournal } from './managed-journal.js';
 import {
     objectRecord,
@@ -236,6 +237,7 @@ async function pollManagedJob(params: {
 export async function executeManagedCommand(params: {
     registry: WorkspaceRegistry;
     journal: ManagedJournal;
+    debugLogStore?: TaskDebugLogStore;
     auditSessions?: ManagedAuditSessions;
     command: ManagedCommand;
     signal: AbortSignal;
@@ -247,6 +249,7 @@ export async function executeManagedCommand(params: {
     const {
         registry,
         journal,
+        debugLogStore,
         auditSessions,
         command,
         signal,
@@ -278,10 +281,17 @@ export async function executeManagedCommand(params: {
         throw new Error('执行配置已过期');
     }
     if (command.operation === 'audit-self-test') {
-        const outcome = await runtime.api.runAuditSelfTest(signal, (step, message) => {
-            journal.checkpoint(command.commandId, { phase: 'test', step });
-            emit(message);
-        });
+        const outcome = await runtime.api.runAuditSelfTest(
+            signal,
+            (step, message) => {
+                journal.checkpoint(command.commandId, { phase: 'test', step });
+                debugLogStore?.append(command.commandId, 'info', message);
+                emit(message);
+            },
+            (debugLine) => {
+                debugLogStore?.append(command.commandId, 'debug', debugLine);
+            },
+        );
         const result: ManagedResult = {
             outcome: outcome as unknown as ManagedResult['outcome'],
             delivery: { state: 'not_required' },
@@ -367,7 +377,9 @@ export async function executeManagedCommand(params: {
                                   workspaceId: project.workspaceId,
                                   ...session,
                               });
-                              emit(`已在 DSH 项目中创建审查会话：${sessionId}`);
+                              const sessionCreatedLine = `已在 DSH 项目中创建审查会话：${sessionId}`;
+                              debugLogStore?.append(command.commandId, 'info', sessionCreatedLine);
+                              emit(sessionCreatedLine);
                           },
                       },
                   }
@@ -461,7 +473,11 @@ export async function executeManagedCommand(params: {
                 ...savedStages.filter((s) => s.stage !== 'deliver'),
                 { stage: 'deliver', status: 'running', startedAt: deliverStart },
             ];
-            emit(reuseStage1Delivery ? '复用阶段一远端交付结果…' : '正在交付远端…', {
+            const deliverStartMsg = reuseStage1Delivery
+                ? '复用阶段一远端交付结果…'
+                : '正在交付远端…';
+            debugLogStore?.append(command.commandId, 'info', deliverStartMsg);
+            emit(deliverStartMsg, {
                 stage: 'deliver',
                 stages: withRunning,
             });
@@ -482,12 +498,11 @@ export async function executeManagedCommand(params: {
                     ...(result.delivery.reason ? { detail: result.delivery.reason } : {}),
                 },
             ];
-            emit(
-                deliveredOk
-                    ? '远端交付完成'
-                    : `远端交付未完成：${result.delivery.reason ?? result.delivery.state}`,
-                { stage: 'deliver', stages: withDone },
-            );
+            const deliverDoneMsg = deliveredOk
+                ? '远端交付完成'
+                : `远端交付未完成：${result.delivery.reason ?? result.delivery.state}`;
+            debugLogStore?.append(command.commandId, 'info', deliverDoneMsg);
+            emit(deliverDoneMsg, { stage: 'deliver', stages: withDone });
         } else {
             result.delivery =
                 reuseStage1Delivery ??

@@ -9,6 +9,8 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import {
     AUDIT_MODES,
+    AUDIT_STAGE1_ORDER,
+    AUDIT_STAGE2_ORDER,
     DEFAULT_AUDIT_MODE,
     type AuditMode,
     type AuditStage as AuditCommandStage,
@@ -108,31 +110,98 @@ export function auditStateFilePath(host: ApiHost, auditId: string): string {
     return path.join(host.auditStateDir(), `audit-state-${auditId}.json`);
 }
 
-function createDesktopSessionLogForwarder(): {
+function initAuditStages(
+    setStage: (
+        stage: AuditCommandStage,
+        status: CommandStageEntry['status'],
+        detail?: string,
+    ) => void,
+    autoFix: boolean,
+    prepareDetail: string,
+): void {
+    for (const stage of AUDIT_STAGE1_ORDER) {
+        setStage(
+            stage,
+            stage === 'audit_prepare' ? 'running' : 'pending',
+            stage === 'audit_prepare' ? prepareDetail : undefined,
+        );
+    }
+    if (autoFix) {
+        for (const stage of AUDIT_STAGE2_ORDER) {
+            setStage(stage, 'pending');
+        }
+    }
+}
+
+/** 桌面审查会话启动前对 info/debug/stage 做严格分类缓冲，杜绝字符串前缀猜测放行子进程流（AC-TASK-LOG-01）。 */
+function createDesktopSessionEventBuffer(): {
     onLog: (line: string) => void;
-    attach: (sink: (line: string) => void) => void;
+    onDebugLog: (line: string) => void;
+    onStage: (
+        stage: AuditCommandStage,
+        status: CommandStageEntry['status'],
+        detail?: string,
+    ) => void;
+    attach: (sinks: {
+        log: (line: string) => void;
+        debug: (line: string) => void;
+        setStage: (
+            stage: AuditCommandStage,
+            status: CommandStageEntry['status'],
+            detail?: string,
+        ) => void;
+    }) => void;
 } {
-    let sink: ((line: string) => void) | null = null;
-    const buffered: string[] = [];
-    const shouldSurface = (line: string): boolean =>
-        line.startsWith('[stage]') ||
-        line.startsWith('[降级]') ||
-        line.includes(':stderr]') ||
-        line.includes('失败') ||
-        line.includes('异常');
+    let sinks: {
+        log: (line: string) => void;
+        debug: (line: string) => void;
+        setStage: (
+            stage: AuditCommandStage,
+            status: CommandStageEntry['status'],
+            detail?: string,
+        ) => void;
+    } | null = null;
+    const infoBuffered: string[] = [];
+    const debugBuffered: string[] = [];
+    const stageBuffered: Array<{
+        stage: AuditCommandStage;
+        status: CommandStageEntry['status'];
+        detail?: string;
+    }> = [];
     return {
         onLog(line: string) {
             debugLog('audit-session', line);
-            if (!shouldSurface(line)) return;
             const trimmed = line.length > 500 ? `${line.slice(0, 500)}…` : line;
-            if (sink) sink(trimmed);
-            else if (buffered.length < 200) buffered.push(trimmed);
+            if (sinks) sinks.log(trimmed);
+            else if (infoBuffered.length < 200) infoBuffered.push(trimmed);
         },
-        attach(target: (line: string) => void) {
-            sink = target;
-            while (buffered.length > 0) {
-                const line = buffered.shift();
-                if (line) target(line);
+        onDebugLog(line: string) {
+            if (sinks) sinks.debug(line);
+            else if (debugBuffered.length < 500) debugBuffered.push(line);
+        },
+        onStage(stage: AuditCommandStage, status: CommandStageEntry['status'], detail?: string) {
+            if (sinks) sinks.setStage(stage, status, detail);
+            else if (stageBuffered.length < 64) {
+                stageBuffered.push({
+                    stage,
+                    status,
+                    ...(detail !== undefined ? { detail } : {}),
+                });
+            }
+        },
+        attach(target) {
+            sinks = target;
+            while (stageBuffered.length > 0) {
+                const entry = stageBuffered.shift();
+                if (entry) target.setStage(entry.stage, entry.status, entry.detail);
+            }
+            while (infoBuffered.length > 0) {
+                const line = infoBuffered.shift();
+                if (line) target.log(line);
+            }
+            while (debugBuffered.length > 0) {
+                const line = debugBuffered.shift();
+                if (line) target.debug(line);
             }
         },
     };
@@ -217,6 +286,7 @@ async function runPostAuditAutoFix(params: {
     sessionId?: string;
     failedRunners?: Map<AuditExecutor, string>;
     log: (line: string) => void;
+    debugLog?: (line: string) => void;
     onStage: (
         stage: AuditCommandStage,
         status: CommandStageEntry['status'],
@@ -234,6 +304,7 @@ async function runPostAuditAutoFix(params: {
         sessionId,
         failedRunners,
         log,
+        debugLog,
         onStage,
         signal,
         onStage1Committed,
@@ -249,9 +320,9 @@ async function runPostAuditAutoFix(params: {
         });
     }
     onStage(
-        'audit_review',
+        'audit_publish',
         'completed',
-        `阶段一审查已提交（${stage1Outcome.commitRevision.slice(0, 12)}）`,
+        `阶段一审查已提交（${stage1Outcome.commitRevision.slice(0, 12)}，${String(stage1Outcome.issues.length)} 条问题）`,
     );
 
     if (onStage1Committed) {
@@ -275,6 +346,7 @@ async function runPostAuditAutoFix(params: {
         stage1Warnings: stage1Outcome.warnings,
         ...(failedRunners ? { failedRunners } : {}),
         log,
+        ...(debugLog ? { debugLog } : {}),
         onStage,
         withWriteLock: (fn) => host.withWriteLock(runtime.root, fn),
         sharedSource: () => sharedSourceFor(runtime),
@@ -333,8 +405,14 @@ export function createStageSessionForLease(params: {
     now: Date;
     source?: SharedCandidateSource;
     onLog?: (line: string) => void;
+    onDebugLog?: (line: string) => void;
+    onCommandStage?: (
+        stage: AuditCommandStage,
+        status: CommandStageEntry['status'],
+        detail?: string,
+    ) => void;
 }): AuditStageSession {
-    const { host, runtime, lease, note, now, source, onLog } = params;
+    const { host, runtime, lease, note, now, source, onLog, onDebugLog, onCommandStage } = params;
     const settings = host.currentSettings();
     const auditId = lease.auditId;
     return new AuditStageSession({
@@ -361,6 +439,8 @@ export function createStageSessionForLease(params: {
             : {}),
         stateFilePath: auditStateFilePath(host, auditId),
         ...(onLog ? { onLog } : {}),
+        ...(onDebugLog ? { onDebugLog } : {}),
+        ...(onCommandStage ? { onCommandStage } : {}),
         onSeal: async (manifest, issueIds) => {
             await host.auditLifecycle.patchLease(auditId, {
                 stageSeal: manifest,
@@ -623,9 +703,15 @@ export async function handleAuditStart(
             ? AbortSignal.any([ctx.signal, scheduled.signal])
             : ctx.signal;
         try {
-            if (setup.lease.autoFix) {
-                ctx.setStage('audit_review', 'running', '阶段一：执行审查与归档');
-            }
+            const scopeLabel = setup.target.targetPath || '全仓';
+            initAuditStages(
+                ctx.setStage,
+                Boolean(setup.lease.autoFix),
+                `已启动${trigger === 'scheduled' ? '定时' : ''}审查（范围=${scopeLabel}，模式=${auditMode}，基线=${setup.lease.baseRevision.slice(0, 12)}）`,
+            );
+            ctx.log(
+                `[stage] 开始${trigger === 'scheduled' ? '定时' : ''}审查 ${auditId}（范围=${scopeLabel}，模式=${auditMode}，自动修复=${setup.lease.autoFix ? '开启' : '关闭'}，基线=${setup.lease.baseRevision.slice(0, 12)}）`,
+            );
             let stage1FailedRunners: Map<AuditExecutor, string> | undefined;
             const outcome = await runHeadlessPhasedAudit({
                 store: runtime.store,
@@ -637,6 +723,8 @@ export async function handleAuditStart(
                 trigger,
                 lease: setup.lease,
                 log: ctx.log,
+                debugLog: ctx.debug,
+                onStage: ctx.setStage,
                 ...(setup.source ? { candidateSource: setup.source } : {}),
                 signal: combinedSignal,
                 ...(host.deps.resolveCredential
@@ -686,6 +774,7 @@ export async function handleAuditStart(
                     },
                     ...(stage1FailedRunners ? { failedRunners: stage1FailedRunners } : {}),
                     log: ctx.log,
+                    debugLog: ctx.debug,
                     onStage: ctx.setStage,
                     signal: combinedSignal,
                     ...(trusted?.onStage1Committed
@@ -694,8 +783,14 @@ export async function handleAuditStart(
                 });
             }
 
-            if (setup.lease.autoFix) {
-                ctx.setStage('audit_review', 'failed', outcome.message);
+            if (outcome.status === 'COMMITTED' && outcome.commitRevision) {
+                ctx.setStage(
+                    'audit_publish',
+                    'completed',
+                    `已提交审查报告（${outcome.commitRevision.slice(0, 12)}，${String(outcome.issues.length)} 条问题）`,
+                );
+            } else {
+                ctx.setStage('audit_publish', 'failed', outcome.message);
             }
             const latestLease = host.leaseLookup(auditId) ?? setup.lease;
             await applyAuditLeaseOutcome(host, runtime, latestLease, outcome);
@@ -740,7 +835,7 @@ export async function handleAuditSession(
     const runtime = await host.runtimeFor(url);
     const trusted = currentTrustedActor();
 
-    const logForwarder = createDesktopSessionLogForwarder();
+    const eventBuffer = createDesktopSessionEventBuffer();
     const prepared = await host.withWriteLock(runtime.root, async () => {
         const { lease, target, owner, source, now } = await prepareAuditRun({
             host,
@@ -758,7 +853,9 @@ export async function handleAuditSession(
             note,
             now,
             ...(source ? { source } : {}),
-            onLog: logForwarder.onLog,
+            onLog: eventBuffer.onLog,
+            onDebugLog: eventBuffer.onDebugLog,
+            onCommandStage: eventBuffer.onStage,
         });
         const prompt = await stageSession.buildOrchestratorPrompt('session');
         return { lease, target, owner, source, stageSession, prompt };
@@ -814,9 +911,19 @@ export async function handleAuditSession(
 
     const job = host.jobManager.start('audit', async (ctx) => {
         host.auditJobFinishes.set(ctx.id, finishJob);
-        logForwarder.attach(ctx.log);
+        const scopeLabel = prepared.target.targetPath || '全仓';
+        initAuditStages(
+            ctx.setStage,
+            Boolean(prepared.lease.autoFix),
+            `已启动可见审查会话 ${sessionId.slice(0, 12)}（范围=${scopeLabel}，模式=${auditMode}）`,
+        );
+        eventBuffer.attach({
+            log: ctx.log,
+            debug: ctx.debug,
+            setStage: ctx.setStage,
+        });
         ctx.log(
-            `[stage] 已启动可见审查会话 ${sessionId}（auditId=${auditId}，范围=${prepared.target.targetPath || '全仓'}）`,
+            `[stage] 已启动可见审查会话 ${sessionId}（auditId=${auditId}，范围=${scopeLabel}，模式=${auditMode}，自动修复=${prepared.lease.autoFix ? '开启' : '关闭'}）`,
         );
         const managedSignal = trusted?.managedAuditSession?.signal;
         const nodeShutdown = trusted?.managedAuditSession?.nodeShutdown;
@@ -824,9 +931,6 @@ export async function handleAuditSession(
             ? AbortSignal.any([ctx.signal, managedSignal])
             : ctx.signal;
 
-        if (prepared.lease.autoFix) {
-            ctx.setStage('audit_review', 'running', '阶段一：执行可见审查与归档');
-        }
         let stopTriggered = false;
         let stage2Started = false;
         let pendingStage2: {
@@ -1044,8 +1148,14 @@ export async function handleAuditSession(
                         pendingStage2 = { stage1Result: result, latestLease: patchedLease };
                         return;
                     }
-                    if (latestLease.autoFix) {
-                        ctx.setStage('audit_review', 'failed', result.message);
+                    if (result.status === 'COMMITTED' && result.commitRevision) {
+                        ctx.setStage(
+                            'audit_publish',
+                            'completed',
+                            `已提交审查报告（${result.commitRevision.slice(0, 12)}，${String(result.issues.length)} 条问题）`,
+                        );
+                    } else {
+                        ctx.setStage('audit_publish', 'failed', result.message);
                     }
                     await applyAuditLeaseOutcome(host, runtime, latestLease, result);
                     finishJob({
@@ -1101,6 +1211,7 @@ export async function handleAuditSession(
                             sessionId,
                             failedRunners: prepared.stageSession.getFailedRunners(),
                             log: ctx.log,
+                            debugLog: ctx.debug,
                             onStage: ctx.setStage,
                             signal: watchSignal,
                             ...(trusted?.onStage1Committed

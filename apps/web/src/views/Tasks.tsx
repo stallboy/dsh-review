@@ -5,8 +5,10 @@ import { canClearRecoveryResult } from '@dsh-review/protocol';
 import {
     command,
     encodePathSegment,
+    fetchTaskDebugLogs,
     request,
     type CommandRecord,
+    type TaskDebugLogEntry,
     type TaskLogsResponse,
 } from '../api.js';
 import {
@@ -71,11 +73,30 @@ export function Tasks() {
     const logOffsetRef = useRef<number | null>(null);
     const logCommandRef = useRef<string>('');
 
+    // 两级阅读：默认仅显示中央关键信息；仅当用户显式切换至调试视图时，才按需向在线节点回源拉取 Debug 日志。
+    const [logView, setLogView] = useState<'info' | 'debug'>('info');
+    const [debugOnly, setDebugOnly] = useState(false);
+    const [debugEntries, setDebugEntries] = useState<TaskDebugLogEntry[]>([]);
+    const [debugAvailable, setDebugAvailable] = useState(true);
+    const [debugNotice, setDebugNotice] = useState('');
+    const [debugLoading, setDebugLoading] = useState(false);
+    const [debugError, setDebugError] = useState<unknown>(null);
+    const debugOffsetRef = useRef<number | null>(null);
+    const debugRefreshRef = useRef<(() => void) | null>(null);
+
     useEffect(() => {
         logCommandRef.current = selectedCommandId;
         logOffsetRef.current = null;
+        debugOffsetRef.current = null;
         setLogLines([]);
         setLogError(null);
+        setLogView('info');
+        setDebugOnly(false);
+        setDebugEntries([]);
+        setDebugAvailable(true);
+        setDebugNotice('');
+        setDebugLoading(false);
+        setDebugError(null);
         setConfirmStopped(false);
         setDiscardUnpublishedAudit(false);
     }, [selectedCommandId]);
@@ -138,6 +159,73 @@ export function Tasks() {
         };
     }, [selectedCommandId, selectedState]);
 
+    useEffect(() => {
+        if (!selectedCommandId || logView !== 'debug') return;
+        let active = true;
+        let inFlight = false;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const pollDebug = async () => {
+            if (inFlight) return;
+            inFlight = true;
+            setDebugLoading(true);
+            try {
+                const since = debugOffsetRef.current;
+                const data = await fetchTaskDebugLogs(selectedCommandId, since, controller?.signal);
+                if (!active || logCommandRef.current !== selectedCommandId) return;
+                setDebugAvailable(data.available);
+                setDebugNotice(data.message ?? '');
+                const incoming: TaskDebugLogEntry[] =
+                    data.entries ??
+                    data.log.map((line) => ({
+                        at: '',
+                        level: 'debug' as const,
+                        line,
+                    }));
+                if (since === null || data.logResetRequired) {
+                    setDebugEntries(incoming.slice(-8000));
+                } else if (incoming.length > 0) {
+                    setDebugEntries((prev) => {
+                        const merged = [...prev, ...incoming];
+                        return merged.length > 8000 ? merged.slice(-8000) : merged;
+                    });
+                }
+                debugOffsetRef.current = data.logOffset;
+                setDebugError(null);
+            } catch (err) {
+                if (
+                    active &&
+                    logCommandRef.current === selectedCommandId &&
+                    !(err instanceof DOMException && err.name === 'AbortError')
+                ) {
+                    setDebugError(err);
+                }
+            } finally {
+                if (active) setDebugLoading(false);
+                inFlight = false;
+            }
+        };
+        debugRefreshRef.current = () => {
+            void pollDebug();
+        };
+        void pollDebug();
+        if (selectedState === 'completed') {
+            return () => {
+                active = false;
+                debugRefreshRef.current = null;
+                controller?.abort();
+            };
+        }
+        const timer = setInterval(() => {
+            void pollDebug();
+        }, 3000);
+        return () => {
+            active = false;
+            debugRefreshRef.current = null;
+            clearInterval(timer);
+            controller?.abort();
+        };
+    }, [selectedCommandId, selectedState, logView]);
+
     const control = useMutation({
         mutationFn: (operation: string) => {
             if (!selected) throw new Error('未选择目标任务');
@@ -189,7 +277,15 @@ export function Tasks() {
             >
                 业务执行结果与远端交付状态分别记录。
             </Heading>
-            <ErrorBox error={tasks.error ?? linkedTask.error ?? logError ?? control.error} />
+            <ErrorBox
+                error={
+                    tasks.error ??
+                    linkedTask.error ??
+                    logError ??
+                    (logView === 'debug' ? debugError : null) ??
+                    control.error
+                }
+            />
             <div className={s.taskColumns}>
                 <Panel title="指令记录">
                     <div className={s.stack}>
@@ -341,8 +437,109 @@ export function Tasks() {
                                     </div>
                                 </div>
                             )}
-                            <h3>执行日志（{logLines.length} 行）</h3>
-                            <pre className={s.logs}>{logLines.join('\n') || '尚无日志'}</pre>
+                            <div className={s.logHeader}>
+                                <h3>
+                                    {logView === 'info'
+                                        ? `关键进度日志（${logLines.length} 行）`
+                                        : `调试日志 · 按需回源（${
+                                              debugOnly
+                                                  ? debugEntries.filter((e) => e.level === 'debug')
+                                                        .length
+                                                  : debugEntries.length
+                                          } 行）`}
+                                </h3>
+                                <div className={s.actions}>
+                                    <button
+                                        type="button"
+                                        className={logView === 'info' ? s.primary : undefined}
+                                        onClick={() => setLogView('info')}
+                                    >
+                                        关键信息
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className={logView === 'debug' ? s.primary : undefined}
+                                        onClick={() => setLogView('debug')}
+                                    >
+                                        调试详情（Debug）
+                                    </button>
+                                </div>
+                            </div>
+                            {logView === 'info' ? (
+                                <pre className={s.logs}>
+                                    {logLines.join('\n') || '尚无关键进度日志'}
+                                </pre>
+                            ) : (
+                                <div className={s.stack}>
+                                    <div className={s.logToolbar}>
+                                        <small>
+                                            调试日志仅保存在执行节点本地，按需拉取（不常驻中央数据库）。
+                                            {debugLoading ? ' 正在从节点拉取…' : ''}
+                                        </small>
+                                        <div className={s.actions}>
+                                            <label className={s.check}>
+                                                <input
+                                                    type="checkbox"
+                                                    checked={debugOnly}
+                                                    onChange={(event) =>
+                                                        setDebugOnly(event.target.checked)
+                                                    }
+                                                />
+                                                仅看 Debug 行
+                                            </label>
+                                            <button
+                                                type="button"
+                                                disabled={debugLoading}
+                                                onClick={() => debugRefreshRef.current?.()}
+                                            >
+                                                刷新
+                                            </button>
+                                        </div>
+                                    </div>
+                                    {!debugAvailable && debugNotice ? (
+                                        <div className={s.notice}>{debugNotice}</div>
+                                    ) : (
+                                        <div
+                                            className={s.logs}
+                                            role="log"
+                                            aria-label="任务调试日志"
+                                        >
+                                            {(() => {
+                                                const visible = debugOnly
+                                                    ? debugEntries.filter(
+                                                          (entry) => entry.level === 'debug',
+                                                      )
+                                                    : debugEntries;
+                                                if (visible.length === 0) {
+                                                    return debugLoading
+                                                        ? '正在向执行节点请求调试日志…'
+                                                        : '尚无调试日志';
+                                                }
+                                                return visible.map((entry, idx) => {
+                                                    const ts =
+                                                        entry.at.length >= 19
+                                                            ? entry.at.slice(11, 19)
+                                                            : entry.at;
+                                                    return (
+                                                        <div
+                                                            key={`${entry.at}-${String(idx)}`}
+                                                            className={
+                                                                entry.level === 'info'
+                                                                    ? s.logLineInfo
+                                                                    : s.logLineDebug
+                                                            }
+                                                        >
+                                                            {ts ? `[${ts}] ` : ''}[
+                                                            {entry.level.toUpperCase()}]{' '}
+                                                            {entry.line}
+                                                        </div>
+                                                    );
+                                                });
+                                            })()}
+                                        </div>
+                                    )}
+                                </div>
+                            )}
                             {promptText ? (
                                 <details>
                                     <summary>人工操作 / 修复提示词</summary>

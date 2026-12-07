@@ -218,6 +218,7 @@ export async function handleAuditFinalize(
                     now: new Date(),
                     ...(freshSource ? { source: freshSource } : {}),
                     onLog: ctx.log,
+                    onDebugLog: ctx.debug,
                 });
                 const restored = await recoverySession.restoreFromDisk();
                 if (restored) {

@@ -206,6 +206,7 @@ export async function handleApprove(
                     settings: host.currentSettings(),
                     jobId: ctx.id,
                     log: ctx.log,
+                    debugLog: ctx.debug,
                     onStage: ctx.setStage,
                     sharedSource: () => sharedSourceFor(runtime),
                     signal: ctx.signal,

@@ -270,7 +270,7 @@ test('Central: 事件按 operation 校验 AuditStage、阶段二拒绝 discardUn
                     type: 'progress',
                     stage: 'auto_fix_apply',
                     stages: [
-                        { stage: 'audit_review', status: 'completed' },
+                        { stage: 'audit_publish', status: 'completed' },
                         { stage: 'auto_fix_apply', status: 'running' },
                     ],
                 },

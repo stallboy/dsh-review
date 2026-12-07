@@ -18,9 +18,11 @@ import {
     type AuditLeaseSummary,
     type AuditMode,
     type ManagedCommand,
+    type ManagedDebugLogQueryResult,
     type NodeRegistration,
     type Operation,
     type QueryKind,
+    type TaskDebugLogEntry,
 } from './execution.js';
 import { APPROVAL_STAGE_ORDER, AUDIT_STAGE_ORDER } from './labels.js';
 import {
@@ -612,4 +614,93 @@ export function filterQueryParams(kind: QueryKind, raw: unknown): JsonRecord {
         }
     }
     return filtered;
+}
+
+const VALID_DEBUG_LOG_STATUSES = new Set(['ready', 'not_found', 'error']);
+const VALID_LOG_LEVELS = new Set(['info', 'debug']);
+
+/** 校验节点回传的任务调试日志按需回源结果（AC-TASK-LOG-01）。 */
+export function validateDebugLogQueryResult(value: unknown): ManagedDebugLogQueryResult {
+    const input = record(value, 'debugLogQueryResult');
+    const queryId = entityId(input.queryId, 'queryId');
+    const status = input.status;
+    if (typeof status !== 'string' || !VALID_DEBUG_LOG_STATUSES.has(status)) {
+        throw new ProtocolError('bad_request', '调试日志查询结果状态无效');
+    }
+    const error =
+        input.error !== undefined
+            ? textValue(input.error, 'debugLogQueryResult.error', 1000)
+            : undefined;
+    if (status !== 'ready') {
+        return {
+            queryId,
+            status: status as 'not_found' | 'error',
+            ...(error ? { error } : {}),
+        };
+    }
+    const data = record(input.data, 'debugLogQueryResult.data');
+    if (
+        !Array.isArray(data.log) ||
+        data.log.length > 8000 ||
+        data.log.some((line) => typeof line !== 'string' || line.length > 4200)
+    ) {
+        throw new ProtocolError('bad_request', '调试日志内容列表无效');
+    }
+    const logOffset = nonNegativeInteger(data.logOffset, 'debugLogQueryResult.data.logOffset');
+    const totalLogLines = nonNegativeInteger(
+        data.totalLogLines,
+        'debugLogQueryResult.data.totalLogLines',
+    );
+    const earliestLogOffset = nonNegativeInteger(
+        data.earliestLogOffset,
+        'debugLogQueryResult.data.earliestLogOffset',
+    );
+    if (typeof data.logResetRequired !== 'boolean') {
+        throw new ProtocolError(
+            'bad_request',
+            'debugLogQueryResult.data.logResetRequired 必须是布尔值',
+        );
+    }
+    if (typeof data.available !== 'boolean') {
+        throw new ProtocolError('bad_request', 'debugLogQueryResult.data.available 必须是布尔值');
+    }
+    const message =
+        data.message !== undefined
+            ? textValue(data.message, 'debugLogQueryResult.data.message', 500)
+            : undefined;
+    let entries: TaskDebugLogEntry[] | undefined;
+    if (data.entries !== undefined) {
+        if (!Array.isArray(data.entries) || data.entries.length > 8000) {
+            throw new ProtocolError('bad_request', '调试日志条目列表无效');
+        }
+        entries = data.entries.map((raw, idx) => {
+            const item = record(raw, `entries[${idx}]`);
+            const level = item.level;
+            if (typeof level !== 'string' || !VALID_LOG_LEVELS.has(level)) {
+                throw new ProtocolError('bad_request', `entries[${idx}].level 无效`);
+            }
+            if (typeof item.line !== 'string' || item.line.length > 4200) {
+                throw new ProtocolError('bad_request', `entries[${idx}].line 无效`);
+            }
+            return {
+                at: textValue(item.at, `entries[${idx}].at`, 64),
+                level: level as 'info' | 'debug',
+                line: item.line,
+            };
+        });
+    }
+    return {
+        queryId,
+        status: 'ready',
+        data: {
+            log: data.log as string[],
+            ...(entries ? { entries } : {}),
+            logOffset,
+            totalLogLines,
+            earliestLogOffset,
+            logResetRequired: data.logResetRequired,
+            available: data.available,
+            ...(message ? { message } : {}),
+        },
+    };
 }

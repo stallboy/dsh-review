@@ -79,6 +79,8 @@ export async function runScanStage(params: {
     const questions = asStrArray(task['questions'] ?? [], 'questions');
     const constraints = asStrArray(task['constraints'] ?? [], 'constraints');
     const taskId = `scan-${String(++state.taskSeq)}`;
+    state.completePrecedingStages('audit_scan');
+    state.reportStage('audit_scan', 'running', `正在执行 ${taskId}（${decision.runner}）`);
     const prompt = await renderAuditTemplate('scan', {
         auditId: state.options.auditId,
         baseRevision: state.options.baseRevision,
@@ -156,6 +158,20 @@ export async function runScanStage(params: {
     const usedExecutor = outcome.executorUsed ?? decision.runner;
     state.scanExecutors.add(usedExecutor);
     state.scanCount += 1;
+    state.emitLog(
+        `${taskId} 发现 ${String(registered.length)} 条线索（累计 ${String(state.leads.size)} 条，执行器 ${usedExecutor}）`,
+        {
+            taskId,
+            leads: registered.length,
+            totalLeads: state.leads.size,
+            executorUsed: usedExecutor,
+        },
+    );
+    state.reportStage(
+        'audit_scan',
+        'running',
+        `已完成 ${String(state.scanCount)} 次初审，累计发现 ${String(state.leads.size)} 条线索`,
+    );
     await state.persist();
     return {
         ok: true,
@@ -305,6 +321,12 @@ async function runVerifyBatchStage(params: {
     });
 
     const taskId = `verify-${String(++state.taskSeq)}`;
+    state.completePrecedingStages('audit_verify');
+    state.reportStage(
+        'audit_verify',
+        'running',
+        `正在执行 ${taskId}（${decision.runner}，批量 ${String(batchItems.length)} 条）`,
+    );
     const flattenedNav = batchItems.flatMap((it) =>
         Array.isArray(it.navigation) ? it.navigation : [it.navigation],
     );
@@ -410,6 +432,22 @@ async function runVerifyBatchStage(params: {
             });
         }
     }
+    let confirmedCount = 0;
+    let refutedCount = 0;
+    let insufficientCount = 0;
+    for (const v of state.verified.values()) {
+        if (v.verdict === 'confirmed') confirmedCount += 1;
+        else if (v.verdict === 'refuted') refutedCount += 1;
+        else insufficientCount += 1;
+    }
+    const verifySummary = `已复核 ${String(state.verified.size)}/${String(state.leads.size)} 条（确认 ${String(confirmedCount)} / 驳回 ${String(refutedCount)} / 证据不足 ${String(insufficientCount)}）`;
+    state.emitLog(`${taskId} 批量复核汇总：${verifySummary}`, {
+        taskId,
+        confirmedCount,
+        refutedCount,
+        insufficientCount,
+    });
+    state.reportStage('audit_verify', 'running', verifySummary);
     await state.persist();
     return {
         ok: true,
@@ -475,6 +513,12 @@ async function runVerifySingleStage(params: {
         'verify.expectationIndexes',
     );
     const taskId = `verify-${String(++state.taskSeq)}`;
+    state.completePrecedingStages('audit_verify');
+    state.reportStage(
+        'audit_verify',
+        'running',
+        `正在执行 ${taskId}（${decision.runner}，${subjectId}）`,
+    );
     const expectedBehavior = isAwaitingExternal
         ? [
               `请针对场景 ${scenario} 独立核查：在 ${fallbackNav.path}:${String(fallbackNav.line)} 附近，原待核验问题是否已由当前基线代码真正修复（resolved）或仍然成立（confirmed），并给出可回读代码证据。`,
@@ -603,6 +647,15 @@ async function runVerifySingleStage(params: {
                 executor: extRecord.executor,
             });
         }
+        state.emitLog(
+            `${taskId} 外部完成项复核（${extRecord.findingId}）：verdict=${extRecord.verdict}`,
+            { taskId, findingId: extRecord.findingId, verdict: extRecord.verdict },
+        );
+        state.reportStage(
+            'audit_verify',
+            'running',
+            `已复核外部完成项 ${String(state.verifiedExternal.size)} 条（最新 ${extRecord.findingId}: ${extRecord.verdict}）`,
+        );
         await state.persist();
         return {
             ok: true,
@@ -636,6 +689,20 @@ async function runVerifySingleStage(params: {
             clock: state.buildClock(),
         };
     }
+    let singleConfirmed = 0;
+    let singleRefuted = 0;
+    let singleInsufficient = 0;
+    for (const v of state.verified.values()) {
+        if (v.verdict === 'confirmed') singleConfirmed += 1;
+        else if (v.verdict === 'refuted') singleRefuted += 1;
+        else singleInsufficient += 1;
+    }
+    const singleVerifySummary = `已复核 ${String(state.verified.size)}/${String(state.leads.size)} 条（确认 ${String(singleConfirmed)} / 驳回 ${String(singleRefuted)} / 证据不足 ${String(singleInsufficient)}）`;
+    state.emitLog(
+        `${taskId} 复核结果（${subjectId}）：verdict=${evaluated.record.verdict}；${singleVerifySummary}`,
+        { taskId, subjectId, verdict: evaluated.record.verdict },
+    );
+    state.reportStage('audit_verify', 'running', singleVerifySummary);
     await state.persist();
     return {
         ok: true,

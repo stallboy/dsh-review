@@ -71,6 +71,7 @@ export interface AuditSelfTestInput {
     channelFactory?: typeof openProductionAuditStageChannel;
     signal: AbortSignal;
     log: (line: string) => void;
+    debugLog?: (line: string) => void;
 }
 
 export interface AuditSelfTestOutcome {
@@ -469,6 +470,7 @@ async function runHeadlessOrchestrator(params: {
     timeoutSignal: AbortSignal;
     combinedSignal: AbortSignal;
     log: (line: string) => void;
+    debugLog?: (line: string) => void;
 }): Promise<StepResult> {
     const {
         channel,
@@ -481,6 +483,7 @@ async function runHeadlessOrchestrator(params: {
         timeoutSignal,
         combinedSignal,
         log,
+        debugLog,
     } = params;
     const unauthRes = await postStageChannel(
         channel,
@@ -513,6 +516,7 @@ async function runHeadlessOrchestrator(params: {
         cwd: tempRoot,
         prompt: fullPrompt,
         log: (line) => log(channel.redact(line)),
+        ...(debugLog ? { debugLog: (line) => debugLog(channel.redact(line)) } : {}),
         timeoutMs: remainingMs,
         label: '节点审查流程自检总调度',
         signal: runSignal,
@@ -866,6 +870,7 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
             ...(input.hostSubagent ? { hostSubagent: input.hostSubagent } : {}),
             ...(input.hasHostSubagent ? { hasHostSubagent: input.hasHostSubagent } : {}),
             onLog: log,
+            ...(input.debugLog ? { onDebugLog: input.debugLog } : {}),
             onBeforeStage: async (stage) => {
                 if (stage === 'verify') await seedForensicDirt();
             },
@@ -930,6 +935,7 @@ export async function runAuditSelfTest(input: AuditSelfTestInput): Promise<Audit
                 timeoutSignal,
                 combinedSignal,
                 log,
+                ...(input.debugLog ? { debugLog: input.debugLog } : {}),
             });
         }
 

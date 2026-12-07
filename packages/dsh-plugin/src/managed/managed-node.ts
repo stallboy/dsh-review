@@ -12,6 +12,8 @@ import {
     validateCommand,
     type CommandRecord,
     type ManagedCommand,
+    type ManagedDebugLogQuery,
+    type ManagedDebugLogQueryResult,
     type ManagedQuery,
     type ManagedQueryResult,
     type ManagedResult,
@@ -58,6 +60,9 @@ export interface ManagedNodeOptions {
         project: ProjectRecord,
         signal?: AbortSignal,
     ): Promise<ManagedQueryResult>;
+    readDebugLogs?: (
+        query: ManagedDebugLogQuery,
+    ) => Promise<ManagedDebugLogQueryResult> | ManagedDebugLogQueryResult;
     snapshot?: (project: ProjectRecord, signal?: AbortSignal) => Promise<SnapshotPayload>;
     recover?: (
         command: ManagedCommand,
@@ -82,6 +87,7 @@ interface PollResult {
     recoveryOptions?: Record<string, { discardUnpublishedAudit?: boolean }>;
     projects: ProjectRecord[];
     queries: ManagedQuery[];
+    debugLogQueries?: ManagedDebugLogQuery[];
 }
 
 const MAX_OUTBOX_BATCHES_PER_FLUSH = 10;
@@ -537,6 +543,34 @@ export class ManagedNode {
             });
         }
         for (const commandId of poll.cancellations) this.active.get(commandId)?.controller.abort();
+
+        // 按需回源任务调试日志：纯只读无锁，不受活动任务、工作副本异常或快照同步阻塞。
+        if (
+            this.options.readDebugLogs &&
+            Array.isArray(poll.debugLogQueries) &&
+            poll.debugLogQueries.length > 0
+        ) {
+            const readDebugLogs = this.options.readDebugLogs;
+            for (const debugQuery of poll.debugLogQueries) {
+                if (this.stopping) return;
+                this.track('debug-logs', `debug-log-query:${debugQuery.queryId}`, async () => {
+                    let result: ManagedDebugLogQueryResult;
+                    try {
+                        result = await readDebugLogs(debugQuery);
+                    } catch (error) {
+                        result = {
+                            queryId: debugQuery.queryId,
+                            status: 'error',
+                            error: error instanceof Error ? error.message : '读取调试日志失败',
+                        };
+                    }
+                    await this.request('/node-api/v1/debug-logs/results', {
+                        instanceId: this.instanceId,
+                        results: [result],
+                    });
+                });
+            }
+        }
 
         await this.dispatchPolledCommands(poll, workspaces, unavailable);
         if (this.stopping) return;

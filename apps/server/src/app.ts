@@ -5,6 +5,7 @@ import { AuditSchedules } from './audit-schedule.js';
 import { LoginRateLimiter, secret } from './auth.js';
 import { Commands } from './commands.js';
 import { CentralDatabase, CentralError, type User } from './database.js';
+import { DebugLogQueries } from './debug-logs.js';
 import { registerAuthMiddleware, type CentralRouteDeps } from './middleware/auth.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerCommandRoutes } from './routes/commands.js';
@@ -65,6 +66,7 @@ async function buildCentralApp(
     const schedules = new AuditSchedules(database);
     const commands = new Commands(database, schedules);
     const snapshots = new Snapshots(database, schedules);
+    const debugLogQueries = new DebugLogQueries(database);
     const loginLimiter = new LoginRateLimiter({ now: () => database.clock().getTime() });
 
     app.decorate('database', database);
@@ -83,6 +85,7 @@ async function buildCentralApp(
         schedules,
         commands,
         snapshots,
+        debugLogQueries,
         loginLimiter,
         ...(localSession ? { localSession } : {}),
         secureCookies: Boolean(options.secureCookies),

@@ -415,6 +415,12 @@ async function runPatchBatchStage(params: {
     }
 
     const taskId = `patch-${String(++state.taskSeq)}`;
+    state.completePrecedingStages('audit_patch');
+    state.reportStage(
+        'audit_patch',
+        'running',
+        `正在执行 ${taskId}（${decision.runner}，批量 ${String(specs.length)} 条）`,
+    );
     return withPatchArtifactDir(state, taskId, async (artifactRel, artifactAbs) => {
         const prompt = await renderAuditTemplate('patch', {
             auditId: state.options.auditId,
@@ -521,6 +527,19 @@ async function runPatchBatchStage(params: {
             results.push({ subjectId: spec.subjectId, ...itemResult });
         }
 
+        const totalProposals = [...state.proposalsBySubject.values()].reduce(
+            (sum, list) => sum + list.length,
+            0,
+        );
+        const batchPatchSummary = `本批就绪 ${String(registeredTotal)} / 阻塞 ${String(blockedTotal)} / 失败 ${String(failedTotal)}（累计登记 ${String(totalProposals)} 个补丁方案）`;
+        state.emitLog(`${taskId} 批量补丁结果：${batchPatchSummary}`, {
+            taskId,
+            registeredTotal,
+            blockedTotal,
+            failedTotal,
+            totalProposals,
+        });
+        state.reportStage('audit_patch', 'running', batchPatchSummary);
         await state.persist();
         return {
             ok: true,
@@ -550,6 +569,12 @@ async function runPatchSingleStage(params: {
     const { state, task, history, decision, remainingMs, signal } = params;
     const spec = await preparePatchSpec(state, task, history, 'patch');
     const taskId = `patch-${String(++state.taskSeq)}`;
+    state.completePrecedingStages('audit_patch');
+    state.reportStage(
+        'audit_patch',
+        'running',
+        `正在执行 ${taskId}（${decision.runner}，${spec.subjectId}）`,
+    );
     return withPatchArtifactDir(state, taskId, async (artifactRel, artifactAbs) => {
         const prompt = await renderAuditTemplate('patch', {
             auditId: state.options.auditId,
@@ -631,6 +656,19 @@ async function runPatchSingleStage(params: {
                 clock: state.buildClock(),
             };
         }
+        const totalProposals = [...state.proposalsBySubject.values()].reduce(
+            (sum, list) => sum + list.length,
+            0,
+        );
+        state.emitLog(
+            `${taskId} 已登记补丁方案（${spec.subjectId}/${itemResult.optionId}，累计 ${String(totalProposals)} 个方案）`,
+            { taskId, subjectId: spec.subjectId, optionId: itemResult.optionId, totalProposals },
+        );
+        state.reportStage(
+            'audit_patch',
+            'running',
+            `累计登记 ${String(totalProposals)} 个补丁方案`,
+        );
         await state.persist();
         return {
             ok: true,

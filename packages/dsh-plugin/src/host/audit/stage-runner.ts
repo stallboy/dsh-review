@@ -37,6 +37,7 @@ export interface StageRunRequest {
     fallbackPolicy?: StageFallbackPolicy;
     hostSubagent?: (request: StageRunRequest) => Promise<StageRunOutcome>;
     onLog?: (line: string) => void;
+    onDebugLog?: (line: string) => void;
     beforeFallback?: () => Promise<void>;
 }
 
@@ -260,6 +261,7 @@ async function runExternalExecutor(
 
         const streamParser = new DshEventStreamParser();
         const stdoutTail: string[] = [];
+        request.onDebugLog?.(`[${executor}] 启动子阶段 ${request.stage}：${bin} ${args.join(' ')}`);
         const result = await runProcess(bin, args, {
             cwd: request.cwd,
             input: request.prompt,
@@ -270,13 +272,17 @@ async function runExternalExecutor(
             killTreeOnExit: true,
             onLine: (line, stream) => {
                 if (stream === 'stderr') {
-                    request.onLog?.(`[${executor}:stderr] ${line.slice(0, 400)}`);
+                    if (line.trim()) {
+                        request.onDebugLog?.(`[${executor}:stderr] ${line.slice(0, 1000)}`);
+                    }
                     return;
                 }
                 if (stdoutTail.length >= 200) stdoutTail.shift();
                 stdoutTail.push(line);
                 if (executor === 'claude') streamParser.feedLine(line);
-                request.onLog?.(`[${executor}] ${line.slice(0, 400)}`);
+                if (line.trim()) {
+                    request.onDebugLog?.(`[${executor}] ${line.slice(0, 1000)}`);
+                }
             },
         });
 
@@ -364,6 +370,7 @@ async function runNativeHarnessSubagent(request: StageRunRequest): Promise<Stage
     const streamParser = new DshEventStreamParser();
     const stdoutTail: string[] = [];
     const args = [...tokens.slice(1), '--profile', 'headless', '--json', '-'];
+    request.onDebugLog?.(`[dsh-subagent] 启动子阶段 ${request.stage}：${bin} ${args.join(' ')}`);
     const result = await runProcess(bin, args, {
         cwd: request.cwd,
         input: promptWithSchema,
@@ -374,13 +381,17 @@ async function runNativeHarnessSubagent(request: StageRunRequest): Promise<Stage
         killTreeOnExit: true,
         onLine: (line, stream) => {
             if (stream === 'stderr') {
-                request.onLog?.(`[dsh-subagent:stderr] ${line.slice(0, 400)}`);
+                if (line.trim()) {
+                    request.onDebugLog?.(`[dsh-subagent:stderr] ${line.slice(0, 1000)}`);
+                }
                 return;
             }
             if (stdoutTail.length >= 200) stdoutTail.shift();
             stdoutTail.push(line);
             streamParser.feedLine(line);
-            request.onLog?.(`[dsh-subagent] ${line.slice(0, 400)}`);
+            if (line.trim()) {
+                request.onDebugLog?.(`[dsh-subagent] ${line.slice(0, 1000)}`);
+            }
         },
     });
 
@@ -452,9 +463,15 @@ export async function executeAuditCli(request: StageRunRequest): Promise<StageRu
         };
     }
 
+    const shortDiag = (primary.diagnostic ?? primary.reason ?? 'unknown')
+        .replace(/\s+/g, ' ')
+        .slice(0, 220);
     request.onLog?.(
-        `[降级] 外部执行器 ${normalized} 不可用（${primary.diagnostic ?? primary.reason ?? 'unknown'}），降级使用本 Harness 独立子代理`,
+        `[降级] 外部执行器 ${normalized} 不可用（${shortDiag}），降级使用本 Harness 独立子代理`,
     );
+    if (primary.diagnostic && primary.diagnostic.length > 220) {
+        request.onDebugLog?.(`[降级详情] ${normalized}：${primary.diagnostic}`);
+    }
     await request.beforeFallback?.();
     const fallback = await runNativeHarnessSubagent({ ...request, runner: 'dsh-subagent' });
     return {

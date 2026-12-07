@@ -6,7 +6,11 @@
 
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
-import type { AuditMode } from '@dsh-review/protocol';
+import type {
+    AuditMode,
+    AuditStage as AuditCommandStage,
+    CommandStageEntry,
+} from '@dsh-review/protocol';
 import { parseAuditHistoryQueryParams } from '../domain/audit-history.js';
 import { finalizeIssueAudit } from '../domain/issue-finalize.js';
 import { loadReviewers } from '../domain/reviewers.js';
@@ -80,6 +84,12 @@ export interface HeadlessAuditDeps {
     auditMode?: AuditMode;
     lease: AuditLeaseRecord;
     log: (line: string) => void;
+    debugLog?: (line: string) => void;
+    onStage?: (
+        stage: AuditCommandStage,
+        status: CommandStageEntry['status'],
+        detail?: string,
+    ) => void;
     candidateSource?: SharedCandidateSource;
     signal?: AbortSignal;
     resolveCredential?: (reference: string) => Promise<string | undefined>;
@@ -176,6 +186,8 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
         ...(deps.hasHostSubagent ? { hasHostSubagent: deps.hasHostSubagent } : {}),
         ...(deps.stateFilePath ? { stateFilePath: deps.stateFilePath } : {}),
         onLog: log,
+        ...(deps.debugLog ? { onDebugLog: deps.debugLog } : {}),
+        ...(deps.onStage ? { onCommandStage: deps.onStage } : {}),
         onSeal: async (manifest, issueIds) => {
             stageSeal = manifest;
             publishedIssueIds = issueIds;
@@ -217,6 +229,7 @@ export async function runHeadlessPhasedAudit(deps: HeadlessAuditDeps): Promise<A
             cwd: root,
             prompt: fullPrompt,
             log: (line) => log(channel.redact(line)),
+            ...(deps.debugLog ? { debugLog: (line) => deps.debugLog?.(channel.redact(line)) } : {}),
             timeoutMs: Math.max(10_000, AUDIT_TIMEOUT_MS - (Date.now() - startedAt)),
             label: deps.trigger === 'scheduled' ? '定时分阶段审查' : '仓库分阶段审查',
             ...(deps.signal ? { signal: deps.signal } : {}),

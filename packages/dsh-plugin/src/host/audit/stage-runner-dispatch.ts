@@ -217,6 +217,7 @@ export async function runStageWithHandoffCleanup(params: {
                 ? { hostSubagent: state.options.hostSubagent }
                 : {}),
             ...(state.options.onLog ? { onLog: state.options.onLog } : {}),
+            onDebugLog: (line) => state.emitDebugLog(line),
             beforeFallback: async () => {
                 if (
                     !(await compatibleAuditBase(
@@ -249,8 +250,12 @@ export async function runStageWithHandoffCleanup(params: {
         await cleanupAfterSubStage(state);
         recordRunnerOutcome(state, outcome, runner, whitelistDegradedFrom);
         const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+        const failDiag =
+            !outcome.ok && outcome.diagnostic
+                ? `：${outcome.diagnostic.replace(/\s+/g, ' ').slice(0, 220)}`
+                : '';
         state.emitLog(
-            `完成 ${taskId}（ok=${String(outcome.ok)}, executor=${outcome.executorUsed ?? runner}, ${String(elapsedSec)}s${!outcome.ok ? `, reason=${outcome.reason}` : ''}）`,
+            `完成 ${taskId}（ok=${String(outcome.ok)}, executor=${outcome.executorUsed ?? runner}, ${String(elapsedSec)}s${!outcome.ok ? `, reason=${outcome.reason}${failDiag}` : ''}）`,
             {
                 stage,
                 taskId,
@@ -259,6 +264,9 @@ export async function runStageWithHandoffCleanup(params: {
                 elapsedSec,
             },
         );
+        if (!outcome.ok && outcome.diagnostic && outcome.diagnostic.length > 220) {
+            state.emitDebugLog(`[stage:${taskId}:diagnostic] ${outcome.diagnostic}`);
+        }
         if (whitelistDegradedFrom && !outcome.degradedFrom) {
             return { ...outcome, degradedFrom: whitelistDegradedFrom };
         }

@@ -6,6 +6,8 @@
 
 import type {
     ManagedCommand,
+    ManagedDebugLogQuery,
+    ManagedDebugLogQueryResult,
     ManagedQuery,
     ManagedQueryResult,
     ManagedResult,
@@ -13,6 +15,7 @@ import type {
     WorkspaceRegistration,
 } from '@dsh-review/protocol';
 import type { ReviewApi } from '../host/api/api.js';
+import { TaskDebugLogStore } from '../host/runtime/task-debug-log.js';
 import { executeManagedCommand } from './command-executor.js';
 import { recoverManagedCommand } from './command-recovery.js';
 import type { ManagedJournal } from './managed-journal.js';
@@ -33,6 +36,7 @@ export { readGitBranchFast, type ManagedWorkspace, type RecoveryExecutionOptions
 
 export class ManagedOperations {
     private readonly registry: WorkspaceRegistry;
+    private readonly debugLogStore: TaskDebugLogStore;
 
     constructor(
         private readonly options: {
@@ -43,7 +47,11 @@ export class ManagedOperations {
             auditSessions?: ManagedAuditSessions;
         },
     ) {
-        this.registry = new WorkspaceRegistry(options);
+        this.debugLogStore = new TaskDebugLogStore(options.dataDir);
+        this.registry = new WorkspaceRegistry({
+            ...options,
+            debugLogStore: this.debugLogStore,
+        });
     }
 
     auditStageApi(sessionId: string): ReviewApi | undefined {
@@ -81,6 +89,7 @@ export class ManagedOperations {
         return executeManagedCommand({
             registry: this.registry,
             journal: this.options.journal,
+            debugLogStore: this.debugLogStore,
             ...(this.options.auditSessions ? { auditSessions: this.options.auditSessions } : {}),
             command,
             signal,
@@ -117,6 +126,16 @@ export class ManagedOperations {
         signal?: AbortSignal,
     ): Promise<ManagedQueryResult> {
         return readManagedQuery(this.registry, query, project, signal);
+    }
+
+    /** 按需回源读取指定任务的本地调试日志（只读无锁，不依赖 VCS 或快照）。 */
+    readDebugLogs(query: ManagedDebugLogQuery): ManagedDebugLogQueryResult {
+        const data = this.debugLogStore.read(query.commandId, query.since);
+        return {
+            queryId: query.queryId,
+            status: 'ready',
+            data,
+        };
     }
 
     stop(): Promise<void> {

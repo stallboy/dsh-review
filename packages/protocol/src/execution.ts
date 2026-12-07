@@ -51,7 +51,11 @@ export type ApprovalStage =
     | 'deliver';
 
 export type AuditStage =
-    | 'audit_review'
+    | 'audit_prepare'
+    | 'audit_scan'
+    | 'audit_verify'
+    | 'audit_patch'
+    | 'audit_publish'
     | 'auto_fix_select'
     | 'auto_fix_apply'
     | 'audit_report'
@@ -150,6 +154,36 @@ export interface ManagedQueryResult {
     vcsSnapshot: string;
     status: 'ready' | 'snapshot_moved' | 'error';
     data?: unknown;
+    error?: string;
+}
+
+export type TaskLogLevel = 'info' | 'debug';
+
+export interface TaskDebugLogEntry {
+    at: string;
+    level: TaskLogLevel;
+    line: string;
+}
+
+export interface ManagedDebugLogQuery {
+    queryId: string;
+    commandId: string;
+    since: number;
+}
+
+export interface ManagedDebugLogQueryResult {
+    queryId: string;
+    status: 'ready' | 'not_found' | 'error';
+    data?: {
+        log: string[];
+        entries?: TaskDebugLogEntry[];
+        logOffset: number;
+        totalLogLines: number;
+        earliestLogOffset: number;
+        logResetRequired: boolean;
+        available: boolean;
+        message?: string;
+    };
     error?: string;
 }
 

@@ -101,12 +101,17 @@ test('Protocol: isPatchClosedResolution / getIssueLifecycle / labels 覆盖 auto
     assert.equal(autoFixOutcomeLabel('committed'), '已自动修复');
     assert.equal(autoFixOutcomeLabel('fallback_gate_failed'), '门禁失败转待审');
     assert.deepEqual(AUDIT_STAGE_ORDER, [
-        'audit_review',
+        'audit_prepare',
+        'audit_scan',
+        'audit_verify',
+        'audit_patch',
+        'audit_publish',
         'auto_fix_select',
         'auto_fix_apply',
         'audit_report',
         'deliver',
     ]);
+    assert.equal(auditStageLabel('audit_scan'), '初审扫描');
     assert.equal(auditStageLabel('auto_fix_apply'), '自动修复与门禁');
 });
 
@@ -267,7 +272,9 @@ test('Protocol: validateStageProgress 按 operation 隔离校验，防止 Approv
         {
             stage: 'auto_fix_apply',
             stages: [
-                { stage: 'audit_review', status: 'completed' },
+                { stage: 'audit_prepare', status: 'completed' },
+                { stage: 'audit_scan', status: 'completed' },
+                { stage: 'audit_publish', status: 'completed' },
                 { stage: 'auto_fix_apply', status: 'running' },
             ],
         },

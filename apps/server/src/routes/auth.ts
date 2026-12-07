@@ -13,6 +13,7 @@ export const CENTRAL_REGISTRATION_CAPABILITIES = {
     workspaceIssues: true,
     auditSelfTest: true,
     auditAutoFix: true,
+    taskDebugLogs: true,
 } as const;
 
 export function registerAuthRoutes(app: FastifyInstance, deps: CentralRouteDeps): void {

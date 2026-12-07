@@ -76,16 +76,32 @@ export const APPROVAL_STAGE_LABELS: Readonly<Record<ApprovalStage, string>> = {
     deliver: '交付远端',
 };
 
-export const AUDIT_STAGE_ORDER: readonly AuditStage[] = [
-    'audit_review',
+export const AUDIT_STAGE1_ORDER: readonly AuditStage[] = [
+    'audit_prepare',
+    'audit_scan',
+    'audit_verify',
+    'audit_patch',
+    'audit_publish',
+] as const;
+
+export const AUDIT_STAGE2_ORDER: readonly AuditStage[] = [
     'auto_fix_select',
     'auto_fix_apply',
     'audit_report',
+] as const;
+
+export const AUDIT_STAGE_ORDER: readonly AuditStage[] = [
+    ...AUDIT_STAGE1_ORDER,
+    ...AUDIT_STAGE2_ORDER,
     'deliver',
 ] as const;
 
 export const AUDIT_STAGE_LABELS: Readonly<Record<AuditStage, string>> = {
-    audit_review: '审查与归档',
+    audit_prepare: '准备启动',
+    audit_scan: '初审扫描',
+    audit_verify: '独立复核',
+    audit_patch: '方案与补丁',
+    audit_publish: '归档与提交',
     auto_fix_select: '筛选低级疏漏',
     auto_fix_apply: '自动修复与门禁',
     audit_report: '回写审查报告',

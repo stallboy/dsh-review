@@ -322,6 +322,7 @@ export async function runModeCAssist(params: {
               cwd: vcs.root,
               prompt: modeCPrompt,
               log,
+              ...(deps.debugLog ? { debugLog: deps.debugLog } : {}),
               timeoutMs: 30 * 60_000,
               label: 'Mode C 获批冲突解决',
               ...(deps.signal ? { signal: deps.signal } : {}),

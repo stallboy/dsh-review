@@ -36,6 +36,7 @@ import {
 } from '../runtime/http-json.js';
 import type { JobManager } from '../runtime/jobs.js';
 import type { RunAgentResult } from '../runtime/runner.js';
+import type { TaskDebugLogStore } from '../runtime/task-debug-log.js';
 import { parseIsoTimestamp } from '../store/frontmatter.js';
 import type { ReviewStore } from '../store/index.js';
 import { canonicalRepoKey, sameRepoRoot, type RepoRecoveryStore } from '../store/recovery-store.js';
@@ -128,6 +129,7 @@ export interface ApiDeps {
     ) => Promise<boolean>;
     onAuditTurnEnd?: (sessionId: string, callback: () => void) => () => void;
     statePath?: string;
+    debugLogStore?: TaskDebugLogStore;
 }
 
 export interface Runtime {

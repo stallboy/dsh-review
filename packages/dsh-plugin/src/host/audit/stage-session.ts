@@ -162,7 +162,14 @@ export class AuditStageSession {
     async queryHistory(rawQuery?: AuditHistoryQueryParams): Promise<unknown> {
         const params = parseAuditHistoryQueryParams(rawQuery);
         const history = await this.getHistory();
+        const isFirstQuery = this.state.historyQueryCount === 0;
         this.state.historyQueryCount += 1;
+        if (isFirstQuery) {
+            const { open, awaitingVerification, rejected } = history.summary.counts;
+            const detail = `已查阅历史记录（开放 ${String(open)} / 待核验 ${String(awaitingVerification)} / 拒绝记忆 ${String(rejected)}）`;
+            this.state.emitLog(detail, { open, awaitingVerification, rejected });
+            this.state.reportStage('audit_prepare', 'running', detail);
+        }
         await this.state.persist();
         return {
             ...queryAuditHistoryEnvelope(

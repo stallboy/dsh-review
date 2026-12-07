@@ -93,6 +93,7 @@ export interface AutoFixStageDeps {
     stage1Warnings: string[];
     failedRunners?: Map<AuditExecutor, string>;
     log: (line: string) => void;
+    debugLog?: (line: string) => void;
     onStage?: (stage: AuditStage, status: CommandStageEntry['status'], detail?: string) => void;
     withWriteLock: <T>(task: () => Promise<T>) => Promise<T>;
     sharedSource: () => Promise<SharedCandidateSource | undefined>;
@@ -314,6 +315,7 @@ export async function runAutoFixTriage(params: {
     hasHostSubagent?: () => boolean;
     recoveryStore?: RepoRecoveryStore;
     log: (line: string) => void;
+    debugLog?: (line: string) => void;
 }): Promise<TriageBatchResult> {
     const {
         candidates,
@@ -327,6 +329,7 @@ export async function runAutoFixTriage(params: {
         hasHostSubagent,
         recoveryStore,
         log,
+        debugLog,
     } = params;
 
     const declineAll = (
@@ -410,6 +413,7 @@ export async function runAutoFixTriage(params: {
             fallbackPolicy: settings.stageFallbackPolicy,
             ...(hostSubagent ? { hostSubagent } : {}),
             onLog: (line) => log(`[auto-fix:triage] ${line}`),
+            ...(debugLog ? { onDebugLog: (line) => debugLog(`[auto-fix:triage] ${line}`) } : {}),
         });
     } catch (error) {
         if (error instanceof AuditStopUnknown) {
@@ -825,6 +829,7 @@ export async function executeAutoFixStage(deps: AutoFixStageDeps): Promise<AutoF
         stage1Warnings,
         failedRunners,
         log,
+        debugLog,
         onStage,
         withWriteLock,
         sharedSource,
@@ -906,6 +911,7 @@ export async function executeAutoFixStage(deps: AutoFixStageDeps): Promise<AutoF
         ...(hasHostSubagent ? { hasHostSubagent } : {}),
         ...(recoveryStore ? { recoveryStore } : {}),
         log,
+        ...(debugLog ? { debugLog } : {}),
     });
 
     if (triage.kind === 'recovery_required') {
@@ -1013,6 +1019,9 @@ export async function executeAutoFixStage(deps: AutoFixStageDeps): Promise<AutoF
                         },
                         jobId,
                         log: (line) => log(`[auto-fix:${item.id}] ${line}`),
+                        ...(debugLog
+                            ? { debugLog: (line) => debugLog(`[auto-fix:${item.id}] ${line}`) }
+                            : {}),
                         sharedSource: async () => freshSource,
                         ...(signal ? { signal } : {}),
                         ...(resolveCredential ? { resolveCredential } : {}),

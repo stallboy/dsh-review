@@ -589,6 +589,7 @@ export async function runModeBJob(params: {
                 cwd: runtime.root,
                 prompt: fullPrompt,
                 log: ctx.log,
+                debugLog: ctx.debug,
                 timeoutMs: 30 * 60_000,
                 label: intent === 'rebase' ? 'Mode B Rebase' : 'Mode B 提案修订',
                 signal: ctx.signal,
