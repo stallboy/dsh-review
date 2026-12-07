@@ -235,6 +235,7 @@ test('Git Stage2 Happy Path: 硬护栏筛选 + 只读复判 + 独立原子提交
             vcsType: 'git',
             owner: 'tester',
             runner: 'dsh',
+            stageFallbackPolicy: 'direct',
         },
         jobId: 'job-s2-happy',
         lease,
@@ -249,6 +250,7 @@ test('Git Stage2 Happy Path: 硬护栏筛选 + 只读复判 + 独立原子提交
             lease = { ...lease, ...patch };
             return lease;
         },
+        hasHostSubagent: () => true,
         stageExecutor: async (req) => {
             triageRequests.push(req);
             return {
@@ -376,7 +378,13 @@ test('Git Stage2: 零候选跳过二次提交、门禁失败还原封禁并继�
         const stage2 = await executeAutoFixStage({
             store,
             vcs,
-            settings: { ...DEFAULT_SETTINGS, repoRoot: root, vcsType: 'git', owner: 'tester' },
+            settings: {
+                ...DEFAULT_SETTINGS,
+                repoRoot: root,
+                vcsType: 'git',
+                owner: 'tester',
+                stageFallbackPolicy: 'direct',
+            },
             jobId: 'job-zero',
             lease: {
                 auditId,
@@ -399,6 +407,7 @@ test('Git Stage2: 零候选跳过二次提交、门禁失败还原封禁并继�
             withWriteLock: (fn) => fn(),
             sharedSource: () => GitHeadCandidateSource.create(root),
             patchLease: async (p) => p,
+            hasHostSubagent: () => true,
             stageExecutor: async () => {
                 triageCalled = true;
                 return { ok: true, runner: 'dsh-subagent', output: { decisions: [] } };
@@ -533,6 +542,7 @@ test('Git Stage2: 零候选跳过二次提交、门禁失败还原封禁并继�
                 repoRoot: root,
                 vcsType: 'git',
                 owner: 'tester',
+                stageFallbackPolicy: 'direct',
                 autoFixOnFailure: true, // 即使开启 Mode C 全局开关，阶段二也必须强制禁用
             },
             jobId: 'job-mixed',
@@ -557,6 +567,7 @@ test('Git Stage2: 零候选跳过二次提交、门禁失败还原封禁并继�
             withWriteLock: (fn) => fn(),
             sharedSource: () => GitHeadCandidateSource.create(root),
             patchLease: async (p) => p,
+            hasHostSubagent: () => true,
             stageExecutor: async (req) => ({
                 ok: true,
                 runner: req.runner,
@@ -636,10 +647,17 @@ test('Git Stage2: 只读复判违规修改工作区或重复 ID 均安全还原�
         true,
     );
 
+    let triageCalled = false;
     const stage2 = await executeAutoFixStage({
         store,
         vcs,
-        settings: { ...DEFAULT_SETTINGS, repoRoot: root, vcsType: 'git', owner: 'tester' },
+        settings: {
+            ...DEFAULT_SETTINGS,
+            repoRoot: root,
+            vcsType: 'git',
+            owner: 'tester',
+            stageFallbackPolicy: 'direct',
+        },
         jobId: 'job-dirty-triage',
         lease: {
             auditId,
@@ -662,7 +680,9 @@ test('Git Stage2: 只读复判违规修改工作区或重复 ID 均安全还原�
         withWriteLock: (fn) => fn(),
         sharedSource: () => GitHeadCandidateSource.create(root),
         patchLease: async (p) => p,
+        hasHostSubagent: () => true,
         stageExecutor: async (req) => {
+            triageCalled = true;
             // 模拟违规写入业务文件
             await writeFile(path.join(root, 'src/a.js'), 'MUTATED BY TRIAGE\n', 'utf8');
             return {
@@ -675,6 +695,7 @@ test('Git Stage2: 只读复判违规修改工作区或重复 ID 均安全还原�
         },
     });
 
+    assert.equal(triageCalled, true, '必须实际调用只读复判并触发违规写入检测与还原');
     assert.equal(stage2.status, 'COMMITTED');
     assert.equal(stage2.autoFixes[0]?.outcome, 'fallback_triage');
     assert.equal(

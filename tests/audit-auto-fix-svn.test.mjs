@@ -183,6 +183,7 @@ test('SVN Stage2: 多条连续自动修复顺序推进 SVN 修订与影子 Git �
             repoRoot: wc,
             vcsType: 'svn',
             owner: 'tester',
+            stageFallbackPolicy: 'direct',
             shadowGitRoot: path.join(baseDir, 'shadow-git'),
         },
         jobId: 'job-svn-stage2',
@@ -197,6 +198,7 @@ test('SVN Stage2: 多条连续自动修复顺序推进 SVN 修订与影子 Git �
             lease = { ...lease, ...patch };
             return lease;
         },
+        hasHostSubagent: () => true,
         stageExecutor: async (req) => ({
             ok: true,
             runner: req.runner,
