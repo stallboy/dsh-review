@@ -255,13 +255,16 @@ test('中央自检通过 /api/v1/test 走桌面总调度会话与原生阶段工
                     };
                 }
 
+                const requestedSubjectId =
+                    /"subjectId"\s*:\s*"([^"]+)"/.exec(prompt)?.[1] ?? `selftest-${runner}`;
+
                 if (mode === 'subagent-bad' && runner === 'dsh-subagent') {
                     return {
                         ok: true,
                         output: {
                             results: [
                                 {
-                                    subjectId: `selftest-${runner}`,
+                                    subjectId: requestedSubjectId,
                                     verdict: 'confirmed',
                                     reason: '伪造尾部令牌',
                                     evidence: [
@@ -302,7 +305,7 @@ test('中央自检通过 /api/v1/test 走桌面总调度会话与原生阶段工
                     output: {
                         results: [
                             {
-                                subjectId: `selftest-${runner}`,
+                                subjectId: requestedSubjectId,
                                 verdict: 'confirmed',
                                 reason: '独立复核已读到未预注入大文件尾部令牌',
                                 evidence: [
