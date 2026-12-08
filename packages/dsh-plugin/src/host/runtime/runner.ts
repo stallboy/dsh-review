@@ -1,6 +1,7 @@
 /**
- * Agent 执行通道与三模式提示词构建器（SPEC §5.4 / §7.3）：
- * 严格隔离 Mode A/B（提案修订，软引导 + Host 强还原）与 Mode C（人审后工作区冲突解决，禁改 .ai-review 且禁 VCS 历史/分支操作）。
+ * Agent 执行通道与 Mode B / Mode C 提示词构建器（AC-ISSUE-OPTIONS / AC-REPAIR-ASSIST / I18 / I19）：
+ * 严格隔离 Mode B（人审前提案修订，软引导 + Host 强还原，仅产新补丁与结构化 JSON，账本由 Host 合成）
+ * 与 Mode C（人审后工作区冲突解决，禁改 .ai-review 且禁 VCS 历史/分支操作）。
  */
 
 import { readFile } from 'node:fs/promises';
@@ -56,10 +57,10 @@ export function wrapAgentPrompt(systemPrompt: string, userPrompt: string): strin
 
 export async function loadProposalSystemPrompt(): Promise<string> {
     const fallback = [
-        '你是问题修复提案 Agent（Mode A/B），运行于项目真实工作目录的完整 Harness Loop。',
+        '你是问题修复提案 Agent（Mode B：人审前意见修订 / Rebase），运行于项目真实工作目录的完整 Harness Loop。',
+        '仅在指定问题目录下写出下一个连续完整统一 diff 补丁文件（NNN.patch），严禁手工修改 review.md 或任何既有历史补丁（YAML 账本、record_revision、target_files 与 sha256 全部由 Host 统一计算并写入）。',
         '遵循「软引导 + Host 强还原」策略：优先在 .ai-review/ 与 .ai-review/.tmp/ 工作，结束前归档取证到 evidence/ 并还原所有非 .ai-review/ 改动、清空 .ai-review/.tmp/。',
-        '严禁应用待审补丁验证修复效果，严禁执行 git/svn commit、push 或切换分支。',
-        '所有问题均采用 schema_version: 1，record_revision 与不可变 patches[] 账本严格独立，严禁覆盖或删除历史补丁。',
+        '严禁应用待审补丁验证修复效果、严禁运行修复后门禁或宣称门禁通过、严禁执行 git/svn commit、push 或切换分支。',
     ].join('\n');
     try {
         return (
@@ -106,7 +107,7 @@ export interface BuildModeBPromptInput {
     targetBase: string;
     vcsType: VcsType;
     intent: 'revise' | 'rebase';
-    mode: 'headless' | 'session';
+    mode: 'headless' | 'manual';
 }
 
 export function buildModeBPrompt(input: BuildModeBPromptInput): string {
@@ -131,30 +132,39 @@ export function buildModeBPrompt(input: BuildModeBPromptInput): string {
 
     const taskGoal =
         intent === 'rebase'
-            ? `当前任务为 **Mode B · 基于最新业务基线 Rebase 提案**。请在目标基线 \`${targetBase}\` 上重新生成方案 \`${option.id}\` 的完整补丁 \`${nextPatchFile}\`，保留原有方案目标并保持另一方案与所有历史补丁完整不动。`
-            : `当前任务为 **Mode B · 审核意见提案修订**。请逐条回应下列未解决评论，在目标基线 \`${targetBase}\` 上为方案 \`${option.id}\` 生成新的完整补丁 \`${nextPatchFile}\`，保持另一方案与所有历史补丁完整不动。`;
+            ? `当前任务为 **Mode B · 基于最新业务基线 Rebase 提案**。请在目标基线 \`${targetBase}\` 上重新生成方案 \`${option.id}\` 的完整补丁 \`${nextPatchFile}\`，保留原有方案目标并保持历史补丁与 \`review.md\` 完整不动。`
+            : `当前任务为 **Mode B · 审核意见提案修订**。请逐条回应下列未解决评论，在目标基线 \`${targetBase}\` 上为方案 \`${option.id}\` 生成新的完整补丁 \`${nextPatchFile}\`，保持历史补丁与 \`review.md\` 完整不动。`;
+
+    const deliveryLines =
+        mode === 'manual'
+            ? [
+                  `- 仅将完整统一 diff 写入 \`${candidate.dirPath}/${nextPatchFile}\`（严禁手工改写 \`review.md\` 或既有补丁）。`,
+                  `- 如需附带修订说明、更新上述未解决评论状态或更新 \`humanDecisions\`，请将结构化 JSON 写入可选文件 \`${candidate.dirPath}/mode-b-meta.json\`。`,
+                  '- 完成后请确保非 `.ai-review/` 业务工作区干净，再触发 `/candidate/finalize` 由 Host 自动计算 `sha256`、合成 `review.md` 并提交。',
+              ]
+            : [
+                  `- 仅将完整统一 diff 写入 \`${candidate.dirPath}/${nextPatchFile}\`（严禁手工改写 \`review.md\` 或既有补丁）。`,
+                  '- 在最终回复末尾输出一个合法的 `json` 代码块（`summary`、`commentUpdates`、`humanDecisions` 均按需填写），由 Host 自动计算 `sha256`、合成 `review.md` 并原子提交。',
+              ];
 
     return [
-        `# 任务模式：Mode B（人审前提案${intent === 'rebase' ? '基线更新' : '修订'}，${mode === 'session' ? '交互式 DSH 会话' : 'Headless'}）`,
+        `# 任务上下文：Mode B（${intent === 'rebase' ? '基线 Rebase' : '意见修订'} · ${mode === 'manual' ? '外部手工收尾' : 'Headless'}）`,
         '',
         taskGoal,
         '',
-        '## 绑定上下文（不得更改）',
-        `- 问题目录 ID：\`${candidate.id}\`（绝对目录：\`${candidate.dirPath}\`）`,
+        '## 绑定目标',
+        `- 问题目录 ID：\`${candidate.id}\`（路径：\`${candidate.dirPath}\`）`,
         `- 稳定 finding_id：\`${meta.findingId}\``,
-        `- 当前共享 record_revision：\`${String(meta.recordRevision)}\`（本次更新后推进为 \`${String(meta.recordRevision + 1)}\`）`,
-        `- 目标方案 option_id：\`${option.id}\`（当前补丁 #${String(patchEntry.id)} \`${patchEntry.patch}\`，基线 \`${patchEntry.baseRevision}\`）`,
-        `- 新补丁编号与文件名：\`#${String(nextPatchId)}\` → \`${nextPatchFile}\`（追加到 \`patches[]\`，绝不覆盖或删除旧补丁）`,
+        `- 当前共享 record_revision：\`${String(meta.recordRevision)}\`（由 Host 推进至 \`${String(meta.recordRevision + 1)}\`）`,
+        `- 目标方案 option_id：\`${option.id}\`（原补丁 #${String(patchEntry.id)} \`${patchEntry.patch}\`，原基线 \`${patchEntry.baseRevision}\`）`,
+        `- 待写出的新补丁文件：\`#${String(nextPatchId)}\` → \`${nextPatchFile}\``,
         `- 目标业务基线 base_revision：\`${targetBase}\`（VCS：\`${vcsType}\`）`,
         '',
-        '## 必须处理的未解决评论（仅总体评论与本方案行内评论）',
+        '## 待处理的未解决评论（仅总体评论与本方案行内评论）',
         ...commentLines,
         '',
-        '## 软引导与硬约束',
-        '- 优先在 `.ai-review/` 与 `.ai-review/.tmp/` 目录工作；如需临时取证可读取或短时修改项目文件，但退出前必须将有效证据归档至 `.ai-review/.../evidence/` 并彻底还原所有非 `.ai-review/` 改动、清空 `.ai-review/.tmp/`。',
-        '- **严禁**应用待审补丁验证修复效果或宣称门禁已通过（修复门禁留待人工批准后由 Host 在仓库根目录实际执行）。',
-        '- **严禁**执行 `git commit / svn commit / git push / 切换分支`。',
-        '- 更新 `review.md`（`schema_version: 1`）时：保持固定顶层键序，计算并写入新补丁原字节 64 位小写 `sha256`，更新所选方案 `current_patch` 为新补丁编号，合并新补丁触及路径至 `target_files`，保持 `status` 为 `open` 且严禁改动 `pause` / `verification` / `resolution` / `approval` / `rejection`，严格递增 `record_revision` 与 `updated_at`，保留原人类评论原文并更新处理后的评论状态，在 `# 审核记录` 末尾追加新版本说明。',
+        '## 本次交付方式',
+        ...deliveryLines,
         '',
         `## 当前方案既有补丁（${patchEntry.patch}，仅供参考）`,
         '```diff',
@@ -211,12 +221,7 @@ export function buildModeCPrompt(input: BuildModeCPromptInput): string {
         patchText.slice(0, 80_000),
         '```',
         '',
-        '## 要求与输出格式',
-        '1. 严禁修改 `.ai-review/` 目录下的任何文件。',
-        '2. 严禁自行执行任何 VCS 历史或分支操作（禁止 `git commit / merge / push / checkout / switch / rebase / reset` 及 `svn commit / update / switch`）。所有提交均由 Host 在门禁通过后原子执行。',
-        '3. 请清除全部合并冲突标记（`<<<<<<<` / `=======` / `>>>>>>>`）；若仅解决合并冲突且未改变获批语义与文件范围，保留工作区业务改动并输出 `verdict: "equivalent"`。',
-        '4. 若发现必须改变业务逻辑、扩大修改范围或改变验收条件，输出 `verdict: "material_change"`（保持当前适配后的工作区业务改动以便 Host 导出新补丁并还原）。',
-        '5. 最终回复末尾必须输出且仅输出一个合法 JSON 对象：`{"verdict": "equivalent" | "material_change", "summary": "..."}`。',
+        '请按系统边界要求清除冲突标记并保留工作区业务改动，最终仅输出结构化 JSON：`{"verdict": "equivalent" | "material_change", "summary": "..."}`。',
     ].join('\n');
 }
 

@@ -83,42 +83,12 @@ test('G29：/candidate/finalize 校验 Mode B 追加新补丁并原子提交', a
     runCommand('git', ['commit', '-q', '-m', 'fixture'], root);
 
     const dir = path.join(root, '.ai-review', '2026-11', '20261109-solo');
-    const base = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
-    const p1 = patchFixture();
     const p2 = patchFixture({ to: 'export const add = (a, b) => Number(a) + Number(b);' });
+    // Mode B 新契约：仅写入新补丁与可选 mode-b-meta.json，由 Host 统一计算 sha256 并合成 review.md
     await writeFile(path.join(dir, '002.patch'), p2, 'utf8');
     await writeFile(
-        path.join(dir, 'review.md'),
-        reviewFixture('20261109-solo', {
-            baseRevision: base,
-            createdAt: '2026-11-09T10:00:00+08:00',
-            updatedAt: '2026-11-09T10:05:00+08:00',
-            recordRevision: 2,
-            patches: [
-                '',
-                '  - id: 1',
-                '    patch: 001.patch',
-                '    option_id: opt-a',
-                `    base_revision: "${p1Base}"`,
-                '    author: ai',
-                `    sha256: "${sha256Hex(p1)}"`,
-                '  - id: 2',
-                '    patch: 002.patch',
-                '    option_id: opt-a',
-                `    base_revision: "${base}"`,
-                '    author: ai',
-                `    sha256: "${sha256Hex(p2)}"`,
-            ].join('\n'),
-            options: [
-                '',
-                '  - id: opt-a',
-                '    title: 方案 A',
-                '    tradeoff: 改动小',
-                '    confidence: 0.9',
-                '    current_patch: 2',
-                '    gate_checks: ["node --version"]',
-            ].join('\n'),
-        }),
+        path.join(dir, 'mode-b-meta.json'),
+        JSON.stringify({ summary: '补充数值转换以避免字符串拼接' }),
         'utf8',
     );
 
@@ -141,6 +111,14 @@ test('G29：/candidate/finalize 校验 Mode B 追加新补丁并原子提交', a
     assert.equal(job.result.newPatchId, 2);
     const tracked = runCommand('git', ['ls-files', '.ai-review/2026-11'], root).stdout.trim();
     assert.match(tracked, /002\.patch/);
+    assert.doesNotMatch(tracked, /mode-b-meta\.json/);
+    const committedReview = runCommand(
+        'git',
+        ['show', 'HEAD:.ai-review/2026-11/20261109-solo/review.md'],
+        root,
+    ).stdout;
+    assert.match(committedReview, new RegExp(sha256Hex(p2)));
+    assert.match(committedReview, /补充数值转换以避免字符串拼接/);
 });
 
 test('G15：新补丁触及禁止路径 → finalize 拒绝（VALIDATION_FAILED）', async () => {

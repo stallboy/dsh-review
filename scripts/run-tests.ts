@@ -98,6 +98,7 @@ const UNIT_SUITE_FILES = new Set<string>([
     'central-diff-ui.test.mjs',
     'central-protocol.test.mjs',
     'central-web.test.mjs',
+    'mode-b-ledger-unit.test.mjs',
     'gate-precheck-observability.test.mjs',
     'client-bundle.test.mjs',
     'contract-lock.test.mjs',

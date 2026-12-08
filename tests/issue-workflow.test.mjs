@@ -535,13 +535,7 @@ describe('issue-workflow', { concurrency: testConcurrency(4) }, () => {
 
     test('外部反馈提案严格收尾并回到共享审核，旧 guard 不提交', async (t) => {
         const f = await fixture(t);
-        const next = structuredClone(f.meta);
-        next.recordRevision += 1;
-        next.updatedAt = new Date().toISOString();
-        next.patches.push({ ...next.patches[1], id: 3, patch: '003.patch' });
-        next.options[1].currentPatch = 3;
         await writeFile(path.join(f.dir, '003.patch'), f.patches[1]);
-        await writeFile(path.join(f.dir, 'review.md'), serializeReviewMarkdown(next, f.body));
 
         const api = new ReviewApi({
             settings: {

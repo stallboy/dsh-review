@@ -195,12 +195,13 @@ describe('contract-accept-fix-session', { concurrency: testConcurrency(4) }, () 
             targetBase: 'abc',
             vcsType: 'git',
             intent: 'revise',
-            mode: 'session',
+            mode: 'manual',
         });
         assert.match(prompt, /opt-a/);
         assert.match(prompt, /002\.patch/);
         assert.match(prompt, /补充边界校验/);
-        assert.match(prompt, /严禁|禁止/);
+        assert.match(prompt, /严禁手工改写/);
+        assert.match(prompt, /mode-b-meta\.json/);
     });
 
     test('§4.5：提交信息规范单行由 Host 生成；人工补丁追加 @ patch 标记（严禁使用 record_revision）', () => {

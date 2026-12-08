@@ -1,20 +1,27 @@
 /**
- * 共享写接口入口与 Mode B 提案修订编排（AC-RECOVERY-01 / I18）：
+ * 共享写接口入口与 Mode B 提案修订编排（AC-RECOVERY-01 / AC-ISSUE-OPTIONS / I18 / I19）：
  * - 合并 4 处重复的 Mode B 前置校验为单一 `validateModeBPreconditions()`；
- * - 修复 `/candidate/finalize` 在 `getCurrentBase() === null` 时静默传入 `targetBase: ''` 缺陷；
+ * - Mode B 账本、record_revision、target_files 与原字节 sha256 统一由 Host 合成与写入，Agent 仅产出新补丁与可选结构化 JSON；
  * - 复用 `store/recovery-store.ts` 的 `revertAndVerifyBusinessWorkspace()`。
  */
 
-import { rm } from 'node:fs/promises';
+import { readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { stampSvnApprovalSource } from '../vcs/svn-approval-source.js';
 import { commitWithThreeBranchRecovery } from '../domain/commit-recovery.js';
-import { assertAppendOnlyHistory } from '../domain/history-guard.js';
 import {
     COMMENTABLE_STATUSES,
     requireExplicitSelection,
     sha256Hex,
 } from '../domain/issue-review.js';
+import {
+    MODE_B_META_FILENAME,
+    parseModeBAssistantOutput,
+    parseModeBMetaFile,
+    synthesizeModeBReview,
+    type ModeBStructuredMetadata,
+} from '../domain/mode-b-ledger.js';
+import { isRepoRelativePath } from '../domain/invariants.js';
 import { isAiReviewPath, parsePatch } from '../domain/patch.js';
 import {
     ApiError,
@@ -153,7 +160,7 @@ async function revertOrRecoverModeB(
     };
 }
 
-/** 校验并提交 Mode B 提案修订产物（用于 /ai-fix、/rebase 与 /candidate/finalize）。 */
+/** 校验 Mode B 产出的新补丁与可选结构化元数据，由 Host 统一合成 `review.md` 并原子提交（用于 /ai-fix、/rebase 与 /candidate/finalize）。 */
 async function verifyAndCommitModeBProposal(params: {
     host: ApiHost;
     runtime: Runtime;
@@ -163,6 +170,8 @@ async function verifyAndCommitModeBProposal(params: {
     actor: string;
     beforePatchCount: number;
     targetBase: string;
+    intent: 'revise' | 'rebase' | 'finalize';
+    assistantText?: string;
     revertBusinessBeforeVerify: boolean;
     log: (line: string) => void;
 }): Promise<AiFixOutcome> {
@@ -175,6 +184,8 @@ async function verifyAndCommitModeBProposal(params: {
         actor,
         beforePatchCount,
         targetBase,
+        intent,
+        assistantText,
         revertBusinessBeforeVerify,
         log,
     } = params;
@@ -222,136 +233,258 @@ async function verifyAndCommitModeBProposal(params: {
             message: `当前状态 ${sharedBefore.candidate.meta.status} 不允许 Mode B 提案修订收尾`,
         };
     }
-
-    const localDetail = await runtime.store.get(id, targetBase);
-    const localCandidate = localDetail.candidate;
-    if (localCandidate.parseError) {
+    try {
+        requireExplicitSelection(sharedBefore.candidate.meta, selection);
+    } catch (error) {
         return {
-            status: 'VALIDATION_FAILED',
-            errors: [localCandidate.parseError],
-            message: '修订后的 review.md 格式校验失败',
+            status: 'ABORTED',
+            reason: 'CONCURRENCY_MISMATCH',
+            message: error instanceof Error ? error.message : String(error),
         };
     }
-    const meta = localCandidate.meta;
+
     const oldMeta = sharedBefore.candidate.meta;
-    const addedPatch =
-        meta.patches.length === oldMeta.patches.length + 1
-            ? meta.patches[meta.patches.length - 1]
-            : undefined;
-    let baseCompatible = false;
-    if (addedPatch) {
-        if (addedPatch.baseRevision === targetBase) {
-            baseCompatible = true;
-        } else {
-            const changes = await runtime.vcs
-                .businessChangesBetween(addedPatch.baseRevision, targetBase)
-                .catch(() => null);
-            baseCompatible = Array.isArray(changes) && changes.length === 0;
-        }
-    }
-    const errors: string[] = [
-        ...assertAppendOnlyHistory(oldMeta, meta, {
-            mode: 'mode_b',
-            targetOptionId: selection.optionId,
-            ...(baseCompatible ? {} : { targetBase }),
-        }),
-    ];
-
-    if (meta.status !== 'open') errors.push(`修订收尾后 status 必须为 open，当前为 ${meta.status}`);
-    if (meta.approval !== null) errors.push('修订收尾后 approval 必须为 null');
-    if (meta.patches.length !== beforePatchCount + 1) {
-        errors.push(
-            `Mode B 必须恰好追加 1 份新补丁（期望 ${String(beforePatchCount + 1)} 份，实际 ${String(meta.patches.length)} 份）`,
-        );
-    }
-
-    const newPatch = meta.patches[meta.patches.length - 1];
-    const updatedOpt = meta.options.find((o) => o.id === selection.optionId);
-    if (
-        !updatedOpt ||
-        !newPatch ||
-        newPatch.optionId !== selection.optionId ||
-        updatedOpt.currentPatch !== newPatch.id
-    ) {
-        errors.push(`所选方案 ${selection.optionId} 的 current_patch 未指向新追加补丁`);
-    }
-
-    errors.push(...(await runtime.store.validateFullCandidate(localCandidate)));
-
-    let newPatchAbs = '';
-    let newPatchRel = '';
-    let newPatchPaths: string[] = [];
-    if (newPatch) {
-        newPatchAbs = path.join(localCandidate.dirPath, newPatch.patch);
-        newPatchRel = `.ai-review/${id}/${newPatch.patch}`;
-        const patchRead = await auditFiles(runtime.root, {
-            op: 'read',
-            paths: [newPatchRel],
-        }).catch(() => null);
-        const patchBytes = patchRead?.bytes ?? null;
-        if (!patchBytes || sha256Hex(patchBytes) !== newPatch.sha256) {
-            errors.push(`新补丁 ${newPatch.patch} SHA-256 校验不匹配`);
-        } else {
-            const parsedNewPatch = parsePatch(patchBytes.toString('utf8'));
-            newPatchPaths = parsedNewPatch.paths;
-            if (parsedNewPatch.paths.some(isAiReviewPath)) {
-                errors.push('新补丁包含禁止路径或 .ai-review/');
-            }
-            if (parsedNewPatch.unsafeModes.length > 0) {
-                errors.push(`新补丁包含禁止的文件模式（${parsedNewPatch.unsafeModes.join(', ')}）`);
-            }
-            const check = await runtime.vcs.checkPatch(newPatchAbs);
-            if (!check.ok) {
-                errors.push(`新补丁 ${newPatch.patch} 只读应用预检失败：${check.message}`);
-            }
-        }
-    }
-
-    if (errors.length > 0) {
+    if (oldMeta.patches.length !== beforePatchCount) {
         return {
-            status: 'VALIDATION_FAILED',
-            errors,
-            message: `提案修订产物校验未通过（${String(errors.length)} 项问题）`,
+            status: 'ABORTED',
+            reason: 'CONCURRENCY_MISMATCH',
+            message: `共享补丁数量已变化（期望 ${String(beforePatchCount)} 份，实际 ${String(oldMeta.patches.length)} 份）`,
         };
-    }
-
-    if (runtime.vcs.type === 'svn' && newPatch && newPatchPaths.length > 0) {
-        const stamped = await stampSvnApprovalSource(runtime.vcs, newPatch, newPatchPaths).catch(
-            () => false,
-        );
-        if (stamped) {
-            await runtime.store.write(localCandidate, { touchUpdatedAt: false });
-        }
     }
 
     const relReview = `.ai-review/${id}/review.md`;
-    const relPatch = newPatchRel;
-    const reviewRead = await auditFiles(runtime.root, { op: 'read', paths: [relReview] }).catch(
-        () => null,
-    );
-    const patchReadFinal = await auditFiles(runtime.root, { op: 'read', paths: [relPatch] }).catch(
-        () => null,
-    );
-    if (!reviewRead?.bytes || !patchReadFinal?.bytes) {
+    const relMetaSidecar = `.ai-review/${id}/${MODE_B_META_FILENAME}`;
+    const metaSidecarAbs = path.join(sharedBefore.candidate.dirPath, MODE_B_META_FILENAME);
+    const errors: string[] = [];
+
+    const sharedReviewText =
+        (await sharedSource?.readReviewText(
+            sharedBefore.candidate.month,
+            sharedBefore.candidate.slug,
+        )) ?? (await runtime.vcs.readFileAt(targetBase, relReview).catch(() => null));
+    if (sharedReviewText === null) {
         return {
             status: 'ABORTED',
             reason: 'INVALID_CANDIDATE',
-            message: '无法安全读取修订产物文件',
+            message: `无法读取共享快照中的 ${relReview}`,
         };
     }
-    const reviewBlob = gitBlobHash(reviewRead.bytes);
-    const patchBlob = gitBlobHash(patchReadFinal.bytes);
-    const sharedReviewBackup = revertBusinessBeforeVerify
-        ? ((await sharedSource?.readReviewText(
-              sharedBefore.candidate.month,
-              sharedBefore.candidate.slug,
-          )) ?? (await runtime.vcs.readFileAt(targetBase, relReview).catch(() => null)))
-        : null;
-    log(`Mode B 校验通过，提交 ${relReview} 与 ${relPatch}`);
 
-    if (!newPatch) throw new Error('Mode B 校验通过但缺失新补丁记录');
-    const createdPatch = newPatch;
+    const diskReviewRead = await auditFiles(runtime.root, {
+        op: 'read',
+        paths: [relReview],
+    }).catch(() => null);
+    if (!diskReviewRead?.bytes) {
+        errors.push(`问题记录 ${relReview} 缺失或被删除`);
+    } else if (
+        diskReviewRead.bytes.toString('utf8').replace(/\r\n/g, '\n') !==
+        sharedReviewText.replace(/\r\n/g, '\n')
+    ) {
+        errors.push('Mode B 禁止手工改写 review.md（账本、record_revision 与 SHA-256 由 Host 统一生成）');
+    }
+
+    for (const oldPatch of oldMeta.patches) {
+        const relOldPatch = `.ai-review/${id}/${oldPatch.patch}`;
+        const oldPatchRead = await auditFiles(runtime.root, {
+            op: 'read',
+            paths: [relOldPatch],
+        }).catch(() => null);
+        if (!oldPatchRead?.bytes || sha256Hex(oldPatchRead.bytes) !== oldPatch.sha256) {
+            errors.push(`历史补丁 ${oldPatch.patch} 被删除或内容被篡改`);
+        }
+    }
+
+    const nextPatchInfo = runtime.store.nextPatchNumber(oldMeta);
+    const relPatch = `.ai-review/${id}/${nextPatchInfo.patch}`;
+    const newPatchAbs = path.join(sharedBefore.candidate.dirPath, nextPatchInfo.patch);
+    const existingPatchNames = new Set(oldMeta.patches.map((p) => p.patch));
+    const dirEntries = await readdir(sharedBefore.candidate.dirPath, {
+        withFileTypes: true,
+    }).catch(() => []);
+    const extraPatches = dirEntries
+        .filter((entry) => /\.patch$/i.test(entry.name))
+        .map((entry) => entry.name)
+        .filter((name) => !existingPatchNames.has(name) && name !== nextPatchInfo.patch)
+        .sort();
+    if (extraPatches.length > 0) {
+        errors.push(
+            `Mode B 必须恰好新增单个连续补丁 ${nextPatchInfo.patch}，检测到多余补丁：${extraPatches.join(', ')}`,
+        );
+    }
+
+    let newPatchBytes: Buffer | null = null;
+    let newPatchPaths: string[] = [];
+    const newPatchRead = await auditFiles(runtime.root, {
+        op: 'read',
+        paths: [relPatch],
+    }).catch(() => null);
+    if (!newPatchRead?.bytes || newPatchRead.bytes.length === 0) {
+        errors.push(`Mode B 缺失有效的新补丁文件 ${nextPatchInfo.patch}`);
+    } else {
+        newPatchBytes = newPatchRead.bytes;
+        const parsedNewPatch = parsePatch(newPatchBytes.toString('utf8'));
+        newPatchPaths = parsedNewPatch.paths;
+        if (parsedNewPatch.paths.length === 0) {
+            errors.push(`新补丁 ${nextPatchInfo.patch} 未包含任何合法文件改动`);
+        }
+        if (parsedNewPatch.paths.some((p) => !isRepoRelativePath(p) || isAiReviewPath(p))) {
+            errors.push('新补丁包含禁止路径或 .ai-review/');
+        }
+        if (parsedNewPatch.unsafeModes.length > 0) {
+            errors.push(`新补丁包含禁止的文件模式（${parsedNewPatch.unsafeModes.join(', ')}）`);
+        }
+        if (errors.length === 0) {
+            const check = await runtime.vcs.checkPatch(newPatchAbs);
+            if (!check.ok) {
+                errors.push(`新补丁 ${nextPatchInfo.patch} 只读应用预检失败：${check.message}`);
+            }
+        }
+    }
+
+    let metadata: ModeBStructuredMetadata | undefined;
+    if (assistantText !== undefined) {
+        const parsedAssistant = parseModeBAssistantOutput(assistantText);
+        if (parsedAssistant.found) {
+            if (!parsedAssistant.ok) {
+                errors.push(...parsedAssistant.errors);
+            } else {
+                metadata = parsedAssistant.value;
+            }
+        }
+    }
+
+    // I19：仅外部手工收尾（/candidate/finalize）允许读取未追踪的 mode-b-meta.json；
+    // 自动化模式严禁从仓库磁盘读取该文件，防止被仓库脚本或预埋提交绕过助手事件流隔离。
+    let removableMetaSidecar = false;
+    const hasSidecarEntry = dirEntries.some((entry) => entry.name === MODE_B_META_FILENAME);
+    if (!revertBusinessBeforeVerify && hasSidecarEntry) {
+        const sharedDirEntries = await sharedSource
+            ?.listDirEntries(sharedBefore.candidate.month, sharedBefore.candidate.slug)
+            .catch(() => null);
+        const sidecarTrackedInShared =
+            sharedDirEntries !== null && sharedDirEntries !== undefined
+                ? sharedDirEntries.includes(MODE_B_META_FILENAME)
+                : (await runtime.vcs.readFileAt(targetBase, relMetaSidecar).catch(() => null)) !==
+                  null;
+        if (sidecarTrackedInShared) {
+            errors.push(
+                `${MODE_B_META_FILENAME} 已被共享仓库跟踪，禁止将其作为 Mode B 临时元数据消费`,
+            );
+        } else {
+            let sidecarBytes: Buffer | null = null;
+            try {
+                const sidecarRead = await auditFiles(runtime.root, {
+                    op: 'read',
+                    paths: [relMetaSidecar],
+                });
+                sidecarBytes = sidecarRead.bytes ?? null;
+            } catch (error) {
+                errors.push(
+                    `${MODE_B_META_FILENAME} 安全校验失败：${error instanceof Error ? error.message : String(error)}`,
+                );
+            }
+            if (sidecarBytes !== null) {
+                removableMetaSidecar = true;
+                const parsedSidecar = parseModeBMetaFile(sidecarBytes.toString('utf8'));
+                if (!parsedSidecar.ok) {
+                    errors.push(...parsedSidecar.errors);
+                } else {
+                    metadata = parsedSidecar.value;
+                }
+            }
+        }
+    }
+
+    if (errors.length > 0 || !newPatchBytes) {
+        return {
+            status: 'VALIDATION_FAILED',
+            errors:
+                errors.length > 0
+                    ? errors
+                    : [`Mode B 缺失有效的新补丁文件 ${nextPatchInfo.patch}`],
+            message: `提案修订产物校验未通过（${String(Math.max(1, errors.length))} 项问题）`,
+        };
+    }
+
+    const synthesized = synthesizeModeBReview({
+        oldMeta,
+        oldBody: sharedBefore.candidate.body,
+        targetOptionId: selection.optionId,
+        targetBase,
+        newPatchId: nextPatchInfo.id,
+        newPatchFile: nextPatchInfo.patch,
+        newPatchBytes,
+        newPatchPaths,
+        intent,
+        ...(metadata ? { metadata } : {}),
+    });
+    if (!synthesized.ok) {
+        return {
+            status: 'VALIDATION_FAILED',
+            errors: synthesized.errors,
+            message: `提案修订产物校验未通过（${String(synthesized.errors.length)} 项问题）`,
+        };
+    }
+
+    const { nextMeta, nextBody, newPatchEntry: createdPatch } = synthesized;
+    if (runtime.vcs.type === 'svn' && newPatchPaths.length > 0) {
+        await stampSvnApprovalSource(runtime.vcs, createdPatch, newPatchPaths).catch(
+            () => false,
+        );
+    }
+
+    const nextCandidate = {
+        ...sharedBefore.candidate,
+        meta: nextMeta,
+        body: nextBody,
+    };
+    const fullValidationErrors = await runtime.store.validateFullCandidate(nextCandidate);
+    if (fullValidationErrors.length > 0) {
+        return {
+            status: 'VALIDATION_FAILED',
+            errors: fullValidationErrors,
+            message: `提案修订产物校验未通过（${String(fullValidationErrors.length)} 项问题）`,
+        };
+    }
+
+    const sharedReviewBackup = diskReviewRead?.bytes?.toString('utf8') ?? sharedReviewText;
+    // 直接基于已核验并写入 sha256 账本的 newPatchBytes 计算 patchBlob，消除读盘与提交间的 TOCTOU 失配窗口
+    const patchBlob = gitBlobHash(newPatchBytes);
     const probePaths = [relReview, relPatch];
+
+    const restorePreCommit = async (): Promise<string | null> => {
+        try {
+            await auditFiles(runtime.root, {
+                op: 'write',
+                paths: [relReview],
+                text: sharedReviewBackup,
+            });
+            if (revertBusinessBeforeVerify) {
+                await rm(newPatchAbs, { force: true });
+            }
+            const afterReview = await auditFiles(runtime.root, {
+                op: 'read',
+                paths: [relReview],
+            }).catch(() => null);
+            if (
+                !afterReview?.bytes ||
+                gitBlobHash(afterReview.bytes) !== gitBlobHash(sharedReviewBackup)
+            ) {
+                return `${relReview} 未能还原至提交前共享内容`;
+            }
+            if (revertBusinessBeforeVerify) {
+                const afterPatch = await auditFiles(runtime.root, {
+                    op: 'read',
+                    paths: [relPatch],
+                }).catch(() => null);
+                if (afterPatch?.bytes) return `未提交补丁 ${relPatch} 仍残留`;
+            }
+            return null;
+        } catch (error) {
+            return error instanceof Error ? error.message : String(error);
+        }
+    };
+
     await host.recoveryStore.beginWriteWindow(runtime.root, {
         kind: 'commit',
         reason: 'MODE_B_PROPOSAL_COMMIT',
@@ -360,6 +493,51 @@ async function verifyAndCommitModeBProposal(params: {
     });
     let commitOutcome: Awaited<ReturnType<typeof commitWithThreeBranchRecovery>>;
     try {
+        let reviewBlob = '';
+        try {
+            await runtime.store.write(nextCandidate, { touchUpdatedAt: false });
+            const reviewRead = await auditFiles(runtime.root, { op: 'read', paths: [relReview] });
+            const patchReadFinal = await auditFiles(runtime.root, {
+                op: 'read',
+                paths: [relPatch],
+            });
+            if (
+                !reviewRead.bytes ||
+                !patchReadFinal.bytes ||
+                sha256Hex(patchReadFinal.bytes) !== createdPatch.sha256
+            ) {
+                throw new Error('新补丁内容在写盘核验期间发生变化或无法安全读取修订产物文件');
+            }
+            reviewBlob = gitBlobHash(reviewRead.bytes);
+        } catch (error) {
+            const reasonMsg = error instanceof Error ? error.message : String(error);
+            const restoreErr = await restorePreCommit();
+            if (restoreErr) {
+                const detail = `${reasonMsg}；还原失败：${restoreErr}`;
+                await host.recoveryStore
+                    .markRecoveryRequired(runtime.root, {
+                        kind: 'commit',
+                        reason: 'RESTORE_INCOMPLETE',
+                        detail,
+                        candidateId: id,
+                    })
+                    .catch(() => undefined);
+                return {
+                    status: 'RECOVERY_REQUIRED',
+                    reason: 'RESTORE_INCOMPLETE',
+                    detail,
+                    message: '写盘异常且未能完整还原 review.md，已进入恢复态',
+                };
+            }
+            return {
+                status: 'ABORTED',
+                reason: 'INVALID_CANDIDATE',
+                detail: reasonMsg,
+                message: `无法安全准备修订产物文件：${reasonMsg}`,
+            };
+        }
+
+        log(`Mode B 校验通过，Host 已合成账本并提交 ${relReview} 与 ${relPatch}`);
         commitOutcome = await commitWithThreeBranchRecovery({
             vcs: runtime.vcs,
             probePaths,
@@ -386,42 +564,39 @@ async function verifyAndCommitModeBProposal(params: {
                 );
             },
             restoreOnProvenNotCommitted: async () => {
-                if (!revertBusinessBeforeVerify) return;
-                if (sharedReviewBackup === null) {
-                    throw new Error(`无法读取提交前的共享 ${relReview} 备份以还原`);
-                }
+                // Host 写入了 review.md，分支 3 证明未提交时始终还原 review.md；
+                // 自动化模式同时清理新补丁，手动 /candidate/finalize 保留用户产出的新补丁与可选元数据供排查重试。
                 await auditFiles(runtime.root, {
                     op: 'write',
                     paths: [relReview],
                     text: sharedReviewBackup,
                 });
-                await rm(newPatchAbs, { force: true });
+                if (revertBusinessBeforeVerify) {
+                    await rm(newPatchAbs, { force: true });
+                }
             },
-            ...(revertBusinessBeforeVerify
-                ? {
-                      verifyRestored: async () => {
-                          if (sharedReviewBackup === null) return `缺少共享 ${relReview} 备份`;
-                          const afterReview = await auditFiles(runtime.root, {
-                              op: 'read',
-                              paths: [relReview],
-                          }).catch(() => null);
-                          if (
-                              !afterReview?.bytes ||
-                              gitBlobHash(afterReview.bytes) !== gitBlobHash(sharedReviewBackup)
-                          ) {
-                              return `提交失败后 ${relReview} 未能还原至提交前共享内容`;
-                          }
-                          const afterPatch = await auditFiles(runtime.root, {
-                              op: 'read',
-                              paths: [relPatch],
-                          }).catch(() => null);
-                          if (afterPatch?.bytes) {
-                              return `提交失败后未提交补丁 ${relPatch} 仍残留`;
-                          }
-                          return null;
-                      },
-                  }
-                : {}),
+            verifyRestored: async () => {
+                const afterReview = await auditFiles(runtime.root, {
+                    op: 'read',
+                    paths: [relReview],
+                }).catch(() => null);
+                if (
+                    !afterReview?.bytes ||
+                    gitBlobHash(afterReview.bytes) !== gitBlobHash(sharedReviewBackup)
+                ) {
+                    return `提交失败后 ${relReview} 未能还原至提交前共享内容`;
+                }
+                if (revertBusinessBeforeVerify) {
+                    const afterPatch = await auditFiles(runtime.root, {
+                        op: 'read',
+                        paths: [relPatch],
+                    }).catch(() => null);
+                    if (afterPatch?.bytes) {
+                        return `提交失败后未提交补丁 ${relPatch} 仍残留`;
+                    }
+                }
+                return null;
+            },
             probeExpectation: {
                 expectedReviewPath: relReview,
                 expectedReviewBlob: reviewBlob,
@@ -435,15 +610,18 @@ async function verifyAndCommitModeBProposal(params: {
     }
 
     if (commitOutcome.status === 'committed') {
+        if (removableMetaSidecar) {
+            await rm(metaSidecarAbs, { force: true }).catch(() => undefined);
+        }
         return {
             status: 'COMMITTED',
-            newRevision: meta.recordRevision,
+            newRevision: nextMeta.recordRevision,
             newPatchId: createdPatch.id,
             optionId: selection.optionId,
             commitRevision: commitOutcome.commitRevision,
             message: commitOutcome.recoveredFromProbe
-                ? `提交命令异常但核实提案已更新至记录版本 ${String(meta.recordRevision)}（${commitOutcome.commitRevision.slice(0, 12)}）`
-                : `提案已更新至记录版本 ${String(meta.recordRevision)}（补丁 ${createdPatch.patch}）`,
+                ? `提交命令异常但核实提案已更新至记录版本 ${String(nextMeta.recordRevision)}（${commitOutcome.commitRevision.slice(0, 12)}）`
+                : `提案已更新至记录版本 ${String(nextMeta.recordRevision)}（补丁 ${createdPatch.patch}）`,
         };
     }
     if (commitOutcome.status === 'recovery_required') {
@@ -570,7 +748,7 @@ export async function runModeBJob(params: {
                 targetBase: currentBase,
                 vcsType: runtime.vcsType,
                 intent,
-                mode: 'headless',
+                mode: settings.runner === 'manual' ? 'manual' : 'headless',
             });
             const fullPrompt = wrapAgentPrompt(systemPrompt, userPrompt);
 
@@ -654,6 +832,8 @@ export async function runModeBJob(params: {
                 actor,
                 beforePatchCount: candidate.meta.patches.length,
                 targetBase: currentBase,
+                intent,
+                assistantText: runResult.assistantText,
                 revertBusinessBeforeVerify: true,
                 log: ctx.log,
             });
@@ -783,6 +963,7 @@ export async function handleCandidateFinalize(
                 actor,
                 beforePatchCount: detail.candidate.meta.patches.length,
                 targetBase: currentBase,
+                intent: 'finalize',
                 revertBusinessBeforeVerify: false,
                 log: ctx.log,
             });

@@ -431,7 +431,7 @@ approval, approval_history, rejection, commit_message
 # 审核记录
 ```
 
-- **账本与正文分工及多行 Markdown 安全清洗**：Frontmatter 机器账本由 Host 确定性序列化（阶段一发布）；`# 问题与影响`、`# 根因`、`# 当前修复方案` 允许保留完整多行 Markdown（分段分析、调用链列表、对比说明与代码块，**不再以 `oneLine()` 压扁换行**）。落盘前 Host 必须对所有自由编写的正文章节执行确定性清洗 `sanitizeMarkdownSection`：① 自动补全未闭合的代码围栏（防止吞没后续固定一级章节触发 `VALIDATION_FAILED`）；② 将非代码围栏内的 `# ` 一级标题自动降级为 `## `（防止触发章节解析器静默丢正文或劫持预设章节）；③ 施加合理单章节长度上限。跨轮合并截取旧 `# 审核记录` 时必须采用围栏感知解析（不得用无围栏状态的裸正则切分）；列表/卡片回退摘要取首行时自动剥离 Markdown 标题与列表前缀；
+- **账本与正文分工及多行 Markdown 安全清洗**：Frontmatter 机器账本由 Host 确定性序列化（阶段一发布与 Mode B 提案修订）；`# 问题与影响`、`# 根因`、`# 当前修复方案` 允许保留完整多行 Markdown（分段分析、调用链列表、对比说明与代码块，**不再以 `oneLine()` 压扁换行**）。落盘前 Host 必须对所有自由编写的正文章节执行确定性清洗 `sanitizeMarkdownSection`：① 自动补全未闭合的代码围栏（防止吞没后续固定一级章节触发 `VALIDATION_FAILED`）；② 将非代码围栏内的 `# ` 一级标题自动降级为 `## `（防止触发章节解析器静默丢正文或劫持预设章节）；③ 施加合理单章节长度上限。跨轮合并截取旧 `# 审核记录` 时必须采用围栏感知解析（不得用无围栏状态的裸正则切分）；列表/卡片回退摘要取首行时自动剥离 Markdown 标题与列表前缀；
 - 结论先行，表述清晰；
 - `# 当前修复方案` 对纯文字问题（`confirm`，含声明了 `depends_on` 的前置依赖项）必须写清问题定位、建议步骤、利弊权衡、推荐理由、验收条件及前置依赖，足以直接复制给外部工程师实施；
 - `# 需人工判断项` 以 `- **<短标签>**：<内容>` 呈现，与 `human_decisions` 呼应；无判断项时整节只写 `- 无`，严禁凑数；
@@ -1417,7 +1417,7 @@ node scripts/run-tests.ts
 | `AC-HARNESS-READ` | 总调度通过五阶段强类型工具（`auditHistoryReview` / `auditScan` / `auditVerify` / `auditPatch` / `publishAuditArtifacts`）真实委派独立阶段 Agent，共用真实 cwd 读取未预注入的大文件尾部，跨 `scope` 读取与搜索可用，工具事件流不被最终 JSON 上限截断；Host 自动跨执行器路由、按 `auditMode` 保序拆批（`deep` 同文件 ≤ 3 条微合批、漏返归 `skippedIds`、逐条前置校验、优雅截断与 Headless 软时间片）并在外部执行器不可用时按策略回退另一外部执行器或降级至本 Harness 独立子代理。 |
 | `AC-AUDIT-NO-APPLY` | 阶段一审查与 Mode A/B 提案不应用待审补丁、不建修复副本、不跑修复门禁；遵循「软引导 + Host 强还原」策略，允许必要取证写入，由 Agent 归档至 `evidence/`、Host 在子阶段交接与阶段一收尾前强制还原全部非 `.ai-review/` 改动并清空 `.ai-review/.tmp/`（不误删业务仓被忽略的根目录 `.tmp/`）；进程未停或还原不明阻断提交并保留租约；阶段二自动修复仅在阶段一完成提交且显式授权 `autoFix: true` 后独立执行。 |
 | `AC-ISSUE-RECORD` | A/B/Deferred 每问题唯一 `review.md`、跨轮跨月沿原目录，`audit.md` 纯索引；重复 `finding_id` 拒绝；`module` 正确写入不硬编码；Deferred `depends_on` 完整读写往返。 |
-| `AC-ISSUE-OPTIONS` | `A001/B002` 后修订 `A003`，记录版本独立、B 不变、原字节 `sha256` 校验；派发携带身份且登记前拦截缺失/错误 `optionId`，修正重交不占死 2 个方案名额。 |
+| `AC-ISSUE-OPTIONS` | `A001/B002` 后修订 `A003`，记录版本独立、B 不变、原字节 `sha256` 校验；Mode B 仅产出新补丁与受控 JSON（严禁手改 `review.md` 与历史补丁），由 Host 统一计算 `sha256`、合成序列化 `review.md` 并执行 `I19` 助手流隔离；派发携带身份且登记前拦截缺失/错误 `optionId`，修正重交不占死 2 个方案名额。 |
 | `AC-ISSUE-APPROVAL` | 显式绑定 `optionId`、`patchId`、`record_revision` 与 `sha256`；拒绝过时选择、已封禁失败补丁与纯文字申请程序应用；批准关闭后同问题其他备选不可再批。 |
 | `AC-ISSUE-HISTORY` | 程序修复成功直接关闭不加复核、保留全部补丁，Git/SVN 正确派生业务提交；重开后再次批准可分别定位。 |
 | `AC-ISSUE-EXTERNAL` | `(human_takeover, in_progress)` → `add_repair_hint` → `external_completed`（`verification: awaiting`）→ 后续独立代码证据 `closed (external_verified)` 全链路留痕；支持 `(human_takeover, in_progress) → accept_as_is` 与 `(human_takeover, awaiting) → human_takeover` 撤回；反馈本身不关闭。 |

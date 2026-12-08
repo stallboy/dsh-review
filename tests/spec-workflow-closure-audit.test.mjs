@@ -673,23 +673,6 @@ await writeFile(path.join(dir, '001.patch'), 'HISTORY REWRITTEN\\n', 'utf8');
         const { base } = await startApi(root);
         const p2 = patchFixture({ to: 'export const add = (a, b) => (a + b);' });
         await writeFile(path.join(candidate.dir, '002.patch'), p2, 'utf8');
-        const existing = parseReviewMarkdown(await readFile(candidate.reviewPath, 'utf8'));
-        existing.meta.recordRevision = 2;
-        existing.meta.updatedAt = '2026-11-02T10:00:00Z';
-        existing.meta.patches.push({
-            id: 2,
-            optionId: 'opt-a',
-            patch: '002.patch',
-            baseRevision: headAfterCommit,
-            author: 'ai',
-            sha256: sha256Hex(p2),
-        });
-        existing.meta.options[0].currentPatch = 2;
-        await writeFile(
-            candidate.reviewPath,
-            serializeReviewMarkdown(existing.meta, existing.body),
-            'utf8',
-        );
         const origMath = await readFile(path.join(root, 'src', 'math.js'), 'utf8');
 
         const res = await post(base, '/candidate/finalize', {
@@ -713,5 +696,12 @@ await writeFile(path.join(dir, '001.patch'), 'HISTORY REWRITTEN\\n', 'utf8');
             changed.every((f) => f.startsWith('.ai-review/')),
             `不得混入业务文件：${changed.join(', ')}`,
         );
+        const committedReview = parseReviewMarkdown(
+            runCommand('git', ['show', `HEAD:.ai-review/${candidate.id}/review.md`], root).stdout,
+        );
+        assert.equal(committedReview.meta.recordRevision, 2);
+        assert.equal(committedReview.meta.options[0].currentPatch, 2);
+        assert.equal(committedReview.meta.patches.at(-1)?.sha256, sha256Hex(p2));
+        assert.equal(committedReview.meta.patches.at(-1)?.baseRevision, headAfterCommit);
     });
 });

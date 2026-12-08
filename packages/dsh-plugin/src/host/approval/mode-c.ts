@@ -9,7 +9,9 @@ import { lstat, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { commitWithThreeBranchRecovery } from '../domain/commit-recovery.js';
 import { isRepoRelativePath } from '../domain/invariants.js';
+import { sanitizeMarkdownSection } from '../domain/issue-publication-render.js';
 import { nextUpdatedAt, sha256Hex } from '../domain/issue-review.js';
+import { appendReviewHistorySection } from '../domain/mode-b-ledger.js';
 import { isAiReviewPath, parsePatch } from '../domain/patch.js';
 import type { ApprovalOutcome, PatchEntry, ReviewFrontmatter } from '../domain/types.js';
 import { hasSymlinkEscape } from '../runtime/paths.js';
@@ -146,7 +148,11 @@ async function handleMaterialChangeFallback(params: {
             o.id === option.id ? { ...o, currentPatch: newPatchId } : o,
         ),
     };
-    const nextBody = `${candidate.body.trimEnd()}\n\n## 记录版本 ${String(nextMeta.recordRevision)}\n- Mode C 实质变化回退重审：方案 \`${option.id}\` 追加补丁 \`${newPatchName}\`（${summary}）。\n`;
+    const safeSummary = sanitizeMarkdownSection(summary) || summary.trim();
+    const nextBody = appendReviewHistorySection(
+        candidate.body,
+        `## 记录版本 ${String(nextMeta.recordRevision)}\n- Mode C 实质变化回退重审：方案 \`${option.id}\` 追加补丁 \`${newPatchName}\`。\n\n${safeSummary}`,
+    );
     await store.write({ ...candidate, meta: nextMeta, body: nextBody }, { touchUpdatedAt: false });
 
     const expectedReviewBlob = gitBlobHash(await readFile(candidate.reviewPath));

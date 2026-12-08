@@ -770,35 +770,18 @@ await writeFile(path.join(process.cwd(), 'src', 'math.js'), '// DIRTY_LEFT_BY_MO
         runCommand('git', ['commit', '-qm', 'seed two options with comments'], root);
         const headBefore = runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim();
 
-        // 模拟外部 Mode B 修订 opt-a 时追加补丁 003.patch，但偷偷把 opt-b 的评论 c-b 标为 resolved 并伪造一条新评论
+        // 场景 A：通过 mode-b-meta.json 试图跨方案修改 opt-b 评论 c-b 并引用不存在的伪造评论 c-fake
         const p3 = patchFixture({ to: 'export const add = (a, b) => a + b; // v3' });
         await writeFile(path.join(dir, '003.patch'), p3, 'utf8');
-        const tamperedMeta = structuredClone(initialMeta);
-        tamperedMeta.recordRevision = 2;
-        tamperedMeta.updatedAt = '2026-11-01T10:05:00Z';
-        tamperedMeta.patches.push({
-            id: 3,
-            patch: '003.patch',
-            optionId: 'opt-a',
-            baseRevision: baseRev,
-            author: 'ai',
-            sha256: sha256Hex(p3),
-        });
-        tamperedMeta.options[0].currentPatch = 3;
-        tamperedMeta.comments[0].status = 'resolved';
-        tamperedMeta.comments[1].status = 'resolved';
-        tamperedMeta.comments.push({
-            id: 'c-fake',
-            revision: 1,
-            file: '',
-            line: 0,
-            author: 'tester',
-            content: '伪造批准评论',
-            status: 'resolved',
-        });
         await writeFile(
-            path.join(dir, 'review.md'),
-            serializeReviewMarkdown(tamperedMeta, body),
+            path.join(dir, 'mode-b-meta.json'),
+            JSON.stringify({
+                commentUpdates: [
+                    { id: 'c-a', status: 'resolved' },
+                    { id: 'c-b', status: 'resolved' },
+                    { id: 'c-fake', status: 'resolved' },
+                ],
+            }),
             'utf8',
         );
 
@@ -827,8 +810,40 @@ await writeFile(path.join(process.cwd(), 'src', 'math.js'), '// DIRTY_LEFT_BY_MO
             JSON.stringify(job.result.errors),
         );
         assert.ok(
-            job.result.errors.some((e) => e.includes('伪造') || e.includes('comments')),
+            job.result.errors.some((e) => e.includes('c-fake') && e.includes('不存在')),
             JSON.stringify(job.result.errors),
+        );
+        assert.equal(runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim(), headBefore);
+
+        // 场景 B：直接手工篡改 review.md 也必须被拦截拒绝
+        await writeFile(path.join(dir, 'mode-b-meta.json'), JSON.stringify({}), 'utf8');
+        await writeFile(
+            path.join(dir, 'review.md'),
+            `${serializeReviewMarkdown(initialMeta, body)}\n<!-- tampered -->\n`,
+            'utf8',
+        );
+        const tamperedRes = await api.invoke({
+            method: 'POST',
+            path: '/candidate/finalize',
+            body: {
+                id: '2026-11/p1-10-e2e',
+                expectedRevision: 1,
+                expectedOwner: 'tester',
+                expectedUpdatedAt: initialMeta.updatedAt,
+                optionId: 'opt-a',
+                patchId: 1,
+            },
+        });
+        assert.equal(tamperedRes.status, 202, JSON.stringify(tamperedRes.body));
+        const tamperedJob = await waitJob(api, tamperedRes.body.jobId);
+        assert.equal(
+            tamperedJob.result.status,
+            'VALIDATION_FAILED',
+            JSON.stringify(tamperedJob.result),
+        );
+        assert.ok(
+            tamperedJob.result.errors.some((e) => e.includes('review.md')),
+            JSON.stringify(tamperedJob.result.errors),
         );
         assert.equal(runCommand('git', ['rev-parse', 'HEAD'], root).stdout.trim(), headBefore);
     });

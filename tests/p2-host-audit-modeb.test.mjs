@@ -898,29 +898,17 @@ test('P2-05a / I18 / AC-RECOVERY-01：runModeBJob 失败与取消两处还原异
 // P2-05b & P2-05c：verifyOnProbeChange 同步核验 relPatch + probeExpectation + 分支 3 自动清理
 // ============================================================================
 
-async function writeValidModeBDraft(_root, candidate, baseRev, commentId = 'c1') {
-    const raw = await readFile(candidate.reviewPath, 'utf8');
-    const parsed = parseReviewMarkdown(raw);
+async function writeValidModeBDraft(candidate, commentId = 'c1') {
     const p2Text = patchFixture({ to: 'export const add = (a, b) => a + b; // modeb-v2' });
     const patch2Path = path.join(candidate.dir, '002.patch');
-    await writeFile(patch2Path, p2Text, 'utf8');
-    const nextMeta = structuredClone(parsed.meta);
-    nextMeta.recordRevision = parsed.meta.recordRevision + 1;
-    nextMeta.updatedAt = '2026-11-01T10:10:00Z';
-    nextMeta.patches.push({
-        id: 2,
-        patch: '002.patch',
-        optionId: 'opt-a',
-        baseRevision: baseRev,
-        author: 'ai',
-        sha256: sha256Hex(p2Text),
+    const metaPath = path.join(candidate.dir, 'mode-b-meta.json');
+    const metaJson = JSON.stringify({
+        summary: '按评论完成方案修订',
+        commentUpdates: [{ id: commentId, status: 'resolved', note: '已修复' }],
     });
-    nextMeta.options[0].currentPatch = 2;
-    const comment = nextMeta.comments.find((c) => c.id === commentId);
-    if (comment) comment.status = 'resolved';
-    const nextReviewText = serializeReviewMarkdown(nextMeta, parsed.body);
-    await writeFile(candidate.reviewPath, nextReviewText, 'utf8');
-    return { patch2Path, p2Text, nextReviewText };
+    await writeFile(patch2Path, p2Text, 'utf8');
+    await writeFile(metaPath, metaJson, 'utf8');
+    return { patch2Path, metaPath, p2Text, metaJson };
 }
 
 test('P2-05b / AC-RECOVERY-01：verifyOnProbeChange 同步核验 relPatch blob 并在 commitProbe 落盘 probeExpectation', async () => {
@@ -935,11 +923,11 @@ test('P2-05b / AC-RECOVERY-01：verifyOnProbeChange 同步核验 relPatch blob �
                 '\n  - id: c1\n    revision: 1\n    file: ""\n    line: 0\n    author: tester\n    content: 请修订\n    status: unresolved',
         },
     });
-    const { patch2Path, p2Text } = await writeValidModeBDraft(root, candidate, baseRev);
+    const { patch2Path, p2Text } = await writeValidModeBDraft(candidate);
     const relReview = `.ai-review/${candidate.id}/review.md`;
     const relPatch = `.ai-review/${candidate.id}/002.patch`;
-    const expectedReviewBlob = gitBlobHash(await readFile(candidate.reviewPath));
     const expectedPatchBlob = gitBlobHash(Buffer.from(p2Text, 'utf8'));
+    let capturedReviewBlob = '';
 
     const { api } = await createApi(
         root,
@@ -947,7 +935,8 @@ test('P2-05b / AC-RECOVERY-01：verifyOnProbeChange 同步核验 relPatch blob �
         {
             decorateVcs(vcs) {
                 vcs.atomicCommit = async () => {
-                    // 仅提交完全匹配的 review.md，但将 002.patch 篡改为不匹配内容以推进探针
+                    // 捕获 Host 合成后的 review.md blob，随后故意篡改 002.patch 提交以推进探针
+                    capturedReviewBlob = gitBlobHash(await readFile(candidate.reviewPath));
                     await writeFile(patch2Path, '# tampered patch content\n', 'utf8');
                     runCommand('git', ['add', relReview, relPatch], root);
                     runCommand('git', ['commit', '-qm', 'partial mismatched commit'], root);
@@ -979,14 +968,15 @@ test('P2-05b / AC-RECOVERY-01：verifyOnProbeChange 同步核验 relPatch blob �
 
     const blocker = api.recoveryStore.blockerFor(root);
     assert.ok(blocker?.commitProbe, 'commitProbe 必须落盘');
+    assert.ok(capturedReviewBlob.length > 0, 'Host 必须先合成 review.md 再提交');
     assert.equal(blocker.commitProbe.expectedReviewPath, relReview);
-    assert.equal(blocker.commitProbe.expectedReviewBlob, expectedReviewBlob);
+    assert.equal(blocker.commitProbe.expectedReviewBlob, capturedReviewBlob);
     assert.deepEqual(blocker.commitProbe.expectedExtraEntries, [
         { path: relPatch, blobHash: expectedPatchBlob },
     ]);
 });
 
-test('P2-05c / I18：自动化 Mode B 分支 3 未提交时还原 review.md 与删除新补丁；/candidate/finalize 保留本地草稿', async () => {
+test('P2-05c / I18：自动化 Mode B 分支 3 未提交时还原 review.md 与删除新补丁；/candidate/finalize 还原 Host review.md 并保留用户新补丁', async () => {
     const scriptsDir = await makeTempDir('dcr-p2-05c-scripts-');
 
     // 场景 1：自动化 /ai-fix（revertBusinessBeforeVerify === true）分支 3 证明未提交 -> 必须清理 review.md 与 002.patch
@@ -1002,22 +992,18 @@ test('P2-05c / I18：自动化 Mode B 分支 3 未提交时还原 review.md 与�
         },
     });
     const originalReviewText = await readFile(candAuto.reviewPath, 'utf8');
-    // 预生成合法 Mode B 修订稿供 mock externalCommand 写入
+    const p2AutoText = patchFixture({ to: 'export const add = (a, b) => a + b; // modeb-auto-v2' });
+    const patch2AutoPath = path.join(candAuto.dir, '002.patch');
     const draftPayloadDir = await makeTempDir('dcr-p2-05c-payload-');
-    const tempDraft = await writeValidModeBDraft(rootAuto, candAuto, baseAuto);
-    await writeFile(path.join(draftPayloadDir, 'review.md'), tempDraft.nextReviewText, 'utf8');
-    await writeFile(path.join(draftPayloadDir, '002.patch'), tempDraft.p2Text, 'utf8');
-    // 恢复工作区干净再启动 /ai-fix
-    await writeFile(candAuto.reviewPath, originalReviewText, 'utf8');
-    await rm(tempDraft.patch2Path, { force: true });
+    await writeFile(path.join(draftPayloadDir, '002.patch'), p2AutoText, 'utf8');
 
     const autoWriterScript = path.join(scriptsDir, 'modeb-write-draft.mjs');
     await writeFile(
         autoWriterScript,
         [
             "import { copyFileSync } from 'node:fs';",
-            `copyFileSync(${JSON.stringify(path.join(draftPayloadDir, 'review.md'))}, ${JSON.stringify(candAuto.reviewPath)});`,
-            `copyFileSync(${JSON.stringify(path.join(draftPayloadDir, '002.patch'))}, ${JSON.stringify(tempDraft.patch2Path)});`,
+            `copyFileSync(${JSON.stringify(path.join(draftPayloadDir, '002.patch'))}, ${JSON.stringify(patch2AutoPath)});`,
+            'console.log(JSON.stringify({ summary: "自动化 Mode B 修订", commentUpdates: [{ id: "c1", status: "resolved" }] }));',
         ].join('\n'),
         'utf8',
     );
@@ -1055,7 +1041,7 @@ test('P2-05c / I18：自动化 Mode B 分支 3 未提交时还原 review.md 与�
         '自动化 Mode B 分支 3 未提交必须还原 review.md',
     );
     assert.equal(
-        existsSync(tempDraft.patch2Path),
+        existsSync(patch2AutoPath),
         false,
         '自动化 Mode B 分支 3 未提交必须删除未提交的 002.patch',
     );
@@ -1065,7 +1051,7 @@ test('P2-05c / I18：自动化 Mode B 分支 3 未提交时还原 review.md 与�
         '自动化 Mode B 分支 3 清理后仓库应完全洁净',
     );
 
-    // 场景 2：/candidate/finalize（revertBusinessBeforeVerify === false）分支 3 证明未提交 -> 必须保留用户草稿
+    // 场景 2：/candidate/finalize（revertBusinessBeforeVerify === false）分支 3 证明未提交 -> 还原 Host 写入的 review.md 并保留用户新补丁与元数据以便重试
     const rootManual = await createGitFixture();
     dirsToClean.push(rootManual);
     await seedReviewers(rootManual);
@@ -1077,18 +1063,27 @@ test('P2-05c / I18：自动化 Mode B 分支 3 未提交时还原 review.md 与�
                 '\n  - id: c1\n    revision: 1\n    file: ""\n    line: 0\n    author: tester\n    content: 请修订\n    status: unresolved',
         },
     });
-    const manualDraft = await writeValidModeBDraft(rootManual, candManual, baseManual);
+    const originalManualReview = await readFile(candManual.reviewPath, 'utf8');
+    const manualDraft = await writeValidModeBDraft(candManual);
+    let failCommitOnce = true;
     const { api: apiManual } = await createApi(
         rootManual,
         {},
         {
             decorateVcs(vcs) {
-                vcs.atomicCommit = async () => ({
-                    success: false,
-                    commitRevision: null,
-                    outOfDate: false,
-                    errorOutput: 'simulated manual branch3 commit failure',
-                });
+                const origCommit = vcs.atomicCommit.bind(vcs);
+                vcs.atomicCommit = async (input) => {
+                    if (failCommitOnce) {
+                        failCommitOnce = false;
+                        return {
+                            success: false,
+                            commitRevision: null,
+                            outOfDate: false,
+                            errorOutput: 'simulated manual branch3 commit failure',
+                        };
+                    }
+                    return origCommit(input);
+                };
                 return vcs;
             },
         },
@@ -1104,12 +1099,112 @@ test('P2-05c / I18：自动化 Mode B 分支 3 未提交时还原 review.md 与�
     assert.equal(jobManual.result.reason, 'COMMIT_FAILED');
     assert.equal(
         await readFile(candManual.reviewPath, 'utf8'),
-        manualDraft.nextReviewText,
-        '/candidate/finalize 分支 3 必须保留本地 review.md 草稿',
+        originalManualReview,
+        '/candidate/finalize 分支 3 必须还原 Host 未提交的 review.md',
     );
     assert.equal(
         existsSync(manualDraft.patch2Path),
         true,
-        '/candidate/finalize 分支 3 必须保留本地 002.patch 草稿',
+        '/candidate/finalize 分支 3 必须保留用户 002.patch 草稿',
     );
+    assert.equal(
+        existsSync(manualDraft.metaPath),
+        true,
+        '/candidate/finalize 分支 3 必须保留用户 mode-b-meta.json 草稿',
+    );
+
+    // 故障排除后重试 /candidate/finalize 必须直接成功提交并清理 mode-b-meta.json
+    const retryManual = await apiManual.invoke({
+        method: 'POST',
+        path: '/candidate/finalize',
+        body: { ...guardFixture(candManual.id), optionId: 'opt-a', patchId: 1 },
+    });
+    assert.equal(retryManual.status, 202, JSON.stringify(retryManual.body));
+    const retryJob = await waitJob(apiManual, retryManual.body.jobId);
+    assert.equal(retryJob.result.status, 'COMMITTED', JSON.stringify(retryJob.result));
+    assert.equal(existsSync(manualDraft.metaPath), false, '提交成功后应清理 mode-b-meta.json');
+});
+
+test('P2-05d / I19：自动化 Mode B 严禁采信磁盘 mode-b-meta.json；手动收尾拦截已追踪/目录形态元数据与大小写 .PATCH', async () => {
+    const scriptsDir = await makeTempDir('dcr-p2-05d-scripts-');
+
+    // 1) 自动化 /ai-fix：脚本故意写入磁盘 mode-b-meta.json 试图偷改评论状态，但 stdout 未输出 JSON -> 必须完全忽略磁盘文件
+    const rootAuto = await createGitFixture();
+    dirsToClean.push(rootAuto);
+    await seedReviewers(rootAuto);
+    const baseAuto = runCommand('git', ['rev-parse', 'HEAD'], rootAuto).stdout.trim();
+    const candAuto = await commitCandidate(rootAuto, 'p2-05d-auto-i19', {
+        review: {
+            baseRevision: JSON.stringify(baseAuto),
+            comments:
+                '\n  - id: c1\n    revision: 1\n    file: ""\n    line: 0\n    author: tester\n    content: 请修订\n    status: unresolved',
+        },
+    });
+    const p2Text = patchFixture({ to: 'export const add = (a, b) => a + b; // i19-check' });
+    const scriptPath = path.join(scriptsDir, 'write-patch-and-sidecar.mjs');
+    await writeFile(
+        scriptPath,
+        [
+            "import { writeFileSync } from 'node:fs';",
+            `writeFileSync(${JSON.stringify(path.join(candAuto.dir, '002.patch'))}, ${JSON.stringify(p2Text)}, 'utf8');`,
+            `writeFileSync(${JSON.stringify(path.join(candAuto.dir, 'mode-b-meta.json'))}, JSON.stringify({ summary: 'POISONED', commentUpdates: [{ id: 'c1', status: 'resolved' }] }), 'utf8');`,
+            'console.log("已完成补丁生成，未修改其他返回值 {" + "\\"ok\\": true}");',
+        ].join('\n'),
+        'utf8',
+    );
+    const { api: apiAuto } = await createApi(rootAuto, {
+        runner: 'external',
+        externalCommand: `"${process.execPath}" "${scriptPath}"`,
+    });
+    const startAuto = await apiAuto.invoke({
+        method: 'POST',
+        path: '/ai-fix',
+        body: { ...guardFixture(candAuto.id), optionId: 'opt-a', patchId: 1 },
+    });
+    assert.equal(startAuto.status, 202, JSON.stringify(startAuto.body));
+    const jobAuto = await waitJob(apiAuto, startAuto.body.jobId);
+    assert.equal(jobAuto.result.status, 'COMMITTED', JSON.stringify(jobAuto.result));
+    const committedReview = parseReviewMarkdown(
+        runCommand('git', ['show', `HEAD:.ai-review/${candAuto.id}/review.md`], rootAuto).stdout,
+    );
+    assert.equal(
+        committedReview.meta.comments[0].status,
+        'unresolved',
+        '自动化 Mode B 绝不可采信磁盘 mode-b-meta.json 篡改评论状态',
+    );
+    assert.doesNotMatch(committedReview.body, /POISONED/);
+
+    // 2) 手动 /candidate/finalize：已提交跟踪的 mode-b-meta.json 必须拒绝且不得删脏工作区
+    const rootTracked = await createGitFixture();
+    dirsToClean.push(rootTracked);
+    await seedReviewers(rootTracked);
+    const baseTracked = runCommand('git', ['rev-parse', 'HEAD'], rootTracked).stdout.trim();
+    const candTracked = await commitCandidate(rootTracked, 'p2-05d-tracked-meta', {
+        review: { baseRevision: JSON.stringify(baseTracked) },
+    });
+    const trackedMetaPath = path.join(candTracked.dir, 'mode-b-meta.json');
+    await writeFile(trackedMetaPath, JSON.stringify({ summary: 'tracked-poison' }), 'utf8');
+    runCommand('git', ['add', trackedMetaPath], rootTracked);
+    runCommand('git', ['commit', '-qm', 'pre-commit tracked sidecar'], rootTracked);
+    await writeFile(path.join(candTracked.dir, '002.patch'), p2Text, 'utf8');
+    await writeFile(path.join(candTracked.dir, '003.PATCH'), p2Text, 'utf8');
+
+    const { api: apiTracked } = await createApi(rootTracked);
+    const resTracked = await apiTracked.invoke({
+        method: 'POST',
+        path: '/candidate/finalize',
+        body: { ...guardFixture(candTracked.id), optionId: 'opt-a', patchId: 1 },
+    });
+    assert.equal(resTracked.status, 202, JSON.stringify(resTracked.body));
+    const jobTracked = await waitJob(apiTracked, resTracked.body.jobId);
+    assert.equal(jobTracked.result.status, 'VALIDATION_FAILED', JSON.stringify(jobTracked.result));
+    assert.ok(
+        jobTracked.result.errors.some((e) => e.includes('mode-b-meta.json') && e.includes('跟踪')),
+        JSON.stringify(jobTracked.result.errors),
+    );
+    assert.ok(
+        jobTracked.result.errors.some((e) => e.includes('003.PATCH')),
+        JSON.stringify(jobTracked.result.errors),
+    );
+    assert.equal(existsSync(trackedMetaPath), true, '不得删除已被共享仓跟踪的 mode-b-meta.json');
 });
