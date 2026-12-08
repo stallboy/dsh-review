@@ -926,7 +926,8 @@ Host 必须按**任务意图与批准上下文**绑定 Runner，严禁混用提�
 - `external`：执行 `externalCommand`，提示词经 stdin 投递，所需凭据仅经 Host credentials 服务解析。
 
 **提案修订执行方式（Mode B，绝不具获批修复授权）**：
-- **进程型 Runner**（`ai-fix`、`rebase`）：在 `ai_fix` Job 内完整运行并由 Host 校验收尾，默认超时 30 分钟；外部手工产出修订补丁时可经 `candidate-finalize` 校验并仅提交 `.ai-review/`。原纯本地交互式 `/fix-session` 与 `/fix-prompt` 入口已废止。
+- **账本与 `sha256` 统一由 Host 接管**：Mode B（`ai-fix`、`rebase` 及外部 `candidate-finalize`）中，Agent 或外部执行人**只负责在问题目录下产出下一个连续补丁文件 `NNN.patch`**（并可归档取证至 `evidence/`），**严禁手工改写 `review.md` 或任何既有历史补丁**；自动化 Runner（`dsh` / `external`）可通过最终助手回复中的结构化 JSON 对象（严格按 `I19` 仅从助手事件流提取）申报可选的修订摘要（支持多行 Markdown）、受限评论状态更新（仅允许总体与所选方案既有评论）及 `human_decisions`，外部手工流程可按需附带可选临时文件 `.ai-review/<id>/mode-b-meta.json`（提交成功后由 Host 清理）。Host 统一核验工作区、校验 `review.md` 与全部历史补丁未被篡改、校验恰好新增单个连续补丁并完成格式/路径/只读预检、计算原字节 `sha256`、执行多行正文安全清洗与固定 31 键 YAML 序列化，最后原子提交 `[review.md, NNN.patch]`（三分支恢复：自动化模式分支 3 证明未提交时还原 `review.md` 并删除新补丁；外部 `candidate-finalize` 分支 3 仅还原 Host 写入的 `review.md` 并完整保留用户产出的新补丁与可选元数据文件以便修复后重试）。
+- **进程型 Runner**（`ai-fix`、`rebase`）：在 `ai_fix` Job 内完整运行并由 Host 校验收尾，默认超时 30 分钟；外部手工产出修订补丁时经 `candidate-finalize` 由 Host 校验、合成 `review.md` 并仅提交 `.ai-review/`。原纯本地交互式 `/fix-session` 与 `/fix-prompt` 入口已废止。
 
 ### 5.5 批准编排（11 步原子事务）
 
@@ -997,7 +998,7 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 - **跨轮方案身份前置校验**：派发方案任务时，Host 必须显式注入既有 `finding_id`、已有 `option_id` 列表、各自 `current_patch` 及共享 guard；产物登记前即核验 `option_id` 归属、编号与 2 方案名额上限，畸形产物立即拒绝并允许修正重交，绝不把无效产物留到发布失败或占死名额。
 - **子阶段及内部子批交接与整轮收尾核验**：每个独立子阶段及自动拆批的单个子批（历史复核 / 初审 / 复核 / 方案）结束后、进入下一子批或下一阶段前，Host 即确认该子进程/子任务退出并还原全部非 `.ai-review/` 业务改动与清空 `.ai-review/.tmp/`，防止前序临时取证日志污染后续独立复核 Agent。整轮收尾前：确认总调度及全部子进程/子任务树退出 → 核验起始基线未漂移 → 核验 Agent 已写入 `evidence/`（问题级 `YYYY-MM/<slug>/evidence/` 或本轮级 `audits/<audit_id>/evidence/`）的归档证据合法，并再次确认非 `.ai-review/` 零残留且 `.ai-review/.tmp/` 已清空（Host 不代猜搬运 `.ai-review/.tmp/` 内的未归档文件）→ 对所有新/更新问题的 `review.md` 与新补丁执行完整性、哈希与只读预检 → 对既有共享问题做 CAS 比对（比较并交换，确认写入前原文未被并发改动）并严格递增 `updated_at` → 原子提交本轮 `audit.md`、归档证据及合法问题更新。
 - 已有问题更新保留原路径与当前共享 `owner`；部分产物校验失败时合法产物可提交但 `audit` Job 必须返回 `VALIDATION_FAILED` 附逐项错误，不得伪报全部成功。审查总预算上限 3 小时。
-- **交互式外部提案收尾（`POST /candidate/finalize`）**：仅用于已有问题的 Mode B 外部/会话提案修订，必须携带原共享 guard、以及**修订前的原 `optionId` 与原 `patchId`**（用于并发与目标核对）；核验恰好追加一个新补丁、仅推进所选方案、保留历史且业务工作区干净后，仅提交 `review.md` 与该新补丁；失败保留本地产物供排查，绝不作为获批辅助收尾入口。
+- **交互式外部提案收尾（`POST /candidate/finalize`）**：仅用于已有问题的 Mode B 外部/手工提案修订，必须携带原共享 guard、以及**修订前的原 `optionId` 与原 `patchId`**（用于并发与目标核对）；外部执行人仅写出下一个连续补丁 `NNN.patch`（及可选 `.ai-review/<id>/mode-b-meta.json`），不得手改 `review.md` 或历史补丁。Host 核验业务工作区干净、`review.md` 与全部历史补丁未篡改、恰好新增单个连续补丁并通过只读预检后，由 Host 统一计算 `sha256`、合成并序列化 `review.md` 后仅提交 `[review.md, NNN.patch]`（提交成功后清理临时 `mode-b-meta.json`）；若提交证明未落盘则仅还原 Host 写入的 `review.md` 并保留用户产出的新补丁供排查重试，绝不作为获批辅助收尾入口。
 
 **后置自动修复阶段（阶段二）的租约状态机、通道衔接与崩溃/取消恢复契约**：
 - **持久化租约阶段字段**：`AuditLeaseRecord` 持久化 `autoFix: boolean`（缺省 `false`）、`phase: 'auditing' | 'auto_fixing' | 'finalizing_report'`（缺省 `'auditing'`）、`stage1CommitRevision?: string` 与每完成一条即增量落盘的 `autoFixResults?: AutoFixSummary[]`（且在 `AuditLeaseSummary` 中向中央透出 `autoFix` 与 `phase`）。
@@ -1094,7 +1095,7 @@ Job 正常返回任一 `ApprovalOutcome` 时外层 `job.status` 为 `succeeded`�
 | `audit-finalize` | `{auditId}` | Host 核验执行停止、校验归档证据、还原非 `.ai-review/` 改动、原子提交并释放租约；当租约已进入 `phase == 'auto_fixing' \| 'finalizing_report'` 时跳过重跑阶段一与剩余候选，直接回写最终 `audit.md`、推送远端并释放租约；当租约仍为 `phase == 'auditing'` 时仅完成阶段一安全交付并跳过阶段二。 |
 | `audit-release` | `{auditId, confirmStopped: true}` | 仅已取消/超时/重启降级为 `releasable` 且 `phase == 'auditing'`（阶段一尚未提交）的租约可用，核验停止与业务工作区干净后释放；已进入阶段二（存在未推本地提交）的租约禁止静默释放（须走 `audit-finalize` 收口）。 |
 | `recovery-clear` | `{confirmWorkspaceChecked?: true}` | 在 repo 锁内解除持久化 `RECOVERY_REQUIRED` 写阻塞（显式传 `confirmWorkspaceChecked: false` 返回 422 `bad_request`；不受项目 `RECOVERY_REQUIRED` 与 `auditLease` 阻塞），**必须同时核验业务工作区干净、`.ai-review/` 无未提交改动且无未完成 VCS 合并/变基态**，任一不满足返回 409 `conflict`；若存在处于 `phase == 'auto_fixing' \| 'finalizing_report'` 的 `releasable` 租约，解除 `recoveryStore` 阻塞后保留该租约供后续 `audit-finalize` 完成报告回写与远端交付。 |
-| `candidate-finalize` | `{id, optionId, patchId}`（`patchId` 为修订前的原补丁编号） | 校验并仅提交外部 Mode B 修订产生的新补丁与 `review.md`。 |
+| `candidate-finalize` | `{id, optionId, patchId}`（`patchId` 为修订前的原补丁编号） | 核验外部 Mode B 产出的新补丁 `NNN.patch`（及可选 `mode-b-meta.json`），由 Host 统一计算 `sha256`、合成 `review.md` 并仅提交 `.ai-review/`。 |
 | `comments` | `{id, content, revision?, optionId?, patchId?, file?, line?, side?, anchor?}` | 仅允许 `status == open`，**对所有已认证用户开放**并真实写入 `author: actor`；`revision` 缺省为提交前当前 `record_revision`（越界返回 422）；行内须明确方案与补丁；仅提交评论，触发 Mode B 提案修订须单独由当前 Owner 发起 `ai-fix`。 |
 | `comments-batch` | `{id, optionId?, patchId?, comments: [...]}` | 对所有已认证用户开放（`status == open`，记录真实 `author`）；可混装总体与行内评论，全有或全无、一次共享提交；顶层 `optionId`/`patchId` 可作缺省行内方案默认值；仅推进一次 `record_revision`。 |
 | `comment-status` | `{id, commentId, status}` | 仅当前共享 Owner 可执行；更新单条评论状态并推进 `record_revision`。 |
@@ -1159,7 +1160,7 @@ Host 必须在每次启动及阶段派发时，将本章适用规则**按单一�
 1. **最小侵入**：只改解决当前问题必需的代码，不顺手格式化或无关重构。
 2. **具体证据**：缺陷必须给出具体触发路径与后果；删除/精简必须提供全仓引用搜索证据。
 3. **本质修复**：消除根因，优先减法，不引入多余抽象层或无用开关。
-4. **机器字段零误差**：严格遵守 §3 的字段类型、键序、空值、`sha256`、路径与时间戳规则。
+4. **机器字段零误差**：所有 YAML Frontmatter（固定 31 键序）、`sha256`、`record_revision` 与不可变 `patches[]` 账本统一由 Host 程序性生成与校验；Agent 仅按接口输出受控结构化 JSON 与原始补丁文件，严禁手工改写 `review.md` 或既有历史补丁。
 5. **验证诚实**：只记录实际执行的命令与结果，严格区分取证实验、只读预检与获批后实际门禁。
 6. **按阶段收尾**：审查与 Mode A/B 遵循「软引导 + Host 强还原」策略（优先在 `.ai-review/` 与 `.ai-review/.tmp/` 工作，任何临时项目改动须在退出前归档并还原）；Mode C 获批辅助把实际业务变化交回 Host 核验，不在成功路径无条件还原。
 7. **尊重既有决策**：有依据的工程妥协不当作缺陷；修法不确定用 `confirm` 文字方案，问题本身证据不足只写覆盖限制。
@@ -1179,7 +1180,7 @@ Host 必须在每次启动及阶段派发时，将本章适用规则**按单一�
 ### 7.3 Fixer：三模式严格分离
 
 - **Mode A（初始提案）**：仅为复核确认的问题分析根因、生成 1–2 个互斥完整补丁或文字方案，声明 `gate_checks`，绝不应用补丁检验修复效果。
-- **Mode B（人审前意见修订 / Rebase）**：绑定原 guard、`option_id`、`patch_id`，只处理总体与所选方案未解决评论；在目标基线直接生成所选方案的新完整补丁，追加账本编号并保留另一方案、原 `pause` 及全部历史；不应用旧补丁、不跑修复门禁，保持 `status: open` 待人审。
+- **Mode B（人审前意见修订 / Rebase）**：绑定原 guard、`option_id`、`patch_id`，只处理总体与所选方案未解决评论；在目标基线直接生成所选方案的新完整补丁 `NNN.patch`，并通过最终助手回复的结构化 JSON（自动化模式）或可选 `mode-b-meta.json`（手工模式）返回修订摘要、受限评论状态更新与可选 `human_decisions`，**严禁手工修改 `review.md` 或任何历史补丁**；由 Host 统一校验防篡改与只读预检、计算 `sha256`、安全清洗多行摘要并序列化更新 `review.md`（追加账本编号、更新所选方案 `current_patch`、保留另一方案、原 `pause` 及全部历史）；不应用旧补丁、不跑修复门禁，保持 `status: open` 待人审。
 - **Mode C（人审后合并冲突解决）**：仅在 Host 基于 `Base` 发起合并产生真实冲突且原批准有效时运行，在绑定项目根目录拥有完整本地读写/搜索/诊断能力以解决工作区中的标准冲突标记，**严禁修改 `.ai-review/`，严禁自行执行 VCS `commit / merge / push / 切分支`**。完成后必须输出合法结构化 JSON `{verdict, summary}`：
   - `verdict: "equivalent"`（仅解决合并冲突或上下文适配，未改变获批行为、范围与验收条件）→ 交 Host 按 §5.5 工作区范围硬护栏核验后继续门禁；
   - `verdict: "material_change"`（必须改变业务逻辑、影响范围或验收条件）→ 交 Host 先导出新补丁、再中止合并还原业务改动并回人审。
