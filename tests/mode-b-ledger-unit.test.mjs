@@ -171,6 +171,39 @@ describe('mode-b-ledger-unit', () => {
         assert.equal(trailingBraces.ok, true);
         assert.equal(trailingBraces.value.summary, '修复空参');
 
+        // 首尾均为花括号但中间含自然语言多对象时，通过线性平衡括号扫描精准提取尾部 Mode B JSON
+        const multiObject = parseModeBAssistantOutput(
+            '{"ok": true} 已修复，修订说明：{"summary": "修复默认值"}',
+        );
+        assert.equal(multiObject.found, true);
+        assert.equal(multiObject.ok, true);
+        assert.equal(multiObject.value.summary, '修复默认值');
+
+        // 支持 ~~~json 与 4 反引号围栏
+        const tildeFence = parseModeBAssistantOutput('~~~json\n{"summary":"波浪线围栏"}\n~~~');
+        assert.equal(tildeFence.found, true);
+        assert.equal(tildeFence.ok, true);
+        assert.equal(tildeFence.value.summary, '波浪线围栏');
+
+        const quadBacktick = parseModeBAssistantOutput(
+            '````json\n{"summary":"四反引号围栏"}\n````',
+        );
+        assert.equal(quadBacktick.found, true);
+        assert.equal(quadBacktick.ok, true);
+        assert.equal(quadBacktick.value.summary, '四反引号围栏');
+
+        // humanDecisions 拒绝含换行的 id，并压平 question/note 换行防正文标题注入
+        const badDecisionId = validateModeBMetadataObject({
+            humanDecisions: [{ id: 'hd\n# 审核记录', question: 'q' }],
+        });
+        assert.equal(badDecisionId.ok, false);
+        const flattenedDecision = validateModeBMetadataObject({
+            humanDecisions: [{ id: 'hd-2', question: '第一行\n# 审核记录', note: '注1\r\n注2' }],
+        });
+        assert.equal(flattenedDecision.ok, true);
+        assert.equal(flattenedDecision.value.humanDecisions?.[0]?.question, '第一行 # 审核记录');
+        assert.equal(flattenedDecision.value.humanDecisions?.[0]?.note, '注1 注2');
+
         const rawJson = parseModeBAssistantOutput('{"summary":"Rebase 到最新基线"}');
         assert.equal(rawJson.found, true);
         assert.equal(rawJson.ok, true);

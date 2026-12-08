@@ -11,6 +11,7 @@ import { AuditStageSession } from '../audit/stage-session.js';
 import { finalizeIssueAudit } from '../domain/issue-finalize.js';
 import { ApiError } from '../domain/types.js';
 import { sameRepoRoot } from '../store/recovery-store.js';
+import { compatibleAuditBase } from '../store/stage-artifacts.js';
 import {
     applyAuditLeaseOutcome,
     auditStateFilePath,
@@ -221,7 +222,12 @@ export async function handleAuditFinalize(
                     onDebugLog: ctx.debug,
                 });
                 const restored = await recoverySession.restoreFromDisk();
-                if (restored) {
+                if (
+                    restored &&
+                    !recoverySession.getStopUnknownReason() &&
+                    !recoverySession.getDirtyWorkspaceReason() &&
+                    (await compatibleAuditBase(runtime.vcs, lease.baseRevision, lease.svnUrl))
+                ) {
                     const recoveryPub = await recoverySession.buildRecoveryPublication();
                     if (recoveryPub) {
                         await runtime.vcs.revertBusinessWorkspace().catch(() => undefined);

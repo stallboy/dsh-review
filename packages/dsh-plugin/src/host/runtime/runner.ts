@@ -59,7 +59,7 @@ export async function loadProposalSystemPrompt(): Promise<string> {
     const fallback = [
         '你是问题修复提案 Agent（Mode B：人审前意见修订 / Rebase），运行于项目真实工作目录的完整 Harness Loop。',
         '仅在指定问题目录下写出下一个连续完整统一 diff 补丁文件（NNN.patch），严禁手工修改 review.md 或任何既有历史补丁（YAML 账本、record_revision、target_files 与 sha256 全部由 Host 统一计算并写入）。',
-        '遵循「软引导 + Host 强还原」策略：优先在 .ai-review/ 与 .ai-review/.tmp/ 工作，结束前归档取证到 evidence/ 并还原所有非 .ai-review/ 改动、清空 .ai-review/.tmp/。',
+        '遵循「软引导 + Host 强还原」策略：临时分析放 .ai-review/.tmp/ 并在结束前清空，还原所有非 .ai-review/ 改动；不向问题目录写入 evidence/ 等额外未提交文件。',
         '严禁应用待审补丁验证修复效果、严禁运行修复后门禁或宣称门禁通过、严禁执行 git/svn commit、push 或切换分支。',
     ].join('\n');
     try {
@@ -135,15 +135,17 @@ export function buildModeBPrompt(input: BuildModeBPromptInput): string {
             ? `当前任务为 **Mode B · 基于最新业务基线 Rebase 提案**。请在目标基线 \`${targetBase}\` 上重新生成方案 \`${option.id}\` 的完整补丁 \`${nextPatchFile}\`，保留原有方案目标并保持历史补丁与 \`review.md\` 完整不动。`
             : `当前任务为 **Mode B · 审核意见提案修订**。请逐条回应下列未解决评论，在目标基线 \`${targetBase}\` 上为方案 \`${option.id}\` 生成新的完整补丁 \`${nextPatchFile}\`，保持历史补丁与 \`review.md\` 完整不动。`;
 
+    const relNextPatch = `.ai-review/${candidate.id}/${nextPatchFile}`;
+    const relMetaJson = `.ai-review/${candidate.id}/mode-b-meta.json`;
     const deliveryLines =
         mode === 'manual'
             ? [
-                  `- 仅将完整统一 diff 写入 \`${candidate.dirPath}/${nextPatchFile}\`（严禁手工改写 \`review.md\` 或既有补丁）。`,
-                  `- 如需附带修订说明、更新上述未解决评论状态或更新 \`humanDecisions\`，请将结构化 JSON 写入可选文件 \`${candidate.dirPath}/mode-b-meta.json\`。`,
+                  `- 仅将完整统一 diff 写入 \`${relNextPatch}\`（严禁手工改写 \`review.md\` 或既有补丁，亦不要写入 \`evidence/\` 等额外文件）。`,
+                  `- 如需附带修订说明、更新上述未解决评论状态或更新 \`humanDecisions\`，请将结构化 JSON 写入可选文件 \`${relMetaJson}\`。`,
                   '- 完成后请确保非 `.ai-review/` 业务工作区干净，再触发 `/candidate/finalize` 由 Host 自动计算 `sha256`、合成 `review.md` 并提交。',
               ]
             : [
-                  `- 仅将完整统一 diff 写入 \`${candidate.dirPath}/${nextPatchFile}\`（严禁手工改写 \`review.md\` 或既有补丁）。`,
+                  `- 仅将完整统一 diff 写入 \`${relNextPatch}\`（严禁手工改写 \`review.md\` 或既有补丁，亦不要写入 \`mode-b-meta.json\` 或 \`evidence/\` 等额外文件）。`,
                   '- 在最终回复末尾输出一个合法的 `json` 代码块（`summary`、`commentUpdates`、`humanDecisions` 均按需填写），由 Host 自动计算 `sha256`、合成 `review.md` 并原子提交。',
               ];
 

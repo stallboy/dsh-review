@@ -257,10 +257,6 @@ export async function runStageWithAutoRouting(params: {
         artifactDir,
         timeoutOverrideMs,
     } = params;
-    const effectiveTimeoutMs = Math.min(
-        remainingMs,
-        timeoutOverrideMs ?? STAGE_MAX_TIMEOUT_MS[stage],
-    );
 
     if (route.circuitShortCircuit || route.candidates.length === 0) {
         const diag = route.circuitShortCircuit?.diagnostic ?? '无可用阶段执行器';
@@ -299,9 +295,17 @@ export async function runStageWithAutoRouting(params: {
             if (!candidate) continue;
             const hasMore = idx + 1 < route.candidates.length;
             const startedAt = Date.now();
+            const liveRemainingMs = Math.max(
+                10_000,
+                Math.min(remainingMs, Date.parse(state.options.deadlineAt) - startedAt),
+            );
+            const attemptTimeoutMs = Math.min(
+                liveRemainingMs,
+                timeoutOverrideMs ?? STAGE_MAX_TIMEOUT_MS[stage],
+            );
             state.emitLog(
-                `开始执行 ${taskId}（mode=${state.auditMode}, runner=${candidate}${firstDegradedFrom ? `, degradedFrom=${firstDegradedFrom}` : ''}, timeout=${String(Math.round(effectiveTimeoutMs / 60_000))}m）`,
-                { stage, taskId, auditMode: state.auditMode, runner: candidate, timeoutMs: effectiveTimeoutMs },
+                `开始执行 ${taskId}（mode=${state.auditMode}, runner=${candidate}${firstDegradedFrom ? `, degradedFrom=${firstDegradedFrom}` : ''}, timeout=${String(Math.round(attemptTimeoutMs / 60_000))}m）`,
+                { stage, taskId, auditMode: state.auditMode, runner: candidate, timeoutMs: attemptTimeoutMs },
             );
 
             let cleanupAttempted = false;
@@ -323,7 +327,7 @@ export async function runStageWithAutoRouting(params: {
                     ...(artifactDir ? { artifactDir } : {}),
                     prompt,
                     schema,
-                    timeoutMs: effectiveTimeoutMs,
+                    timeoutMs: attemptTimeoutMs,
                     signal,
                     ...(state.options.dshCommand ? { dshCommand: state.options.dshCommand } : {}),
                     fallbackPolicy: perCallPolicy,
@@ -341,26 +345,27 @@ export async function runStageWithAutoRouting(params: {
                         }
                     },
                 });
-                // I18 / P1-2：存在后续回退候选时，必须先核验审查基线未漂移再清理工作区，绝不误还原漂移现场。
+                // I18：无论成功或失败，在清理工作区前均先核验审查基线未漂移，绝不误还原漂移现场。
                 if (
+                    !(await compatibleAuditBase(
+                        state.options.vcs,
+                        state.options.baseRevision,
+                        state.options.svnUrl,
+                    ))
+                ) {
+                    skipCatchCleanup = true;
+                    throw new Error('子阶段执行后审查基线已漂移，中止自动清理与后续流转');
+                }
+                const willFallback =
                     !outcome.ok &&
                     hasMore &&
                     outcome.reason !== 'aborted' &&
-                    outcome.reason !== 'timeout'
-                ) {
-                    if (
-                        !(await compatibleAuditBase(
-                            state.options.vcs,
-                            state.options.baseRevision,
-                            state.options.svnUrl,
-                        ))
-                    ) {
-                        skipCatchCleanup = true;
-                        throw new Error('外部执行器失败后审查基线已漂移，中止回退至下一执行器');
-                    }
+                    outcome.reason !== 'timeout';
+                // 若即将进入同轮回退分支，交由 prepareForNextCandidate 单次完成清理与 artifactDir 重置，避免重复触发 git 清理。
+                if (!willFallback) {
+                    cleanupAttempted = true;
+                    await cleanupAfterSubStage(state);
                 }
-                cleanupAttempted = true;
-                await cleanupAfterSubStage(state);
             } catch (error) {
                 if (error instanceof AuditStopUnknown) {
                     stopUnknown = true;

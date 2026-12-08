@@ -58,6 +58,7 @@ describe('独立包离线安装验证', { concurrency: testConcurrency(2) }, () 
         assert.ok(existsSync(require.resolve('dsh-code-review/icon')));
         assert.ok(existsSync(path.join(packageRoot, manifest.dsh.bundle.patch)));
         assert.ok(existsSync(path.join(packageRoot, 'assets/audit/orchestrator.md')));
+        assert.ok(existsSync(path.join(packageRoot, 'assets/audit/history-review/SKILL.md')));
         assert.ok(existsSync(path.join(packageRoot, 'assets/audit/scan/SKILL.md')));
         assert.ok(existsSync(path.join(packageRoot, 'assets/audit/verify/SKILL.md')));
         assert.ok(existsSync(path.join(packageRoot, 'assets/audit/patch/SKILL.md')));

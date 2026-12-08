@@ -1,5 +1,5 @@
 /**
- * 审查历史只读投影与工具化分页查询（SPEC §4.6 / §9.11 / AC-MEMORY-01）：
+ * 审查历史只读投影与工具化分页查询（AC-MEMORY-01 / AC-ISSUE-EXTERNAL）：
  * - 直接从当前共享快照的 review.md 派生，会话内复用缓存的共享问题列表；
  * - 范围匹配统一采用 scopeOverlaps（some），避免局部目录审查遗漏跨目录历史决策；
  * - 列表视图采用紧凑脱敏投影（单查 findingId 返回完整正文与尝试证据），并附带与 memory.ts:entryFromCandidate 同源的 lastRejection；
@@ -407,7 +407,7 @@ export async function loadAuditHistory(
     };
 }
 
-/** AC-MEMORY-01 / SPEC §4.6：基于已缓存共享候选集合执行带分页、紧凑脱敏与同源 lastRejection 的历史查询。 */
+/** AC-MEMORY-01：基于已缓存共享候选集合执行带分页、紧凑脱敏与同源 lastRejection 的历史查询。 */
 export function queryAuditHistoryEnvelope(
     allCandidates: readonly ReviewCandidate[],
     scope: string,

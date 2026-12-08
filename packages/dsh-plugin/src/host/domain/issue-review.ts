@@ -152,7 +152,7 @@ export function retiredOptionIds(meta: ReviewFrontmatter): Set<string> {
     return computeRetiredOptionIds(meta);
 }
 
-/** SPEC §4.1：判断问题当前是否处于人工 defer 暂停态（直接读取顶层 pause，绝不随系统时钟静默解除）。 */
+/** AC-STATE-01：判断问题当前是否处于人工 defer 暂停态（直接读取顶层 pause，绝不随系统时钟静默解除）。 */
 export function isPaused(meta: Pick<ReviewFrontmatter, 'status' | 'pause'>): boolean {
     return meta.status === 'open' && meta.pause !== null;
 }
@@ -279,7 +279,7 @@ export function parseDecisionRequest(body: Record<string, unknown>): IssueDecisi
 }
 
 /**
- * AC-STATE-01 / I8 / I16 / I20：严格按 SPEC §4.1–§4.2 状态转移矩阵应用人工处置。
+ * AC-STATE-01 / I8 / I16 / I20：严格按状态转移矩阵应用人工处置。
  */
 export function applyIssueDecision(
     meta: ReviewFrontmatter,
@@ -463,14 +463,42 @@ export function applyIssueDecision(
 }
 
 function extractPlainSummaryLine(markdown: string): string {
-    for (const rawLine of markdown.replace(/\r\n/g, '\n').split('\n')) {
+    let activeFence: { char: '`' | '~'; length: number } | null = null;
+    for (const rawLine of markdown.replace(/\r\n?/g, '\n').split('\n')) {
+        const fenceMatch = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(rawLine);
+        if (fenceMatch) {
+            const seq = fenceMatch[1] ?? '';
+            const rest = fenceMatch[2] ?? '';
+            const ch: '`' | '~' = seq[0] === '~' ? '~' : '`';
+            if (activeFence === null) {
+                if (ch === '~' || !rest.includes('`')) {
+                    activeFence = { char: ch, length: seq.length };
+                    continue;
+                }
+            } else if (
+                ch === activeFence.char &&
+                seq.length >= activeFence.length &&
+                rest.trim().length === 0
+            ) {
+                activeFence = null;
+                continue;
+            }
+        }
+        if (activeFence !== null) continue;
         const trimmed = rawLine.trim();
-        if (!trimmed || /^(`{3,}|~{3,})/.test(trimmed)) continue;
-        const stripped = trimmed
-            .replace(/^#{1,6}\s+/, '')
-            .replace(/^[-*+]\s+/, '')
-            .replace(/^\d+\.\s+/, '')
-            .replace(/^>\s+/, '')
+        if (!trimmed || /^[-*_]{3,}$/.test(trimmed)) continue;
+        let stripped = trimmed;
+        for (let i = 0; i < 3; i += 1) {
+            const next = stripped
+                .replace(/^>\s+/, '')
+                .replace(/^#{1,6}\s+/, '')
+                .replace(/^[-*+]\s+/, '')
+                .replace(/^\d+\.\s+/, '')
+                .trim();
+            if (next === stripped) break;
+            stripped = next;
+        }
+        stripped = stripped
             .replace(/\*\*([^*]+)\*\*/g, '$1')
             .replace(/`([^`]+)`/g, '$1')
             .trim();

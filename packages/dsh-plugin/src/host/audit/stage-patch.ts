@@ -100,11 +100,24 @@ async function preparePatchSpec(
     const requestedFindingId =
         typeof rawTask['findingId'] === 'string' && rawTask['findingId'].trim()
             ? rawTask['findingId'].trim()
-            : undefined;
+            : state.verifiedExternal.has(subjectId)
+              ? subjectId
+              : undefined;
     if (requestedFindingId && !FINDING_ID_PATTERN.test(requestedFindingId)) {
         throw new Error(`${fieldPrefix}.findingId 格式非法：${requestedFindingId}`);
     }
     const existing = requestedFindingId ? history.byFindingId.get(requestedFindingId) : undefined;
+    if (existing?.meta.status === 'closed') {
+        const fullClosedErrors = await state.options.store.validateFullCandidate(
+            existing,
+            state.options.source,
+        );
+        if (fullClosedErrors.length > 0) {
+            throw new Error(
+                `${fieldPrefix} 关联的已关闭问题 ${existing.id} 记录损坏，无法重开：${fullClosedErrors.join('；')}`,
+            );
+        }
+    }
     const retiredSet = existing
         ? computeRetiredOptionIds(existing.meta, {
               reopeningClosed: existing.meta.status === 'closed',
@@ -499,6 +512,11 @@ export async function runPatchStage(params: {
             break;
         }
         const leftMs = Math.max(0, Date.parse(state.options.deadlineAt) - Date.now());
+        if (leftMs <= 10_000) {
+            stopReason = 'deadline';
+            for (const s of restSpecs) skippedIds.push(s.subjectId);
+            break;
+        }
         if (leftMs < PATCH_CUTOFF_MS && state.scanCount > 0) {
             stopReason = 'patch_cutoff';
             for (const s of restSpecs) skippedIds.push(s.subjectId);

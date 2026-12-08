@@ -261,7 +261,12 @@ export async function scanSharedSnapshot(
             options.skipClosedPatchValidation === true &&
             !candidate.parseError &&
             candidate.meta.status === 'closed';
-        if (!candidate.parseError && !shouldSkipFull) {
+        if (!candidate.parseError && shouldSkipFull) {
+            // 跳过 closed 补丁字节读取时仍执行零 I/O 的必填正文结构校验，避免损坏记录漏报。
+            if (!candidate.humanJudgmentDeclared) {
+                candidate.parseError = '需人工判断项未填写';
+            }
+        } else if (!candidate.parseError) {
             const fullErrors = await validateFullCandidateWithCache(
                 candidate,
                 activeSource,

@@ -225,8 +225,26 @@ export async function runScanStage(params: {
         const priorityHint = REVIEW_PRIORITIES.includes(rawHint as ReviewPriority)
             ? (rawHint as ReviewPriority)
             : undefined;
+        // 多次局部补扫或与阶段 0 findingId 同名时确定性消歧，防止静默覆写既有线索或混淆病历本状态。
+        let uniqueLeadId = leadId;
+        if (
+            state.leads.has(uniqueLeadId) ||
+            state.verified.has(uniqueLeadId) ||
+            state.verifiedExternal.has(uniqueLeadId)
+        ) {
+            let suffix = 2;
+            const base = leadId.slice(0, 56);
+            while (
+                state.leads.has(`${base}-${String(suffix)}`) ||
+                state.verified.has(`${base}-${String(suffix)}`) ||
+                state.verifiedExternal.has(`${base}-${String(suffix)}`)
+            ) {
+                suffix += 1;
+            }
+            uniqueLeadId = `${base}-${String(suffix)}`;
+        }
         const lead: LeadRecord = {
-            leadId,
+            leadId: uniqueLeadId,
             entry: oneLine(String(r['entry'] ?? '')),
             path: file,
             line,
@@ -236,7 +254,7 @@ export async function runScanStage(params: {
             ...(priorityHint ? { priorityHint } : {}),
             scanExecutor: usedExecutor,
         };
-        state.leads.set(leadId, lead);
+        state.leads.set(uniqueLeadId, lead);
         registered.push(lead);
     }
 
@@ -590,15 +608,19 @@ export async function runVerifyStage(params: {
             });
         }
 
+        let verifiedLeadsCount = 0;
         let confirmedCount = 0;
         let refutedCount = 0;
         let insufficientCount = 0;
-        for (const v of state.verified.values()) {
+        for (const leadId of state.leads.keys()) {
+            const v = state.verified.get(leadId);
+            if (!v) continue;
+            verifiedLeadsCount += 1;
             if (v.verdict === 'confirmed') confirmedCount += 1;
             else if (v.verdict === 'refuted') refutedCount += 1;
             else insufficientCount += 1;
         }
-        const verifySummary = `已复核 ${String(state.verified.size)}/${String(state.leads.size)} 条（确认 ${String(confirmedCount)} / 驳回 ${String(refutedCount)} / 证据不足 ${String(insufficientCount)}）`;
+        const verifySummary = `已复核 ${String(verifiedLeadsCount)}/${String(state.leads.size)} 条（确认 ${String(confirmedCount)} / 驳回 ${String(refutedCount)} / 证据不足 ${String(insufficientCount)}）`;
         state.emitLog(`${taskId} 复核汇总：${verifySummary}`, {
             taskId,
             confirmedCount,

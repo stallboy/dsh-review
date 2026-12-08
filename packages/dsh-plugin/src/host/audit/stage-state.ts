@@ -99,6 +99,7 @@ export interface PersistedAuditStageState {
     historyQueryCount: number;
     historyReviewCompleted?: boolean;
     historyReviewTruncated?: boolean;
+    historyReviewElapsedMs?: number;
     stageFailures: number;
     taskSeq: number;
     leads: LeadRecord[];
@@ -505,6 +506,7 @@ export class AuditStageState {
     historyQueryCount = 0;
     historyReviewCompleted = false;
     historyReviewTruncated = false;
+    historyReviewElapsedMs = 0;
     stageFailures = 0;
     taskSeq = 0;
     published = false;
@@ -521,10 +523,10 @@ export class AuditStageState {
     }
 
     get historyReviewBudgetMs(): number {
-        return (
-            this.options.historyReviewBudgetMs ??
-            Math.round(AUDIT_TIMEOUT_MS * HISTORY_REVIEW_BUDGET_RATIO)
-        );
+        if (this.options.historyReviewBudgetMs !== undefined) {
+            return Math.max(1, this.options.historyReviewBudgetMs);
+        }
+        return Math.max(60_000, Math.round(AUDIT_TIMEOUT_MS * HISTORY_REVIEW_BUDGET_RATIO));
     }
 
     get headlessSliceSoftLimitMs(): number {
@@ -651,6 +653,7 @@ export class AuditStageState {
             historyQueryCount: this.historyQueryCount,
             historyReviewCompleted: this.historyReviewCompleted,
             historyReviewTruncated: this.historyReviewTruncated,
+            historyReviewElapsedMs: this.historyReviewElapsedMs,
             stageFailures: this.stageFailures,
             taskSeq: this.taskSeq,
             leads: [...this.leads.values()],
@@ -689,6 +692,12 @@ export class AuditStageState {
         this.historyQueryCount = saved.historyQueryCount;
         this.historyReviewCompleted = Boolean(saved.historyReviewCompleted);
         this.historyReviewTruncated = Boolean(saved.historyReviewTruncated);
+        this.historyReviewElapsedMs =
+            typeof saved.historyReviewElapsedMs === 'number' &&
+            Number.isFinite(saved.historyReviewElapsedMs) &&
+            saved.historyReviewElapsedMs >= 0
+                ? saved.historyReviewElapsedMs
+                : 0;
         this.stageFailures = saved.stageFailures;
         this.taskSeq = saved.taskSeq;
         this.published = Boolean(saved.published);

@@ -82,14 +82,23 @@ export async function buildRecoveryPublicationPayload(
         const lead = state.leads.get(record.subjectId);
         const proposals = state.proposalsBySubject.get(record.subjectId) ?? [];
         const hasProposals = proposals.length > 0;
-        const findingId = proposals[0]?.findingId;
-        const auditType = proposals[0]?.proposal.auditType ?? 'bugfix';
-        const title = oneLine(
-            lead?.impact || lead?.entry || record.reason || `已核验问题 ${record.subjectId}`,
-        ).slice(0, 120);
+        // 阶段 0 确认的外部完成项在未产出新补丁时交由 reviewedFindings[] 无损保留既有字段与正文（仅翻转 awaiting -> in_progress）。
+        if (state.verifiedExternal.has(record.subjectId) && !hasProposals) {
+            continue;
+        }
+        const findingId =
+            proposals[0]?.findingId ??
+            (state.verifiedExternal.has(record.subjectId) ? record.subjectId : undefined);
         const existingIssue = history.allCandidates.find(
             (item) => !item.parseError && item.meta.findingId === (findingId ?? record.subjectId),
         );
+        const auditType =
+            proposals[0]?.proposal.auditType ?? existingIssue?.meta.auditType ?? 'bugfix';
+        const title = existingIssue
+            ? existingIssue.meta.title
+            : oneLine(
+                  lead?.impact || lead?.entry || record.reason || `已核验问题 ${record.subjectId}`,
+              ).slice(0, 120);
         if (!existingIssue && reviewers?.valid) {
             const dup = checkDuplicateRejectionForFinding({
                 findingId: findingId ?? record.subjectId,
@@ -110,13 +119,16 @@ export async function buildRecoveryPublicationPayload(
             ...(findingId ? { findingId } : {}),
             auditType,
             title,
-            priority: lead?.priorityHint ?? 'P2',
+            priority: existingIssue?.meta.priority ?? lead?.priorityHint ?? 'P2',
             kind: hasProposals ? 'repair' : 'confirm',
-            summary: record.reason,
-            rootCause: record.reason,
+            summary: existingIssue?.sections.problem.trim() || record.reason,
+            rootCause: existingIssue?.sections.rootCause.trim() || record.reason,
             repairPlan: hasProposals
-                ? proposals[0]?.proposal.summary || record.reason
-                : `本轮审查因节点中断由持久化核验状态收缩交付；请根据复核证据处理：${record.reason}`,
+                ? proposals[0]?.proposal.summary ||
+                  existingIssue?.sections.solution.trim() ||
+                  record.reason
+                : existingIssue?.sections.solution.trim() ||
+                  `本轮审查因节点中断由持久化核验状态收缩交付；请根据复核证据处理：${record.reason}`,
         });
     }
 
@@ -142,8 +154,9 @@ export async function buildRecoveryPublicationPayload(
     }
 
     const unverifiedIds = [...state.leads.keys()].filter((id) => !state.verified.has(id));
+    const verifiedLeadCount = [...state.leads.keys()].filter((id) => state.verified.has(id)).length;
     const coverage = [
-        `本轮审查在节点重启后基于持久化阶段状态完成收缩发布（已完成 ${String(state.scanCount)} 次初审，独立核验 ${String(state.verified.size)}/${String(state.leads.size)} 条线索，确认 ${String(confirmed.length)} 条，外部复核 ${String(state.verifiedExternal.size)} 条）。`,
+        `本轮审查在节点重启后基于持久化阶段状态完成收缩发布（已完成 ${String(state.scanCount)} 次初审，独立核验 ${String(verifiedLeadCount)}/${String(state.leads.size)} 条线索，确认 ${String(confirmed.length)} 条，外部复核 ${String(state.verifiedExternal.size)} 条）。`,
         ...(state.historyReviewTruncated
             ? ['阶段 0 历史核验触及配额上限，未核验外部项已记为 unverified 留待下轮。']
             : []),
@@ -220,6 +233,18 @@ export async function publishAuditPayload(params: {
         }
 
         const existingIssue = history.byFindingId.get(rawFindingId);
+        // 阶段 0 轻量扫描跳过了 closed 历史补丁字节校验；在准备跨轮重开某个 closed 问题前按需补跑单条全量校验，提前拦截损坏目录。
+        if (existingIssue?.meta.status === 'closed') {
+            const fullClosedErrors = await state.options.store.validateFullCandidate(
+                existingIssue,
+                state.options.source,
+            );
+            if (fullClosedErrors.length > 0) {
+                throw new Error(
+                    `历史已关闭问题 ${existingIssue.id} 记录损坏，无法重开：${fullClosedErrors.join('；')}`,
+                );
+            }
+        }
         const registeredProposals = (state.proposalsBySubject.get(subjectId) ?? []).map(
             (r) => r.proposal,
         );

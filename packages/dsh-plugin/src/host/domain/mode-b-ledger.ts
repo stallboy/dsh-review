@@ -151,10 +151,15 @@ export function validateModeBMetadataObject(raw: unknown): ModeBMetadataValidati
                     }
                 }
                 const id = typeof entry['id'] === 'string' ? entry['id'].trim() : '';
-                const question =
+                const rawQuestion =
                     typeof entry['question'] === 'string' ? entry['question'].trim() : '';
+                const question = rawQuestion.replace(/[\r\n]+/g, ' ').trim();
                 if (!id) {
                     errors.push(`${prefix}.id 必须是非空字符串`);
+                    continue;
+                }
+                if (/[\r\n\0]/.test(id)) {
+                    errors.push(`${prefix}.id 不得包含换行符或控制字符`);
                     continue;
                 }
                 if (seen.has(id)) {
@@ -172,7 +177,7 @@ export function validateModeBMetadataObject(raw: unknown): ModeBMetadataValidati
                 }
                 const note =
                     typeof entry['note'] === 'string' && entry['note'].trim()
-                        ? entry['note'].trim()
+                        ? entry['note'].replace(/[\r\n]+/g, ' ').trim()
                         : undefined;
                 parsedDecisions.push({
                     id,
@@ -212,10 +217,91 @@ function hasRecognizedModeBKey(obj: Record<string, unknown>): boolean {
     return Object.keys(obj).some((key) => ALLOWED_TOP_LEVEL_KEYS.has(key));
 }
 
+/** 逐行提取 CommonMark 代码围栏块（支持 3+ 反引号或波浪线围栏及内嵌较短围栏）。 */
+function extractFencedCodeBlocks(text: string): Array<{ lang: string; content: string }> {
+    const blocks: Array<{ lang: string; content: string }> = [];
+    const lines = text.replace(/\r\n?/g, '\n').split('\n');
+    let active: { char: '`' | '~'; length: number; lang: string; body: string[] } | null = null;
+
+    for (const line of lines) {
+        const match = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
+        if (match) {
+            const seq = match[1] ?? '';
+            const rest = match[2] ?? '';
+            const ch: '`' | '~' = seq[0] === '~' ? '~' : '`';
+            if (active === null) {
+                if (ch === '~' || !rest.includes('`')) {
+                    active = {
+                        char: ch,
+                        length: seq.length,
+                        lang: rest.trim().split(/\s+/)[0]?.toLowerCase() ?? '',
+                        body: [],
+                    };
+                    continue;
+                }
+            } else if (
+                ch === active.char &&
+                seq.length >= active.length &&
+                rest.trim().length === 0
+            ) {
+                blocks.push({ lang: active.lang, content: active.body.join('\n').trim() });
+                active = null;
+                continue;
+            }
+        }
+        if (active !== null) {
+            active.body.push(line);
+        }
+    }
+    return blocks;
+}
+
+/** 线性 JSON 字符串感知平衡花括号扫描器：按深度提取所有顶层平衡 `{...}` 对象片段。 */
+function extractBalancedJsonObjects(text: string): string[] {
+    const results: string[] = [];
+    let depth = 0;
+    let start = -1;
+    let inString = false;
+    let escaped = false;
+
+    for (let i = 0; i < text.length; i += 1) {
+        const ch = text[i];
+        if (inString) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch === '\\') {
+                escaped = true;
+            } else if (ch === '"') {
+                inString = false;
+            }
+            continue;
+        }
+        if (ch === '"') {
+            if (depth > 0) inString = true;
+            continue;
+        }
+        if (ch === '{') {
+            if (depth === 0) start = i;
+            depth += 1;
+            continue;
+        }
+        if (ch === '}') {
+            if (depth > 0) {
+                depth -= 1;
+                if (depth === 0 && start >= 0) {
+                    results.push(text.slice(start, i + 1));
+                    start = -1;
+                }
+            }
+        }
+    }
+    return results;
+}
+
 /**
  * 从 Mode B 自动化执行器的助手回复中提取可选结构化 JSON（严格基于 `I19` 助手事件流）：
- * - 显式 ```json 代码块（行首开闭围栏，避免 summary 内嵌多行代码围栏被提前截断）严格解析并校验；
- * - 整段回复为纯 JSON 对象时严格解析并校验；
+ * - 显式 `json` 代码围栏（支持 3+ 反引号与 `~~~json` 围栏，避免 summary 内嵌多行代码围栏被提前截断）严格解析并校验；
+ * - 整段回复为单个纯 JSON 对象时严格解析并校验；若首尾虽为 `{...}` 但包含多段自然语言与多个对象，则自动回退线性平衡括号扫描；
  * - 无语言标签围栏或正文中嵌入的 `{...}` 仅在命中至少一个 Mode B 顶层键（summary/commentUpdates/humanDecisions）时视作元数据载荷，
  *   避免将普通自然语言或代码片段中的 `{"ok": true}` / `{}` 误判为非法元数据。
  */
@@ -223,13 +309,10 @@ export function parseModeBAssistantOutput(text: string): ModeBAssistantParseResu
     const trimmed = text.trim();
     if (!trimmed) return { found: false };
 
-    const jsonTaggedFences = [
-        ...trimmed.matchAll(
-            /(?:^|\r?\n)[ \t]*```json[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*(?=\r?\n|$)/gi,
-        ),
-    ];
-    if (jsonTaggedFences.length > 0) {
-        const lastPayload = (jsonTaggedFences[jsonTaggedFences.length - 1]?.[1] ?? '').trim();
+    const fencedBlocks = extractFencedCodeBlocks(trimmed);
+    const jsonTaggedBlocks = fencedBlocks.filter((block) => block.lang === 'json');
+    if (jsonTaggedBlocks.length > 0) {
+        const lastPayload = jsonTaggedBlocks[jsonTaggedBlocks.length - 1]?.content ?? '';
         let parsed: unknown;
         try {
             parsed = JSON.parse(lastPayload);
@@ -248,7 +331,12 @@ export function parseModeBAssistantOutput(text: string): ModeBAssistantParseResu
             : { found: true, ok: false, errors: validated.errors };
     }
 
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    const balancedObjects = extractBalancedJsonObjects(trimmed);
+    if (
+        trimmed.startsWith('{') &&
+        trimmed.endsWith('}') &&
+        (balancedObjects.length === 1 || balancedObjects.length === 0)
+    ) {
         try {
             const parsed = JSON.parse(trimmed) as unknown;
             const validated = validateModeBMetadataObject(parsed);
@@ -266,13 +354,9 @@ export function parseModeBAssistantOutput(text: string): ModeBAssistantParseResu
         }
     }
 
-    const genericFences = [
-        ...trimmed.matchAll(
-            /(?:^|\r?\n)[ \t]*```[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*(?=\r?\n|$)/g,
-        ),
-    ];
-    for (let i = genericFences.length - 1; i >= 0; i -= 1) {
-        const candidate = (genericFences[i]?.[1] ?? '').trim();
+    const genericBlocks = fencedBlocks.filter((block) => block.lang === '');
+    for (let i = genericBlocks.length - 1; i >= 0; i -= 1) {
+        const candidate = genericBlocks[i]?.content ?? '';
         if (!candidate.startsWith('{')) continue;
         try {
             const parsed = JSON.parse(candidate) as unknown;
@@ -286,48 +370,35 @@ export function parseModeBAssistantOutput(text: string): ModeBAssistantParseResu
         }
     }
 
-    let scanAttempts = 0;
-    const MAX_SCAN_ATTEMPTS = 256;
-    for (
-        let end = trimmed.lastIndexOf('}');
-        end >= 0 && scanAttempts < MAX_SCAN_ATTEMPTS;
-        end = end > 0 ? trimmed.lastIndexOf('}', end - 1) : -1
-    ) {
-        for (
-            let pos = trimmed.lastIndexOf('{', end);
-            pos >= 0 && scanAttempts < MAX_SCAN_ATTEMPTS;
-            pos = pos > 0 ? trimmed.lastIndexOf('{', pos - 1) : -1
-        ) {
-            scanAttempts += 1;
-            const slice = trimmed.slice(pos, end + 1);
-            try {
-                const parsed = JSON.parse(slice) as unknown;
-                if (!isPlainRecord(parsed) || !hasRecognizedModeBKey(parsed)) continue;
-                const validated = validateModeBMetadataObject(parsed);
-                return validated.ok
-                    ? { found: true, ok: true, value: validated.value }
-                    : { found: true, ok: false, errors: validated.errors };
-            } catch {
-                /* 非 JSON 花括号片段 */
-            }
+    for (let i = balancedObjects.length - 1; i >= 0; i -= 1) {
+        const slice = balancedObjects[i] ?? '';
+        try {
+            const parsed = JSON.parse(slice) as unknown;
+            if (!isPlainRecord(parsed) || !hasRecognizedModeBKey(parsed)) continue;
+            const validated = validateModeBMetadataObject(parsed);
+            return validated.ok
+                ? { found: true, ok: true, value: validated.value }
+                : { found: true, ok: false, errors: validated.errors };
+        } catch {
+            /* 非 JSON 花括号片段 */
         }
     }
 
     return { found: false };
 }
 
-/** 围栏感知地替换已存在的顶级 `# <sectionTitle>` 章节正文（若该章节不存在则原样返回）。 */
+/** 围栏感知地替换已存在的顶级章节正文（支持别名列表，若章节不存在则原样返回）。 */
 function replaceTopLevelSectionIfPresent(
     existingBody: string,
-    sectionTitle: string,
+    sectionTitles: readonly string[],
     newContent: string,
 ): string {
-    const normalizedBody = existingBody.replace(/\r\n/g, '\n');
+    const normalizedBody = existingBody.replace(/\r\n?/g, '\n');
     const lines = normalizedBody.split('\n');
     let activeFence: { char: '`' | '~'; length: number } | null = null;
     let sectionStart = -1;
     let sectionEnd = lines.length;
-    const targetPattern = new RegExp(`^#\\s+${sectionTitle}\\s*$`);
+    const targetPattern = new RegExp(`^#\\s+(?:${sectionTitles.join('|')})\\s*$`);
 
     for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i] ?? '';
@@ -353,7 +424,7 @@ function replaceTopLevelSectionIfPresent(
         if (activeFence !== null) continue;
         if (sectionStart < 0) {
             if (targetPattern.test(line)) sectionStart = i;
-        } else if (/^#[ \t]+/.test(line)) {
+        } else if (/^#\s+/.test(line)) {
             sectionEnd = i;
             break;
         }
@@ -595,7 +666,7 @@ export function synthesizeModeBReview(input: SynthesizeModeBInput): SynthesizeMo
                   );
         updatedBody = replaceTopLevelSectionIfPresent(
             updatedBody,
-            '需人工判断项',
+            ['需人工判断项', '人工判断'],
             decisionLines.join('\n'),
         );
     }

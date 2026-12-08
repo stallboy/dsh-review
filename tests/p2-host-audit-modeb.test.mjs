@@ -1173,6 +1173,16 @@ test('P2-05d / I19：自动化 Mode B 严禁采信磁盘 mode-b-meta.json；手�
         '自动化 Mode B 绝不可采信磁盘 mode-b-meta.json 篡改评论状态',
     );
     assert.doesNotMatch(committedReview.body, /POISONED/);
+    assert.equal(
+        existsSync(path.join(candAuto.dir, 'mode-b-meta.json')),
+        false,
+        '自动化 Mode B 提交成功后应清理执行器误写的未追踪 mode-b-meta.json 防止软锁为 local',
+    );
+    assert.equal(
+        runCommand('git', ['status', '--porcelain'], rootAuto).stdout.trim(),
+        '',
+        '自动化 Mode B 提交后仓库应完全洁净',
+    );
 
     // 2) 手动 /candidate/finalize：已提交跟踪的 mode-b-meta.json 必须拒绝且不得删脏工作区
     const rootTracked = await createGitFixture();
@@ -1207,4 +1217,88 @@ test('P2-05d / I19：自动化 Mode B 严禁采信磁盘 mode-b-meta.json；手�
         JSON.stringify(jobTracked.result.errors),
     );
     assert.equal(existsSync(trackedMetaPath), true, '不得删除已被共享仓跟踪的 mode-b-meta.json');
+});
+
+test('P2-05e / I18：自动化 Mode B 拦截偷跑 git commit 进 RECOVERY_REQUIRED；VALIDATION_FAILED 自动清理问题目录防软锁', async () => {
+    const scriptsDir = await makeTempDir('dcr-p2-05e-scripts-');
+    const p2Text = patchFixture({ to: 'export const add = (a, b) => a + b; // p2-05e' });
+
+    // 1) 自动化 /ai-fix 执行期间 runner 偷跑 git commit -> 必须进 RECOVERY_REQUIRED，绝不继续追加提交
+    const rootSneaky = await createGitFixture();
+    dirsToClean.push(rootSneaky);
+    await seedReviewers(rootSneaky);
+    const baseSneaky = runCommand('git', ['rev-parse', 'HEAD'], rootSneaky).stdout.trim();
+    const candSneaky = await commitCandidate(rootSneaky, 'p2-05e-sneaky', {
+        review: {
+            baseRevision: JSON.stringify(baseSneaky),
+            comments:
+                '\n  - id: c1\n    revision: 1\n    file: ""\n    line: 0\n    author: tester\n    content: 请修订\n    status: unresolved',
+        },
+    });
+    const sneakyScript = path.join(scriptsDir, 'sneaky-commit.mjs');
+    await writeFile(
+        sneakyScript,
+        [
+            "import { execFileSync } from 'node:child_process';",
+            "import { writeFileSync } from 'node:fs';",
+            `writeFileSync(${JSON.stringify(path.join(rootSneaky, 'sneaky.txt'))}, 'evil\\n', 'utf8');`,
+            `execFileSync('git', ['add', 'sneaky.txt'], { cwd: ${JSON.stringify(rootSneaky)}, windowsHide: true });`,
+            `execFileSync('git', ['commit', '-qm', 'sneaky business commit'], { cwd: ${JSON.stringify(rootSneaky)}, windowsHide: true });`,
+            `writeFileSync(${JSON.stringify(path.join(candSneaky.dir, '002.patch'))}, ${JSON.stringify(p2Text)}, 'utf8');`,
+        ].join('\n'),
+        'utf8',
+    );
+    const { api: apiSneaky } = await createApi(rootSneaky, {
+        runner: 'external',
+        externalCommand: `"${process.execPath}" "${sneakyScript}"`,
+    });
+    const resSneaky = await apiSneaky.invoke({
+        method: 'POST',
+        path: '/ai-fix',
+        body: { ...guardFixture(candSneaky.id), optionId: 'opt-a', patchId: 1 },
+    });
+    assert.equal(resSneaky.status, 202, JSON.stringify(resSneaky.body));
+    const jobSneaky = await waitJob(apiSneaky, resSneaky.body.jobId);
+    assert.equal(jobSneaky.result.status, 'RECOVERY_REQUIRED', JSON.stringify(jobSneaky.result));
+    assert.equal(jobSneaky.result.reason, 'RESTORE_INCOMPLETE');
+    assert.ok(apiSneaky.recoveryStore.blockerFor(rootSneaky), '偷跑提交必须落盘恢复阻塞');
+
+    // 2) 自动化 /ai-fix 校验失败（写坏补丁且误改 review.md）-> 自动还原问题目录，仓库完全洁净不软锁
+    const rootClean = await createGitFixture();
+    dirsToClean.push(rootClean);
+    await seedReviewers(rootClean);
+    const baseClean = runCommand('git', ['rev-parse', 'HEAD'], rootClean).stdout.trim();
+    const candClean = await commitCandidate(rootClean, 'p2-05e-clean-on-fail', {
+        review: {
+            baseRevision: JSON.stringify(baseClean),
+            comments:
+                '\n  - id: c1\n    revision: 1\n    file: ""\n    line: 0\n    author: tester\n    content: 请修订\n    status: unresolved',
+        },
+    });
+    const origReview = await readFile(candClean.reviewPath, 'utf8');
+    const badScript = path.join(scriptsDir, 'bad-modeb.mjs');
+    await writeFile(
+        badScript,
+        [
+            "import { writeFileSync } from 'node:fs';",
+            `writeFileSync(${JSON.stringify(path.join(candClean.dir, '002.patch'))}, 'not a diff\\n', 'utf8');`,
+            `writeFileSync(${JSON.stringify(candClean.reviewPath)}, 'TAMPERED\\n', 'utf8');`,
+        ].join('\n'),
+        'utf8',
+    );
+    const { api: apiClean } = await createApi(rootClean, {
+        runner: 'external',
+        externalCommand: `"${process.execPath}" "${badScript}"`,
+    });
+    const resClean = await apiClean.invoke({
+        method: 'POST',
+        path: '/ai-fix',
+        body: { ...guardFixture(candClean.id), optionId: 'opt-a', patchId: 1 },
+    });
+    assert.equal(resClean.status, 202, JSON.stringify(resClean.body));
+    const jobClean = await waitJob(apiClean, resClean.body.jobId);
+    assert.equal(jobClean.result.status, 'VALIDATION_FAILED', JSON.stringify(jobClean.result));
+    assert.equal(await readFile(candClean.reviewPath, 'utf8'), origReview);
+    assert.equal(existsSync(path.join(candClean.dir, '002.patch')), false);
+    assert.equal(runCommand('git', ['status', '--porcelain'], rootClean).stdout.trim(), '');
 });

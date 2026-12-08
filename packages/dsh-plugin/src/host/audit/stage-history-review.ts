@@ -121,7 +121,8 @@ export async function runHistoryReviewStage(params: {
     }
 
     const stageStartedAt = Date.now();
-    const quotaMs = Math.min(remainingMs, Math.max(60_000, state.historyReviewBudgetMs));
+    const initialElapsedMs = state.historyReviewElapsedMs;
+    const quotaMs = Math.min(remainingMs + initialElapsedMs, state.historyReviewBudgetMs);
     const batchSize = state.auditMode === 'economy' ? VERIFY_BATCH_LIMIT.economy : 1;
     const batches: IssueFindingView[][] = [];
     for (let i = 0; i < pendingAwaiting.length; i += batchSize) {
@@ -144,8 +145,10 @@ export async function runHistoryReviewStage(params: {
             for (const item of remainingItems) skippedIds.push(item.findingId);
             break;
         }
-        const elapsedMs = Date.now() - stageStartedAt;
-        const leftQuotaMs = quotaMs - elapsedMs;
+        const callElapsedMs = Date.now() - stageStartedAt;
+        const totalHistoryElapsedMs = initialElapsedMs + callElapsedMs;
+        state.historyReviewElapsedMs = totalHistoryElapsedMs;
+        const leftQuotaMs = quotaMs - totalHistoryElapsedMs;
         const leftTotalMs = Math.max(0, Date.parse(state.options.deadlineAt) - Date.now());
         if (leftTotalMs <= 10_000) {
             stopReason = 'deadline';
@@ -164,7 +167,7 @@ export async function runHistoryReviewStage(params: {
             state.historyReviewTruncated = true;
             break;
         }
-        if (bIdx > 0 && leftQuotaMs <= 15_000) {
+        if ((bIdx > 0 || initialElapsedMs > 0) && leftQuotaMs <= 15_000) {
             stopReason = 'history_quota';
             for (const item of remainingItems) {
                 quotaTruncatedIds.push(item.findingId);
@@ -184,7 +187,7 @@ export async function runHistoryReviewStage(params: {
         if (
             state.options.isHeadlessChannel &&
             bIdx > 0 &&
-            elapsedMs >= state.headlessSliceSoftLimitMs
+            callElapsedMs >= state.headlessSliceSoftLimitMs
         ) {
             stopReason = 'slice_budget';
             for (const item of remainingItems) skippedIds.push(item.findingId);
@@ -263,23 +266,48 @@ export async function runHistoryReviewStage(params: {
             throw error;
         }
 
+        state.historyReviewElapsedMs = initialElapsedMs + (Date.now() - stageStartedAt);
+
         if (!outcome.ok) {
             state.stageFailures += 1;
-            for (const item of batch) {
-                state.attemptedExternalVerifications.add(item.findingId);
-                skippedIds.push(item.findingId);
-            }
+            const diagReason =
+                outcome.diagnostic ?? `阶段 0 历史核验执行失败（${outcome.reason ?? 'unknown'}）`;
             if (outcome.reason === 'aborted') {
                 stopReason = 'aborted';
+                for (const item of batch) {
+                    state.attemptedExternalVerifications.add(item.findingId);
+                    skippedIds.push(item.findingId);
+                }
                 for (const rest of batches.slice(bIdx + 1).flat()) skippedIds.push(rest.findingId);
                 await state.persist();
                 break;
             }
             if (outcome.reason === 'unavailable' || outcome.reason === 'auth') {
                 stopReason = 'all_runners_unavailable';
-                for (const rest of batches.slice(bIdx + 1).flat()) skippedIds.push(rest.findingId);
+                for (const item of remainingItems) {
+                    skippedIds.push(item.findingId);
+                    state.attemptedExternalVerifications.add(item.findingId);
+                    state.verifiedExternal.set(item.findingId, {
+                        findingId: item.findingId,
+                        verdict: 'unverified',
+                        reason: diagReason,
+                        evidence: [],
+                        executor: 'dsh-subagent',
+                    });
+                }
                 await state.persist();
                 break;
+            }
+            for (const item of batch) {
+                state.attemptedExternalVerifications.add(item.findingId);
+                skippedIds.push(item.findingId);
+                state.verifiedExternal.set(item.findingId, {
+                    findingId: item.findingId,
+                    verdict: 'unverified',
+                    reason: diagReason,
+                    evidence: [],
+                    executor: 'dsh-subagent',
+                });
             }
             await state.persist();
             continue;

@@ -108,7 +108,7 @@ export function sanitizeMarkdownSection(
     raw: string,
     maxChars = DEFAULT_MARKDOWN_SECTION_MAX_CHARS,
 ): string {
-    const normalized = raw.replace(/\r\n/g, '\n').trim();
+    const normalized = raw.replace(/\r\n?/g, '\n').trim();
     if (!normalized) return '';
     const bounded =
         normalized.length > maxChars
@@ -140,8 +140,8 @@ export function sanitizeMarkdownSection(
                 continue;
             }
         }
-        if (activeFence === null && /^#[ \t]+/.test(line)) {
-            outLines.push(`## ${line.replace(/^#[ \t]+/, '')}`);
+        if (activeFence === null && /^#\s+/.test(line)) {
+            outLines.push(`## ${line.replace(/^#\s+/, '')}`);
         } else {
             outLines.push(line);
         }

@@ -101,10 +101,6 @@ export class AuditStageSession {
         return new Map(this.state.failedRunners);
     }
 
-    get allowsExplicitRunner(): boolean {
-        return this.options.allowExplicitRunner === true;
-    }
-
     private async getHistory(): Promise<AuditHistorySnapshot> {
         if (!this.historyCache) {
             const reviewers = await this.getReviewers().catch(() => null);
@@ -228,6 +224,11 @@ export class AuditStageSession {
             throw new Error(this.state.dirtyWorkspaceReason);
         }
         if (this.state.published) throw new Error('本轮审查已发布，不能继续派发阶段任务');
+        if (explicitRunner && !this.options.allowExplicitRunner) {
+            throw new Error(
+                '业务审查阶段禁止手动指定 runner，由 Host 按配置与独立性策略自动路由',
+            );
+        }
         if (this.state.activeWork) {
             throw new Error(
                 `本轮审查正在执行 ${this.state.activeWork}，同一审查会话必须严格串行执行阶段与发布`,

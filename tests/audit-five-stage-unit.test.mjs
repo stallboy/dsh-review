@@ -653,4 +653,175 @@ describe('五阶段审查工具与防呆护栏单元测试', () => {
         const auditMd = await readFile(path.join(dir, pub.reportPath), 'utf8');
         assert.match(auditMd, /独立性降级披露/);
     });
+
+    test('整体审查回归：全角/NBSP 标题降级、补扫 leadId 消歧、阶段 0 unavailable 写 unverified 与重启收缩发布不覆写外部项', async (t) => {
+        // 1) sanitizeMarkdownSection 对齐 parseBodySections 的 /^#\s+/（含全角空格与 NBSP 及裸 \r）
+        const sanitized = sanitizeMarkdownSection('#\u3000审核记录\r#\u00a0需人工判断项\n正文');
+        assert.doesNotMatch(sanitized, /^#\s+/m);
+        assert.match(sanitized, /^## 审核记录$/m);
+        assert.match(sanitized, /^## 需人工判断项$/m);
+
+        // 2) 多次 auditScan 返回同名 L001 自动消歧 + 阶段 0 unavailable 写 unverified + 重启收缩不覆写阶段 0 外部项
+        const dir = await mkdtemp(path.join(os.tmpdir(), 'dcr-holistic-stage1-'));
+        t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }));
+        await mkdir(path.join(dir, '.ai-review', '2026-11', 'ext-p0-item'), { recursive: true });
+        await mkdir(path.join(dir, '.ai-review', '2026-11', 'closed-no-judge'), { recursive: true });
+        await writeFile(
+            path.join(dir, '.ai-review', 'reviewers.yml'),
+            'default_owner: tester\nrules: []\n',
+            'utf8',
+        );
+        const base = 'c'.repeat(40);
+        const files = { 'src/a.js': 'export const a = 1;\n' };
+        const extReviewText = reviewFixture('ext-p0-item', {
+            findingId: 'ext-p0-item',
+            module: 'auth',
+            title: 'auth: 关键权限绕过',
+            priority: 'P0',
+            baseRevision: JSON.stringify(base),
+            issueKind: 'confirm',
+            patches: '[]',
+            options: '[]',
+            commitMessage: 'null',
+            status: 'human_takeover',
+            verification: 'awaiting',
+            targetFiles: '["src/a.js"]',
+            decisions:
+                '\n  - action: external_completed\n    actor: alice\n    at: "2026-12-01T00:00:00Z"\n    reason: "已外部修复"',
+        });
+        const brokenClosedNoJudge = reviewFixture('closed-no-judge', {
+            findingId: 'closed-no-judge',
+            baseRevision: JSON.stringify(base),
+            issueKind: 'confirm',
+            patches: '[]',
+            options: '[]',
+            commitMessage: 'null',
+            status: 'closed',
+            resolution: 'external_verified',
+            targetFiles: '["src/a.js"]',
+            bodyLines: ['# 问题与影响', '缺少需人工判断项章节'],
+        });
+        await writeFile(
+            path.join(dir, '.ai-review', '2026-11', 'ext-p0-item', 'review.md'),
+            extReviewText,
+            'utf8',
+        );
+        await writeFile(
+            path.join(dir, '.ai-review', '2026-11', 'closed-no-judge', 'review.md'),
+            brokenClosedNoJudge,
+            'utf8',
+        );
+        const source = makeStubSource({
+            '.ai-review/2026-11/ext-p0-item/review.md': extReviewText,
+            '.ai-review/2026-11/closed-no-judge/review.md': brokenClosedNoJudge,
+        });
+
+        const historySnap = await loadAuditHistory(new ReviewStore(dir), source, '.');
+        assert.ok(
+            historySnap.brokenRecords.some((b) => b.id === '2026-11/closed-no-judge'),
+            'skipClosedPatchValidation 仍须暴露缺少 # 需人工判断项 的 closed 损坏记录',
+        );
+
+        const stateFile = path.join(dir, 'stage-state.json');
+        const sig = new AbortController().signal;
+        const makeSession = (executor) =>
+            new AuditStageSession({
+                auditId: '20261208-100000-holistic',
+                root: dir,
+                scope: '.',
+                baseRevision: base,
+                trigger: 'scheduled',
+                auditMode: 'deep',
+                owner: 'tester',
+                note: '',
+                deadlineAt: new Date(Date.now() + 3600_000).toISOString(),
+                vcs: makeStubVcs(files, base),
+                store: new ReviewStore(dir),
+                source,
+                stageExecutors: ['codex'],
+                stageFallbackPolicy: 'never',
+                stateFilePath: stateFile,
+                executor,
+            });
+
+        // 2a) 阶段 0 子批返回 unavailable 时自动写入 unverified，避免定时审查 publish 死锁
+        const sUnavail = makeSession(async () => ({
+            ok: false,
+            reason: 'unavailable',
+            diagnostic: 'codex 离线',
+        }));
+        const hUnavail = await sUnavail.runHistoryReview({}, sig);
+        assert.equal(hUnavail.stopReason, 'all_runners_unavailable');
+        const pubUnavail = await sUnavail.publish(
+            { findings: [], coverage: ['已处理'], requirements: [], history: ['离线降级'] },
+            sig,
+        );
+        assert.equal(pubUnavail.ok, true);
+
+        // 2b) 阶段 0 confirmed + 重复补扫 L001 消歧 + 重启收缩发布无损保留外部项标题与 P0
+        const sMain = makeSession(async (req) => {
+            if (req.stage === 'history_review') {
+                return {
+                    ok: true,
+                    executorUsed: 'codex',
+                    output: {
+                        results: [
+                            {
+                                findingId: 'ext-p0-item',
+                                verdict: 'confirmed',
+                                reason: '问题仍在',
+                                evidence: [
+                                    {
+                                        path: 'src/a.js',
+                                        line: 1,
+                                        excerpt: 'export const a = 1;',
+                                        reason: '复现确认',
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                };
+            }
+            return {
+                ok: true,
+                executorUsed: 'codex',
+                output: {
+                    leads: [
+                        {
+                            leadId: 'L001',
+                            entry: 'a',
+                            path: 'src/a.js',
+                            line: 1,
+                            precondition: 'p',
+                            expected: 'e',
+                            impact: 'i',
+                        },
+                    ],
+                    coverage: ['src/a.js'],
+                    limits: [],
+                },
+            };
+        });
+        await sMain.runHistoryReview({}, sig);
+        const scan1 = await sMain.runScan({ taskScope: ['.'] }, sig);
+        const scan2 = await sMain.runScan({ taskScope: ['.'] }, sig);
+        assert.equal(scan1.leads[0].leadId, 'L001');
+        assert.equal(scan2.leads[0].leadId, 'L001-2', '补扫同名 L001 必须自动消歧不覆写');
+
+        const recovered = makeSession(async () => ({ ok: false, reason: 'unavailable' }));
+        assert.equal(await recovered.restoreFromDisk(), true);
+        const recoveryPub = await recovered.buildRecoveryPublication();
+        assert.ok(recoveryPub);
+        assert.equal(
+            recoveryPub.findings.some((f) => f.subjectId === 'ext-p0-item'),
+            false,
+            '未出补丁的阶段 0 确认外部项不得塞入 findings[] 覆写原标题与优先级',
+        );
+        assert.ok(
+            recoveryPub.reviewedFindings.some(
+                (r) => r.findingId === 'ext-p0-item' && r.status === 'confirmed',
+            ),
+        );
+    });
 });

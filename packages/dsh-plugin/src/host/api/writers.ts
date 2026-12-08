@@ -40,6 +40,7 @@ import {
     wrapAgentPrompt,
 } from '../runtime/runner.js';
 import { auditFiles } from '../store/audit-files.js';
+import { parseReviewMarkdown, serializeReviewMarkdown } from '../store/frontmatter.js';
 import type { CandidateDetail } from '../store/index.js';
 import { revertAndVerifyBusinessWorkspace } from '../store/recovery-store.js';
 import type { SharedCandidateSource } from '../store/shared-facts.js';
@@ -160,6 +161,153 @@ async function revertOrRecoverModeB(
     };
 }
 
+interface AutomatedModeBSnapshot {
+    candidateDir: string;
+    relDir: string;
+    preBase: string;
+    preBranch: string | null;
+    preSvnUrl: string | null;
+    preEntries: Set<string>;
+    preReviewText: string | null;
+    prePatchBytes: Map<string, Buffer>;
+}
+
+/** 核验自动化 Mode B 执行期间 VCS 基线、分支、SVN URL 与 Git 活动态未被偷跑改写（I18）。 */
+async function checkAutomatedModeBVcsIntact(
+    host: ApiHost,
+    runtime: Runtime,
+    id: string,
+    snapshot: AutomatedModeBSnapshot,
+): Promise<Extract<AiFixOutcome, { status: 'RECOVERY_REQUIRED' }> | null> {
+    const postBase = await runtime.vcs.getCurrentBase().catch(() => null);
+    const postBranch =
+        runtime.vcs.type === 'git'
+            ? ((await runtime.vcs.getCurrentBranch?.().catch(() => null)) ?? null)
+            : null;
+    const postSvnUrl =
+        runtime.vcs.type === 'svn'
+            ? ((await runtime.vcs.getSvnUrl?.().catch(() => null)) ?? null)
+            : null;
+    const activeGitOp =
+        runtime.vcs.type === 'git'
+            ? Boolean(await runtime.vcs.hasActiveGitOperation?.().catch(() => true))
+            : false;
+
+    const reasons: string[] = [];
+    if (postBase !== snapshot.preBase) {
+        reasons.push(
+            `VCS 基线从 ${snapshot.preBase} 变更为 ${postBase ?? '(不可读)'}`,
+        );
+    }
+    if (runtime.vcs.type === 'git' && postBranch !== snapshot.preBranch) {
+        reasons.push(
+            `Git 分支从 ${snapshot.preBranch ?? '(detached)'} 切换为 ${postBranch ?? '(detached)'}`,
+        );
+    }
+    if (activeGitOp) {
+        reasons.push('检测到未完成的 Git merge/rebase/cherry-pick/revert 操作');
+    }
+    if (
+        runtime.vcs.type === 'svn' &&
+        snapshot.preSvnUrl !== null &&
+        postSvnUrl !== snapshot.preSvnUrl
+    ) {
+        reasons.push(`SVN URL 从 ${snapshot.preSvnUrl} 变更为 ${postSvnUrl ?? '(不可读)'}`);
+    }
+    if (reasons.length === 0) return null;
+
+    const detail = `Mode B 执行期间发生违规 VCS 状态变更：${reasons.join('；')}`;
+    await host.recoveryStore
+        .markRecoveryRequired(runtime.root, {
+            kind: 'commit',
+            reason: 'RESTORE_INCOMPLETE',
+            detail,
+            candidateId: id,
+        })
+        .catch(() => undefined);
+    return {
+        status: 'RECOVERY_REQUIRED',
+        reason: 'RESTORE_INCOMPLETE',
+        detail,
+        message: '检测到 Mode B 执行期间 VCS 基线或分支被改写，已保留现场待人工核验',
+    };
+}
+
+/** 自动化 Mode B 失败/取消/校验未通过时，将目标问题目录精确还原至运行前共享快照，防止残留文件把问题软锁为 local。 */
+async function restoreAutomatedModeBCandidateDir(
+    host: ApiHost,
+    runtime: Runtime,
+    id: string,
+    snapshot: AutomatedModeBSnapshot,
+): Promise<Extract<AiFixOutcome, { status: 'RECOVERY_REQUIRED' }> | null> {
+    const failures: string[] = [];
+    const relReview = `${snapshot.relDir}/review.md`;
+    try {
+        if (snapshot.preReviewText !== null) {
+            await auditFiles(runtime.root, {
+                op: 'write',
+                paths: [relReview],
+                text: snapshot.preReviewText,
+            });
+            const afterReview = await auditFiles(runtime.root, {
+                op: 'read',
+                paths: [relReview],
+            });
+            if (
+                !afterReview.bytes ||
+                gitBlobHash(afterReview.bytes) !== gitBlobHash(snapshot.preReviewText)
+            ) {
+                failures.push(`${relReview} 还原后校验不一致`);
+            }
+        }
+        for (const [patchName, origBytes] of snapshot.prePatchBytes.entries()) {
+            const relPatch = `${snapshot.relDir}/${patchName}`;
+            await auditFiles(runtime.root, {
+                op: 'write',
+                paths: [relPatch],
+                text: origBytes.toString('utf8'),
+            });
+            const afterPatch = await auditFiles(runtime.root, {
+                op: 'read',
+                paths: [relPatch],
+            });
+            if (!afterPatch.bytes || sha256Hex(afterPatch.bytes) !== sha256Hex(origBytes)) {
+                failures.push(`历史补丁 ${relPatch} 还原后校验不一致`);
+            }
+        }
+        const currentEntries = await readdir(snapshot.candidateDir).catch(() => []);
+        for (const name of currentEntries) {
+            if (snapshot.preEntries.has(name)) continue;
+            await rm(path.join(snapshot.candidateDir, name), { recursive: true, force: true });
+        }
+        const remainingNew = (await readdir(snapshot.candidateDir).catch(() => [])).filter(
+            (name) => !snapshot.preEntries.has(name),
+        );
+        if (remainingNew.length > 0) {
+            failures.push(`未能清理 Mode B 新增残留项：${remainingNew.join(', ')}`);
+        }
+    } catch (error) {
+        failures.push(error instanceof Error ? error.message : String(error));
+    }
+
+    if (failures.length === 0) return null;
+    const detail = `自动化 Mode B 清理问题目录 ${snapshot.relDir} 失败：${failures.join('；')}`;
+    await host.recoveryStore
+        .markRecoveryRequired(runtime.root, {
+            kind: 'commit',
+            reason: 'RESTORE_INCOMPLETE',
+            detail,
+            candidateId: id,
+        })
+        .catch(() => undefined);
+    return {
+        status: 'RECOVERY_REQUIRED',
+        reason: 'RESTORE_INCOMPLETE',
+        detail,
+        message: '自动化 Mode B 清理残留产物失败，已进入恢复态',
+    };
+}
+
 /** 校验 Mode B 产出的新补丁与可选结构化元数据，由 Host 统一合成 `review.md` 并原子提交（用于 /ai-fix、/rebase 与 /candidate/finalize）。 */
 async function verifyAndCommitModeBProposal(params: {
     host: ApiHost;
@@ -172,6 +320,7 @@ async function verifyAndCommitModeBProposal(params: {
     targetBase: string;
     intent: 'revise' | 'rebase' | 'finalize';
     assistantText?: string;
+    automatedSnapshot?: AutomatedModeBSnapshot;
     revertBusinessBeforeVerify: boolean;
     log: (line: string) => void;
 }): Promise<AiFixOutcome> {
@@ -186,9 +335,33 @@ async function verifyAndCommitModeBProposal(params: {
         targetBase,
         intent,
         assistantText,
+        automatedSnapshot,
         revertBusinessBeforeVerify,
         log,
     } = params;
+
+    if (automatedSnapshot) {
+        const vcsTampered = await checkAutomatedModeBVcsIntact(
+            host,
+            runtime,
+            id,
+            automatedSnapshot,
+        );
+        if (vcsTampered) return vcsTampered;
+    }
+
+    const finalizeNonCommittedAutomated = async (
+        outcome: AiFixOutcome,
+    ): Promise<AiFixOutcome> => {
+        if (!automatedSnapshot || outcome.status === 'RECOVERY_REQUIRED') return outcome;
+        const restoreFailure = await restoreAutomatedModeBCandidateDir(
+            host,
+            runtime,
+            id,
+            automatedSnapshot,
+        );
+        return restoreFailure ?? outcome;
+    };
 
     if (revertBusinessBeforeVerify) {
         const recoveryOutcome = await revertOrRecoverModeB(host, runtime, id, 'Mode B 收尾');
@@ -356,14 +529,16 @@ async function verifyAndCommitModeBProposal(params: {
     // I19：仅外部手工收尾（/candidate/finalize）允许读取未追踪的 mode-b-meta.json；
     // 自动化模式严禁从仓库磁盘读取该文件，防止被仓库脚本或预埋提交绕过助手事件流隔离。
     let removableMetaSidecar = false;
-    const hasSidecarEntry = dirEntries.some((entry) => entry.name === MODE_B_META_FILENAME);
+    const hasSidecarEntry = dirEntries.some(
+        (entry) => entry.name.toLowerCase() === MODE_B_META_FILENAME,
+    );
     if (!revertBusinessBeforeVerify && hasSidecarEntry) {
         const sharedDirEntries = await sharedSource
             ?.listDirEntries(sharedBefore.candidate.month, sharedBefore.candidate.slug)
             .catch(() => null);
         const sidecarTrackedInShared =
             sharedDirEntries !== null && sharedDirEntries !== undefined
-                ? sharedDirEntries.includes(MODE_B_META_FILENAME)
+                ? sharedDirEntries.some((entry) => entry.toLowerCase() === MODE_B_META_FILENAME)
                 : (await runtime.vcs.readFileAt(targetBase, relMetaSidecar).catch(() => null)) !==
                   null;
         if (sidecarTrackedInShared) {
@@ -396,14 +571,14 @@ async function verifyAndCommitModeBProposal(params: {
     }
 
     if (errors.length > 0 || !newPatchBytes) {
-        return {
+        return finalizeNonCommittedAutomated({
             status: 'VALIDATION_FAILED',
             errors:
                 errors.length > 0
                     ? errors
                     : [`Mode B 缺失有效的新补丁文件 ${nextPatchInfo.patch}`],
             message: `提案修订产物校验未通过（${String(Math.max(1, errors.length))} 项问题）`,
-        };
+        });
     }
 
     const synthesized = synthesizeModeBReview({
@@ -419,11 +594,11 @@ async function verifyAndCommitModeBProposal(params: {
         ...(metadata ? { metadata } : {}),
     });
     if (!synthesized.ok) {
-        return {
+        return finalizeNonCommittedAutomated({
             status: 'VALIDATION_FAILED',
             errors: synthesized.errors,
             message: `提案修订产物校验未通过（${String(synthesized.errors.length)} 项问题）`,
-        };
+        });
     }
 
     const { nextMeta, nextBody, newPatchEntry: createdPatch } = synthesized;
@@ -433,18 +608,34 @@ async function verifyAndCommitModeBProposal(params: {
         );
     }
 
+    // 写盘前执行 serialize -> parse 往返核验，确保新正文与全部固定章节、判断项可无损解析。
+    let reparsedCandidate: ReturnType<typeof parseReviewMarkdown>;
+    try {
+        reparsedCandidate = parseReviewMarkdown(serializeReviewMarkdown(nextMeta, nextBody));
+    } catch (error) {
+        return finalizeNonCommittedAutomated({
+            status: 'VALIDATION_FAILED',
+            errors: [
+                `合成后的 review.md 往返解析失败：${error instanceof Error ? error.message : String(error)}`,
+            ],
+            message: '提案修订产物校验未通过（1 项问题）',
+        });
+    }
     const nextCandidate = {
         ...sharedBefore.candidate,
-        meta: nextMeta,
-        body: nextBody,
+        meta: reparsedCandidate.meta,
+        body: reparsedCandidate.body,
+        sections: reparsedCandidate.sections,
+        humanJudgment: reparsedCandidate.humanJudgment,
+        humanJudgmentDeclared: reparsedCandidate.humanJudgmentDeclared,
     };
     const fullValidationErrors = await runtime.store.validateFullCandidate(nextCandidate);
     if (fullValidationErrors.length > 0) {
-        return {
+        return finalizeNonCommittedAutomated({
             status: 'VALIDATION_FAILED',
             errors: fullValidationErrors,
             message: `提案修订产物校验未通过（${String(fullValidationErrors.length)} 项问题）`,
-        };
+        });
     }
 
     const sharedReviewBackup = diskReviewRead?.bytes?.toString('utf8') ?? sharedReviewText;
@@ -473,11 +664,15 @@ async function verifyAndCommitModeBProposal(params: {
                 return `${relReview} 未能还原至提交前共享内容`;
             }
             if (revertBusinessBeforeVerify) {
-                const afterPatch = await auditFiles(runtime.root, {
-                    op: 'read',
-                    paths: [relPatch],
-                }).catch(() => null);
-                if (afterPatch?.bytes) return `未提交补丁 ${relPatch} 仍残留`;
+                try {
+                    const afterPatch = await auditFiles(runtime.root, {
+                        op: 'read',
+                        paths: [relPatch],
+                    });
+                    if (afterPatch.bytes) return `未提交补丁 ${relPatch} 仍残留`;
+                } catch (error) {
+                    return `核验 ${relPatch} 删除状态失败：${error instanceof Error ? error.message : String(error)}`;
+                }
             }
             return null;
         } catch (error) {
@@ -587,12 +782,16 @@ async function verifyAndCommitModeBProposal(params: {
                     return `提交失败后 ${relReview} 未能还原至提交前共享内容`;
                 }
                 if (revertBusinessBeforeVerify) {
-                    const afterPatch = await auditFiles(runtime.root, {
-                        op: 'read',
-                        paths: [relPatch],
-                    }).catch(() => null);
-                    if (afterPatch?.bytes) {
-                        return `提交失败后未提交补丁 ${relPatch} 仍残留`;
+                    try {
+                        const afterPatch = await auditFiles(runtime.root, {
+                            op: 'read',
+                            paths: [relPatch],
+                        });
+                        if (afterPatch.bytes) {
+                            return `提交失败后未提交补丁 ${relPatch} 仍残留`;
+                        }
+                    } catch (error) {
+                        return `提交失败后核验 ${relPatch} 失败：${error instanceof Error ? error.message : String(error)}`;
                     }
                 }
                 return null;
@@ -612,6 +811,22 @@ async function verifyAndCommitModeBProposal(params: {
     if (commitOutcome.status === 'committed') {
         if (removableMetaSidecar) {
             await rm(metaSidecarAbs, { force: true }).catch(() => undefined);
+        }
+        // 自动化 Mode B 若被执行器误写入任何未在提交列表中的新增未追踪文件（如 mode-b-meta.json），提交成功后一并清理防软锁为 local。
+        if (automatedSnapshot) {
+            const committedNames = new Set([
+                ...automatedSnapshot.preEntries,
+                createdPatch.patch,
+                'review.md',
+            ]);
+            const afterEntries = await readdir(automatedSnapshot.candidateDir).catch(() => []);
+            for (const name of afterEntries) {
+                if (committedNames.has(name)) continue;
+                await rm(path.join(automatedSnapshot.candidateDir, name), {
+                    recursive: true,
+                    force: true,
+                }).catch(() => undefined);
+            }
         }
         return {
             status: 'COMMITTED',
@@ -738,6 +953,13 @@ export async function runModeBJob(params: {
                     message: `工作区不干净：${clean.message}`,
                 };
             }
+            if (runtime.vcs.type === 'git' && (await runtime.vcs.hasActiveGitOperation?.())) {
+                return {
+                    status: 'ABORTED',
+                    reason: 'SYNC_FAILED',
+                    message: '检测到仓库存在未完成的 Git merge/rebase/cherry-pick/revert 操作，已中止 Mode B',
+                };
+            }
 
             const systemPrompt = await loadProposalSystemPrompt();
             const userPrompt = buildModeBPrompt({
@@ -760,6 +982,34 @@ export async function runModeBJob(params: {
                         '当前为手动模式，请复制提示词在外部执行完成后调用 /candidate/finalize 收尾',
                 };
             }
+
+            const preBranch =
+                runtime.vcs.type === 'git' ? ((await runtime.vcs.getCurrentBranch?.()) ?? null) : null;
+            const preSvnUrl =
+                runtime.vcs.type === 'svn' ? ((await runtime.vcs.getSvnUrl?.()) ?? null) : null;
+            const preEntries = new Set(await readdir(candidate.dirPath).catch(() => []));
+            const preReviewText =
+                (await source?.readReviewText(candidate.month, candidate.slug)) ??
+                (await runtime.vcs.readFileAt(currentBase, `.ai-review/${id}/review.md`).catch(() => null));
+            const prePatchBytes = new Map<string, Buffer>();
+            for (const oldPatch of candidate.meta.patches) {
+                const bytes = await source?.readPatchBytes(
+                    candidate.month,
+                    candidate.slug,
+                    oldPatch.patch,
+                );
+                if (bytes) prePatchBytes.set(oldPatch.patch, bytes);
+            }
+            const automatedSnapshot: AutomatedModeBSnapshot = {
+                candidateDir: candidate.dirPath,
+                relDir: `.ai-review/${id}`,
+                preBase: currentBase,
+                preBranch,
+                preSvnUrl,
+                preEntries,
+                preReviewText,
+                prePatchBytes,
+            };
 
             const runResult = await runAgent({
                 kind: settings.runner === 'dsh' ? 'dsh' : 'external',
@@ -793,6 +1043,14 @@ export async function runModeBJob(params: {
                     message: msg,
                 };
             }
+            const vcsTampered = await checkAutomatedModeBVcsIntact(
+                host,
+                runtime,
+                id,
+                automatedSnapshot,
+            );
+            if (vcsTampered) return vcsTampered;
+
             if (ctx.signal.aborted || runResult.aborted) {
                 const recoveryOutcome = await revertOrRecoverModeB(
                     host,
@@ -801,10 +1059,17 @@ export async function runModeBJob(params: {
                     'Mode B 任务取消',
                 );
                 if (recoveryOutcome) return recoveryOutcome;
+                const dirRecovery = await restoreAutomatedModeBCandidateDir(
+                    host,
+                    runtime,
+                    id,
+                    automatedSnapshot,
+                );
+                if (dirRecovery) return dirRecovery;
                 return {
                     status: 'ABORTED',
                     reason: 'CANCELLED',
-                    message: '任务已取消并已还原业务工作区',
+                    message: '任务已取消并已还原业务工作区与问题目录',
                 };
             }
             if (!runResult.ok) {
@@ -815,6 +1080,13 @@ export async function runModeBJob(params: {
                     'Mode B 执行失败',
                 );
                 if (recoveryOutcome) return recoveryOutcome;
+                const dirRecovery = await restoreAutomatedModeBCandidateDir(
+                    host,
+                    runtime,
+                    id,
+                    automatedSnapshot,
+                );
+                if (dirRecovery) return dirRecovery;
                 return {
                     status: 'ABORTED',
                     reason: intent === 'rebase' ? 'REBASE_CONFLICT' : 'RUNNER_FAILED',
@@ -834,6 +1106,7 @@ export async function runModeBJob(params: {
                 targetBase: currentBase,
                 intent,
                 assistantText: runResult.assistantText,
+                automatedSnapshot,
                 revertBusinessBeforeVerify: true,
                 log: ctx.log,
             });
