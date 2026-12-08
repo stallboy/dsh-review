@@ -290,7 +290,9 @@ test('Batch 3: verify 阶段强白名单阻断初审推理与修复建议透传'
                             {
                                 subjectId: 'lead-1',
                                 question: '核查 add 行为',
-                                navigation: [{ path: 'src/math.js', line: 1, reasoning: 'sneaky leak' }],
+                                navigation: [
+                                    { path: 'src/math.js', line: 1, reasoning: 'sneaky leak' },
+                                ],
                             },
                         ],
                     },

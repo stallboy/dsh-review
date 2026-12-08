@@ -305,7 +305,13 @@ export async function runStageWithAutoRouting(params: {
             );
             state.emitLog(
                 `开始执行 ${taskId}（mode=${state.auditMode}, runner=${candidate}${firstDegradedFrom ? `, degradedFrom=${firstDegradedFrom}` : ''}, timeout=${String(Math.round(attemptTimeoutMs / 60_000))}m）`,
-                { stage, taskId, auditMode: state.auditMode, runner: candidate, timeoutMs: attemptTimeoutMs },
+                {
+                    stage,
+                    taskId,
+                    auditMode: state.auditMode,
+                    runner: candidate,
+                    timeoutMs: attemptTimeoutMs,
+                },
             );
 
             let cleanupAttempted = false;

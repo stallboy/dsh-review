@@ -8,7 +8,6 @@ import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/setti
 import { createGitFixture, runCommand } from './helpers.mjs';
 import {
     patchFixture,
-    reviewFixture,
     sha256Hex,
     writeCandidate as writeSchemaCandidate,
 } from './fixtures/contract.mjs';

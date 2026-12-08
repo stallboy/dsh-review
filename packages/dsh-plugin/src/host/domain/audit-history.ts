@@ -344,7 +344,7 @@ export async function loadAuditHistory(
         if (meta.status === 'rejected') {
             counts.rejected += 1;
             rejected.push(view);
-            if (rejectionEntry && rejectionEntry.active && inBlockingWindow) {
+            if (rejectionEntry?.active && inBlockingWindow) {
                 effectiveIgnored.push({
                     id: candidate.id,
                     findingId: meta.findingId,

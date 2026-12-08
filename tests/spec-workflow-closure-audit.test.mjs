@@ -6,10 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { API_PREFIX, ReviewApi } from '../packages/dsh-plugin/dist/host/api/api.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
-import {
-    parseReviewMarkdown,
-    serializeReviewMarkdown,
-} from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
+import { parseReviewMarkdown } from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
 import { AuditLifecycle } from '../packages/dsh-plugin/dist/host/audit/lifecycle.js';
 import { SvnAdapter, createVcs } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { previewAuditPrompt } from '../packages/dsh-plugin/dist/host/audit/auditor.js';

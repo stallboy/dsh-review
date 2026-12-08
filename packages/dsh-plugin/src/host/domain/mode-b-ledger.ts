@@ -9,12 +9,7 @@ import { isRepoRelativePath } from './invariants.js';
 import { sanitizeMarkdownSection } from './issue-publication-render.js';
 import { nextUpdatedAt, sha256Hex } from './issue-review.js';
 import { isAiReviewPath } from './patch.js';
-import type {
-    CommentStatus,
-    HumanDecision,
-    PatchEntry,
-    ReviewFrontmatter,
-} from './types.js';
+import type { CommentStatus, HumanDecision, PatchEntry, ReviewFrontmatter } from './types.js';
 
 export const MODE_B_META_FILENAME = 'mode-b-meta.json';
 
@@ -109,9 +104,7 @@ export function validateModeBMetadataObject(raw: unknown): ModeBMetadataValidati
                     typeof status !== 'string' ||
                     !VALID_COMMENT_STATUSES.has(status as CommentStatus)
                 ) {
-                    errors.push(
-                        `${prefix}.status 必须是 unresolved / partial / resolved 之一`,
-                    );
+                    errors.push(`${prefix}.status 必须是 unresolved / partial / resolved 之一`);
                     continue;
                 }
                 if (entry['note'] !== undefined && typeof entry['note'] !== 'string') {

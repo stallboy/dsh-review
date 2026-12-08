@@ -614,8 +614,7 @@ export async function runPatchStage(params: {
                 for (const rawRes of rawResults) {
                     if (!rawRes || typeof rawRes !== 'object' || Array.isArray(rawRes)) continue;
                     const rec = rawRes as Record<string, unknown>;
-                    const sid =
-                        typeof rec['subjectId'] === 'string' ? rec['subjectId'].trim() : '';
+                    const sid = typeof rec['subjectId'] === 'string' ? rec['subjectId'].trim() : '';
                     if (sid) bySubject.set(sid, rec);
                 }
 

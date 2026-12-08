@@ -212,8 +212,10 @@ export function renderIssueBody(input: {
         existingBody,
     } = input;
     const patchById = new Map(patches.map((p) => [p.id, p]));
-    const safeProblem = sanitizeMarkdownSection(finding.problemSummary) || sanitizeMarkdownSection(finding.reason);
-    const safeRootCause = sanitizeMarkdownSection(finding.rootCause) || sanitizeMarkdownSection(finding.reason);
+    const safeProblem =
+        sanitizeMarkdownSection(finding.problemSummary) || sanitizeMarkdownSection(finding.reason);
+    const safeRootCause =
+        sanitizeMarkdownSection(finding.rootCause) || sanitizeMarkdownSection(finding.reason);
     const safeRepairPlan = sanitizeMarkdownSection(finding.repairPlan);
 
     const optionLines =

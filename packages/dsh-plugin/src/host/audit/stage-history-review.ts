@@ -239,7 +239,7 @@ export async function runHistoryReviewStage(params: {
             items: promptItems,
         });
 
-        let outcome;
+        let outcome: Awaited<ReturnType<typeof runStageWithAutoRouting>>;
         try {
             outcome = await runStageWithAutoRouting({
                 state,

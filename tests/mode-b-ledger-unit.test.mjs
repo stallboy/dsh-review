@@ -279,7 +279,9 @@ describe('mode-b-ledger-unit', () => {
                     { id: 'c-gen', status: 'partial', note: '已处理边界' },
                     { id: 'c-a', status: 'resolved', note: '已修 NaN' },
                 ],
-                humanDecisions: [{ id: 'hd-1', question: '是否允许隐式转数字？', note: '更新备注' }],
+                humanDecisions: [
+                    { id: 'hd-1', question: '是否允许隐式转数字？', note: '更新备注' },
+                ],
             },
         });
         assert.equal(res.ok, true, res.ok ? '' : res.errors.join('\n'));
@@ -301,7 +303,10 @@ describe('mode-b-ledger-unit', () => {
         // 多行摘要安全清洗：一级标题降级、未闭合代码围栏自动闭合，且 # 需人工判断项同步更新
         assert.doesNotMatch(res.nextBody, /^# 试图劫持的一级标题$/m);
         assert.match(res.nextBody, /^## 试图劫持的一级标题$/m);
-        assert.match(res.nextBody, /# 需人工判断项\n\n- \*\*hd-1\*\*：是否允许隐式转数字？（更新备注）/);
+        assert.match(
+            res.nextBody,
+            /# 需人工判断项\n\n- \*\*hd-1\*\*：是否允许隐式转数字？（更新备注）/,
+        );
         assert.equal((res.nextBody.match(/^```/gm) ?? []).length % 2, 0);
 
         // 序列化往返可无损解析
@@ -346,7 +351,10 @@ describe('mode-b-ledger-unit', () => {
             '# 需人工判断项',
             '- 无',
         ].join('\n');
-        const appended = appendReviewHistorySection(bodyWithFencedHeading, '## 记录版本 2\n- 修订。');
+        const appended = appendReviewHistorySection(
+            bodyWithFencedHeading,
+            '## 记录版本 2\n- 修订。',
+        );
         assert.match(appended, /# 需人工判断项\n- 无\n\n# 审核记录\n\n## 记录版本 2/);
     });
 

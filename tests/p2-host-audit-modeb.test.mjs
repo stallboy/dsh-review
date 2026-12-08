@@ -13,10 +13,7 @@ import {
 import { AuditStageSession } from '../packages/dsh-plugin/dist/host/audit/stage-session.js';
 import { runHeadlessPhasedAudit } from '../packages/dsh-plugin/dist/host/audit/auditor.js';
 import { DshEventStreamParser } from '../packages/dsh-plugin/dist/host/runtime/stream.js';
-import {
-    parseReviewMarkdown,
-    serializeReviewMarkdown,
-} from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
+import { parseReviewMarkdown } from '../packages/dsh-plugin/dist/host/store/frontmatter.js';
 import { buildIssuePublication } from '../packages/dsh-plugin/dist/host/domain/issue-publication.js';
 import { RepoRecoveryStore } from '../packages/dsh-plugin/dist/host/store/recovery-store.js';
 import { DEFAULT_SETTINGS } from '../packages/dsh-plugin/dist/host/runtime/settings.js';
@@ -24,7 +21,7 @@ import { GitHeadCandidateSource } from '../packages/dsh-plugin/dist/host/store/s
 import { ReviewStore } from '../packages/dsh-plugin/dist/host/store/index.js';
 import { GitAdapter, gitBlobHash } from '../packages/dsh-plugin/dist/host/vcs/index.js';
 import { createGitFixture, runCommand } from './helpers.mjs';
-import { commitCandidate, guardFixture, patchFixture, sha256Hex } from './fixtures/contract.mjs';
+import { commitCandidate, guardFixture, patchFixture } from './fixtures/contract.mjs';
 
 const apisToClose = [];
 const dirsToClean = [];
@@ -402,10 +399,7 @@ test('P2-03a / I18：cleanupAfterSubStage 正常路径与异常路径失败均�
         /simulated revert EPERM.*stage runner crashed/,
     );
     assert.ok(session2.getDirtyWorkspaceReason(), 'catch 分支还原失败必须置粘滞脏态');
-    await assert.rejects(
-        () => session2.runScan({}, new AbortController().signal),
-        /脏态|阻断/,
-    );
+    await assert.rejects(() => session2.runScan({}, new AbortController().signal), /脏态|阻断/);
     await assert.rejects(
         () => session2.publish({ findings: [], coverage: [] }, new AbortController().signal),
         /脏态|阻断/,

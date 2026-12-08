@@ -226,16 +226,7 @@ describe('五阶段审查工具与防呆护栏单元测试', () => {
         const deepBatches = planVerifyBatches(deepItems, 'deep');
         assert.deepEqual(
             deepBatches.map((b) => b.map((x) => x.subjectId)),
-            [
-                ['D1', 'D2', 'D3'],
-                ['D4'],
-                ['D5'],
-                ['D6'],
-                ['D7'],
-                ['D8'],
-                ['D9'],
-                ['D10', 'D11'],
-            ],
+            [['D1', 'D2', 'D3'], ['D4'], ['D5'], ['D6'], ['D7'], ['D8'], ['D9'], ['D10', 'D11']],
         );
     });
 
@@ -301,10 +292,10 @@ describe('五阶段审查工具与防呆护栏单元测试', () => {
             stageFallbackPolicy: 'on_failure',
             allowExplicitRunner: true,
         });
-        assert.deepEqual(
-            planAutoRunnerCandidates(sSelf, { explicitRunner: 'claude' }).candidates,
-            ['claude', 'dsh-subagent'],
-        );
+        assert.deepEqual(planAutoRunnerCandidates(sSelf, { explicitRunner: 'claude' }).candidates, [
+            'claude',
+            'dsh-subagent',
+        ]);
     });
 
     test('阶段 0 轻量 Frontmatter 扫描跳过 closed 补丁读取、暴露 brokenRecords 并精准过滤 effectiveIgnored', async (t) => {
@@ -665,7 +656,9 @@ describe('五阶段审查工具与防呆护栏单元测试', () => {
         const dir = await mkdtemp(path.join(os.tmpdir(), 'dcr-holistic-stage1-'));
         t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }));
         await mkdir(path.join(dir, '.ai-review', '2026-11', 'ext-p0-item'), { recursive: true });
-        await mkdir(path.join(dir, '.ai-review', '2026-11', 'closed-no-judge'), { recursive: true });
+        await mkdir(path.join(dir, '.ai-review', '2026-11', 'closed-no-judge'), {
+            recursive: true,
+        });
         await writeFile(
             path.join(dir, '.ai-review', 'reviewers.yml'),
             'default_owner: tester\nrules: []\n',

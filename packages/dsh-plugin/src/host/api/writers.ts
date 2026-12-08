@@ -195,9 +195,7 @@ async function checkAutomatedModeBVcsIntact(
 
     const reasons: string[] = [];
     if (postBase !== snapshot.preBase) {
-        reasons.push(
-            `VCS 基线从 ${snapshot.preBase} 变更为 ${postBase ?? '(不可读)'}`,
-        );
+        reasons.push(`VCS 基线从 ${snapshot.preBase} 变更为 ${postBase ?? '(不可读)'}`);
     }
     if (runtime.vcs.type === 'git' && postBranch !== snapshot.preBranch) {
         reasons.push(
@@ -350,9 +348,7 @@ async function verifyAndCommitModeBProposal(params: {
         if (vcsTampered) return vcsTampered;
     }
 
-    const finalizeNonCommittedAutomated = async (
-        outcome: AiFixOutcome,
-    ): Promise<AiFixOutcome> => {
+    const finalizeNonCommittedAutomated = async (outcome: AiFixOutcome): Promise<AiFixOutcome> => {
         if (!automatedSnapshot || outcome.status === 'RECOVERY_REQUIRED') return outcome;
         const restoreFailure = await restoreAutomatedModeBCandidateDir(
             host,
@@ -453,7 +449,9 @@ async function verifyAndCommitModeBProposal(params: {
         diskReviewRead.bytes.toString('utf8').replace(/\r\n/g, '\n') !==
         sharedReviewText.replace(/\r\n/g, '\n')
     ) {
-        errors.push('Mode B 禁止手工改写 review.md（账本、record_revision 与 SHA-256 由 Host 统一生成）');
+        errors.push(
+            'Mode B 禁止手工改写 review.md（账本、record_revision 与 SHA-256 由 Host 统一生成）',
+        );
     }
 
     for (const oldPatch of oldMeta.patches) {
@@ -574,9 +572,7 @@ async function verifyAndCommitModeBProposal(params: {
         return finalizeNonCommittedAutomated({
             status: 'VALIDATION_FAILED',
             errors:
-                errors.length > 0
-                    ? errors
-                    : [`Mode B 缺失有效的新补丁文件 ${nextPatchInfo.patch}`],
+                errors.length > 0 ? errors : [`Mode B 缺失有效的新补丁文件 ${nextPatchInfo.patch}`],
             message: `提案修订产物校验未通过（${String(Math.max(1, errors.length))} 项问题）`,
         });
     }
@@ -603,9 +599,7 @@ async function verifyAndCommitModeBProposal(params: {
 
     const { nextMeta, nextBody, newPatchEntry: createdPatch } = synthesized;
     if (runtime.vcs.type === 'svn' && newPatchPaths.length > 0) {
-        await stampSvnApprovalSource(runtime.vcs, createdPatch, newPatchPaths).catch(
-            () => false,
-        );
+        await stampSvnApprovalSource(runtime.vcs, createdPatch, newPatchPaths).catch(() => false);
     }
 
     // 写盘前执行 serialize -> parse 往返核验，确保新正文与全部固定章节、判断项可无损解析。
@@ -957,7 +951,8 @@ export async function runModeBJob(params: {
                 return {
                     status: 'ABORTED',
                     reason: 'SYNC_FAILED',
-                    message: '检测到仓库存在未完成的 Git merge/rebase/cherry-pick/revert 操作，已中止 Mode B',
+                    message:
+                        '检测到仓库存在未完成的 Git merge/rebase/cherry-pick/revert 操作，已中止 Mode B',
                 };
             }
 
@@ -984,13 +979,17 @@ export async function runModeBJob(params: {
             }
 
             const preBranch =
-                runtime.vcs.type === 'git' ? ((await runtime.vcs.getCurrentBranch?.()) ?? null) : null;
+                runtime.vcs.type === 'git'
+                    ? ((await runtime.vcs.getCurrentBranch?.()) ?? null)
+                    : null;
             const preSvnUrl =
                 runtime.vcs.type === 'svn' ? ((await runtime.vcs.getSvnUrl?.()) ?? null) : null;
             const preEntries = new Set(await readdir(candidate.dirPath).catch(() => []));
             const preReviewText =
                 (await source?.readReviewText(candidate.month, candidate.slug)) ??
-                (await runtime.vcs.readFileAt(currentBase, `.ai-review/${id}/review.md`).catch(() => null));
+                (await runtime.vcs
+                    .readFileAt(currentBase, `.ai-review/${id}/review.md`)
+                    .catch(() => null));
             const prePatchBytes = new Map<string, Buffer>();
             for (const oldPatch of candidate.meta.patches) {
                 const bytes = await source?.readPatchBytes(

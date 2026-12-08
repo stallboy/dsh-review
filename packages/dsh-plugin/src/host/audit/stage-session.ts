@@ -225,9 +225,7 @@ export class AuditStageSession {
         }
         if (this.state.published) throw new Error('本轮审查已发布，不能继续派发阶段任务');
         if (explicitRunner && !this.options.allowExplicitRunner) {
-            throw new Error(
-                '业务审查阶段禁止手动指定 runner，由 Host 按配置与独立性策略自动路由',
-            );
+            throw new Error('业务审查阶段禁止手动指定 runner，由 Host 按配置与独立性策略自动路由');
         }
         if (this.state.activeWork) {
             throw new Error(

@@ -150,7 +150,8 @@ export function registerAuditStageTools(
                     properties: {
                         scanOnly: {
                             type: 'boolean',
-                            description: '仅执行纯代码 Frontmatter 扫描，跳过子代理核验（默认 false）',
+                            description:
+                                '仅执行纯代码 Frontmatter 扫描，跳过子代理核验（默认 false）',
                         },
                     },
                     additionalProperties: false,
@@ -202,7 +203,8 @@ export function registerAuditStageTools(
                         runner: {
                             type: 'string',
                             enum: ['codex', 'claude', 'claude-code', 'dsh-subagent'],
-                            description: '仅限内部自检会话使用的目标执行器探测参数，业务审查请勿传入',
+                            description:
+                                '仅限内部自检会话使用的目标执行器探测参数，业务审查请勿传入',
                         },
                     },
                     additionalProperties: false,
@@ -237,10 +239,14 @@ export function registerAuditStageTools(
                             items: {
                                 type: 'object',
                                 properties: {
-                                    subjectId: { type: 'string', description: '已登记的初审 leadId' },
+                                    subjectId: {
+                                        type: 'string',
+                                        description: '已登记的初审 leadId',
+                                    },
                                     question: {
                                         type: 'string',
-                                        description: '简短中性待证问题（≤ 240 字，说清前提与待核行为，不含严重度/修法/断言）',
+                                        description:
+                                            '简短中性待证问题（≤ 240 字，说清前提与待核行为，不含严重度/修法/断言）',
                                     },
                                     navigation: {
                                         oneOf: [
@@ -261,7 +267,8 @@ export function registerAuditStageTools(
                                     },
                                     isolate: {
                                         type: 'boolean',
-                                        description: '可选高危隔离标记（仅 Host 调度消费，不透传给子代理）',
+                                        description:
+                                            '可选高危隔离标记（仅 Host 调度消费，不透传给子代理）',
                                     },
                                 },
                                 required: ['subjectId', 'question'],
@@ -271,7 +278,8 @@ export function registerAuditStageTools(
                         runner: {
                             type: 'string',
                             enum: ['codex', 'claude', 'claude-code', 'dsh-subagent'],
-                            description: '仅限内部自检会话使用的目标执行器探测参数，业务审查请勿传入',
+                            description:
+                                '仅限内部自检会话使用的目标执行器探测参数，业务审查请勿传入',
                         },
                     },
                     required: ['items'],
@@ -329,7 +337,12 @@ export function registerAuditStageTools(
                                     findingId: { type: 'string' },
                                     optionId: { type: 'string' },
                                 },
-                                required: ['subjectId', 'auditType', 'allowedPaths', 'gateCommands'],
+                                required: [
+                                    'subjectId',
+                                    'auditType',
+                                    'allowedPaths',
+                                    'gateCommands',
+                                ],
                                 additionalProperties: false,
                             },
                         },
